@@ -1,3 +1,4 @@
+mod artifact_access;
 mod authz_coverage;
 mod authz_flow;
 mod auto_join_flow;

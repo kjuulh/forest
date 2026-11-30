@@ -5,6 +5,7 @@ use tonic::Response;
 
 use crate::{
     actor::Actor,
+    grpc::authorize,
     services::artifact_staging_registry::{ArtifactStagingRegistryState, StagingArtifactID},
     state::State,
 };
@@ -117,6 +118,7 @@ impl ArtifactService for ArtifactServer {
         &self,
         request: tonic::Request<GetArtifactSpecRequest>,
     ) -> std::result::Result<tonic::Response<GetArtifactSpecResponse>, tonic::Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
 
         let artifact_id: uuid::Uuid = req
@@ -124,6 +126,8 @@ impl ArtifactService for ArtifactServer {
             .parse()
             .context("artifact_id")
             .to_internal_error()?;
+
+        authorize::require_artifact_access(&self.state.db, &actor, artifact_id).await?;
 
         let spec_files = self
             .state
@@ -146,6 +150,7 @@ impl ArtifactService for ArtifactServer {
         &self,
         request: tonic::Request<GetArtifactFilesRequest>,
     ) -> std::result::Result<tonic::Response<GetArtifactFilesResponse>, tonic::Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
 
         let artifact_id: uuid::Uuid = req
@@ -153,6 +158,8 @@ impl ArtifactService for ArtifactServer {
             .parse()
             .context("artifact_id")
             .to_internal_error()?;
+
+        authorize::require_artifact_access(&self.state.db, &actor, artifact_id).await?;
 
         let category = req.category.as_deref().filter(|c| !c.is_empty());
 

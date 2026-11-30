@@ -320,6 +320,41 @@ pub async fn require_intent_access(
     Ok(())
 }
 
+/// An artifact belongs to the organisations whose projects annotated it. One
+/// that was never annotated has no owner yet, so only a service account may
+/// read it.
+pub async fn require_artifact_access(
+    db: &sqlx::PgPool,
+    actor: &crate::actor::Actor,
+    artifact_id: Uuid,
+) -> Result<(), tonic::Status> {
+    if matches!(actor, crate::actor::Actor::ServiceAccount { .. }) {
+        return Ok(());
+    }
+
+    let orgs = sqlx::query_scalar!(
+        "SELECT DISTINCT p.organisation FROM annotations a
+         JOIN projects p ON p.id = a.project_id
+         WHERE a.artifact_id = $1",
+        artifact_id,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::error!("authz: resolve artifact org failed: {e}");
+        tonic::Status::internal("authorization lookup failed")
+    })?;
+
+    let mut denied = tonic::Status::not_found("artifact not found");
+    for org in orgs {
+        match require_org_access(db, actor, &org, OrgRole::Member).await {
+            Ok(_) => return Ok(()),
+            Err(e) => denied = e,
+        }
+    }
+    Err(denied)
+}
+
 #[cfg(test)]
 mod typed_gate_tests {
     use super::{AuthenticatedActor, UnauthenticatedActor};
