@@ -252,7 +252,9 @@ jobs:
         || github.event.pull_request.head.repo.full_name == github.repository
       )
     runs-on:
-      group: 32xlarge
+      group: rust
+      labels:
+        - linux-8x-amd64-001
 
     concurrency:
       group: build-${{ matrix.app }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
@@ -322,7 +324,7 @@ jobs:
           ssh: |
             default=${{ env.SSH_AUTH_SOCK }}
           cache-from: type=gha,scope=${{ matrix.app }}
-          cache-to: ""
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope={0},mode=max', matrix.app) || '' }}
 
   build-ok:
     name: build ok
