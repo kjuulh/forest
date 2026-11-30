@@ -72,6 +72,9 @@ impl ReleaseService for ReleaseServer {
             .context("artifact id")
             .to_internal_error()?;
 
+        authorize::require_artifact_annotatable(&self.state.db, artifact_id, &proj.organisation)
+            .await?;
+
         let mut source: release_registry::Source = req
             .source
             .map(|s| s.into())

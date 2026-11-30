@@ -332,7 +332,37 @@ pub async fn require_artifact_access(
         return Ok(());
     }
 
-    let orgs = sqlx::query_scalar!(
+    let orgs = artifact_organisations(db, artifact_id).await?;
+
+    let mut denied = tonic::Status::not_found("artifact not found");
+    for org in orgs {
+        match require_org_access(db, actor, &org, OrgRole::Member).await {
+            Ok(_) => return Ok(()),
+            Err(e) => denied = e,
+        }
+    }
+    Err(denied)
+}
+
+pub async fn require_artifact_annotatable(
+    db: &sqlx::PgPool,
+    artifact_id: Uuid,
+    organisation: &str,
+) -> Result<(), tonic::Status> {
+    let owners = artifact_organisations(db, artifact_id).await?;
+    if owners.is_empty() || owners.iter().any(|owner| owner == organisation) {
+        return Ok(());
+    }
+    Err(tonic::Status::permission_denied(
+        "artifact belongs to another organisation",
+    ))
+}
+
+async fn artifact_organisations(
+    db: &sqlx::PgPool,
+    artifact_id: Uuid,
+) -> Result<Vec<String>, tonic::Status> {
+    sqlx::query_scalar!(
         "SELECT DISTINCT p.organisation FROM annotations a
          JOIN projects p ON p.id = a.project_id
          WHERE a.artifact_id = $1",
@@ -343,16 +373,7 @@ pub async fn require_artifact_access(
     .map_err(|e| {
         tracing::error!("authz: resolve artifact org failed: {e}");
         tonic::Status::internal("authorization lookup failed")
-    })?;
-
-    let mut denied = tonic::Status::not_found("artifact not found");
-    for org in orgs {
-        match require_org_access(db, actor, &org, OrgRole::Member).await {
-            Ok(_) => return Ok(()),
-            Err(e) => denied = e,
-        }
-    }
-    Err(denied)
+    })
 }
 
 #[cfg(test)]
