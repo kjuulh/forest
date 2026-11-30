@@ -8,7 +8,7 @@ use tower::{Layer, Service};
 
 use crate::{
     actor::Actor,
-    services::oauth_apps::{OAuthAppServiceState, SCOPE_COMPONENTS_PUBLISH},
+    services::oauth_apps::{OAuthAppServiceState, SCOPE_COMPONENTS_PUBLISH, SCOPE_RELEASES_READ},
     state::State,
     tokens::{AccessToken, TokenServiceState},
 };
@@ -85,14 +85,31 @@ async fn resolve_app_token(db: &sqlx::PgPool, raw_token: &str) -> anyhow::Result
     }))
 }
 
-const SCOPED_METHODS: &[(&str, &[&str])] = &[(
-    SCOPE_COMPONENTS_PUBLISH,
-    &[
-        "/forest.v1.RegistryService/",
-        "/forest.v1.ReleaseService/CreateProject",
-        "/forest.v1.ReleaseService/UpdateProject",
-    ],
-)];
+const SCOPED_METHODS: &[(&str, &[&str])] = &[
+    (
+        SCOPE_COMPONENTS_PUBLISH,
+        &[
+            "/forest.v1.RegistryService/",
+            "/forest.v1.ReleaseService/CreateProject",
+            "/forest.v1.ReleaseService/UpdateProject",
+        ],
+    ),
+    (
+        SCOPE_RELEASES_READ,
+        &[
+            "/forest.v1.ReleaseService/GetProjects",
+            "/forest.v1.ReleaseService/GetProject",
+            "/forest.v1.ReleaseService/GetArtifactsByProject",
+            "/forest.v1.ReleaseService/GetArtifactBySlug",
+            "/forest.v1.ReleaseService/GetDestinationStates",
+            "/forest.v1.ReleaseService/GetReleaseIntentStates",
+            "/forest.v1.DestinationService/GetDestinations",
+            "/forest.v1.EnvironmentService/ListEnvironments",
+            "/forest.v1.ReleasePipelineService/ListReleasePipelines",
+            "/forest.v1.PolicyService/GetExternalApprovalState",
+        ],
+    ),
+];
 
 pub(crate) fn scoped_token_permits(path: &str, scopes: &[String]) -> bool {
     SCOPED_METHODS.iter().any(|(scope, methods)| {
@@ -377,6 +394,78 @@ mod scoped_token_tests {
             "/forest.v1.OrganisationService/AddMember",
             "/forest.v1.OAuthAppsService/CreateOAuthApp",
             "/forest.v1.RegistryServiceX/BeginUpload",
+        ] {
+            assert!(!scoped_token_permits(path, &s), "{path} should be refused");
+        }
+    }
+
+    const RELEASES_READ_METHODS: &[&str] = &[
+        "/forest.v1.ReleaseService/GetProjects",
+        "/forest.v1.ReleaseService/GetProject",
+        "/forest.v1.ReleaseService/GetArtifactsByProject",
+        "/forest.v1.ReleaseService/GetArtifactBySlug",
+        "/forest.v1.ReleaseService/GetDestinationStates",
+        "/forest.v1.ReleaseService/GetReleaseIntentStates",
+        "/forest.v1.DestinationService/GetDestinations",
+        "/forest.v1.EnvironmentService/ListEnvironments",
+        "/forest.v1.ReleasePipelineService/ListReleasePipelines",
+        "/forest.v1.PolicyService/GetExternalApprovalState",
+    ];
+
+    #[test]
+    fn the_releases_read_grant_reaches_the_release_reads() {
+        let s = scopes(&["releases:read"]);
+        for path in RELEASES_READ_METHODS {
+            assert!(scoped_token_permits(path, &s), "{path} should be allowed");
+        }
+    }
+
+    #[test]
+    fn the_releases_read_grant_reaches_exactly_its_list() {
+        let s = scopes(&["releases:read"]);
+        let mut granted: Vec<&str> = super::SCOPED_METHODS
+            .iter()
+            .filter(|(scope, _)| *scope == "releases:read")
+            .flat_map(|(_, methods)| methods.iter().copied())
+            .collect();
+        granted.sort_unstable();
+        let mut expected = RELEASES_READ_METHODS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(granted, expected);
+        assert!(
+            granted.iter().all(|m| !m.ends_with('/')),
+            "releases:read must map exact methods: client tokens pass Admin checks in their own org, so a service prefix would also grant Release, ApprovePlanStage and AnnotateRelease"
+        );
+        assert!(!scoped_token_permits("/forest.v1.ReleaseService/", &s));
+    }
+
+    #[test]
+    fn the_releases_read_grant_reaches_no_write_or_secret() {
+        let s = scopes(&["releases:read"]);
+        for path in [
+            "/forest.v1.ReleaseService/Release",
+            "/forest.v1.ReleaseService/AnnotateRelease",
+            "/forest.v1.ReleaseService/ApprovePlanStage",
+            "/forest.v1.ReleaseService/RejectPlanStage",
+            "/forest.v1.ReleaseService/CreateProject",
+            "/forest.v1.ReleaseService/UpdateProject",
+            "/forest.v1.ReleaseService/CheckDrift",
+            "/forest.v1.ReleaseService/GetPlanOutput",
+            "/forest.v1.ReleaseService/GetOrganisations",
+            "/forest.v1.ReleaseService/WaitRelease",
+            "/forest.v1.DestinationService/CreateDestination",
+            "/forest.v1.DestinationService/UpdateDestination",
+            "/forest.v1.DestinationService/DeleteDestination",
+            "/forest.v1.DestinationService/RevealDestinationMetadata",
+            "/forest.v1.EnvironmentService/CreateEnvironment",
+            "/forest.v1.ReleasePipelineService/CreateReleasePipeline",
+            "/forest.v1.PolicyService/ExternalApproveRelease",
+            "/forest.v1.PolicyService/ExternalRejectRelease",
+            "/forest.v1.ArtifactService/GetArtifactSpec",
+            "/forest.v1.ArtifactService/GetArtifactFiles",
+            "/forest.v1.RegistryService/BeginUpload",
+            "/forest.v1.OAuthAppsService/UpdateOAuthApp",
+            "/forest.v1.ReleaseService/GetProjectsX",
         ] {
             assert!(!scoped_token_permits(path, &s), "{path} should be refused");
         }

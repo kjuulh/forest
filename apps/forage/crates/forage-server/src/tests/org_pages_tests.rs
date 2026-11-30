@@ -470,6 +470,7 @@ async fn the_new_app_form_keeps_every_field_and_its_defaults() {
         r#"name="scope_tokens_introspect" class"#,
         r#"name="scope_datagateway_apply" class"#,
         r#"name="scope_datagateway_read" class"#,
+        r#"name="scope_releases_read" class"#,
         r#"name="grant_authorization_code" checked"#,
         r#"name="grant_client_credentials" class"#,
     ] {

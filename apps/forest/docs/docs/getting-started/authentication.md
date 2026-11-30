@@ -64,7 +64,7 @@ forest organisation oauth-app create --org my-org --name "ci-publisher" \
   --grant-type client_credentials --scope components:publish
 ```
 
-Its tokens are short-lived, limited to the app's organisation, and limited to the scopes granted. `components:publish` covers publishing and reading the registry, not releasing. A CI job passes the token as `FOREST_TOKEN`. For anything else CI does, a personal access token (`forest auth token create`) carries its creator's permissions.
+Its tokens are short-lived, limited to the app's organisation, and limited to the scopes granted. `components:publish` covers publishing and reading the registry, not releasing. `releases:read` (forest-server after v0.3.18) reads the organisation's projects, releases, destinations, destination states, release intents, environments, release pipelines and external approval state. It cannot release, approve, create or change anything, and it does not reach plan output or secret destination metadata. A CI job passes the token as `FOREST_TOKEN`. For anything else CI does, a personal access token (`forest auth token create`) carries its creator's permissions.
 
 ### Service Accounts
 

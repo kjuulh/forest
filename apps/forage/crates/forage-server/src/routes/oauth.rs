@@ -553,7 +553,8 @@ async fn discovery(State(state): State<AppState>) -> Response {
             "components:publish",
             "tokens:introspect",
             "datagateway:apply",
-            "datagateway:read"
+            "datagateway:read",
+            "releases:read"
         ],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "id_token_signing_alg_values_supported": ["HS256"],
@@ -712,6 +713,7 @@ pub(crate) fn scope_description(scope: &str) -> &'static str {
         "tokens:introspect" => "Check other apps' tokens (for a service that accepts them)",
         "datagateway:apply" => "Define data gateway project metrics",
         "datagateway:read" => "Query data gateway project metrics",
+        "releases:read" => "Read releases, destinations and deploy state",
         _ => "",
     }
 }
