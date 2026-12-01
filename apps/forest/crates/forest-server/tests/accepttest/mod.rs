@@ -9,6 +9,7 @@ mod destination_widening;
 mod device_login;
 mod email_verification;
 mod fixtures;
+mod intent_access;
 mod global_tools_flow;
 mod not_found_status;
 mod notification_preferences;

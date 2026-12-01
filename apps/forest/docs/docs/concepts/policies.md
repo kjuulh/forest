@@ -54,6 +54,8 @@ forest project policy create -o my-org -p my-service \
 
 The server also has an approval policy, which gates pipeline stages until enough approvals are recorded. The CLI cannot create one. Plan stages with `auto_approve: false` are the CLI-managed approval gate ([pipelines](pipelines.md)).
 
+An approval, rejection, approval-state read or `policy evaluate` with a release intent names a project and the intent, and the intent must belong to that project: the server refuses one in another project with `release intent belongs to another project` (since 2026-12-01). Release signals and health reports are checked the same way.
+
 ## Evaluating before you release
 
 ```bash

@@ -320,6 +320,36 @@ pub async fn require_intent_access(
     Ok(())
 }
 
+/// Requires the intent to belong to the named project. Access to a project
+/// says nothing about an intent id the caller supplied: an intent elsewhere
+/// is PERMISSION_DENIED, an unknown one NOT_FOUND.
+pub async fn require_intent_in_project(
+    db: &sqlx::PgPool,
+    release_intent_id: Uuid,
+    organisation: &str,
+    project: &str,
+) -> Result<(), tonic::Status> {
+    let owner: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.organisation, p.project FROM release_intents ri
+         JOIN projects p ON p.id = ri.project_id
+         WHERE ri.id = $1",
+    )
+    .bind(release_intent_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| {
+        tracing::error!("authz: resolve intent project failed: {e}");
+        tonic::Status::internal("authorization lookup failed")
+    })?;
+    match owner {
+        None => Err(tonic::Status::not_found("release intent not found")),
+        Some((org, proj)) if org == organisation && proj == project => Ok(()),
+        Some(_) => Err(tonic::Status::permission_denied(
+            "release intent belongs to another project",
+        )),
+    }
+}
+
 /// An artifact belongs to the organisations whose projects annotated it. One
 /// that was never annotated has no owner yet, so only a service account may
 /// read it.

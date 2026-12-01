@@ -438,6 +438,16 @@ impl PolicyService for PoliciesServer {
             .context("invalid release_intent_id")
             .to_internal_error()?;
 
+        if let Some(release_intent_id) = release_intent_id {
+            authorize::require_intent_in_project(
+                &self.state.db,
+                release_intent_id,
+                &project.organisation,
+                &project.project,
+            )
+            .await?;
+        }
+
         let evaluations = self
             .state
             .policy_registry()
@@ -503,6 +513,14 @@ impl PolicyService for PoliciesServer {
             .parse()
             .context("invalid release_intent_id")
             .to_internal_error()?;
+
+        authorize::require_intent_in_project(
+            &self.state.db,
+            release_intent_id,
+            &project.organisation,
+            &project.project,
+        )
+        .await?;
 
         if !req.force_bypass {
             let intent_actor = self
@@ -657,6 +675,14 @@ impl PolicyService for PoliciesServer {
             .context("invalid release_intent_id")
             .to_internal_error()?;
 
+        authorize::require_intent_in_project(
+            &self.state.db,
+            release_intent_id,
+            &project.organisation,
+            &project.project,
+        )
+        .await?;
+
         let policy = self
             .state
             .policy_registry()
@@ -778,6 +804,14 @@ impl PolicyService for PoliciesServer {
             .parse()
             .context("invalid release_intent_id")
             .to_internal_error()?;
+
+        authorize::require_intent_in_project(
+            &self.state.db,
+            release_intent_id,
+            &project.organisation,
+            &project.project,
+        )
+        .await?;
 
         let policy = self
             .state
