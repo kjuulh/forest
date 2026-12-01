@@ -12,6 +12,20 @@ pub struct AppsServer {
     pub state: State,
 }
 
+impl AppsServer {
+    async fn issues_assertions(&self, app_id: Uuid) -> Result<bool, tonic::Status> {
+        let app = self
+            .state
+            .app_aggregate_service()
+            .get_app(app_id)
+            .await
+            .to_internal_error()?
+            .ok_or_else(|| tonic::Status::not_found("app not found"))?;
+        let permissions: Vec<String> = serde_json::from_value(app.permissions).unwrap_or_default();
+        Ok(crate::assertions::grants_assertions(&permissions))
+    }
+}
+
 fn require_user(actor: &Actor) -> Result<Uuid, tonic::Status> {
     match actor {
         Actor::User { user_id } => Ok(*user_id),
@@ -19,6 +33,43 @@ fn require_user(actor: &Actor) -> Result<Uuid, tonic::Status> {
             "only users can manage apps",
         )),
     }
+}
+
+fn session_marker<T>(request: &tonic::Request<T>) -> bool {
+    request
+        .extensions()
+        .get::<crate::tokens::AppClaims>()
+        .is_some()
+}
+
+async fn require_admin_session(
+    state: &State,
+    has_session: bool,
+    actor: &Actor,
+    org_id: Uuid,
+) -> Result<(), tonic::Status> {
+    if !has_session {
+        return Err(tonic::Status::permission_denied(
+            "an app that may issue assertions is managed from a signed-in session, not a token",
+        ));
+    }
+    authorize::require_org_access_by_id(&state.db, actor, org_id, authorize::OrgRole::Admin)
+        .await
+        .map(|_| ())
+}
+
+fn app_token_expiry(
+    expires_in_seconds: i64,
+    issues_assertions: bool,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, tonic::Status> {
+    let max = crate::assertions::MAX_APP_TOKEN_LIFETIME.as_secs() as i64;
+    if issues_assertions && !(1..=max).contains(&expires_in_seconds) {
+        return Err(tonic::Status::invalid_argument(format!(
+            "a token for an app that may issue assertions must expire within {max} seconds"
+        )));
+    }
+    Ok((expires_in_seconds > 0)
+        .then(|| chrono::Utc::now() + chrono::Duration::seconds(expires_in_seconds)))
 }
 
 #[async_trait::async_trait]
@@ -29,6 +80,7 @@ impl AppService for AppsServer {
     ) -> Result<tonic::Response<CreateAppResponse>, tonic::Status> {
         let actor = authorize::extract_actor(&request)?;
         let user_id = require_user(&actor)?;
+        let has_session = session_marker(&request);
         let req = request.into_inner();
 
         let org_id: Uuid = req
@@ -43,6 +95,9 @@ impl AppService for AppsServer {
             authorize::OrgRole::Member,
         )
         .await?;
+        if crate::assertions::grants_assertions(&req.permissions) {
+            require_admin_session(&self.state, has_session, &actor, org_id).await?;
+        }
 
         let permissions = serde_json::to_value(&req.permissions)
             .map_err(|e| tonic::Status::internal(e.to_string()))?;
@@ -227,6 +282,7 @@ impl AppService for AppsServer {
     ) -> Result<tonic::Response<CreateAppTokenResponse>, tonic::Status> {
         let actor = authorize::extract_actor(&request)?;
         let _user_id = require_user(&actor)?;
+        let has_session = session_marker(&request);
         let req = request.into_inner();
 
         let app_id: Uuid = req
@@ -251,11 +307,11 @@ impl AppService for AppsServer {
         )
         .await?;
 
-        let expires_at = if req.expires_in_seconds > 0 {
-            Some(chrono::Utc::now() + chrono::Duration::seconds(req.expires_in_seconds))
-        } else {
-            None
-        };
+        let issues_assertions = self.issues_assertions(app_id).await?;
+        if issues_assertions {
+            require_admin_session(&self.state, has_session, &actor, org_id).await?;
+        }
+        let expires_at = app_token_expiry(req.expires_in_seconds, issues_assertions)?;
 
         let created = self
             .state

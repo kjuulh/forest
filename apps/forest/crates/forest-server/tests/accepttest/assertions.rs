@@ -172,40 +172,81 @@ async fn personal_access_token(fixture: &Fixture, session: &str, user_id: &str) 
         .raw_token
 }
 
-async fn app_token(fixture: &Fixture, session: &str, org: &str) -> String {
-    let org_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM organisations WHERE name = $1")
+const ASSERTIONS: &str = "assertions:issue";
+const A_DAY: i64 = 86_400;
+
+async fn org_id(fixture: &Fixture, org: &str) -> uuid::Uuid {
+    sqlx::query_scalar("SELECT id FROM organisations WHERE name = $1")
         .bind(org)
         .fetch_one(&fixture.db)
         .await
-        .expect("org id");
-    let mut apps = AppServiceClient::new(fixture.channel.clone());
-    let app = apps
+        .expect("org id")
+}
+
+async fn create_app(
+    fixture: &Fixture,
+    token: &str,
+    org: &str,
+    permissions: &[&str],
+) -> tonic::Result<String> {
+    let org_id = org_id(fixture, org).await;
+    AppServiceClient::new(fixture.channel.clone())
         .create_app(authed_request(
-            session,
+            token,
             CreateAppRequest {
                 organisation_id: org_id.to_string(),
                 name: format!("assert-app-{}", uuid::Uuid::now_v7().simple()),
                 description: String::new(),
-                permissions: vec![],
+                permissions: permissions.iter().map(|p| p.to_string()).collect(),
             },
         ))
         .await
-        .expect("create app")
-        .into_inner()
-        .app
-        .expect("app");
-    apps.create_app_token(authed_request(
-        session,
-        CreateAppTokenRequest {
-            app_id: app.app_id,
-            name: "assert".into(),
-            expires_in_seconds: 0,
-        },
-    ))
-    .await
-    .expect("app token")
-    .into_inner()
-    .raw_token
+        .map(|r| r.into_inner().app.expect("app").app_id)
+}
+
+async fn create_app_token(
+    fixture: &Fixture,
+    token: &str,
+    app_id: &str,
+    expires_in_seconds: i64,
+) -> tonic::Result<String> {
+    AppServiceClient::new(fixture.channel.clone())
+        .create_app_token(authed_request(
+            token,
+            CreateAppTokenRequest {
+                app_id: app_id.into(),
+                name: "assert".into(),
+                expires_in_seconds,
+            },
+        ))
+        .await
+        .map(|r| r.into_inner().raw_token)
+}
+
+async fn org_member(fixture: &Fixture, admin_session: &str, org: &str) -> String {
+    let member = fixture
+        .users()
+        .register(RegisterRequest {
+            username: format!("member-{}", uuid::Uuid::now_v7()),
+            email: format!("{}@test.com", uuid::Uuid::now_v7()),
+            password: "TestPassword123!".into(),
+        })
+        .await
+        .expect("register member")
+        .into_inner();
+    fixture
+        .organisations()
+        .add_member(authed_request(
+            admin_session,
+            AddMemberRequest {
+                organisation_id: org_id(fixture, org).await.to_string(),
+                user_id: member.user.expect("user").user_id,
+                role: "member".into(),
+            },
+        ))
+        .await
+        .expect("add member");
+    member.tokens.expect("tokens").access_token
 }
 
 async fn refused(fixture: &Fixture, token: &str) -> tonic::Code {
@@ -227,12 +268,102 @@ async fn a_personal_access_token_cannot_mint() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_app_token_cannot_mint() {
+async fn an_app_an_admin_granted_assertions_mints_one_naming_the_app() {
     let fixture = fixture().await.unwrap();
     let (session, _, org) = user_in_org(&fixture).await;
-    let token = app_token(&fixture, &session, &org).await;
+    let app_id = create_app(&fixture, &session, &org, &[ASSERTIONS])
+        .await
+        .expect("an admin session may grant assertions");
+    let token = create_app_token(&fixture, &session, &app_id, A_DAY)
+        .await
+        .unwrap();
 
-    assert_eq!(refused(&fixture, &token).await, tonic::Code::PermissionDenied);
+    let issued = fixture
+        .users()
+        .issue_assertion(authed_request(&token, issue(AUDIENCE)))
+        .await
+        .expect("a granted app may mint")
+        .into_inner();
+
+    let claims = claims_if_signed_by(&issued.token, &published_key(&fixture).await).unwrap();
+    assert_eq!(claims["sub"], app_id);
+    assert_eq!(claims["actor_type"], "app");
+    assert_eq!(claims["orgs"], serde_json::json!([org]));
+    assert!(
+        claims["preferred_username"]
+            .as_str()
+            .unwrap()
+            .starts_with("app:")
+    );
+    assert!(claims.get("email").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_without_the_grant_cannot_mint() {
+    let fixture = fixture().await.unwrap();
+    let (session, _, org) = user_in_org(&fixture).await;
+    let app_id = create_app(&fixture, &session, &org, &[]).await.unwrap();
+    let token = create_app_token(&fixture, &session, &app_id, 0)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        refused(&fixture, &token).await,
+        tonic::Code::PermissionDenied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_personal_access_token_cannot_grant_assertions_to_an_app() {
+    let fixture = fixture().await.unwrap();
+    let (session, user_id, org) = user_in_org(&fixture).await;
+    let pat = personal_access_token(&fixture, &session, &user_id).await;
+
+    let status = create_app(&fixture, &pat, &org, &[ASSERTIONS])
+        .await
+        .expect_err("granting needs a session");
+
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_who_is_not_an_admin_cannot_grant_assertions_or_mint_tokens_for_it() {
+    let fixture = fixture().await.unwrap();
+    let (admin, _, org) = user_in_org(&fixture).await;
+    let member = org_member(&fixture, &admin, &org).await;
+
+    let status = create_app(&fixture, &member, &org, &[ASSERTIONS])
+        .await
+        .expect_err("granting needs an admin");
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+
+    let app_id = create_app(&fixture, &admin, &org, &[ASSERTIONS])
+        .await
+        .unwrap();
+    let status = create_app_token(&fixture, &member, &app_id, A_DAY)
+        .await
+        .expect_err("its tokens need an admin");
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_for_a_granted_app_must_expire_within_ninety_days() {
+    let fixture = fixture().await.unwrap();
+    let (session, _, org) = user_in_org(&fixture).await;
+    let app_id = create_app(&fixture, &session, &org, &[ASSERTIONS])
+        .await
+        .unwrap();
+
+    for expires_in_seconds in [0, 91 * A_DAY] {
+        let status = create_app_token(&fixture, &session, &app_id, expires_in_seconds)
+            .await
+            .expect_err("unbounded or too long");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{expires_in_seconds}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -242,5 +373,75 @@ async fn a_service_account_cannot_mint() {
     assert_eq!(
         refused(&fixture, RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY).await,
         tonic::Code::PermissionDenied
+    );
+}
+
+async fn granted_app_token(fixture: &Fixture) -> (String, String, String, String) {
+    let (session, user_id, org) = user_in_org(&fixture).await;
+    let app_id = create_app(fixture, &session, &org, &[ASSERTIONS])
+        .await
+        .unwrap();
+    let token = create_app_token(fixture, &session, &app_id, A_DAY)
+        .await
+        .unwrap();
+    (token, app_id, user_id, org)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_app_token_without_a_bounded_expiry_cannot_mint() {
+    let fixture = fixture().await.unwrap();
+    let (token, app_id, _, _) = granted_app_token(&fixture).await;
+    sqlx::query("UPDATE app_tokens SET expires_at = NULL WHERE app_id = $1::uuid")
+        .bind(&app_id)
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        refused(&fixture, &token).await,
+        tonic::Code::PermissionDenied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_app_stops_minting_when_its_creator_is_no_longer_an_admin() {
+    let fixture = fixture().await.unwrap();
+    let (token, _, user_id, org) = granted_app_token(&fixture).await;
+    sqlx::query(
+        "UPDATE organisation_members SET role = 'member'
+         WHERE user_id = $1::uuid
+           AND organisation_id = (SELECT id FROM organisations WHERE name = $2)",
+    )
+    .bind(&user_id)
+    .bind(&org)
+    .execute(&fixture.db)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        refused(&fixture, &token).await,
+        tonic::Code::PermissionDenied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_app_cannot_mint() {
+    let fixture = fixture().await.unwrap();
+    let (token, app_id, _, _) = granted_app_token(&fixture).await;
+    sqlx::query("UPDATE apps SET suspended = true WHERE id = $1::uuid")
+        .bind(&app_id)
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+
+    assert_ne!(
+        fixture
+            .users()
+            .issue_assertion(authed_request(&token, issue(AUDIENCE)))
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        tonic::Code::Ok
     );
 }

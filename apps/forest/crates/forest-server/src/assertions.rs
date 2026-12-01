@@ -12,6 +12,8 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(120);
 pub const MIN_TTL: Duration = Duration::from_secs(30);
 pub const MAX_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_AUDIENCE_PREFIXES: &[&str] = &["canopy-ops."];
+pub const APP_PERMISSION: &str = "assertions:issue";
+pub const MAX_APP_TOKEN_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 #[derive(Clone)]
 pub struct AssertionSettings {
@@ -44,7 +46,8 @@ impl Default for AssertionSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
-    pub user_id: uuid::Uuid,
+    pub id: uuid::Uuid,
+    pub actor_type: &'static str,
     pub username: String,
     pub email: Option<String>,
     pub organisations: Vec<String>,
@@ -165,13 +168,13 @@ impl AssertionSigner {
         let header = serde_json::json!({ "alg": "EdDSA", "typ": "JWT", "kid": self.kid });
         let mut claims = serde_json::json!({
             "iss": self.issuer,
-            "sub": subject.user_id.to_string(),
+            "sub": subject.id.to_string(),
             "aud": audience,
             "iat": now,
             "nbf": now,
             "exp": expires_at,
             "jti": jti,
-            "actor_type": "user",
+            "actor_type": subject.actor_type,
             "preferred_username": subject.username,
             "orgs": subject.organisations,
         });
@@ -216,6 +219,10 @@ impl AssertionSignerState for crate::State {
             &self.config.access_token_secret_key,
         )
     }
+}
+
+pub fn grants_assertions(permissions: &[String]) -> bool {
+    permissions.iter().any(|p| p == APP_PERMISSION)
 }
 
 pub fn is_valid_audience_prefix(prefix: &str) -> bool {
@@ -272,7 +279,8 @@ mod tests {
 
     fn subject() -> Subject {
         Subject {
-            user_id: uuid::Uuid::nil(),
+            id: uuid::Uuid::nil(),
+            actor_type: "user",
             username: "ada".into(),
             email: Some("ada@example.com".into()),
             organisations: vec!["understory".into()],

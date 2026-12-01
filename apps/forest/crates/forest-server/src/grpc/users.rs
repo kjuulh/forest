@@ -9,6 +9,7 @@ use crate::{
     actor::Actor,
     assertions::AssertionSignerState,
     services::{
+        app_aggregate::AppAggregateServiceState,
         device_login_aggregate::{DeviceLoginAggregateServiceState, DeviceLoginPollOutcome},
         organisations::OrganisationServiceState,
         registration_policy::RegistrationPolicyState,
@@ -1329,20 +1330,17 @@ impl UsersService for UsersServer {
         request: tonic::Request<IssueAssertionRequest>,
     ) -> std::result::Result<tonic::Response<IssueAssertionResponse>, tonic::Status> {
         let actor = crate::grpc::authorize::extract_actor(&request)?;
-        let Actor::User { user_id } = actor else {
-            return Err(tonic::Status::permission_denied(
-                "assertions are issued to users only",
-            ));
-        };
-        if request
+        let has_session = request
             .extensions()
             .get::<crate::tokens::AppClaims>()
-            .is_none()
-        {
-            return Err(tonic::Status::permission_denied(
-                "assertions are issued to signed-in sessions only, not to access tokens",
-            ));
-        }
+            .is_some();
+        let bearer = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::to_owned)
+            .unwrap_or_default();
         let req = request.into_inner();
 
         let signer = self.state.assertion_signer().ok_or_else(|| {
@@ -1350,13 +1348,14 @@ impl UsersService for UsersServer {
                 "assertions are disabled: set FOREST_ASSERTION_ISSUER or FOREST_WEB_APP_URL",
             )
         })?;
-        let subject = self.assertion_subject(user_id).await?;
+        let subject = self.assertion_subject(&actor, has_session, &bearer).await?;
         let issued = signer
             .issue(&subject, &req.audience, req.ttl_seconds)
             .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
 
         tracing::info!(
-            user_id = %user_id,
+            actor_id = %subject.id,
+            actor_type = subject.actor_type,
             audience = %req.audience,
             jti = %issued.jti,
             expires_at = issued.expires_at,
@@ -1387,6 +1386,28 @@ impl UsersService for UsersServer {
 impl UsersServer {
     async fn assertion_subject(
         &self,
+        actor: &Actor,
+        has_session: bool,
+        bearer: &str,
+    ) -> Result<crate::assertions::Subject, tonic::Status> {
+        match actor {
+            Actor::User { user_id } if has_session => self.user_subject(*user_id).await,
+            Actor::User { .. } => Err(tonic::Status::permission_denied(
+                "assertions are issued to signed-in sessions, not to personal access tokens",
+            )),
+            Actor::App {
+                app_id,
+                organisation_id,
+                scopes: None,
+            } => self.app_subject(*app_id, *organisation_id, bearer).await,
+            _ => Err(tonic::Status::permission_denied(
+                "assertions are issued to signed-in users and app tokens only",
+            )),
+        }
+    }
+
+    async fn user_subject(
+        &self,
         user_id: Uuid,
     ) -> Result<crate::assertions::Subject, tonic::Status> {
         let profile = self
@@ -1405,7 +1426,8 @@ impl UsersServer {
             .map(|org| org.name)
             .collect();
         Ok(crate::assertions::Subject {
-            user_id,
+            id: user_id,
+            actor_type: "user",
             username: profile.username,
             email: profile
                 .emails
@@ -1414,6 +1436,84 @@ impl UsersServer {
                 .map(|e| e.email),
             organisations,
         })
+    }
+
+    async fn app_subject(
+        &self,
+        app_id: Uuid,
+        organisation_id: Uuid,
+        bearer: &str,
+    ) -> Result<crate::assertions::Subject, tonic::Status> {
+        self.require_live_app_grant(app_id, bearer).await?;
+        let app = self
+            .state
+            .app_aggregate_service()
+            .get_app(app_id)
+            .await
+            .map_err(error::to_status)?
+            .filter(|app| !app.suspended && app.organisation_id == organisation_id)
+            .ok_or_else(|| tonic::Status::unauthenticated("app no longer exists"))?;
+        let permissions: Vec<String> =
+            serde_json::from_value(app.permissions.clone()).unwrap_or_default();
+        if !crate::assertions::grants_assertions(&permissions) {
+            return Err(tonic::Status::permission_denied(format!(
+                "this app lacks the {} permission",
+                crate::assertions::APP_PERMISSION
+            )));
+        }
+        let organisation = self
+            .state
+            .organisation_service()
+            .get_organisation_by_id(organisation_id)
+            .await
+            .map_err(error::to_status)?
+            .ok_or_else(|| tonic::Status::unauthenticated("organisation no longer exists"))?;
+        Ok(crate::assertions::Subject {
+            id: app_id,
+            actor_type: "app",
+            username: format!("app:{}", app.name),
+            email: None,
+            organisations: vec![organisation.name],
+        })
+    }
+}
+
+impl UsersServer {
+    async fn require_live_app_grant(
+        &self,
+        app_id: Uuid,
+        bearer: &str,
+    ) -> Result<(), tonic::Status> {
+        let token_hash = sha2::Sha256::digest(bearer.as_bytes()).to_vec();
+        let max_days = (crate::assertions::MAX_APP_TOKEN_LIFETIME.as_secs() / 86_400) as i32;
+        let holds: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM app_tokens t
+                JOIN apps a ON a.id = t.app_id
+                JOIN organisation_members m
+                  ON m.organisation_id = a.organisation_id AND m.user_id = a.created_by
+                WHERE t.token_hash = $1 AND t.app_id = $2
+                  AND t.expires_at IS NOT NULL
+                  AND t.expires_at <= t.created_at + make_interval(days => $3)
+                  AND m.role = 'admin')",
+        )
+        .bind(&token_hash)
+        .bind(app_id)
+        .bind(max_days)
+        .fetch_one(&self.state.db)
+        .await
+        .map_err(|e| {
+            tracing::error!("assertion grant lookup failed: {e}");
+            tonic::Status::internal("assertion grant lookup failed")
+        })?;
+        if holds {
+            Ok(())
+        } else {
+            Err(tonic::Status::permission_denied(
+                "this app token may not mint: it needs an expiry within 90 days and an app \
+                 created by a current organisation admin",
+            ))
+        }
     }
 }
 
