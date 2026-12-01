@@ -28,6 +28,8 @@ struct GoogleUserInfo {
     sub: String,
     email: String,
     #[serde(default)]
+    email_verified: bool,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     picture: Option<String>,
@@ -87,14 +89,23 @@ impl OidcExchange for GoogleOidcExchange {
             .await
             .map_err(|e| AuthError::Other(format!("failed to parse Google userinfo: {e}")))?;
 
-        Ok(OidcIdentity {
-            sub: userinfo.sub,
-            email: userinfo.email,
-            name: userinfo.name,
-            picture_url: userinfo.picture,
-            login: None,
-        })
+        google_identity(userinfo)
     }
+}
+
+fn google_identity(userinfo: GoogleUserInfo) -> Result<OidcIdentity, AuthError> {
+    if !userinfo.email_verified {
+        return Err(AuthError::PermissionDenied(
+            "Google has not verified this account's email address".into(),
+        ));
+    }
+    Ok(OidcIdentity {
+        sub: userinfo.sub,
+        email: userinfo.email,
+        name: userinfo.name,
+        picture_url: userinfo.picture,
+        login: None,
+    })
 }
 
 pub struct GitHubOidcExchange {
@@ -213,5 +224,36 @@ impl OidcExchange for GitHubOidcExchange {
             picture_url: user.avatar_url,
             login: Some(login),
         })
+    }
+}
+
+#[cfg(test)]
+mod google_tests {
+    use super::*;
+
+    fn userinfo(json: &str) -> GoogleUserInfo {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_verified_google_email_signs_in() {
+        let identity = google_identity(userinfo(
+            r#"{"sub":"1","email":"ada@understory.io","email_verified":true}"#,
+        ))
+        .unwrap();
+        assert_eq!(identity.email, "ada@understory.io");
+    }
+
+    #[test]
+    fn an_unverified_or_unreported_google_email_is_refused() {
+        for json in [
+            r#"{"sub":"1","email":"ada@understory.io","email_verified":false}"#,
+            r#"{"sub":"1","email":"ada@understory.io"}"#,
+        ] {
+            assert!(matches!(
+                google_identity(userinfo(json)),
+                Err(AuthError::PermissionDenied(_))
+            ));
+        }
     }
 }
