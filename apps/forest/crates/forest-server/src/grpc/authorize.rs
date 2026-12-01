@@ -297,6 +297,41 @@ async fn check_org_access(
     }
 }
 
+/// The organisation filter a notification read may use. An app token reads
+/// only its own organisation's notifications, whatever it asks for; naming
+/// another organisation is PERMISSION_DENIED. Users are already limited to
+/// their own releases and service accounts read every organisation, so their
+/// filter passes through.
+pub async fn notification_organisation(
+    db: &PgPool,
+    actor: Option<&Actor>,
+    requested: Option<String>,
+) -> Result<Option<String>, tonic::Status> {
+    let Some(Actor::App {
+        organisation_id, ..
+    }) = actor
+    else {
+        return Ok(requested);
+    };
+    let own: String = sqlx::query_scalar("SELECT name FROM organisations WHERE id = $1")
+        .bind(organisation_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| {
+            tracing::error!("authz: resolve app organisation failed: {e}");
+            tonic::Status::internal("authorization lookup failed")
+        })?
+        .ok_or_else(|| {
+            tonic::Status::permission_denied("app is not scoped to this organisation")
+        })?;
+    match requested {
+        Some(other) if other != own => Err(tonic::Status::permission_denied(
+            "app is not scoped to this organisation",
+        )),
+        _ => Ok(Some(own)),
+    }
+}
+
 pub async fn require_intent_access(
     db: &sqlx::PgPool,
     actor: &crate::actor::Actor,

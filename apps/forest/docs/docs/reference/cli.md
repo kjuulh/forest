@@ -539,6 +539,8 @@ Listen for and manage notifications.
 forest notifications listen [--organisation <ORG>] [--project <PROJECT>]
 ```
 
+A user sees notifications for their own releases. An app token sees only its own organisation's notifications, and naming another organisation is refused with `app is not scoped to this organisation`.
+
 ---
 
 ## `forest shell`

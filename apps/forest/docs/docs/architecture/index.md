@@ -90,7 +90,7 @@ Organisation-scoped event streaming using the outbox pattern:
 
 - `org_events` table (append-only) with BIGSERIAL sequence
 - NATS `forest.events.{organisation}` for wake signals
-- gRPC `EventService.Subscribe` for server-streaming to clients
+- gRPC `EventService.Subscribe` for server-streaming to clients; `Subscribe`, `SubscribeDurable` and `AcknowledgeEvents` require membership of the named organisation (an app token: its own organisation)
 - Transactional: release state changes write events in the same DB transaction
 
 ## Communication

@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::{
     actor::Actor,
     grpc::artifacts::GrpcErrorExt,
+    grpc::authorize,
     services::notification_registry::{Audience, NotificationRecord, NotificationRegistryState},
     state::State,
     tokens::AppClaims,
@@ -167,9 +168,12 @@ impl NotificationService for NotificationsServer {
         tracing::debug!("listen_notifications stream");
 
         let audience = extract_audience(request.extensions())?;
+        let actor = request.extensions().get::<Actor>().cloned();
 
         let req = request.into_inner();
-        let organisation = req.organisation;
+        let organisation =
+            authorize::notification_organisation(&self.state.db, actor.as_ref(), req.organisation)
+                .await?;
         let project = req.project;
 
         let (tx, rx) = mpsc::channel(32);
@@ -224,8 +228,12 @@ impl NotificationService for NotificationsServer {
         request: tonic::Request<ListNotificationsRequest>,
     ) -> std::result::Result<tonic::Response<ListNotificationsResponse>, tonic::Status> {
         let audience = extract_audience(request.extensions())?;
+        let actor = request.extensions().get::<Actor>().cloned();
 
         let req = request.into_inner();
+        let organisation =
+            authorize::notification_organisation(&self.state.db, actor.as_ref(), req.organisation)
+                .await?;
         let limit = if req.page_size > 0 {
             req.page_size as i64
         } else {
@@ -237,7 +245,7 @@ impl NotificationService for NotificationsServer {
             .notification_registry()
             .list_recent_notifications(
                 &audience,
-                req.organisation.as_deref(),
+                organisation.as_deref(),
                 req.project.as_deref(),
                 limit,
             )

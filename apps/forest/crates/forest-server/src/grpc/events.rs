@@ -6,6 +6,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use crate::grpc::authorize;
+
 use crate::{
     services::{
         event_bus::{EventBusState, OrgEventRow},
@@ -132,12 +134,21 @@ impl EventService for EventsServer {
         &self,
         request: Request<SubscribeEventsRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
         let organisation = req.organisation.clone();
 
         if organisation.is_empty() {
             return Err(Status::invalid_argument("organisation is required"));
         }
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Member,
+        )
+        .await?;
 
         let event_bus = self.state.event_bus();
         let nats = self.state.nats.clone();
@@ -180,11 +191,21 @@ impl EventService for EventsServer {
         &self,
         request: Request<SubscribeDurableRequest>,
     ) -> Result<Response<Self::SubscribeDurableStream>, Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
 
         if req.organisation.is_empty() {
             return Err(Status::invalid_argument("organisation is required"));
         }
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Member,
+        )
+        .await?;
+
         if req.subscription_name.is_empty() {
             return Err(Status::invalid_argument("subscription_name is required"));
         }
@@ -234,11 +255,21 @@ impl EventService for EventsServer {
         &self,
         request: Request<AcknowledgeEventsRequest>,
     ) -> Result<Response<AcknowledgeEventsResponse>, Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
 
         if req.organisation.is_empty() {
             return Err(Status::invalid_argument("organisation is required"));
         }
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Member,
+        )
+        .await?;
+
         if req.subscription_name.is_empty() {
             return Err(Status::invalid_argument("subscription_name is required"));
         }
