@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.3.19](https://github.com/understory-io/forest/compare/v0.3.18...v0.3.19) (2026-12-01)
+
+
+### Features
+
+* **forage:** a sedge page shell and project settings layout, matching base.html.jinja ([#347](https://github.com/understory-io/forest/issues/347)) ([36bdbcb](https://github.com/understory-io/forest/commit/36bdbcbef3c24d1308bc23f9e0828802059a30c7))
+* **forage:** add forage-ui, typed sedge components for Forage pages ([#346](https://github.com/understory-io/forest/issues/346)) ([229013e](https://github.com/understory-io/forest/commit/229013e3c46b2112c896bae286277f59d1170158))
+* **forage:** dashboard and project pages render with sedge ([#363](https://github.com/understory-io/forest/issues/363)) ([c69f5fc](https://github.com/understory-io/forest/commit/c69f5fce9b7d7785b6a69b416381bab5c6fd6787))
+* **forage:** destinations pages render with sedge; their scripts are a file ([#362](https://github.com/understory-io/forest/issues/362)) ([5c81d20](https://github.com/understory-io/forest/commit/5c81d202bb5236bc2d8a89bfaf40f75a73ed336f))
+* **forage:** navigation inside the Shell swaps pages with sedx ([#369](https://github.com/understory-io/forest/issues/369)) ([474f31a](https://github.com/understory-io/forest/commit/474f31a17aa9377493a821e77bef86c1044cf29c))
+* **forage:** org settings and integrations pages render with sedge ([#359](https://github.com/understory-io/forest/issues/359)) ([e2528b4](https://github.com/understory-io/forest/commit/e2528b4fc6024705012c05ab10f3dfbe49977818))
+* **forage:** org settings, visibility, compute and developer pages render with sedge ([#365](https://github.com/understory-io/forest/issues/365)) ([ffb9985](https://github.com/understory-io/forest/commit/ffb99859931c12d366b4cf4e0db0693239206d05))
+* **forage:** personal account pages render with sedge ([#364](https://github.com/understory-io/forest/issues/364)) ([b7e8307](https://github.com/understory-io/forest/commit/b7e8307a3115dfa8d54f5ecd515e7c4f67be3d2f))
+* **forage:** policies and pipelines pages render with sedge ([#361](https://github.com/understory-io/forest/issues/361)) ([a4c0457](https://github.com/understory-io/forest/commit/a4c045710be9e0b87bd27a3a1ed06323abde8b6b))
+* **forage:** project releases page renders with sedge; timeline prefetch is a script file ([#349](https://github.com/understory-io/forest/issues/349)) ([53982fe](https://github.com/understory-io/forest/commit/53982fef857b127ba4c808ea8b9b534a9c1c398c))
+* **forage:** registry, public, error and maintenance pages render with sedge ([#367](https://github.com/understory-io/forest/issues/367)) ([e97e8d4](https://github.com/understory-io/forest/commit/e97e8d4e2a497ca67113bf8e4b19c4480ef34074))
+* **forage:** release detail page renders with sedge ([#358](https://github.com/understory-io/forest/issues/358)) ([48e39f1](https://github.com/understory-io/forest/commit/48e39f1f60f07bab350ac16c014b9ae9f49f46fc))
+* **forage:** security headers on every page, strict CSP in report-only ([#370](https://github.com/understory-io/forest/issues/370)) ([ce9d8f1](https://github.com/understory-io/forest/commit/ce9d8f15cb96539c7c6142017dcad82e742ea68c))
+* **forage:** sign-in and verification pages render with sedge ([#366](https://github.com/understory-io/forest/issues/366)) ([db90d46](https://github.com/understory-io/forest/commit/db90d465a60103d3322c970edcf49736f54318a1))
+* **forage:** Slack release messages link every stage, destination and plan to its place in Forest ([#343](https://github.com/understory-io/forest/issues/343)) ([efd933f](https://github.com/understory-io/forest/commit/efd933fceeb72ea7f553b76a6d291693d8f504d1))
+* **forage:** Slack release messages say succeeded only when every stage has, and thread the detail ([#341](https://github.com/understory-io/forest/issues/341)) ([6229ca8](https://github.com/understory-io/forest/commit/6229ca8709209b237005852a6e39459a07743274))
+* **forest-server:** a plan waits while another release holds an unapplied plan for the destination ([#354](https://github.com/understory-io/forest/issues/354)) ([238ca68](https://github.com/understory-io/forest/commit/238ca68dd39647e64f07411b0501e1da996d944f))
+* **forest-server:** a releases:read OAuth scope reaches the release read RPCs ([#373](https://github.com/understory-io/forest/issues/373)) ([06d6811](https://github.com/understory-io/forest/commit/06d6811acffecc2ce90b56b646c785b0f88626ea))
+* **forest-server:** app tokens can mint assertions for automation ([#382](https://github.com/understory-io/forest/issues/382)) ([74623da](https://github.com/understory-io/forest/commit/74623daf5e507c315cae025edb0456a84449b13a))
+* **forest-server:** drain releases on shutdown, and never leave a dead release's state lock behind ([#353](https://github.com/understory-io/forest/issues/353)) ([5b57ea9](https://github.com/understory-io/forest/commit/5b57ea96df9db5da50142b8e9cb7d2b0488c9336))
+* **forest-server:** issue short-lived audience-bound assertions with a published JWKS ([#381](https://github.com/understory-io/forest/issues/381)) ([d18f63e](https://github.com/understory-io/forest/commit/d18f63eb9062b9f5266720e4493171ffa0a6a1cb))
+
+
+### Bug Fixes
+
+* **drift:** refuse incomplete checks as clean results (MB-7) ([#315](https://github.com/understory-io/forest/issues/315)) ([18a7c31](https://github.com/understory-io/forest/commit/18a7c31666449aa945304ca132f2814d0d538f14))
+* **forage:** a forest redeploy and a missing manifest no longer log as errors ([#356](https://github.com/understory-io/forest/issues/356)) ([fd981d7](https://github.com/understory-io/forest/commit/fd981d7a51b031ae47fcd88ec456ed16632a05fc))
+* **forage:** an email the relay refuses for good is dropped, not redelivered ten times ([#355](https://github.com/understory-io/forest/issues/355)) ([3e87591](https://github.com/understory-io/forest/commit/3e875914f3a19ec99d290eec7bee8cc2528f5883))
+* **forage:** an unset value renders as nothing on every page, not as "none" ([#350](https://github.com/understory-io/forest/issues/350)) ([1f4a67d](https://github.com/understory-io/forest/commit/1f4a67d12a68934a62bf4c828078efad99645dd4))
+* **forage:** approving or rejecting a plan never redirects off site ([#360](https://github.com/understory-io/forest/issues/360)) ([e0e9483](https://github.com/understory-io/forest/commit/e0e94831f130ca7c614ddecdaa2dbd605429f224))
+* **forage:** prevent browser error diagnostic disclosure (FG-F4) ([#316](https://github.com/understory-io/forest/issues/316)) ([8f10a1b](https://github.com/understory-io/forest/commit/8f10a1bb83f69fc57cd53db59902efdf9e401df7))
+* **forage:** saving a trigger keeps its destinations; triggers pages render with sedge ([#348](https://github.com/understory-io/forest/issues/348)) ([52786a2](https://github.com/understory-io/forest/commit/52786a22c54f86bef08ee93b62d84fa15ce1d026))
+* **forage:** saving a trigger no longer turns its unset patterns into "none" ([#340](https://github.com/understory-io/forest/issues/340)) ([5e449e6](https://github.com/understory-io/forest/commit/5e449e679256be6b33883411226b07d0b765f5cf))
+* **forage:** stop Slack unfurling Forest links in release messages into sign-in cards ([#344](https://github.com/understory-io/forest/issues/344)) ([5cc87c8](https://github.com/understory-io/forest/commit/5cc87c82135fdf7116374e4858109d5a8f82ff16))
+* **forest-server:** a runner registers only with the configured runner token ([#380](https://github.com/understory-io/forest/issues/380)) ([0d8a5a4](https://github.com/understory-io/forest/commit/0d8a5a4b38f2956a0467831c1890de221a022871))
+* **forest-server:** an unknown release slug or project answers NOT_FOUND, not INTERNAL ([#357](https://github.com/understory-io/forest/issues/357)) ([5742142](https://github.com/understory-io/forest/commit/5742142094bfa762c4db16af8d27bb9fbee07c3c))
+* **forest-server:** event streams and notifications stay inside the caller's organisation ([#379](https://github.com/understory-io/forest/issues/379)) ([b69dd3b](https://github.com/understory-io/forest/commit/b69dd3b02b379e0ca5e93f2ff22520b60b34fa00))
+* **forest-server:** GetArtifactSpec and GetArtifactFiles check the artifact's organisation ([#374](https://github.com/understory-io/forest/issues/374)) ([a1223b4](https://github.com/understory-io/forest/commit/a1223b48e3e1cc1726f62dd0592ccf4f4726f16f))
+* **forest-server:** no-op and unapproved plans no longer hold a destination's planning ([#371](https://github.com/understory-io/forest/issues/371)) ([2121e4f](https://github.com/understory-io/forest/commit/2121e4fe49c49191b9a6612a400dd63a2f360a04))
+* **forest-server:** refuse annotating another organisation's artifact ([#375](https://github.com/understory-io/forest/issues/375)) ([9e1e9e1](https://github.com/understory-io/forest/commit/9e1e9e17c43a2f42313517e31bf7289633b0915a))
+* **forest-server:** Release checks every organisation that owns the artifact ([#376](https://github.com/understory-io/forest/issues/376)) ([ae4c3b4](https://github.com/understory-io/forest/commit/ae4c3b4cee0179ed756446a270f525d3395eda95))
+* **forest-server:** signals, health and approvals check the intent's project ([#378](https://github.com/understory-io/forest/issues/378)) ([c4447b8](https://github.com/understory-io/forest/commit/c4447b8accd24c9900130070109386275fbf19e8))
+* release messages end honestly when Forest reaps a release or nothing is released ([#345](https://github.com/understory-io/forest/issues/345)) ([caf3e23](https://github.com/understory-io/forest/commit/caf3e238f16a64b7f6763a35f818d107d990842e))
+
+
+### Performance Improvements
+
+* **terraform:** share one provider plugin cache across runs, and honour tf_parallelism ([#352](https://github.com/understory-io/forest/issues/352)) ([228b715](https://github.com/understory-io/forest/commit/228b715cbee24535ca4499d42c67811acc1b5518))
+
 ## [0.3.18](https://github.com/understory-io/forest/compare/v0.3.17...v0.3.18) (2026-11-14)
 
 
