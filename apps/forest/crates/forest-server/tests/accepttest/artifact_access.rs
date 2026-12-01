@@ -91,6 +91,18 @@ async fn annotate(
     artifact_id: &str,
     organisation: &str,
 ) -> tonic::Result<()> {
+    let project = format!("annotated-{}", uuid::Uuid::now_v7().simple());
+    annotate_into(fixture, token, artifact_id, organisation, &project, true).await
+}
+
+async fn annotate_into(
+    fixture: &Fixture,
+    token: &str,
+    artifact_id: &str,
+    organisation: &str,
+    project: &str,
+    annotation_only: bool,
+) -> tonic::Result<()> {
     fixture
         .releases()
         .annotate_release(authed(
@@ -99,7 +111,7 @@ async fn annotate(
                 artifact_id: artifact_id.into(),
                 project: Some(Project {
                     organisation: organisation.into(),
-                    project: format!("annotated-{}", uuid::Uuid::now_v7().simple()),
+                    project: project.into(),
                     readme: String::new(),
                     description: String::new(),
                     metadata: Some(Default::default()),
@@ -125,7 +137,7 @@ async fn annotate(
                     version: None,
                     repo_url: None,
                 }),
-                annotation_only: true,
+                annotation_only,
             },
         ))
         .await
@@ -164,11 +176,19 @@ async fn read_files(
 }
 
 async fn an_artifact(annotated: bool) -> (Fixture, String, String) {
-    let (fixture, token, artifact_id, _) = an_artifact_in_an_organisation(annotated).await;
-    (fixture, token, artifact_id)
+    let owned = an_artifact_in_an_organisation(annotated).await;
+    (owned.fixture, owned.token, owned.artifact_id)
 }
 
-async fn an_artifact_in_an_organisation(annotated: bool) -> (Fixture, String, String, String) {
+struct Owned {
+    fixture: Fixture,
+    token: String,
+    artifact_id: String,
+    organisation: String,
+    destination: String,
+}
+
+async fn an_artifact_in_an_organisation(annotated: bool) -> Owned {
     let (given, when, _then) = testcase::<ReleaseFlowData>().await.unwrap();
     let suffix = uuid::Uuid::now_v7();
     let env = format!("accept-env-{suffix}");
@@ -188,15 +208,46 @@ async fn an_artifact_in_an_organisation(annotated: bool) -> (Fixture, String, St
     } else {
         given
     };
-    let (token, artifact_id, organisation) = {
-        let data = given.data();
-        (
-            data.auth_token.clone(),
-            data.artifact_id.clone(),
-            data.organisation.clone(),
-        )
-    };
-    (when.fixture().clone(), token, artifact_id, organisation)
+    let data = given.data();
+    Owned {
+        fixture: when.fixture().clone(),
+        token: data.auth_token.clone(),
+        artifact_id: data.artifact_id.clone(),
+        organisation: data.organisation.clone(),
+        destination: data.destination_name.clone(),
+    }
+}
+
+async fn release(
+    fixture: &Fixture,
+    token: &str,
+    artifact_id: &str,
+    destination: &str,
+) -> tonic::Result<Vec<ReleaseIntent>> {
+    fixture
+        .releases()
+        .release(authed(
+            token,
+            ReleaseRequest {
+                artifact_id: artifact_id.into(),
+                destinations: vec![destination.into()],
+                environments: vec![],
+                force: false,
+                use_pipeline: false,
+                prepare_only: false,
+            },
+        ))
+        .await
+        .map(|resp| resp.into_inner().intents)
+}
+
+async fn release_intents_of(fixture: &Fixture, artifact_id: &str) -> i64 {
+    let artifact_id: uuid::Uuid = artifact_id.parse().expect("artifact id");
+    sqlx::query_scalar("SELECT count(*) FROM release_intents WHERE artifact = $1")
+        .bind(artifact_id)
+        .fetch_one(&fixture.db)
+        .await
+        .expect("count release intents")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -290,11 +341,16 @@ async fn another_organisations_app_cannot_annotate_the_artifact() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owning_organisation_may_annotate_its_artifact_again() {
-    let (fx, token, artifact_id, organisation) = an_artifact_in_an_organisation(true).await;
+    let owned = an_artifact_in_an_organisation(true).await;
 
-    annotate(&fx, &token, &artifact_id, &organisation)
-        .await
-        .expect("the owning org may annotate again");
+    annotate(
+        &owned.fixture,
+        &owned.token,
+        &owned.artifact_id,
+        &owned.organisation,
+    )
+    .await
+    .expect("the owning org may annotate again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -305,4 +361,198 @@ async fn an_unknown_artifact_is_not_found() {
         .await
         .expect_err("an unknown artifact");
     assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owning_organisation_releases_its_artifact() {
+    let owned = an_artifact_in_an_organisation(true).await;
+
+    let intents = release(
+        &owned.fixture,
+        &owned.token,
+        &owned.artifact_id,
+        &owned.destination,
+    )
+    .await
+    .expect("a member may release their organisation's artifact");
+    assert!(!intents.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_organisation_cannot_release_the_artifact() {
+    let owned = an_artifact_in_an_organisation(true).await;
+    let other = outsider(&owned.fixture).await;
+    let app_token = an_app_token(&owned.fixture, &other).await;
+
+    for token in [&other.token, &app_token] {
+        let err = release(
+            &owned.fixture,
+            token,
+            &owned.artifact_id,
+            &owned.destination,
+        )
+        .await
+        .expect_err("another org must not release the artifact");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+        assert_eq!(err.message(), "artifact belongs to another organisation");
+    }
+    assert_eq!(
+        release_intents_of(&owned.fixture, &owned.artifact_id).await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unannotated_artifact_cannot_be_released_by_anyone() {
+    let owned = an_artifact_in_an_organisation(false).await;
+    let other = outsider(&owned.fixture).await;
+    let app_token = an_app_token(&owned.fixture, &other).await;
+
+    for token in [&other.token, &app_token, &owned.token] {
+        let err = release(
+            &owned.fixture,
+            token,
+            &owned.artifact_id,
+            &owned.destination,
+        )
+        .await
+        .expect_err("an artifact no project owns has nothing to release into");
+        assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+    }
+    assert_eq!(
+        release_intents_of(&owned.fixture, &owned.artifact_id).await,
+        0
+    );
+}
+
+struct Legacy {
+    slug: String,
+    project: String,
+}
+
+async fn a_legacy_annotation_in_another_organisation(owned: &Owned, other: &Outsider) -> Legacy {
+    let project = format!("legacy-{}", uuid::Uuid::now_v7().simple());
+    owned
+        .fixture
+        .releases()
+        .create_project(authed(
+            &other.token,
+            CreateProjectRequest {
+                organisation: other.organisation.clone(),
+                project: project.clone(),
+            },
+        ))
+        .await
+        .expect("outsider project");
+    let artifact_id: uuid::Uuid = owned.artifact_id.parse().expect("artifact id");
+    let slug: String = sqlx::query_scalar(
+        "INSERT INTO annotations (artifact_id, slug, metadata, source, context, project_id, ref)
+         SELECT a.artifact_id, a.slug || '-legacy', a.metadata, a.source, a.context, p.id, a.ref
+         FROM annotations a, projects p
+         WHERE a.artifact_id = $1 AND p.organisation = $2 AND p.project = $3
+         LIMIT 1
+         RETURNING slug",
+    )
+    .bind(artifact_id)
+    .bind(&other.organisation)
+    .bind(&project)
+    .fetch_one(&owned.fixture.db)
+    .await
+    .expect("an annotation from before annotating was org-checked");
+    Legacy { slug, project }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn releasing_an_artifact_two_organisations_annotated_needs_both() {
+    let owned = an_artifact_in_an_organisation(true).await;
+    let other = outsider(&owned.fixture).await;
+    a_legacy_annotation_in_another_organisation(&owned, &other).await;
+
+    for token in [&other.token, &owned.token] {
+        let err = release(
+            &owned.fixture,
+            token,
+            &owned.artifact_id,
+            &owned.destination,
+        )
+        .await
+        .expect_err("a member of only one owner must not release");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    }
+    assert_eq!(
+        release_intents_of(&owned.fixture, &owned.artifact_id).await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_cannot_be_reported_through_another_organisations_annotation() {
+    let owned = an_artifact_in_an_organisation(true).await;
+    let other = outsider(&owned.fixture).await;
+    let slug = a_legacy_annotation_in_another_organisation(&owned, &other)
+        .await
+        .slug;
+
+    let err = owned
+        .fixture
+        .releases()
+        .report_release_failed(authed(
+            &other.token,
+            ReportReleaseFailedRequest {
+                slug,
+                destination: Some(owned.destination.clone()),
+                environment: None,
+                reason: "cross-org".into(),
+            },
+        ))
+        .await
+        .expect_err("the failure would land on the owner's release");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    assert_eq!(
+        release_intents_of(&owned.fixture, &owned.artifact_id).await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_organisations_trigger_cannot_release_a_shared_artifact() {
+    let owned = an_artifact_in_an_organisation(true).await;
+    let other = outsider(&owned.fixture).await;
+    let legacy = a_legacy_annotation_in_another_organisation(&owned, &other).await;
+
+    trigger_service_client::TriggerServiceClient::new(owned.fixture.channel.clone())
+        .create_trigger(authed(
+            &other.token,
+            CreateTriggerRequest {
+                project: Some(Project {
+                    organisation: other.organisation.clone(),
+                    project: legacy.project.clone(),
+                    readme: String::new(),
+                    description: String::new(),
+                    metadata: Some(Default::default()),
+                }),
+                name: "main".into(),
+                branch_pattern: Some("^main$".into()),
+                target_destinations: vec![owned.destination.clone()],
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("outsider trigger");
+
+    annotate_into(
+        &owned.fixture,
+        &other.token,
+        &owned.artifact_id,
+        &other.organisation,
+        &legacy.project,
+        false,
+    )
+    .await
+    .expect("the outsider may annotate an artifact its organisation already owns");
+
+    assert_eq!(
+        release_intents_of(&owned.fixture, &owned.artifact_id).await,
+        0
+    );
 }

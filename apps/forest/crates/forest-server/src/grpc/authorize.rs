@@ -358,6 +358,32 @@ pub async fn require_artifact_annotatable(
     ))
 }
 
+/// Requires Member access to every organisation that annotated the artifact,
+/// not just one: the release path picks any of its annotations. An artifact
+/// nobody annotated is NOT_FOUND.
+pub async fn require_artifact_release(
+    db: &sqlx::PgPool,
+    actor: &crate::actor::Actor,
+    artifact_id: Uuid,
+) -> Result<(), tonic::Status> {
+    let owners = artifact_organisations(db, artifact_id).await?;
+    if owners.is_empty() {
+        return Err(tonic::Status::not_found("artifact not found"));
+    }
+    for owner in owners {
+        match require_org_access(db, actor, &owner, OrgRole::Member).await {
+            Ok(_) => {}
+            Err(e) if e.code() == tonic::Code::PermissionDenied => {
+                return Err(tonic::Status::permission_denied(
+                    "artifact belongs to another organisation",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 async fn artifact_organisations(
     db: &sqlx::PgPool,
     artifact_id: Uuid,

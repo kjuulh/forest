@@ -27,6 +27,7 @@ Work from the outside in, and change nothing until the cause is clear.
 | a new shell misbehaves after installing a tool | a tool's shell snippet | `FOREST_NO_SHELL_INTEGRATION=1`, then open a new shell to confirm |
 | CI is green but the service didn't change | annotated only, the trigger didn't match (`--source-type`, unanchored or mismatched branch), a soak policy is holding, or a plan stage is awaiting approval | `release show <slug>`; `trigger list`; `policy evaluate` |
 | `annotate` fails: `artifact belongs to another organisation` | the artifact id was already annotated by a project in another organisation; the server refuses this since 2026-12-01, because annotating would grant that organisation read access to the artifact | re-run `forest release annotate`, which uploads and annotates a fresh artifact; never pass an artifact id taken from another organisation |
+| `release` fails: `artifact belongs to another organisation`, or `artifact not found` | the artifact was annotated by a project in an organisation you are not a member of (projects in several organisations need you to be a member of each), or it was never annotated; the server refuses both since 2026-12-01 | release from the organisation that annotated it; for `artifact not found`, run `forest release annotate` first |
 | released, but the old code still serves | the provider reported success on a rollback, or the wrong destination matched | check the running revision; compare `destination list` against the regexes |
 
 ## Reproducing safely

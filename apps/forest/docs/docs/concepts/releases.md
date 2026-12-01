@@ -51,7 +51,7 @@ The annotation captures three categories of metadata:
 - **Context**: title, description, web link, PR link
 - **Reference**: commit SHA, branch, message, version, repository URL
 
-An artifact belongs to the organisations whose projects annotated it, and only their members can read its spec and files. Once an artifact is annotated, a project in another organisation cannot annotate it: the server refuses with `artifact belongs to another organisation`.
+An artifact belongs to the organisations whose projects annotated it, and only their members can read its spec and files. Once an artifact is annotated, a project in another organisation cannot annotate it: the server refuses with `artifact belongs to another organisation`. Releasing an artifact, or reporting its release failed, needs membership of every organisation that annotated it, and is refused with the same message otherwise; a trigger only releases the artifact under the same rule. Service accounts are exempt. An artifact nobody has annotated cannot be released: the server answers `artifact not found`.
 
 !!! note
     This explicit-release recipe skips trigger evaluation with `--annotation-only`. For the normal pipeline-first flow, prepare then annotate without that flag, inspect the configured triggers and whole pipeline first, and do not also make the separate release call below.

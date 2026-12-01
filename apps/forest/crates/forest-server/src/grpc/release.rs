@@ -245,6 +245,19 @@ impl ReleaseService for ReleaseServer {
             }));
         }
 
+        if let Err(refused) =
+            authorize::require_artifact_release(&self.state.db, &actor, artifact_id).await
+        {
+            tracing::warn!(
+                %artifact_id,
+                "skipping trigger evaluation, the caller may not release this artifact: {}",
+                refused.message()
+            );
+            return Ok(Response::new(AnnotateReleaseResponse {
+                artifact: Some(artifact.into()),
+            }));
+        }
+
         let match_data = AnnotationMatchData::from_parts(&source, &art_context, &reference);
 
         tracing::debug!(
@@ -473,13 +486,7 @@ impl ReleaseService for ReleaseServer {
             .context("get release annotation by slug")
             .to_internal_error()?;
 
-        authorize::require_org_access(
-            &self.state.db,
-            &actor,
-            &annotation.project.organisation,
-            authorize::OrgRole::Member,
-        )
-        .await?;
+        authorize::require_artifact_release(&self.state.db, &actor, annotation.artifact_id).await?;
 
         let created = self
             .state
@@ -599,27 +606,7 @@ impl ReleaseService for ReleaseServer {
             .context("artifact id")
             .to_internal_error()?;
 
-        let release_org = sqlx::query_scalar!(
-            r#"SELECT p.organisation FROM annotations a
-             JOIN projects p ON a.project_id = p.id
-             WHERE a.artifact_id = $1
-             LIMIT 1"#,
-            artifact_id,
-        )
-        .fetch_optional(&self.state.db)
-        .await
-        .context("resolve artifact org")
-        .to_internal_error()?;
-
-        if let Some(ref org_name) = release_org {
-            authorize::require_org_access(
-                &self.state.db,
-                &actor,
-                org_name,
-                authorize::OrgRole::Member,
-            )
-            .await?;
-        }
+        authorize::require_artifact_release(&self.state.db, &actor, artifact_id).await?;
 
         let ann_ctx_for_policy = self
             .state
