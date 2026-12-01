@@ -373,7 +373,7 @@ jobs:
       && github.repository == 'understory-io/forest'
       && (
         (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        || (github.event_name == 'workflow_dispatch' && inputs.deploy)
+        || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main')
       )
     runs-on: ubuntu-latest
     outputs:
@@ -387,20 +387,43 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve each image to a digest, once for both environments
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      # Resolve the tag this run's own build pushed, never `:latest`. Two main
+      # runs that overlap would otherwise both deploy whatever `:latest` held
+      # when each resolved, and the slower one rolled prod back (2026-11-30,
+      # forest#374). The tag is computed exactly as build-and-push computes it.
+      # A service this run did not build is not deployed by this run.
+      - name: Resolve each image this run built to a digest, once for both environments
         id: resolve
+        env:
+          BUILT_FOREST: ${{ needs.changes.outputs.forest }}
+          BUILT_FORAGE: ${{ needs.changes.outputs.forage }}
         run: |
           set -euo pipefail
+          short_sha=$(git rev-parse --short HEAD)
+          branch=$(echo "${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}" | sed 's/[^a-zA-Z0-9]/-/g')
           for service in forest forage; do
+            case "$service" in
+              forest) built="$BUILT_FOREST" ;;
+              forage) built="$BUILT_FORAGE" ;;
+            esac
+            if [ "$built" != "true" ]; then
+              echo "$service=" >> "$GITHUB_OUTPUT"
+              echo "::notice::$service was not built by this run, so this run does not deploy it"
+              continue
+            fi
             image="ghcr.io/${{ github.repository_owner }}/$service"
-            digest=$(docker buildx imagetools inspect "$image:latest" \
+            tag="$branch-$short_sha"
+            digest=$(docker buildx imagetools inspect "$image:$tag" \
               --format '{{ .Manifest.Digest }}')
             if [ -z "$digest" ]; then
-              echo "::error::could not resolve $image:latest to a digest"
+              echo "::error::could not resolve $image:$tag, which this run built, to a digest"
               exit 1
             fi
             echo "$service=$image@$digest" >> "$GITHUB_OUTPUT"
-            echo "resolved $service -> $digest"
+            echo "resolved $service $tag -> $digest"
           done
 
   deploy-dev:

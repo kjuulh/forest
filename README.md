@@ -158,8 +158,9 @@ which compete with this one rather than redirecting to it. The skill lives in
 
 ## Deploying forest and forage
 
-Pushes to `main` build `ghcr.io/understory-io/{forest,forage}:latest`, pin
-each to a digest, and roll the matching ECS services out **dev first**:
+Pushes to `main` build `ghcr.io/understory-io/{forest,forage}:main-<sha>`
+(and move `:main` and `:latest`), resolve the images that run built to
+digests, and roll the matching ECS services out **dev first**:
 `platform-dev` (`618060699933`), then a health check of
 `forest.development.understory.sh` and `registry.api.forest.development.understory.sh`,
 then `platform-prod` (`462774209206`) with the same digests, `eu-west-1`.
@@ -168,9 +169,20 @@ The jobs live in [`.github/workflows/ci.yaml`](.github/workflows/ci.yaml) and
 [`deploy-ecs.yml`](.github/workflows/deploy-ecs.yml); deploys wait for both
 image builds, so the two services never roll onto mismatched images.
 
-Both accounts pin `:latest`, and this job is the only thing that moves it, so
-deploying both is what keeps them in step. dev was manual until DATA-668 and
-drifted far enough that tightening a health check against a prod-verified image
+**Each run deploys only the images it built.** A service the run did not
+rebuild stays as it is, and only `main` deploys, including a manual `ci` run
+with `deploy` ticked, which rebuilds and deploys both. Under the per-service
+deploy lock, a commit is skipped when a later `main` commit changed that
+service (`apps/<service>/` or `ci.yaml`): that commit's own run deploys it.
+Two cases leave the newest commit undeployed until a rerun or a manual run:
+its own run fails, or, while a third deploy of the service is running,
+an older run's deploy queues after it and GitHub cancels it (a concurrency
+group holds one pending job).
+A change to `deploy-ecs.yml` alone builds nothing, so it takes effect with
+the next build.
+
+Every prod deploy deploys the same digest to dev first. dev was manual until
+DATA-668 and drifted far enough that tightening a health check against a prod-verified image
 took dev out of rotation — the images were simply older there.
 
 ```sh
