@@ -69,6 +69,11 @@ pub struct Config {
 
     pub service_account_token_hash: Option<Vec<u8>>,
 
+    /// SHA-256 of the token a remote runner must present to RegisterRunner.
+    /// None refuses every registration, which leaves releases to the
+    /// in-process executor.
+    pub runner_token_hash: Option<Vec<u8>>,
+
     pub registration_email_domain_regex: Option<regex::Regex>,
 
     pub require_email_verification: bool,
@@ -209,6 +214,7 @@ mod tests {
             replica_gone_after: crate::replicas::DEFAULT_GONE_AFTER,
             refresh_token_secret_key: b"test-refresh-token-secret-key32b".to_vec(),
             service_account_token_hash: None,
+            runner_token_hash: None,
             registration_email_domain_regex: None,
             require_email_verification: false,
             web_app_url: None,

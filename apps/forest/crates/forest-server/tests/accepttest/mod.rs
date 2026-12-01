@@ -29,6 +29,7 @@ mod release_intent_history;
 mod release_pipeline_destination_scoping;
 mod release_soak_status;
 mod release_wait_parked;
+mod runner_access;
 mod stream_access;
 mod supersede_pending;
 mod terraform_state_access;

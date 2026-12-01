@@ -122,7 +122,10 @@ Local development environment variables:
 DATABASE_URL=postgresql://devuser:devpassword@localhost:5432/dev
 NATS_URL=nats://localhost:4222
 FOREST_SERVICE_ACCOUNT_API_KEY=<optional>
+FOREST_RUNNER_TOKEN=<optional>
 ```
+
+`FOREST_RUNNER_TOKEN` is the token a remote `forest-runner` must present to register (the runner reads the same variable). A runner receives release tokens and destination credentials for every organisation, so the server refuses every registration while it is unset, and releases run in-process (unless `FOREST_DISABLE_IN_PROCESS=true`, in which case they wait for a runner that cannot register). Give the runner the token through the environment, not `--runner-token`, and use a TLS `FOREST_SERVER_ADDR`: the token travels as a bearer header.
 
 ### `docker-compose.yaml`
 

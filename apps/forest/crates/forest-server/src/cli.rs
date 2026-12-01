@@ -161,6 +161,14 @@ pub async fn execute() -> anyhow::Result<()> {
                 sha2::Sha256::digest(key.as_bytes()).to_vec()
             }),
 
+        runner_token_hash: std::env::var("FOREST_RUNNER_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|token| {
+                tracing::info!("runner token configured; remote runners may register");
+                sha2::Sha256::digest(token.as_bytes()).to_vec()
+            }),
+
         registration_email_domain_regex,
         require_email_verification,
 

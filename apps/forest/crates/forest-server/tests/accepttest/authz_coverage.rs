@@ -132,10 +132,6 @@ const EXEMPT: &[(&str, &str)] = &[
         "self-scoped — deletes only the caller's own preference",
     ),
     (
-        "runner.rs::register_runner",
-        "release-scoped runner token, validated upstream",
-    ),
-    (
         "runner.rs::get_release_files",
         "release-scoped runner token",
     ),

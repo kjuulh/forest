@@ -10,6 +10,7 @@ use tonic::Response;
 use uuid::Uuid;
 
 use crate::{
+    grpc::authorize,
     runner_manager::{DestinationCapability, RunnerManager},
     services::{
         artifact_staging_registry::ArtifactStagingRegistryState,
@@ -39,6 +40,10 @@ impl RunnerService for RunnerServer {
         &self,
         request: tonic::Request<tonic::Streaming<RunnerMessage>>,
     ) -> Result<Response<Self::RegisterRunnerStream>, tonic::Status> {
+        authorize::require_runner_token(
+            self.state.config.runner_token_hash.as_deref(),
+            request.metadata(),
+        )?;
         let mut inbound = request.into_inner();
 
         let first_msg = inbound

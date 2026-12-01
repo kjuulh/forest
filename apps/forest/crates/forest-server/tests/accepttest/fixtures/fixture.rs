@@ -91,6 +91,9 @@ fn base_test_config() -> forest_server::Config {
             forest_server::destinations::terraform_locks::DEFAULT_STALE_LOCK_AFTER,
         replica_gone_after: forest_server::replicas::DEFAULT_GONE_AFTER,
         service_account_token_hash: None,
+        runner_token_hash: Some(
+            <sha2::Sha256 as sha2::Digest>::digest(RUNNER_TOKEN.as_bytes()).to_vec(),
+        ),
         registration_email_domain_regex: None,
         require_email_verification: false,
         web_app_url: Some("http://forage.test.invalid".into()),
@@ -198,6 +201,8 @@ fn scoped_to_this_test(base: &Fixture) -> Fixture {
         state,
     }
 }
+
+pub const RUNNER_TOKEN: &str = "test-runner-token";
 
 pub const RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY: &str = "test-service-account-key";
 

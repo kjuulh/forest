@@ -332,6 +332,40 @@ pub async fn notification_organisation(
     }
 }
 
+/// A remote runner is handed release tokens and destination credentials for
+/// every organisation, so registering one needs the configured runner token
+/// (`FOREST_RUNNER_TOKEN`). Without one configured, every registration is
+/// refused and releases stay with the in-process executor.
+pub fn require_runner_token(
+    expected_hash: Option<&[u8]>,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<(), tonic::Status> {
+    use sha2::Digest;
+
+    let Some(expected) = expected_hash else {
+        return Err(tonic::Status::permission_denied(
+            "runner registration is disabled on this server",
+        ));
+    };
+    let presented = metadata
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| tonic::Status::unauthenticated("missing runner token"))?;
+    let digest = sha2::Sha256::digest(presented.as_bytes());
+    let matches = digest.len() == expected.len()
+        && digest
+            .iter()
+            .zip(expected)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    if matches {
+        Ok(())
+    } else {
+        Err(tonic::Status::unauthenticated("invalid runner token"))
+    }
+}
+
 pub async fn require_intent_access(
     db: &sqlx::PgPool,
     actor: &crate::actor::Actor,
@@ -562,5 +596,48 @@ mod typed_gate_tests {
             Actor::User { user_id } => assert_eq!(user_id, id),
             _ => panic!("expected User variant"),
         }
+    }
+}
+
+#[cfg(test)]
+mod runner_token_tests {
+    use sha2::Digest;
+
+    use super::require_runner_token;
+
+    fn presenting(token: Option<&str>) -> tonic::metadata::MetadataMap {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        if let Some(token) = token {
+            metadata.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        metadata
+    }
+
+    fn hash(token: &str) -> Vec<u8> {
+        sha2::Sha256::digest(token.as_bytes()).to_vec()
+    }
+
+    #[test]
+    fn a_server_without_a_runner_token_refuses_every_runner() {
+        let err = require_runner_token(None, &presenting(Some("anything"))).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[test]
+    fn a_runner_without_a_token_is_unauthenticated() {
+        let err = require_runner_token(Some(&hash("secret")), &presenting(None)).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn a_wrong_runner_token_is_unauthenticated() {
+        let err =
+            require_runner_token(Some(&hash("secret")), &presenting(Some("guess"))).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn the_configured_runner_token_registers() {
+        require_runner_token(Some(&hash("secret")), &presenting(Some("secret"))).unwrap();
     }
 }

@@ -24,7 +24,7 @@ An overview of Forest's internal architecture for contributors and operators.
 |-------|---------|
 | `forest` | User-facing CLI tool |
 | `forest-server` | Central backend (gRPC server, scheduler, coordinator) |
-| `forest-runner` | Distributed execution agent |
+| `forest-runner` | Distributed execution agent; registers with the server's `FOREST_RUNNER_TOKEN` |
 | `forest-sdk` | Component SDK (traits, protocol) |
 | `forest-sdk-codegen` | CUE → Rust/TS code generation |
 | `forest-models` | Shared types (users, organisations) |
