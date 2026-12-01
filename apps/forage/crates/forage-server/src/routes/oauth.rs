@@ -23,6 +23,7 @@ pub fn router() -> Router<AppState> {
         .route("/oauth/device_authorization", post(device_authorization))
         .route("/oauth/userinfo", get(userinfo).post(userinfo))
         .route("/.well-known/openid-configuration", get(discovery))
+        .route("/.well-known/jwks.json", get(jwks))
         .route("/settings/authorized-apps", get(authorized_apps_page))
         .route(
             "/settings/authorized-apps/{app_id}/revoke",
@@ -539,6 +540,7 @@ async fn discovery(State(state): State<AppState>) -> Response {
         "token_endpoint": format!("{base}/oauth/token"),
         "device_authorization_endpoint": format!("{base}/oauth/device_authorization"),
         "userinfo_endpoint": format!("{base}/oauth/userinfo"),
+        "jwks_uri": format!("{base}/.well-known/jwks.json"),
         "response_types_supported": ["code"],
         "grant_types_supported": [
             "authorization_code",
@@ -564,6 +566,26 @@ async fn discovery(State(state): State<AppState>) -> Response {
         "claims_supported": ["sub", "iss", "aud", "exp", "iat", "preferred_username", "email"],
     }))
     .into_response()
+}
+
+async fn jwks(State(state): State<AppState>) -> Response {
+    let Some(client) = state.oauth_apps_client.as_ref() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match client.assertion_keys().await {
+        Ok(jwks) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            jwks,
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "fetching assertion keys from forest failed");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
 }
 
 async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response {

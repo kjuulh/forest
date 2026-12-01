@@ -7,8 +7,10 @@ use uuid::Uuid;
 use super::error;
 use crate::{
     actor::Actor,
+    assertions::AssertionSignerState,
     services::{
         device_login_aggregate::{DeviceLoginAggregateServiceState, DeviceLoginPollOutcome},
+        organisations::OrganisationServiceState,
         registration_policy::RegistrationPolicyState,
         users::UserServiceState,
     },
@@ -1320,6 +1322,98 @@ impl UsersService for UsersServer {
             .map_err(error::to_status)?;
 
         Ok(tonic::Response::new(DenyDeviceLoginResponse {}))
+    }
+
+    async fn issue_assertion(
+        &self,
+        request: tonic::Request<IssueAssertionRequest>,
+    ) -> std::result::Result<tonic::Response<IssueAssertionResponse>, tonic::Status> {
+        let actor = crate::grpc::authorize::extract_actor(&request)?;
+        let Actor::User { user_id } = actor else {
+            return Err(tonic::Status::permission_denied(
+                "assertions are issued to users only",
+            ));
+        };
+        if request
+            .extensions()
+            .get::<crate::tokens::AppClaims>()
+            .is_none()
+        {
+            return Err(tonic::Status::permission_denied(
+                "assertions are issued to signed-in sessions only, not to access tokens",
+            ));
+        }
+        let req = request.into_inner();
+
+        let signer = self.state.assertion_signer().ok_or_else(|| {
+            tonic::Status::failed_precondition(
+                "assertions are disabled: set FOREST_ASSERTION_ISSUER or FOREST_WEB_APP_URL",
+            )
+        })?;
+        let subject = self.assertion_subject(user_id).await?;
+        let issued = signer
+            .issue(&subject, &req.audience, req.ttl_seconds)
+            .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+
+        tracing::info!(
+            user_id = %user_id,
+            audience = %req.audience,
+            jti = %issued.jti,
+            expires_at = issued.expires_at,
+            "issued assertion"
+        );
+
+        Ok(tonic::Response::new(IssueAssertionResponse {
+            token: issued.token,
+            expires_at: issued.expires_at as i64,
+        }))
+    }
+
+    async fn get_assertion_keys(
+        &self,
+        _request: tonic::Request<GetAssertionKeysRequest>,
+    ) -> std::result::Result<tonic::Response<GetAssertionKeysResponse>, tonic::Status> {
+        let jwks = self
+            .state
+            .assertion_signer()
+            .map(|signer| signer.jwks())
+            .unwrap_or_else(crate::assertions::empty_jwks);
+        Ok(tonic::Response::new(GetAssertionKeysResponse {
+            jwks_json: jwks.to_string(),
+        }))
+    }
+}
+
+impl UsersServer {
+    async fn assertion_subject(
+        &self,
+        user_id: Uuid,
+    ) -> Result<crate::assertions::Subject, tonic::Status> {
+        let profile = self
+            .service()
+            .get_user(user_id)
+            .await
+            .map_err(error::to_status)?
+            .ok_or_else(|| tonic::Status::unauthenticated("user no longer exists"))?;
+        let organisations = self
+            .state
+            .organisation_service()
+            .list_my_organisations(user_id, None)
+            .await
+            .map_err(error::to_status)?
+            .into_iter()
+            .map(|org| org.name)
+            .collect();
+        Ok(crate::assertions::Subject {
+            user_id,
+            username: profile.username,
+            email: profile
+                .emails
+                .into_iter()
+                .find(|e| e.verified)
+                .map(|e| e.email),
+            organisations,
+        })
     }
 }
 

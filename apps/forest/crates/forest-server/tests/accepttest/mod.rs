@@ -1,4 +1,5 @@
 mod artifact_access;
+mod assertions;
 mod authz_coverage;
 mod authz_flow;
 mod auto_join_flow;
@@ -9,8 +10,8 @@ mod destination_widening;
 mod device_login;
 mod email_verification;
 mod fixtures;
-mod intent_access;
 mod global_tools_flow;
+mod intent_access;
 mod not_found_status;
 mod notification_preferences;
 mod notification_recipient;

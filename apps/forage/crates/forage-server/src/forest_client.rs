@@ -4724,6 +4724,15 @@ impl ForestOAuthApps for GrpcForestClient {
             }
         })
     }
+
+    async fn assertion_keys(&self) -> Result<String, PlatformError> {
+        let resp = self
+            .user_service_client()
+            .get_assertion_keys(forage_grpc::GetAssertionKeysRequest {})
+            .await
+            .map_err(map_platform_status)?;
+        Ok(resp.into_inner().jwks_json)
+    }
 }
 
 fn opt(s: String) -> Option<String> {

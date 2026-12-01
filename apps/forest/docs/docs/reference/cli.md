@@ -511,6 +511,7 @@ forest auth login       # Authenticate with the server (interactive picker; web 
 forest auth logout      # Log out
 forest auth status      # Show current auth status
 forest auth token       # Manage personal access tokens
+forest auth assertion --audience <aud>   # Print a short-lived signed token for one audience
 ```
 
 ### `forest auth login` modes

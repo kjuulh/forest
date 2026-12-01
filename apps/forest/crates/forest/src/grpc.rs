@@ -1242,6 +1242,23 @@ impl GrpcClient {
         Ok(resp.into_inner().user)
     }
 
+    pub async fn issue_assertion(
+        &self,
+        audience: &str,
+        ttl_seconds: u32,
+    ) -> anyhow::Result<IssueAssertionResponse> {
+        let mut client = self.auth_users_client().await?;
+        let resp = client
+            .issue_assertion(IssueAssertionRequest {
+                audience: audience.into(),
+                ttl_seconds,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("issue assertion")?;
+        Ok(resp.into_inner())
+    }
+
     pub async fn update_user(
         &self,
         user_id: &str,

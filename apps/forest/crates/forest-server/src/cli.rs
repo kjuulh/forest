@@ -65,6 +65,27 @@ struct Command {
                 left can be cleared (minimum 120)"
     )]
     replica_gone_secs: u64,
+
+    /// Base64 secret (at least 32 bytes) that seeds the Ed25519 key signing
+    /// assertions. Optional: unset derives it from ACCESS_TOKEN_SECRET_KEY.
+    #[arg(long, env = "FOREST_ASSERTION_SIGNING_KEY", hide_env_values = true)]
+    assertion_signing_key: Option<String>,
+
+    #[arg(
+        long,
+        env = "FOREST_ASSERTION_ISSUER",
+        help = "The iss claim of issued assertions; defaults to FOREST_WEB_APP_URL"
+    )]
+    assertion_issuer: Option<String>,
+
+    #[arg(
+        long,
+        env = "FOREST_ASSERTION_AUDIENCE_PREFIXES",
+        value_delimiter = ',',
+        default_values_t = crate::assertions::DEFAULT_AUDIENCE_PREFIXES.iter().map(|p| p.to_string()),
+        help = "Audiences forest issues assertions for must start with one of these"
+    )]
+    assertion_audience_prefixes: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -177,6 +198,15 @@ pub async fn execute() -> anyhow::Result<()> {
             .filter(|v| !v.is_empty())
             .map(|v| v.trim_end_matches('/').to_string()),
 
+        assertions: crate::assertions::AssertionSettings {
+            signing_key: decode_assertion_signing_key(cli.assertion_signing_key.as_deref())?,
+            issuer: cli
+                .assertion_issuer
+                .filter(|v| !v.is_empty())
+                .map(|v| v.trim_end_matches('/').to_string()),
+            audience_prefixes: audience_prefixes(cli.assertion_audience_prefixes)?,
+        },
+
         password_hashing: crate::state::PasswordHashing::Production,
     };
 
@@ -187,4 +217,42 @@ pub async fn execute() -> anyhow::Result<()> {
     cli.command.execute(&state).await?;
 
     Ok(())
+}
+
+fn decode_assertion_signing_key(key: Option<&str>) -> anyhow::Result<Option<Vec<u8>>> {
+    match key {
+        Some(key) if !key.is_empty() => {
+            let key = BASE64_STANDARD
+                .decode(key)
+                .context("FOREST_ASSERTION_SIGNING_KEY was not base64")?;
+            anyhow::ensure!(
+                key.len() >= 32,
+                "FOREST_ASSERTION_SIGNING_KEY must decode to at least 32 bytes, got {}",
+                key.len()
+            );
+            Ok(Some(key))
+        }
+        _ => {
+            tracing::warn!(
+                "FOREST_ASSERTION_SIGNING_KEY is not set; assertions are signed with a key \
+                 derived from ACCESS_TOKEN_SECRET_KEY, so rotating that secret also rotates \
+                 the assertion key. Set a dedicated key."
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn audience_prefixes(prefixes: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let prefixes: Vec<String> = prefixes.into_iter().filter(|p| !p.is_empty()).collect();
+    if let Some(bad) = prefixes
+        .iter()
+        .find(|p| !crate::assertions::is_valid_audience_prefix(p))
+    {
+        anyhow::bail!(
+            "FOREST_ASSERTION_AUDIENCE_PREFIXES entry {bad:?} must end in '.', ':' or '/', \
+             or it would also match unrelated audiences"
+        );
+    }
+    Ok(prefixes)
 }

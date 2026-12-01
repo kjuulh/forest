@@ -80,6 +80,8 @@ pub struct Config {
 
     pub web_app_url: Option<String>,
 
+    pub assertions: crate::assertions::AssertionSettings,
+
     pub password_hashing: PasswordHashing,
 }
 
@@ -218,6 +220,7 @@ mod tests {
             registration_email_domain_regex: None,
             require_email_verification: false,
             web_app_url: None,
+            assertions: Default::default(),
             password_hashing: PasswordHashing::InsecureFastForTests,
         }
     }

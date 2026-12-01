@@ -5773,6 +5773,28 @@ pub struct AuthTokens {
     #[prost(int64, tag="3")]
     pub expires_in_seconds: i64,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IssueAssertionRequest {
+    #[prost(string, tag="1")]
+    pub audience: ::prost::alloc::string::String,
+    #[prost(uint32, tag="2")]
+    pub ttl_seconds: u32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IssueAssertionResponse {
+    #[prost(string, tag="1")]
+    pub token: ::prost::alloc::string::String,
+    #[prost(int64, tag="2")]
+    pub expires_at: i64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetAssertionKeysRequest {
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetAssertionKeysResponse {
+    #[prost(string, tag="1")]
+    pub jwks_json: ::prost::alloc::string::String,
+}
 // ─── Token introspection ─────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

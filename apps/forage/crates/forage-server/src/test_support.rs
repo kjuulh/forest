@@ -2086,6 +2086,13 @@ impl ForestOAuthApps for MockOAuthAppsClient {
             scopes: vec!["profile".into(), "email".into()],
         })
     }
+
+    async fn assertion_keys(&self) -> Result<String, PlatformError> {
+        if let Some(err) = &self.forced_error {
+            return Err(err.clone());
+        }
+        Ok(r#"{"keys":[{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig","kid":"test-kid","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#.into())
+    }
 }
 
 pub(crate) fn test_state_with_oauth_apps(

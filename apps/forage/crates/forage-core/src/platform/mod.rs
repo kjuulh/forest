@@ -1406,6 +1406,8 @@ pub trait ForestOAuthApps: Send + Sync {
         client_secret: &str,
         device_code: &str,
     ) -> Result<OAuthDeviceToken, OAuthFlowError>;
+
+    async fn assertion_keys(&self) -> Result<String, PlatformError>;
 }
 
 #[cfg(test)]

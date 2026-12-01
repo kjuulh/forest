@@ -17,6 +17,7 @@ const EXEMPT: &[(&str, &str)] = &[
         "self-scoped via the refresh token in the request",
     ),
     ("users.rs::token_info", "introspects the caller's own token"),
+    ("users.rs::get_assertion_keys", "public verification keys"),
     (
         "users.rs::get_user",
         "public lookup by id/username/email — also used by login flows",

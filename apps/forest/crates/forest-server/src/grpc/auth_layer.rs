@@ -191,6 +191,7 @@ fn auth_mode(path: &str) -> AuthMode {
         "/forest.v1.UsersService/VerifyLoginMfa",
         "/forest.v1.UsersService/InitiateDeviceLogin",
         "/forest.v1.UsersService/PollDeviceLogin",
+        "/forest.v1.UsersService/GetAssertionKeys",
         "/forest.v1.StatusService/",
         "/forest.v1.RunnerService/RegisterRunner",
         "/forest.v1.RunnerService/GetReleaseFiles",
