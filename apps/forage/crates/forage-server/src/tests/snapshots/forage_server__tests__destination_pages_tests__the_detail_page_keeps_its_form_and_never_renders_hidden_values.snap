@@ -55,7 +55,8 @@ expression: main_element(&html)
 <div class="divide-y divide-gray-100" id="metadata-rows">
 <div class="px-5 py-3 flex items-center gap-3 metadata-row">
 <input type="text" name="metadata_keys" value="account" placeholder="key" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
-<input type="text" name="metadata_values" value="1234" placeholder="value" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+<input type="text" name="metadata_values" value="1234" placeholder="value" list="org-secret-references" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+
 <label class="shrink-0 flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 cursor-pointer" title="Mark as a credential: the value is hidden after saving. This cannot be undone from the UI.">
 <input type="checkbox" class="meta-sensitive accent-green-600">secret
 </label>
@@ -67,11 +68,13 @@ expression: main_element(&html)
 <input type="text" name="metadata_values" value="" autocomplete="off" data-sensitive-key="api_token" placeholder="hidden — leave blank to keep, or type to replace" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
 <button type="button" class="reveal-btn shrink-0 text-xs px-2 py-1 border border-gray-200 rounded-md text-gray-500 hover:text-gray-900 hover:border-gray-300 transition-colors" data-key="api_token" title="Fetch and show this value">Reveal</button>
 </div>
+<span class="shrink-0 text-xs text-amber-600 move-to-secret-hint" title="This raw value lives in the destination&#39;s history. Move it into an organisation secret (org admin), then rotate the credential: forest destination metadata move-to-secret -o testorg --name app prod&amp;eu --key api_token --secret &lt;name&gt;">move to a secret</span>
 <span class="shrink-0 text-xs text-gray-400" title="Marked a credential on this destination. Un-hiding it is deliberate: use `forest destination update --clear-sensitive`.">secret</span>
 <button type="button" class="remove-meta-row text-gray-300 hover:text-red-500 transition-colors p-1" title="Remove row"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
 </div><div class="px-5 py-3 flex items-center gap-3 metadata-row">
 <input type="text" name="metadata_keys" value="region" placeholder="key" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
-<input type="text" name="metadata_values" value="eu-west-1" placeholder="value" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+<input type="text" name="metadata_values" value="eu-west-1" placeholder="value" list="org-secret-references" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+
 <label class="shrink-0 flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 cursor-pointer" title="Mark as a credential: the value is hidden after saving. This cannot be undone from the UI.">
 <input type="checkbox" class="meta-sensitive accent-green-600">secret
 </label>
@@ -79,13 +82,19 @@ expression: main_element(&html)
 </div>
 <div class="px-5 py-3 flex items-center gap-3 metadata-row">
 <input type="text" name="metadata_keys" placeholder="key" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
-<input type="text" name="metadata_values" placeholder="value" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+<input type="text" name="metadata_values" placeholder="value" list="org-secret-references" class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
 <label class="shrink-0 flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 cursor-pointer" title="Mark as a credential: the value is hidden after saving. This cannot be undone from the UI.">
 <input type="checkbox" class="meta-sensitive accent-green-600">secret
 </label>
 <button type="button" class="remove-meta-row text-gray-300 hover:text-red-500 transition-colors p-1" title="Remove row"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
 </div>
 </div>
+<datalist id="org-secret-references">
+
+</datalist>
+<p class="px-5 py-2 text-xs text-gray-500 border-t border-gray-100">
+            A value <code class="font-mono">secret://testorg/&lt;name&gt;</code> refers to one of the organisation's <a href="/orgs/testorg/settings/secrets" class="underline">secrets</a>; Forest resolves it at each release. Start typing <code class="font-mono">secret://</code> in a value to pick one.
+          </p>
 <div class="px-5 py-3 border-t border-gray-100 flex items-center justify-between">
 <button type="button" id="add-row-btn" class="text-sm text-green-600 hover:text-green-700 font-medium transition-colors flex items-center gap-1">
 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>

@@ -1,10 +1,34 @@
 # Organisation Secrets
 
-After v0.3.19, each organisation can keep **secrets** in Forest: API tokens and keys that Forest features use on the organisation's behalf. The first such feature is an event sink's credential. They work like GitHub Actions secrets:
+After v0.3.19, each organisation can keep **secrets** in Forest: API tokens and keys that Forest features use on the organisation's behalf, such as an event sink's credential or a destination's deploy token. They work like GitHub Actions secrets:
 
 - **Write-only.** An organisation admin adds a value once and can replace or delete it. Nobody can read it back, admins included. Members see names, versions and who last changed each secret.
 - **Used, not handed out.** Only Forest itself reads a value, at the moment a feature needs it, for example when sending a delivery. Each read is recorded with its purpose.
-- **Organisation-scoped.** A secret belongs to one organisation and is only used for that organisation's integrations.
+- **Organisation-scoped.** A secret belongs to one organisation and is only used for that organisation's integrations and destinations.
+
+## References instead of values
+
+Everything that needs a secret holds its **name**, never its value. A destination's metadata does this with a URI value, `secret://<organisation>/<name>`:
+
+```text
+forest_token = secret://understory/forest-runs-token
+```
+
+The key stays the setting it was (here the Terraform variable `forest_token`). Forest resolves the reference for each release, just before it is used:
+
+- A destination that Forest runs itself, such as `forest/terraform@1`, gets the value after the release starts and before Terraform runs; Terraform sees `TF_VAR_forest_token` as before.
+- A destination that a runner executes gets the value in the job Forest sends it, as sensitive metadata always was. The runner never talks to the secret store.
+
+Why a reference rather than a hidden value:
+
+- **History holds no secrets.** Destination changes are an append-only history. A raw value written there stays forever, even after it is replaced; a reference is only a name.
+- **One place to rotate.** Many destinations can share a secret. Setting a new version takes effect on each destination's next release.
+- **Every use is accounted for.** Each resolve is audited with its purpose, `release:<id>/destination:<name>`, so a secret's audit trail lists the releases that used it.
+- **It fails safe.** A missing secret, a reference to another organisation or a server without a secret store fails the release before anything runs, and the error names the secret.
+
+Resolved values are masked as `***` in release logs, plan output and errors. Terraform state holds a value only if the project's own Terraform writes the variable into a resource or output.
+
+Existing sensitive metadata can be moved into a secret without the value leaving the server; the old value stays in the destination's history, so the credential is rotated afterwards. See [Move destination credentials into secrets](../guides/move-destination-secrets.md).
 
 ## How values are protected
 
@@ -39,11 +63,14 @@ Adding, replacing, deleting and using a secret each produce an organisation even
 
 ## Limits today
 
-- Any integration in the organisation may use any of its secrets. Per-project or per-destination restrictions are not built yet.
-- Values are managed in the Forest UI. There is no CLI command yet.
-- Destination credentials do not use secrets yet.
+- Any integration or destination in the organisation may use any of its secrets. Per-project or per-destination restrictions are not built yet.
+- A reference names the whole value; there is no `#key` selector into a structured secret.
+- Runners older than this release do not mask resolved values in their logs.
 
 ## Next
 
 - [Manage organisation secrets](../guides/organisation-secrets.md)
+- [Move destination credentials into secrets](../guides/move-destination-secrets.md)
 - [Organisation secrets reference](../reference/organisation-secrets.md)
+
+Decision records: [Org secret store](https://github.com/understory-io/forest/blob/main/docs/decisions/org-secret-store.md), [Destinations refer to org secrets by URI](https://github.com/understory-io/forest/blob/main/docs/decisions/terraform-secret-references.md).

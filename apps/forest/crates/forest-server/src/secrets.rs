@@ -72,11 +72,7 @@ pub struct SecretStore {
 }
 
 pub fn validate_name(name: &str) -> Result<(), SecretError> {
-    let ok = (1..=128).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if ok {
+    if forest_models::secret_reference::is_valid_secret_name(name) {
         Ok(())
     } else {
         Err(SecretError::Invalid(
@@ -205,6 +201,14 @@ impl SecretStore {
         projection::get(&self.db, organisation, name)
             .await?
             .ok_or_else(|| SecretError::Internal(anyhow::anyhow!("projected secret missing")))
+    }
+
+    pub async fn get(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> Result<Option<SecretMetadata>, SecretError> {
+        Ok(projection::get(&self.db, organisation, name).await?)
     }
 
     pub async fn list(&self, organisation: &str) -> Result<Vec<SecretMetadata>, SecretError> {

@@ -49,6 +49,27 @@ message RevealDestinationMetadataResponse {
   string value = 2;
 }
 
+// Moves one stored metadata value into an organisation secret and replaces it
+// with the reference secret://<organisation>/<secret>. The value never leaves
+// the server. Organisation admins only. The old value stays in the
+// destination's event history: rotate the credential afterwards.
+message MoveDestinationMetadataToSecretRequest {
+  string organisation = 1;
+  // The destination's name.
+  string name = 2;
+  string key = 3;
+  // The secret to create, under the secret naming rules. If it already exists
+  // the call fails with FAILED_PRECONDITION unless `overwrite` is set.
+  string secret = 4;
+  // Replace an existing secret of that name with this value.
+  bool overwrite = 5;
+}
+message MoveDestinationMetadataToSecretResponse {
+  // The value now stored under `key`, e.g. "secret://acme/prod-aws-key".
+  string reference = 1;
+  int64 secret_version = 2;
+}
+
 message ListDestinationTypesRequest {}
 message ListDestinationTypesResponse {
   repeated DestinationType types = 1;
@@ -61,12 +82,15 @@ service DestinationService {
   rpc GetDestinations(GetDestinationsRequest) returns (GetDestinationsResponse);
   rpc ListDestinationTypes(ListDestinationTypesRequest) returns (ListDestinationTypesResponse);
   rpc RevealDestinationMetadata(RevealDestinationMetadataRequest) returns (RevealDestinationMetadataResponse);
+  rpc MoveDestinationMetadataToSecret(MoveDestinationMetadataToSecretRequest) returns (MoveDestinationMetadataToSecretResponse);
 }
 
 message Destination {
   string name = 1;
   string environment = 2;
-  // Omits sensitive keys; fetch those with RevealDestinationMetadata.
+  // Omits sensitive keys; fetch those with RevealDestinationMetadata. A
+  // secret://<organisation>/<name> reference is always included, even under a
+  // sensitive key, since it holds no value.
   map<string, string> metadata = 3;
   DestinationType type = 4;
   string organisation = 5;

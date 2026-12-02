@@ -10,6 +10,39 @@ forest-server after v0.3.19. Background: [Organisation Secrets](../concepts/orga
 | Value | UTF-8, 1 byte to 64 KiB |
 | Version | Starts at 1, increments on every replace |
 
+## CLI
+
+All commands take `-o/--organisation` (prompted for when omitted, except `move-to-secret`) and act immediately.
+
+| Command | Caller | Does |
+|---|---|---|
+| `forest secret set <name> [--from-file <path>]` | admin | Creates or replaces the secret. The value is read from stdin, or from the file; never from an argument. A terminal on stdin is refused. One trailing newline (`\n` or `\r\n`) is dropped. Prints the version and the reference on stderr |
+| `forest secret list` | member | One row per secret: `Name`, `Version`, `Updated`, `Updated by`, `Reference`. Honours `--format pretty\|text\|name\|json` |
+| `forest secret delete <name>` | admin | Deletes the secret |
+| `forest destination metadata move-to-secret -o <org> --name <destination> --key <key> --secret <name> [--overwrite]` | admin | Calls `MoveDestinationMetadataToSecret`. Refused if the secret already exists, unless `--overwrite`. Prints the reference on stdout and a reminder to rotate on stderr. `--destination` is an alias of `--name` |
+
+`forest secrets` is an alias of `forest secret`.
+
+## Secret references
+
+| | Rule |
+|---|---|
+| Syntax | A destination metadata **value** `secret://<organisation>/<name>`; the key is unchanged |
+| Organisation | Must be the destination's own organisation. Create and update refuse another with `InvalidArgument` |
+| Name | The secret naming rules above. A value that starts with `secret://` and does not match is refused, never passed on as a literal |
+| Visibility | A reference is not sensitive: `GetDestinations`, `forest destination list` and Forage show it even under a sensitive key |
+| Resolution | For each release, in-process before the destination runs and for runners at dispatch; for drift checks before the plan. Purpose `release:<release id>/destination:<name>` or `drift:<organisation>/<project>/destination:<name>` |
+| Terraform | The resolved value is the `TF_VAR_<key>` variable and is what every metadata reader sees (AWS keys, the AWS profile, flux tokens) |
+| Runners | `WorkAssignment.destination.metadata` carries the resolved value; `masked_keys` lists the keys that were references |
+| Failure | Missing secret, no key provider, another organisation, malformed: the release fails before the destination starts. The error names the key and secret, never a value |
+| Masking | Each resolved value, and each line of a multi-line value of 4+ characters, is replaced with `***` in release logs, plan output, release errors and drift output |
+
+Example error:
+
+```text
+metadata key 'forest_token' refers to secret://acme/forest-runs-token, which does not exist; set it with `forest secret set forest-runs-token -o acme`
+```
+
 ## `forest.v1.SecretService`
 
 | RPC | Caller | Returns |
@@ -28,6 +61,26 @@ forest-server after v0.3.19. Background: [Organisation Secrets](../concepts/orga
 | `Aborted` | The secret changed while the request ran; retry it |
 | `Internal` | A stored value failed authentication (altered, moved, or sealed with another key); the message never includes values |
 
+## `forest.v1.DestinationService/MoveDestinationMetadataToSecret`
+
+| Field | |
+|---|---|
+| `organisation`, `name`, `key` | The destination and the metadata key to move |
+| `secret` | The secret to create |
+| `overwrite` | Replace the secret if it already exists. Without it, an existing secret is refused |
+| Returns `reference`, `secret_version` | The value now stored under `key`, and the secret's new version |
+
+Caller: organisation **admin**. The server reads the stored value, sets it as the secret (`set` audit event), then replaces the metadata value with the reference through a normal metadata update and records a `destination` org event `metadata_moved_to_secret` (`key`, `secret`). The value is never returned.
+
+| Status | When |
+|---|---|
+| `PermissionDenied` | Not an admin of the organisation |
+| `InvalidArgument` | Missing field, or a bad secret name |
+| `NotFound` | No such destination or key |
+| `FailedPrecondition` | The secret already exists and `overwrite` is not set; the key already holds a reference or is empty; or the server has no key provider |
+
+The old value stays in the destination's event history.
+
 ## Audit events
 
 Org events with `resource_type = secret` and `resource_id = <name>`:
@@ -38,6 +91,8 @@ Org events with `resource_type = secret` and `resource_id = <name>`:
 | `deleted` | `name`, `version`, `by` |
 | `resolved` | `name`, `version`, `purpose` |
 | `resealed` | `name`, `version`, `key_provider`, `key_ref` |
+
+A release's resolves have purpose `release:<release id>/destination:<name>`.
 
 ## Server configuration
 

@@ -5,6 +5,7 @@ mod authz_flow;
 mod auto_join_flow;
 mod component_flow;
 mod component_sharing;
+mod destination_secret_references;
 mod destination_sensitive_metadata;
 mod destination_widening;
 mod device_login;

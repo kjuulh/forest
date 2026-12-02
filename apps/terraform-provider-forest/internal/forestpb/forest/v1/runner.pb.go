@@ -746,12 +746,15 @@ func (x *ReleaseArtifactStore) GetPassword() string {
 }
 
 type DestinationInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Environment   string                 `protobuf:"bytes,2,opt,name=environment,proto3" json:"environment,omitempty"`
-	Metadata      map[string]string      `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Type          *DestinationCapability `protobuf:"bytes,4,opt,name=type,proto3" json:"type,omitempty"`
-	Organisation  string                 `protobuf:"bytes,5,opt,name=organisation,proto3" json:"organisation,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Name         string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Environment  string                 `protobuf:"bytes,2,opt,name=environment,proto3" json:"environment,omitempty"`
+	Metadata     map[string]string      `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Type         *DestinationCapability `protobuf:"bytes,4,opt,name=type,proto3" json:"type,omitempty"`
+	Organisation string                 `protobuf:"bytes,5,opt,name=organisation,proto3" json:"organisation,omitempty"`
+	// Metadata keys whose values the server resolved from organisation secrets.
+	// Runners must mask these values in everything they log or report.
+	MaskedKeys    []string `protobuf:"bytes,6,rep,name=masked_keys,json=maskedKeys,proto3" json:"masked_keys,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -819,6 +822,13 @@ func (x *DestinationInfo) GetOrganisation() string {
 		return x.Organisation
 	}
 	return ""
+}
+
+func (x *DestinationInfo) GetMaskedKeys() []string {
+	if x != nil {
+		return x.MaskedKeys
+	}
+	return nil
 }
 
 type GetReleaseFilesRequest struct {
@@ -1479,13 +1489,15 @@ const file_forest_v1_runner_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
 	"\x03url\x18\x02 \x01(\tR\x03url\x12\x1a\n" +
 	"\busername\x18\x03 \x01(\tR\busername\x12\x1a\n" +
-	"\bpassword\x18\x04 \x01(\tR\bpassword\"\xa4\x02\n" +
+	"\bpassword\x18\x04 \x01(\tR\bpassword\"\xc5\x02\n" +
 	"\x0fDestinationInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12D\n" +
 	"\bmetadata\x18\x03 \x03(\v2(.forest.v1.DestinationInfo.MetadataEntryR\bmetadata\x124\n" +
 	"\x04type\x18\x04 \x01(\v2 .forest.v1.DestinationCapabilityR\x04type\x12\"\n" +
-	"\forganisation\x18\x05 \x01(\tR\forganisation\x1a;\n" +
+	"\forganisation\x18\x05 \x01(\tR\forganisation\x12\x1f\n" +
+	"\vmasked_keys\x18\x06 \x03(\tR\n" +
+	"maskedKeys\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"=\n" +

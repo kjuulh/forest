@@ -12,7 +12,7 @@ pub struct SecretsServer {
     pub state: State,
 }
 
-fn to_status(e: SecretError) -> Status {
+pub(crate) fn to_status(e: SecretError) -> Status {
     match e {
         SecretError::NotConfigured => Status::failed_precondition(e.to_string()),
         SecretError::Invalid(m) => Status::invalid_argument(m),
@@ -36,20 +36,18 @@ fn to_proto(m: SecretMetadata) -> OrgSecret {
     }
 }
 
-impl SecretsServer {
-    async fn actor_label(&self, actor: &Actor) -> String {
-        match actor {
-            Actor::User { user_id } => {
-                sqlx::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
-                    .fetch_optional(&self.state.db)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| format!("user:{user_id}"))
-            }
-            Actor::App { app_id, .. } => format!("app:{app_id}"),
-            Actor::ServiceAccount { .. } => "service-account".to_string(),
+pub(crate) async fn actor_label(db: &sqlx::PgPool, actor: &Actor) -> String {
+    match actor {
+        Actor::User { user_id } => {
+            sqlx::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
+                .fetch_optional(db)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("user:{user_id}"))
         }
+        Actor::App { app_id, .. } => format!("app:{app_id}"),
+        Actor::ServiceAccount { .. } => "service-account".to_string(),
     }
 }
 
@@ -69,7 +67,7 @@ impl SecretService for SecretsServer {
         )
         .await?;
 
-        let by = self.actor_label(&actor).await;
+        let by = actor_label(&self.state.db, &actor).await;
         let secret = self
             .state
             .secret_store
@@ -122,7 +120,7 @@ impl SecretService for SecretsServer {
         )
         .await?;
 
-        let by = self.actor_label(&actor).await;
+        let by = actor_label(&self.state.db, &actor).await;
         self.state
             .secret_store
             .delete(&req.organisation, &req.name, &by)

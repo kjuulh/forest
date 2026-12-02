@@ -58,6 +58,31 @@ resource "forest_organisation_secret" "dash0" {
 - An imported secret keeps the value it has in Forest until you bump the version.
 - `forest_destination.sensitive_metadata` works the same way, with `sensitive_metadata_version`.
 
+### Secret references in destinations
+
+After v0.3.19, a destination refers to a secret instead of holding its value. Put the reference in `metadata`, not `sensitive_metadata`: it is only a name, and in `metadata` Terraform tracks it for drift.
+
+```hcl
+resource "forest_organisation_secret" "forest_runs_token" {
+  name             = "forest-runs-token"
+  value_wo         = var.forest_runs_token
+  value_wo_version = "1"
+}
+
+resource "forest_destination" "prod_infra" {
+  name        = "prod/infra"
+  environment = forest_environment.prod.name
+  type        = "forest/terraform@1"
+  metadata = {
+    forest_token = "secret://understory/${forest_organisation_secret.forest_runs_token.name}"
+  }
+}
+```
+
+Referring to the secret resource orders the two, so the secret exists before the destination uses it. Forest resolves the reference for each release; the value is in neither this configuration's state nor the destination. Rotating is one step: bump `value_wo_version` with the new value, and the next release uses it.
+
+To move a key from `sensitive_metadata` to a reference, first move the value on the server ([Move Destination Credentials into Secrets](move-destination-secrets.md)), then change the configuration as above and remove the key from `sensitive_metadata` before the next apply.
+
 ## Share triggers, pipelines and policies with presets
 
 Manage the shared ways of shipping, not each project's copy. A [preset](../concepts/presets.md) (`forest_org_rule_set`) gives every project carrying its tags the same triggers, pipelines and policies, and a project can still override any of them:
@@ -112,7 +137,7 @@ provider "forest" {
 }
 ```
 
-The destination forwards its metadata as `TF_VAR_*`, so put the app token in the destination's sensitive metadata as `forest_token`; it never reaches the repository. Don't commit `.terraform.lock.hcl` for this provider: each server build ships its own binary, and a lock file from another build would refuse it.
+The destination forwards its metadata as `TF_VAR_*`. Store the app token as an organisation secret and set the destination's metadata `forest_token = secret://<organisation>/<secret>` (after v0.3.19; older servers need it as sensitive metadata); it never reaches the repository or the state. Don't commit `.terraform.lock.hcl` for this provider: each server build ships its own binary, and a lock file from another build would refuse it.
 
 Create that destination by hand rather than in the same configuration, so an apply can't remove the destination it runs on.
 

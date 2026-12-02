@@ -12,7 +12,7 @@ use forest_grpc_interface::{
     organisation_service_client::OrganisationServiceClient,
     policy_service_client::PolicyServiceClient, registry_service_client::RegistryServiceClient,
     release_pipeline_service_client::ReleasePipelineServiceClient,
-    release_service_client::ReleaseServiceClient,
+    release_service_client::ReleaseServiceClient, secret_service_client::SecretServiceClient,
     terraform_state_service_client::TerraformStateServiceClient,
     trigger_service_client::TriggerServiceClient, users_service_client::UsersServiceClient, *,
 };
@@ -101,6 +101,7 @@ pub struct GrpcClient {
     artifact_client: OnceCell<ArtifactServiceClient<AuthMiddleware<Channel>>>,
     release_client: OnceCell<ReleaseServiceClient<AuthMiddleware<Channel>>>,
     destination_client: OnceCell<DestinationServiceClient<AuthMiddleware<Channel>>>,
+    secret_client: OnceCell<SecretServiceClient<AuthMiddleware<Channel>>>,
     organisation_client: OnceCell<OrganisationServiceClient<AuthMiddleware<Channel>>>,
     oauth_apps_client: OnceCell<OAuthAppsServiceClient<AuthMiddleware<Channel>>>,
     users_client: OnceCell<UsersServiceClient<Channel>>,
@@ -692,6 +693,95 @@ impl GrpcClient {
             .await?;
 
         Ok(client.clone())
+    }
+
+    async fn secret_client(&self) -> anyhow::Result<SecretServiceClient<AuthMiddleware<Channel>>> {
+        let client = self
+            .secret_client
+            .get_or_try_init(move || async move {
+                let channel = self.auth_channel(self.channel().await?);
+                Ok::<_, anyhow::Error>(SecretServiceClient::new(channel))
+            })
+            .await?;
+
+        Ok(client.clone())
+    }
+
+    pub async fn set_secret(
+        &self,
+        organisation: &str,
+        name: &str,
+        value: &str,
+    ) -> anyhow::Result<OrgSecret> {
+        let response = self
+            .secret_client()
+            .await?
+            .set_secret(SetSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("set secret (grpc)")?;
+
+        response
+            .into_inner()
+            .secret
+            .context("the server returned no secret")
+    }
+
+    pub async fn list_secrets(&self, organisation: &str) -> anyhow::Result<Vec<OrgSecret>> {
+        let response = self
+            .secret_client()
+            .await?
+            .list_secrets(ListSecretsRequest {
+                organisation: organisation.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("list secrets (grpc)")?;
+
+        Ok(response.into_inner().secrets)
+    }
+
+    pub async fn delete_secret(&self, organisation: &str, name: &str) -> anyhow::Result<()> {
+        self.secret_client()
+            .await?
+            .delete_secret(DeleteSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("delete secret (grpc)")?;
+
+        Ok(())
+    }
+
+    pub async fn move_destination_metadata_to_secret(
+        &self,
+        organisation: &str,
+        destination: &str,
+        key: &str,
+        secret: &str,
+        overwrite: bool,
+    ) -> anyhow::Result<MoveDestinationMetadataToSecretResponse> {
+        let response = self
+            .destination_client()
+            .await?
+            .move_destination_metadata_to_secret(MoveDestinationMetadataToSecretRequest {
+                organisation: organisation.to_string(),
+                name: destination.to_string(),
+                key: key.to_string(),
+                secret: secret.to_string(),
+                overwrite,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("move destination metadata to secret (grpc)")?;
+
+        Ok(response.into_inner())
     }
 
     async fn destination_client(
@@ -3014,6 +3104,7 @@ impl GrpcClientState for State {
                 artifact_client: OnceCell::const_new(),
                 release_client: OnceCell::const_new(),
                 destination_client: OnceCell::const_new(),
+                secret_client: OnceCell::const_new(),
                 organisation_client: OnceCell::const_new(),
                 oauth_apps_client: OnceCell::const_new(),
                 users_client: OnceCell::const_new(),

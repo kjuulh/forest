@@ -2,6 +2,7 @@ use std::time::UNIX_EPOCH;
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::secret_refs::Masks;
 use crate::services::{
     release_logs_registry::{LogChannel, LogLine, ReleaseLogsRegistry},
     release_registry::ReleaseItem,
@@ -10,6 +11,7 @@ use crate::services::{
 #[derive(Clone)]
 pub struct DestinationLogger {
     input: UnboundedSender<(LogChannel, String)>,
+    masks: Masks,
 }
 
 impl DestinationLogger {
@@ -119,13 +121,28 @@ impl DestinationLogger {
             }
         });
 
-        Self { input }
+        Self {
+            input,
+            masks: Masks::default(),
+        }
     }
 
     pub fn detached() -> Self {
         let (input, mut output) = tokio::sync::mpsc::unbounded_channel::<(LogChannel, String)>();
         tokio::spawn(async move { while output.recv().await.is_some() {} });
-        Self { input }
+        Self {
+            input,
+            masks: Masks::default(),
+        }
+    }
+
+    pub fn with_masks(mut self, masks: Masks) -> Self {
+        self.masks = masks;
+        self
+    }
+
+    pub fn mask(&self, text: &str) -> String {
+        self.masks.apply(text)
     }
 
     pub fn log_stdout(&self, line: &str) {
@@ -137,7 +154,7 @@ impl DestinationLogger {
     }
 
     fn log(&self, channel: LogChannel, line: &str) {
-        if let Err(e) = self.input.send((channel, line.to_string())) {
+        if let Err(e) = self.input.send((channel, self.masks.apply(line))) {
             tracing::warn!("failed to send log line: {:?}", e);
         }
     }

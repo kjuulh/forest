@@ -1,4 +1,7 @@
+pub mod secret_reference;
 pub mod users;
+
+pub use secret_reference::SecretReference;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -121,13 +124,14 @@ impl Destination {
             || self.sensitive_keys.iter().any(|k| k == key)
     }
 
-    /// Sensitivity is declared, never inferred from the key's name.
+    /// Sensitivity is declared, never inferred from the key's name. A
+    /// `secret://` reference is only a name, so it is never withheld.
     pub fn partition_metadata(&self) -> (HashMap<String, String>, Vec<String>) {
         let mut visible = HashMap::with_capacity(self.metadata.len());
         let mut withheld = Vec::new();
 
         for (key, value) in &self.metadata {
-            if self.is_sensitive_key(key) {
+            if self.is_sensitive_key(key) && !SecretReference::is_reference(value) {
                 withheld.push(key.clone());
             } else {
                 visible.insert(key.clone(), value.clone());
@@ -381,7 +385,10 @@ mod sensitive_metadata_tests {
 
         let (visible, withheld) = dest.partition_metadata();
 
-        assert_eq!(visible.get("cluster_name").map(String::as_str), Some("prod-eu"));
+        assert_eq!(
+            visible.get("cluster_name").map(String::as_str),
+            Some("prod-eu")
+        );
         assert!(!visible.contains_key("git_token"));
         assert_eq!(withheld, vec!["git_token".to_string()]);
     }
@@ -447,7 +454,9 @@ mod sensitive_metadata_tests {
         .with_sensitive_keys(vec!["git_token".into(), "cf_token".into()]);
 
         assert_eq!(
-            dest.sensitive_metadata_keys().into_iter().collect::<Vec<_>>(),
+            dest.sensitive_metadata_keys()
+                .into_iter()
+                .collect::<Vec<_>>(),
             vec!["cf_token", "git_token"]
         );
         assert!(dest.partition_metadata().0.is_empty());
@@ -490,7 +499,11 @@ mod sensitive_metadata_tests {
         let original = destination_type(vec![field("git_token", true), field("namespace", false)]);
 
         let wire: forest_grpc_interface::DestinationType = original.into();
-        assert!(wire.fields.iter().any(|f| f.name == "git_token" && f.sensitive));
+        assert!(
+            wire.fields
+                .iter()
+                .any(|f| f.name == "git_token" && f.sensitive)
+        );
 
         let back: DestinationType = wire.into();
         assert_eq!(

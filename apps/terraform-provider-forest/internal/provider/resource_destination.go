@@ -41,6 +41,8 @@ func (r *destinationResource) Schema(_ context.Context, _ resource.SchemaRequest
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
 		Description: "A deployment destination. Sensitive metadata is write-only: it is sent to Forest but never read back into state. " +
+			"Prefer a reference to an organisation secret: a `metadata` value `secret://<organisation>/<name>` is resolved by Forest for each release " +
+			"(a Terraform destination gets it as `TF_VAR_<key>`), so no value is in this configuration, its state or the destination. " +
 			"Import with `<organisation>/<name>`.",
 		Attributes: map[string]schema.Attribute{
 			"organisation": orgAttribute(),
@@ -54,7 +56,8 @@ func (r *destinationResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"metadata": schema.MapAttribute{
 				ElementType: types.StringType,
 				Optional:    true,
-				Description: "Non-sensitive metadata, stored in state and compared for drift.",
+				Description: "Non-sensitive metadata, stored in state and compared for drift. A value `secret://<organisation>/<name>` refers to one of the " +
+					"destination's own organisation's secrets (`forest_organisation_secret`); it is only a name, so it belongs here rather than in `sensitive_metadata`.",
 			},
 			"sensitive_metadata": schema.MapAttribute{
 				ElementType: types.StringType,

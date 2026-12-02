@@ -18,6 +18,8 @@ use crate::{
     },
     release_drain::ReleaseDrain,
     runner_manager::RunnerManager,
+    secret_refs,
+    secrets::SecretStore,
     services::{
         destination_registry::{DestinationRegistry, DestinationRegistryState},
         notification_registry::{NotificationRegistry, NotificationRegistryState},
@@ -46,6 +48,7 @@ struct SchedulerInner {
     release_event_store: ReleaseEventStore,
     policy_registry: PolicyRegistry,
     tf_state: TerraformStateStore,
+    secret_store: SecretStore,
     nats: async_nats::Client,
     disable_in_process: bool,
     drain: ReleaseDrain,
@@ -75,6 +78,7 @@ impl Scheduler {
                 release_event_store: state.release_event_store(),
                 policy_registry: state.policy_registry(),
                 tf_state: state.terraform_state_store(),
+                secret_store: state.secret_store.clone(),
                 nats: state.nats.clone(),
                 disable_in_process,
                 drain,
@@ -124,7 +128,7 @@ impl SchedulerInner {
 
         tracing::info!(%release_id, project_id = %release_state.project_id, destination_id = %release_state.destination_id, "processing queued release");
 
-        let dest = self
+        let mut dest = self
             .destination_registry
             .get(&release_state.destination_id)
             .await?
@@ -287,6 +291,23 @@ impl SchedulerInner {
                 return Ok(());
             }
 
+            let purpose = secret_refs::release_purpose(release_id, &dest.name);
+            let resolved =
+                match secret_refs::resolve_destination(&self.secret_store, &mut dest, &purpose)
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        self.runner_manager.release_completed(&runner_id).await;
+                        return self
+                            .fail_before_start(&release_item, &format!("{e:#}"))
+                            .await;
+                    }
+                };
+            let dispatch_logger =
+                DestinationLogger::new(release_item.clone(), self.release_log_registry.clone());
+            secret_refs::log_used(&dispatch_logger, &resolved);
+
             let token = self
                 .release_token_registry
                 .create_token(
@@ -321,10 +342,7 @@ impl SchedulerInner {
                 let project_id = release_state.project_id.to_string();
                 let state_id = self.tf_state.resolve_state_id(&dest, &project_id).await?;
                 report_stale_lock_check(
-                    &DestinationLogger::new(
-                        release_item.clone(),
-                        self.release_log_registry.clone(),
-                    ),
+                    &dispatch_logger,
                     &state_id,
                     self.tf_state
                         .check_stale_lock(&state_id, &release_item)
@@ -357,6 +375,7 @@ impl SchedulerInner {
                     metadata: dest.metadata.clone(),
                     r#type: Some(dest_cap),
                     organisation: dest.organisation.clone(),
+                    masked_keys: resolved.keys.clone(),
                 }),
                 mode: mode.into(),
                 artifact_store,
@@ -461,8 +480,17 @@ impl SchedulerInner {
                 dest.destination_type
             ))?;
 
+        let purpose = secret_refs::release_purpose(release_id, &dest.name);
+        let resolved =
+            secret_refs::resolve_destination(&self.secret_store, &mut dest, &purpose).await;
         let logger =
-            DestinationLogger::new(release_item.clone(), self.release_log_registry.clone());
+            DestinationLogger::new(release_item.clone(), self.release_log_registry.clone())
+                .with_masks(
+                    resolved
+                        .as_ref()
+                        .map(|r| r.masks.clone())
+                        .unwrap_or_default(),
+                );
 
         let heartbeat_token = tokio_util::sync::CancellationToken::new();
         let _heartbeat_stops_with_this_task = heartbeat_token.clone().drop_guard();
@@ -486,12 +514,15 @@ impl SchedulerInner {
         let is_plan_mode = release_state.mode == "plan";
 
         let result = self.drain.run_release(async {
+            let resolved = resolved?;
+            secret_refs::log_used(&logger, &resolved);
             if is_plan_mode {
                 if !dest_svc.supports_plan() {
                     dest_svc.prepare(&logger, &release_item, &dest).await?;
                 }
                 let plan_output = dest_svc.plan(&logger, &release_item, &dest).await?;
                 if let Some(output) = plan_output {
+                    let output = logger.mask(&output);
                     sqlx::query!(
                         "UPDATE release_states SET plan_output = $2 WHERE release_id = $1",
                         release_id,
@@ -552,7 +583,8 @@ impl SchedulerInner {
                 }
             }
             Err(e) => {
-                tracing::warn!(%release_id, destination = %dest.name, "release failed (in-process): {e:#}");
+                let e = logger.mask(&format!("{e:#}"));
+                tracing::warn!(%release_id, destination = %dest.name, "release failed (in-process): {e}");
 
                 if let Err(e2) = self.tf_state.release_locks_held_by(release_id).await {
                     tracing::warn!(%release_id, "failed to release the failed release's terraform state lock: {e2:#}");
@@ -563,7 +595,7 @@ impl SchedulerInner {
                         release_id,
                         ReleaseEventType::Failed,
                         EventPayload {
-                            error_message: Some(format!("{e:#}")),
+                            error_message: Some(e.clone()),
                             ..Default::default()
                         },
                         None,
@@ -576,7 +608,7 @@ impl SchedulerInner {
                     &self.destination_registry,
                     &release_item,
                     ReleaseStatus::Failed,
-                    Some(&format!("{e:#}")),
+                    Some(&e),
                 )
                 .await
                 {
@@ -585,6 +617,39 @@ impl SchedulerInner {
             }
         }
 
+        Ok(())
+    }
+
+    async fn fail_before_start(
+        &self,
+        release_item: &ReleaseItem,
+        message: &str,
+    ) -> anyhow::Result<()> {
+        tracing::warn!(release_id = %release_item.id, "release failed before it started: {message}");
+        self.release_event_store
+            .emit_event(
+                release_item.id,
+                ReleaseEventType::Failed,
+                EventPayload {
+                    error_message: Some(message.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+
+        if let Err(e) = release_finalizer::send_notification(
+            &self.release_registry,
+            &self.notification_registry,
+            &self.destination_registry,
+            release_item,
+            ReleaseStatus::Failed,
+            Some(message),
+        )
+        .await
+        {
+            tracing::warn!("failed to create failure notification: {e:#}");
+        }
         Ok(())
     }
 }

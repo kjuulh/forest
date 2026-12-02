@@ -19,12 +19,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	DestinationService_CreateDestination_FullMethodName         = "/forest.v1.DestinationService/CreateDestination"
-	DestinationService_UpdateDestination_FullMethodName         = "/forest.v1.DestinationService/UpdateDestination"
-	DestinationService_DeleteDestination_FullMethodName         = "/forest.v1.DestinationService/DeleteDestination"
-	DestinationService_GetDestinations_FullMethodName           = "/forest.v1.DestinationService/GetDestinations"
-	DestinationService_ListDestinationTypes_FullMethodName      = "/forest.v1.DestinationService/ListDestinationTypes"
-	DestinationService_RevealDestinationMetadata_FullMethodName = "/forest.v1.DestinationService/RevealDestinationMetadata"
+	DestinationService_CreateDestination_FullMethodName               = "/forest.v1.DestinationService/CreateDestination"
+	DestinationService_UpdateDestination_FullMethodName               = "/forest.v1.DestinationService/UpdateDestination"
+	DestinationService_DeleteDestination_FullMethodName               = "/forest.v1.DestinationService/DeleteDestination"
+	DestinationService_GetDestinations_FullMethodName                 = "/forest.v1.DestinationService/GetDestinations"
+	DestinationService_ListDestinationTypes_FullMethodName            = "/forest.v1.DestinationService/ListDestinationTypes"
+	DestinationService_RevealDestinationMetadata_FullMethodName       = "/forest.v1.DestinationService/RevealDestinationMetadata"
+	DestinationService_MoveDestinationMetadataToSecret_FullMethodName = "/forest.v1.DestinationService/MoveDestinationMetadataToSecret"
 )
 
 // DestinationServiceClient is the client API for DestinationService service.
@@ -37,6 +38,7 @@ type DestinationServiceClient interface {
 	GetDestinations(ctx context.Context, in *GetDestinationsRequest, opts ...grpc.CallOption) (*GetDestinationsResponse, error)
 	ListDestinationTypes(ctx context.Context, in *ListDestinationTypesRequest, opts ...grpc.CallOption) (*ListDestinationTypesResponse, error)
 	RevealDestinationMetadata(ctx context.Context, in *RevealDestinationMetadataRequest, opts ...grpc.CallOption) (*RevealDestinationMetadataResponse, error)
+	MoveDestinationMetadataToSecret(ctx context.Context, in *MoveDestinationMetadataToSecretRequest, opts ...grpc.CallOption) (*MoveDestinationMetadataToSecretResponse, error)
 }
 
 type destinationServiceClient struct {
@@ -107,6 +109,16 @@ func (c *destinationServiceClient) RevealDestinationMetadata(ctx context.Context
 	return out, nil
 }
 
+func (c *destinationServiceClient) MoveDestinationMetadataToSecret(ctx context.Context, in *MoveDestinationMetadataToSecretRequest, opts ...grpc.CallOption) (*MoveDestinationMetadataToSecretResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MoveDestinationMetadataToSecretResponse)
+	err := c.cc.Invoke(ctx, DestinationService_MoveDestinationMetadataToSecret_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DestinationServiceServer is the server API for DestinationService service.
 // All implementations must embed UnimplementedDestinationServiceServer
 // for forward compatibility.
@@ -117,6 +129,7 @@ type DestinationServiceServer interface {
 	GetDestinations(context.Context, *GetDestinationsRequest) (*GetDestinationsResponse, error)
 	ListDestinationTypes(context.Context, *ListDestinationTypesRequest) (*ListDestinationTypesResponse, error)
 	RevealDestinationMetadata(context.Context, *RevealDestinationMetadataRequest) (*RevealDestinationMetadataResponse, error)
+	MoveDestinationMetadataToSecret(context.Context, *MoveDestinationMetadataToSecretRequest) (*MoveDestinationMetadataToSecretResponse, error)
 	mustEmbedUnimplementedDestinationServiceServer()
 }
 
@@ -144,6 +157,9 @@ func (UnimplementedDestinationServiceServer) ListDestinationTypes(context.Contex
 }
 func (UnimplementedDestinationServiceServer) RevealDestinationMetadata(context.Context, *RevealDestinationMetadataRequest) (*RevealDestinationMetadataResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RevealDestinationMetadata not implemented")
+}
+func (UnimplementedDestinationServiceServer) MoveDestinationMetadataToSecret(context.Context, *MoveDestinationMetadataToSecretRequest) (*MoveDestinationMetadataToSecretResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method MoveDestinationMetadataToSecret not implemented")
 }
 func (UnimplementedDestinationServiceServer) mustEmbedUnimplementedDestinationServiceServer() {}
 func (UnimplementedDestinationServiceServer) testEmbeddedByValue()                            {}
@@ -274,6 +290,24 @@ func _DestinationService_RevealDestinationMetadata_Handler(srv interface{}, ctx 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DestinationService_MoveDestinationMetadataToSecret_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MoveDestinationMetadataToSecretRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DestinationServiceServer).MoveDestinationMetadataToSecret(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DestinationService_MoveDestinationMetadataToSecret_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DestinationServiceServer).MoveDestinationMetadataToSecret(ctx, req.(*MoveDestinationMetadataToSecretRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DestinationService_ServiceDesc is the grpc.ServiceDesc for DestinationService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -304,6 +338,10 @@ var DestinationService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RevealDestinationMetadata",
 			Handler:    _DestinationService_RevealDestinationMetadata_Handler,
+		},
+		{
+			MethodName: "MoveDestinationMetadataToSecret",
+			Handler:    _DestinationService_MoveDestinationMetadataToSecret_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

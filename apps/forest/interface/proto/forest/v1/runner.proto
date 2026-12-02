@@ -92,6 +92,9 @@ message DestinationInfo {
   map<string, string> metadata = 3;
   DestinationCapability type = 4;
   string organisation = 5;
+  // Metadata keys whose values the server resolved from organisation secrets.
+  // Runners must mask these values in everything they log or report.
+  repeated string masked_keys = 6;
 }
 
 message GetReleaseFilesRequest {

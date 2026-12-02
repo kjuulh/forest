@@ -3,16 +3,28 @@
 page_title: "forest_destination Resource - Forest"
 subcategory: ""
 description: |-
-  A deployment destination. Sensitive metadata is write-only: it is sent to Forest but never read back into state. Import with <organisation>/<name>.
+  A deployment destination. Sensitive metadata is write-only: it is sent to Forest but never read back into state. Prefer a reference to an organisation secret: a metadata value secret://<organisation>/<name> is resolved by Forest for each release (a Terraform destination gets it as TF_VAR_<key>), so no value is in this configuration, its state or the destination. Import with <organisation>/<name>.
 ---
 
 # forest_destination (Resource)
 
-A deployment destination. Sensitive metadata is write-only: it is sent to Forest but never read back into state. Import with `<organisation>/<name>`.
+A deployment destination. Sensitive metadata is write-only: it is sent to Forest but never read back into state. Prefer a reference to an organisation secret: a `metadata` value `secret://<organisation>/<name>` is resolved by Forest for each release (a Terraform destination gets it as `TF_VAR_<key>`), so no value is in this configuration, its state or the destination. Import with `<organisation>/<name>`.
 
 ## Example Usage
 
 ```terraform
+variable "organisation" {
+  type    = string
+  default = "understory"
+}
+
+resource "forest_organisation_secret" "forest_runs_token" {
+  name = "forest-runs-token"
+
+  value_wo         = var.forest_runs_token
+  value_wo_version = "1"
+}
+
 resource "forest_destination" "dev_ecs" {
   name        = "dev/eu-west-1/ecs"
   environment = forest_environment.dev.name
@@ -21,10 +33,14 @@ resource "forest_destination" "dev_ecs" {
   metadata = {
     aws_region   = "eu-west-1"
     aws_role_arn = "arn:aws:iam::123456789012:role/forest-deployer"
+
+    # A reference, resolved by Forest for each release and passed to
+    # Terraform as TF_VAR_forest_token. The value never enters this state.
+    forest_token = "secret://${var.organisation}/${forest_organisation_secret.forest_runs_token.name}"
   }
 
   # Write-only: sent to Forest, never stored in state. Bump the version to
-  # send new values.
+  # send new values. Prefer a secret reference for new credentials.
   sensitive_metadata = {
     provider_token = var.provider_token
   }
@@ -45,7 +61,7 @@ resource "forest_destination" "dev_ecs" {
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `metadata` (Map of String) Non-sensitive metadata, stored in state and compared for drift.
+- `metadata` (Map of String) Non-sensitive metadata, stored in state and compared for drift. A value `secret://<organisation>/<name>` refers to one of the destination's own organisation's secrets (`forest_organisation_secret`); it is only a name, so it belongs here rather than in `sensitive_metadata`.
 - `organisation` (String) Organisation the resource belongs to. Defaults to the provider's `organisation`.
 - `sensitive_metadata` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Sensitive metadata (keys, tokens). Write-only: never stored in state. Requires Terraform 1.11+. Change `sensitive_metadata_version` to send new values.
 - `sensitive_metadata_version` (String) Any value; changing it re-sends `sensitive_metadata`.

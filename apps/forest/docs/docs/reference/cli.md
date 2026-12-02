@@ -394,6 +394,11 @@ Marking a key sensitive withholds its value from `destination list` and from
 every API client; the value itself is kept, and deploys still receive it. Read
 one back with `forest destination reveal`.
 
+A metadata value `secret://<organisation>/<name>` refers to an organisation
+secret and is resolved for each release (after v0.3.19). It is only a name, so
+it is shown even under a sensitive key. See
+[Organisation Secrets reference](organisation-secrets.md#secret-references).
+
 ### `forest destination reveal`
 
 Print one withheld metadata value. Deliberately per-key — there is no call that
@@ -402,6 +407,22 @@ returns every credential on a destination at once.
 ```bash
 forest destination reveal --organisation <ORG> --name <NAME> --key <KEY>
 ```
+
+### `forest destination metadata move-to-secret`
+
+After v0.3.19, org Admin. Moves one stored metadata value into an organisation
+secret on the server and replaces it with `secret://<ORG>/<SECRET>`. The value
+never reaches the CLI; the old value stays in the destination's history, so
+rotate the credential afterwards.
+
+```bash
+forest destination metadata move-to-secret --organisation <ORG> --name <NAME> --key <KEY> --secret <SECRET> [--overwrite]
+```
+
+Refused when `<SECRET>` already exists, so a live secret is never replaced by
+accident; `--overwrite` replaces it.
+
+Prints the reference on stdout. `--destination` is an alias of `--name`.
 
 ### `forest destination delete`
 
@@ -422,6 +443,26 @@ List available destination types.
 ```bash
 forest destination types
 ```
+
+---
+
+## `forest secret`
+
+After v0.3.19. Organisation secrets: write-only values that destinations and
+integrations refer to by name. Alias `forest secrets`. Each subcommand takes
+`-o/--organisation`, prompting when omitted.
+
+| Command | Meaning |
+| --- | --- |
+| `forest secret set <NAME> [--from-file <PATH>]` | Create or replace (org Admin). The value comes from stdin or the file, never an argument; a terminal on stdin is refused; one trailing newline is dropped. |
+| `forest secret list` | Name, version, last update, who, and the `secret://` reference. Honours `--format`. |
+| `forest secret delete <NAME>` | Delete (org Admin). Destinations referring to it fail their next release. |
+
+```bash
+printf '%s' "$TOKEN" | forest secret set forest-runs-token -o acme
+```
+
+Details: [Organisation Secrets reference](organisation-secrets.md#cli).
 
 ---
 

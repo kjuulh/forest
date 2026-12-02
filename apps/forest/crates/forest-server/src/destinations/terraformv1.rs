@@ -1611,13 +1611,13 @@ async fn run_command_status(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stdout(&line);
                 let mut buf = captured.lock().await;
                 if !buf.is_empty() {
                     buf.push('\n');
                 }
-                buf.push_str(&line);
+                buf.push_str(&logger.mask(&line));
             }
         })
     });
@@ -1626,7 +1626,7 @@ async fn run_command_status(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stderr(&line);
             }
         });
@@ -1712,7 +1712,7 @@ async fn run_command(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stdout(&line);
             }
         });
@@ -1722,7 +1722,7 @@ async fn run_command(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stderr(&line);
             }
         });

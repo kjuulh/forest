@@ -269,6 +269,35 @@ pub struct RevealDestinationMetadataResponse {
     #[prost(string, tag="2")]
     pub value: ::prost::alloc::string::String,
 }
+/// Moves one stored metadata value into an organisation secret and replaces it
+/// with the reference secret://<organisation>/<secret>. The value never leaves
+/// the server. Organisation admins only. The old value stays in the
+/// destination's event history: rotate the credential afterwards.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MoveDestinationMetadataToSecretRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// The destination's name.
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub key: ::prost::alloc::string::String,
+    /// The secret to create, under the secret naming rules. If it already exists
+    /// the call fails with FAILED_PRECONDITION unless `overwrite` is set.
+    #[prost(string, tag="4")]
+    pub secret: ::prost::alloc::string::String,
+    /// Replace an existing secret of that name with this value.
+    #[prost(bool, tag="5")]
+    pub overwrite: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MoveDestinationMetadataToSecretResponse {
+    /// The value now stored under `key`, e.g. "secret://acme/prod-aws-key".
+    #[prost(string, tag="1")]
+    pub reference: ::prost::alloc::string::String,
+    #[prost(int64, tag="2")]
+    pub secret_version: i64,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListDestinationTypesRequest {
 }
@@ -283,7 +312,9 @@ pub struct Destination {
     pub name: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub environment: ::prost::alloc::string::String,
-    /// Omits sensitive keys; fetch those with RevealDestinationMetadata.
+    /// Omits sensitive keys; fetch those with RevealDestinationMetadata. A
+    /// secret://<organisation>/<name> reference is always included, even under a
+    /// sensitive key, since it holds no value.
     #[prost(map="string, string", tag="3")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     #[prost(message, optional, tag="4")]
@@ -4557,6 +4588,10 @@ pub struct DestinationInfo {
     pub r#type: ::core::option::Option<DestinationCapability>,
     #[prost(string, tag="5")]
     pub organisation: ::prost::alloc::string::String,
+    /// Metadata keys whose values the server resolved from organisation secrets.
+    /// Runners must mask these values in everything they log or report.
+    #[prost(string, repeated, tag="6")]
+    pub masked_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetReleaseFilesRequest {

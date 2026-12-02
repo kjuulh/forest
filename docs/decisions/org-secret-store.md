@@ -5,7 +5,7 @@ description: Each organisation keeps write-only secrets in Forest, sealed with p
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/secrets.rs
 tags: [secrets, encryption, kms, integrations]
 status: stable
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-02T14:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-02T22:00:00Z }
 sources:
   - id: kms-context
     title: AWS KMS encryption context
@@ -35,7 +35,8 @@ Destination credentials have the same problem today, and this store is where the
   |---|---|
   | Org admins | Set and delete secrets |
   | Members | List names, versions and who last changed each |
-  | Forest's service account (Forage) | Call `ResolveSecret`, the only way to get a value |
+  | Forest's service account (Forage) | Call `ResolveSecret`, the only RPC that returns a value |
+  | forest-server's release scheduler | Resolve a destination's `secret://` references for a release, in-process |
 
   No user-facing RPC returns a value. Each resolve carries a purpose, such as `integration:<id>/delivery:<id>`.
 - **Encryption (envelope)**[^envelope]. Every `SetSecret` does the following:
@@ -90,11 +91,12 @@ The incident runbook is in the operator guide, [Operate organisation secrets](ht
 ## Consequences
 
 - Forage's event sinks name one of the organisation's secrets as their credential. Operators no longer wire per-integration secrets.
+- Destinations refer to secrets with `secret://<org>/<name>` metadata values, resolved by forest-server per release (in-process, and at dispatch for runners) with purpose `release:<id>/destination:<name>`. So forest-server's scheduler is now a resolver alongside Forage's service account; no user-facing RPC returns a value. Existing sensitive metadata moves into a secret server-side with `MoveDestinationMetadataToSecret` (org admins); the old plaintext stays in the destination's event history, so the credential must be rotated afterwards. Decided in [Destinations refer to org secrets by URI](/decisions/terraform-secret-references.md).
+- The CLI manages secrets: `forest secret set|list|delete` (values from stdin or a file, never argv) and `forest destination metadata move-to-secret`.
 - Losing the KMS key, or the local master key, loses every secret. There is no escrow.
 - Not built yet:
-  - per-project or per-destination use policy (today any integration in the organisation may name any of its secrets);
-  - a CLI;
-  - moving destination metadata onto secret references;
+  - per-project or per-destination use policy (today any integration or destination in the organisation may name any of its secrets);
+  - `#key` selectors into structured secrets;
   - Vault/OpenBao backends.
 
   Each lands as its own decision.

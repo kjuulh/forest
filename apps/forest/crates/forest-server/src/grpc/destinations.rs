@@ -42,6 +42,9 @@ impl DestinationService for DestinationServer {
             "create destination"
         );
 
+        crate::secret_refs::validate_metadata(&req.organisation, &req.metadata)
+            .map_err(tonic::Status::invalid_argument)?;
+
         let dest_type: forest_models::DestinationType = req
             .r#type
             .context("destination type is required")
@@ -124,6 +127,9 @@ impl DestinationService for DestinationServer {
             authorize::OrgRole::Member,
         )
         .await?;
+
+        crate::secret_refs::validate_metadata(&req.organisation, &req.metadata)
+            .map_err(tonic::Status::invalid_argument)?;
 
         if !(req.merge_metadata && req.metadata.is_empty()) {
             self.state
@@ -272,6 +278,109 @@ impl DestinationService for DestinationServer {
         Ok(Response::new(RevealDestinationMetadataResponse {
             key: req.key,
             value: value.clone(),
+        }))
+    }
+
+    async fn move_destination_metadata_to_secret(
+        &self,
+        request: tonic::Request<MoveDestinationMetadataToSecretRequest>,
+    ) -> std::result::Result<tonic::Response<MoveDestinationMetadataToSecretResponse>, tonic::Status>
+    {
+        let actor = authorize::extract_actor(&request)?;
+        let req = request.into_inner();
+        if req.organisation.is_empty() || req.name.is_empty() || req.key.is_empty() {
+            return Err(tonic::Status::invalid_argument(
+                "organisation, destination name and key are required",
+            ));
+        }
+        let _authz = authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Admin,
+        )
+        .await?;
+        crate::secrets::validate_name(&req.secret).map_err(crate::grpc::secrets::to_status)?;
+
+        let destinations = self.state.destination_aggregate_service();
+        let record = destinations
+            .get_by_name(&req.organisation, &req.name)
+            .await
+            .context("get destination")
+            .to_internal_error()?
+            .ok_or_else(|| tonic::Status::not_found("destination not found"))?;
+
+        let value = record.metadata.get(&req.key).ok_or_else(|| {
+            tonic::Status::not_found(format!("destination has no metadata key '{}'", req.key))
+        })?;
+        if forest_models::SecretReference::is_reference(value) {
+            return Err(tonic::Status::failed_precondition(format!(
+                "metadata key '{}' already holds the reference {value}",
+                req.key
+            )));
+        }
+        if value.is_empty() {
+            return Err(tonic::Status::failed_precondition(format!(
+                "metadata key '{}' is empty; there is nothing to move",
+                req.key
+            )));
+        }
+
+        if !req.overwrite
+            && let Some(existing) = self
+                .state
+                .secret_store
+                .get(&req.organisation, &req.secret)
+                .await
+                .map_err(crate::grpc::secrets::to_status)?
+        {
+            return Err(tonic::Status::failed_precondition(format!(
+                "secret '{}' already exists (version {}); moving into it would replace its value. \
+                 Choose another name, or set overwrite to replace it",
+                req.secret, existing.version
+            )));
+        }
+
+        let by = crate::grpc::secrets::actor_label(&self.state.db, &actor).await;
+        let secret = self
+            .state
+            .secret_store
+            .set(&req.organisation, &req.secret, value, &by)
+            .await
+            .map_err(crate::grpc::secrets::to_status)?;
+
+        let reference =
+            forest_models::SecretReference::new(&req.organisation, &req.secret).to_string();
+        destinations
+            .update_metadata(
+                &req.organisation,
+                &req.name,
+                [(req.key.clone(), reference.clone())].into(),
+                true,
+            )
+            .await
+            .context("replace the metadata value with its reference")
+            .to_internal_error()?;
+
+        self.state
+            .event_bus()
+            .emit(EventPayload {
+                organisation: req.organisation.clone(),
+                project: String::new(),
+                resource_type: "destination",
+                action: "metadata_moved_to_secret",
+                resource_id: req.name.clone(),
+                metadata: [
+                    ("key".into(), req.key.clone()),
+                    ("secret".into(), req.secret.clone()),
+                ]
+                .into(),
+            })
+            .await;
+
+        Ok(Response::new(MoveDestinationMetadataToSecretResponse {
+            reference,
+            secret_version: secret.version,
         }))
     }
 

@@ -464,6 +464,7 @@ mod scoped_token_tests {
             "/forest.v1.DestinationService/UpdateDestination",
             "/forest.v1.DestinationService/DeleteDestination",
             "/forest.v1.DestinationService/RevealDestinationMetadata",
+            "/forest.v1.DestinationService/MoveDestinationMetadataToSecret",
             "/forest.v1.EnvironmentService/CreateEnvironment",
             "/forest.v1.ReleasePipelineService/CreateReleasePipeline",
             "/forest.v1.PolicyService/ExternalApproveRelease",

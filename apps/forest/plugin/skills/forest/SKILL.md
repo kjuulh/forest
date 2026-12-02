@@ -19,6 +19,7 @@ Read only the task's reference, relative to this skill's directory (not the user
 | Shared tools: `forest global add/run/update/pin/ban`, **tool prereleases**, shims, shell integration | [references/tools.md](references/tools.md) |
 | Releasing: prepare/annotate/release, environments, destinations, `--set`, promotion, rollback, reading `release show` | [references/releases.md](references/releases.md) |
 | Triggers, pipelines, plan approval, policies (soak, branch), presets (org rule sets chosen by project tags) | [references/pipelines-and-policies.md](references/pipelines-and-policies.md) |
+| Organisation secrets: `forest secret set/list/delete`, `secret://` references in destination metadata, moving sensitive metadata into secrets (after v0.3.19) | [references/secrets.md](references/secrets.md) |
 | Deployment markers (Dash0) or other integrations: event sinks, Rhai mappings, deliveries | [references/integrations.md](references/integrations.md) |
 | Manage an org's environments, destinations, pipelines, policies, members or secrets as Terraform (`terraform-provider-forest`, `infrastructure-forest`) | [references/terraform-provider.md](references/terraform-provider.md) |
 | Something failed or looks wrong | [references/troubleshooting.md](references/troubleshooting.md) |
@@ -33,7 +34,7 @@ Read only the task's reference, relative to this skill's directory (not the user
 
 ## Before anything that changes shared state
 
-These commands act immediately on whatever server the active context points at: `publish`, `release create|release|annotate|approve|reject|fail`, `project trigger|pipeline|policy create|update|delete`, `environment|destination create|update|delete`, `organisation …`, `auth token create`. An example in this skill or the docs is not permission to run one; confirm with the user.
+These commands act immediately on whatever server the active context points at: `publish`, `release create|release|annotate|approve|reject|fail`, `project trigger|pipeline|policy create|update|delete`, `environment|destination create|update|delete`, `destination metadata move-to-secret`, `secret set|delete`, `organisation …`, `auth token create`. An example in this skill or the docs is not permission to run one; confirm with the user.
 
 1. **Know the target.** `forest context active` names the context and server; `FOREST_SERVER`/`--forest-server` override the server while the credentials still come from the context. Organisation and project come from `forest.cue` unless `-o`/`-p` are passed.
 2. **Know what a release will actually do.** Read `forest project trigger list`, `forest project pipeline list` and `forest project policy list` for the project first. Names lie: a trigger called `deploy-dev` with `--use-pipeline` runs the *whole* pipeline, prod stages included, and trigger and policy regexes are unanchored (`main` matches `feature/maintenance`).

@@ -2748,6 +2748,11 @@ async fn destination_detail(
 
     let (entries, declared_sensitive_json) =
         crate::views::destinations::DestinationDetailPage::entries(dest, &dest_types);
+    let secret_references = if is_admin {
+        org_secret_references(&state, &session, &org).await
+    } else {
+        Vec::new()
+    };
 
     let page = crate::views::destinations::DestinationDetailPage {
         chrome: crate::views::chrome::signed_in(
@@ -2771,11 +2776,29 @@ async fn destination_detail(
         entries,
         hidden_count: dest.sensitive_keys.len(),
         declared_sensitive_json,
+        secret_references,
+        secrets_href: crate::views::secrets::secrets_href(&org),
         script: state.templates.asset_href("js/destinations.js"),
     };
     let html = crate::views::pages::destination_detail::render(&page);
 
     Ok(Html(html).into_response())
+}
+
+async fn org_secret_references(state: &AppState, session: &Session, org: &str) -> Vec<String> {
+    let Some(client) = &state.secrets_client else {
+        return Vec::new();
+    };
+    match client.list_secrets(&session.access_token, org).await {
+        Ok(secrets) => secrets
+            .into_iter()
+            .map(|s| crate::views::destinations::secret_reference(org, &s.name))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(org = %org, error = %e, "listing organisation secrets for destination metadata failed");
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Deserialize)]

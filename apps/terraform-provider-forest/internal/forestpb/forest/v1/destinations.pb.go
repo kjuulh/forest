@@ -559,6 +559,143 @@ func (x *RevealDestinationMetadataResponse) GetValue() string {
 	return ""
 }
 
+// Moves one stored metadata value into an organisation secret and replaces it
+// with the reference secret://<organisation>/<secret>. The value never leaves
+// the server. Organisation admins only. The old value stays in the
+// destination's event history: rotate the credential afterwards.
+type MoveDestinationMetadataToSecretRequest struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Organisation string                 `protobuf:"bytes,1,opt,name=organisation,proto3" json:"organisation,omitempty"`
+	// The destination's name.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Key  string `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
+	// The secret to create, under the secret naming rules. If it already exists
+	// the call fails with FAILED_PRECONDITION unless `overwrite` is set.
+	Secret string `protobuf:"bytes,4,opt,name=secret,proto3" json:"secret,omitempty"`
+	// Replace an existing secret of that name with this value.
+	Overwrite     bool `protobuf:"varint,5,opt,name=overwrite,proto3" json:"overwrite,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MoveDestinationMetadataToSecretRequest) Reset() {
+	*x = MoveDestinationMetadataToSecretRequest{}
+	mi := &file_forest_v1_destinations_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MoveDestinationMetadataToSecretRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MoveDestinationMetadataToSecretRequest) ProtoMessage() {}
+
+func (x *MoveDestinationMetadataToSecretRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_destinations_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MoveDestinationMetadataToSecretRequest.ProtoReflect.Descriptor instead.
+func (*MoveDestinationMetadataToSecretRequest) Descriptor() ([]byte, []int) {
+	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *MoveDestinationMetadataToSecretRequest) GetOrganisation() string {
+	if x != nil {
+		return x.Organisation
+	}
+	return ""
+}
+
+func (x *MoveDestinationMetadataToSecretRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *MoveDestinationMetadataToSecretRequest) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *MoveDestinationMetadataToSecretRequest) GetSecret() string {
+	if x != nil {
+		return x.Secret
+	}
+	return ""
+}
+
+func (x *MoveDestinationMetadataToSecretRequest) GetOverwrite() bool {
+	if x != nil {
+		return x.Overwrite
+	}
+	return false
+}
+
+type MoveDestinationMetadataToSecretResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The value now stored under `key`, e.g. "secret://acme/prod-aws-key".
+	Reference     string `protobuf:"bytes,1,opt,name=reference,proto3" json:"reference,omitempty"`
+	SecretVersion int64  `protobuf:"varint,2,opt,name=secret_version,json=secretVersion,proto3" json:"secret_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MoveDestinationMetadataToSecretResponse) Reset() {
+	*x = MoveDestinationMetadataToSecretResponse{}
+	mi := &file_forest_v1_destinations_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MoveDestinationMetadataToSecretResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MoveDestinationMetadataToSecretResponse) ProtoMessage() {}
+
+func (x *MoveDestinationMetadataToSecretResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_destinations_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MoveDestinationMetadataToSecretResponse.ProtoReflect.Descriptor instead.
+func (*MoveDestinationMetadataToSecretResponse) Descriptor() ([]byte, []int) {
+	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *MoveDestinationMetadataToSecretResponse) GetReference() string {
+	if x != nil {
+		return x.Reference
+	}
+	return ""
+}
+
+func (x *MoveDestinationMetadataToSecretResponse) GetSecretVersion() int64 {
+	if x != nil {
+		return x.SecretVersion
+	}
+	return 0
+}
+
 type ListDestinationTypesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -567,7 +704,7 @@ type ListDestinationTypesRequest struct {
 
 func (x *ListDestinationTypesRequest) Reset() {
 	*x = ListDestinationTypesRequest{}
-	mi := &file_forest_v1_destinations_proto_msgTypes[10]
+	mi := &file_forest_v1_destinations_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -579,7 +716,7 @@ func (x *ListDestinationTypesRequest) String() string {
 func (*ListDestinationTypesRequest) ProtoMessage() {}
 
 func (x *ListDestinationTypesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_destinations_proto_msgTypes[10]
+	mi := &file_forest_v1_destinations_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -592,7 +729,7 @@ func (x *ListDestinationTypesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDestinationTypesRequest.ProtoReflect.Descriptor instead.
 func (*ListDestinationTypesRequest) Descriptor() ([]byte, []int) {
-	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{10}
+	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{12}
 }
 
 type ListDestinationTypesResponse struct {
@@ -604,7 +741,7 @@ type ListDestinationTypesResponse struct {
 
 func (x *ListDestinationTypesResponse) Reset() {
 	*x = ListDestinationTypesResponse{}
-	mi := &file_forest_v1_destinations_proto_msgTypes[11]
+	mi := &file_forest_v1_destinations_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -616,7 +753,7 @@ func (x *ListDestinationTypesResponse) String() string {
 func (*ListDestinationTypesResponse) ProtoMessage() {}
 
 func (x *ListDestinationTypesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_destinations_proto_msgTypes[11]
+	mi := &file_forest_v1_destinations_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -629,7 +766,7 @@ func (x *ListDestinationTypesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDestinationTypesResponse.ProtoReflect.Descriptor instead.
 func (*ListDestinationTypesResponse) Descriptor() ([]byte, []int) {
-	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{11}
+	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ListDestinationTypesResponse) GetTypes() []*DestinationType {
@@ -643,7 +780,9 @@ type Destination struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	Name        string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Environment string                 `protobuf:"bytes,2,opt,name=environment,proto3" json:"environment,omitempty"`
-	// Omits sensitive keys; fetch those with RevealDestinationMetadata.
+	// Omits sensitive keys; fetch those with RevealDestinationMetadata. A
+	// secret://<organisation>/<name> reference is always included, even under a
+	// sensitive key, since it holds no value.
 	Metadata      map[string]string `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	Type          *DestinationType  `protobuf:"bytes,4,opt,name=type,proto3" json:"type,omitempty"`
 	Organisation  string            `protobuf:"bytes,5,opt,name=organisation,proto3" json:"organisation,omitempty"`
@@ -654,7 +793,7 @@ type Destination struct {
 
 func (x *Destination) Reset() {
 	*x = Destination{}
-	mi := &file_forest_v1_destinations_proto_msgTypes[12]
+	mi := &file_forest_v1_destinations_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -666,7 +805,7 @@ func (x *Destination) String() string {
 func (*Destination) ProtoMessage() {}
 
 func (x *Destination) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_destinations_proto_msgTypes[12]
+	mi := &file_forest_v1_destinations_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -679,7 +818,7 @@ func (x *Destination) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Destination.ProtoReflect.Descriptor instead.
 func (*Destination) Descriptor() ([]byte, []int) {
-	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{12}
+	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *Destination) GetName() string {
@@ -737,7 +876,7 @@ type DestinationType struct {
 
 func (x *DestinationType) Reset() {
 	*x = DestinationType{}
-	mi := &file_forest_v1_destinations_proto_msgTypes[13]
+	mi := &file_forest_v1_destinations_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -749,7 +888,7 @@ func (x *DestinationType) String() string {
 func (*DestinationType) ProtoMessage() {}
 
 func (x *DestinationType) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_destinations_proto_msgTypes[13]
+	mi := &file_forest_v1_destinations_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -762,7 +901,7 @@ func (x *DestinationType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DestinationType.ProtoReflect.Descriptor instead.
 func (*DestinationType) Descriptor() ([]byte, []int) {
-	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{13}
+	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DestinationType) GetOrganisation() string {
@@ -815,7 +954,7 @@ type MetadataFieldSchema struct {
 
 func (x *MetadataFieldSchema) Reset() {
 	*x = MetadataFieldSchema{}
-	mi := &file_forest_v1_destinations_proto_msgTypes[14]
+	mi := &file_forest_v1_destinations_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -827,7 +966,7 @@ func (x *MetadataFieldSchema) String() string {
 func (*MetadataFieldSchema) ProtoMessage() {}
 
 func (x *MetadataFieldSchema) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_destinations_proto_msgTypes[14]
+	mi := &file_forest_v1_destinations_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -840,7 +979,7 @@ func (x *MetadataFieldSchema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MetadataFieldSchema.ProtoReflect.Descriptor instead.
 func (*MetadataFieldSchema) Descriptor() ([]byte, []int) {
-	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{14}
+	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *MetadataFieldSchema) GetName() string {
@@ -934,7 +1073,16 @@ const file_forest_v1_destinations_proto_rawDesc = "" +
 	"\x03key\x18\x03 \x01(\tR\x03key\"K\n" +
 	"!RevealDestinationMetadataResponse\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value\"\x1d\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\xa8\x01\n" +
+	"&MoveDestinationMetadataToSecretRequest\x12\"\n" +
+	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x10\n" +
+	"\x03key\x18\x03 \x01(\tR\x03key\x12\x16\n" +
+	"\x06secret\x18\x04 \x01(\tR\x06secret\x12\x1c\n" +
+	"\toverwrite\x18\x05 \x01(\bR\toverwrite\"n\n" +
+	"'MoveDestinationMetadataToSecretResponse\x12\x1c\n" +
+	"\treference\x18\x01 \x01(\tR\treference\x12%\n" +
+	"\x0esecret_version\x18\x02 \x01(\x03R\rsecretVersion\"\x1d\n" +
 	"\x1bListDestinationTypesRequest\"P\n" +
 	"\x1cListDestinationTypesResponse\x120\n" +
 	"\x05types\x18\x01 \x03(\v2\x1a.forest.v1.DestinationTypeR\x05types\"\xbd\x02\n" +
@@ -962,14 +1110,15 @@ const file_forest_v1_destinations_proto_rawDesc = "" +
 	"\n" +
 	"field_type\x18\x05 \x01(\tR\tfieldType\x12#\n" +
 	"\rdefault_value\x18\x06 \x01(\tR\fdefaultValue\x12\x1c\n" +
-	"\tsensitive\x18\a \x01(\bR\tsensitive2\xf5\x04\n" +
+	"\tsensitive\x18\a \x01(\bR\tsensitive2\x80\x06\n" +
 	"\x12DestinationService\x12`\n" +
 	"\x11CreateDestination\x12#.forest.v1.CreateDestinationRequest\x1a$.forest.v1.CreateDestinationResponse\"\x00\x12`\n" +
 	"\x11UpdateDestination\x12#.forest.v1.UpdateDestinationRequest\x1a$.forest.v1.UpdateDestinationResponse\"\x00\x12`\n" +
 	"\x11DeleteDestination\x12#.forest.v1.DeleteDestinationRequest\x1a$.forest.v1.DeleteDestinationResponse\"\x00\x12X\n" +
 	"\x0fGetDestinations\x12!.forest.v1.GetDestinationsRequest\x1a\".forest.v1.GetDestinationsResponse\x12g\n" +
 	"\x14ListDestinationTypes\x12&.forest.v1.ListDestinationTypesRequest\x1a'.forest.v1.ListDestinationTypesResponse\x12v\n" +
-	"\x19RevealDestinationMetadata\x12+.forest.v1.RevealDestinationMetadataRequest\x1a,.forest.v1.RevealDestinationMetadataResponseB\xcc\x01\n" +
+	"\x19RevealDestinationMetadata\x12+.forest.v1.RevealDestinationMetadataRequest\x1a,.forest.v1.RevealDestinationMetadataResponse\x12\x88\x01\n" +
+	"\x1fMoveDestinationMetadataToSecret\x121.forest.v1.MoveDestinationMetadataToSecretRequest\x1a2.forest.v1.MoveDestinationMetadataToSecretResponseB\xcc\x01\n" +
 	"\rcom.forest.v1B\x11DestinationsProtoP\x01Zcgithub.com/understory-io/forest/apps/terraform-provider-forest/internal/forestpb/forest/v1;forestv1\xa2\x02\x03FXX\xaa\x02\tForest.V1\xca\x02\tForest\\V1\xe2\x02\x15Forest\\V1\\GPBMetadata\xea\x02\n" +
 	"Forest::V1b\x06proto3"
 
@@ -985,50 +1134,54 @@ func file_forest_v1_destinations_proto_rawDescGZIP() []byte {
 	return file_forest_v1_destinations_proto_rawDescData
 }
 
-var file_forest_v1_destinations_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_forest_v1_destinations_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_forest_v1_destinations_proto_goTypes = []any{
-	(*CreateDestinationRequest)(nil),          // 0: forest.v1.CreateDestinationRequest
-	(*CreateDestinationResponse)(nil),         // 1: forest.v1.CreateDestinationResponse
-	(*UpdateDestinationRequest)(nil),          // 2: forest.v1.UpdateDestinationRequest
-	(*UpdateDestinationResponse)(nil),         // 3: forest.v1.UpdateDestinationResponse
-	(*DeleteDestinationRequest)(nil),          // 4: forest.v1.DeleteDestinationRequest
-	(*DeleteDestinationResponse)(nil),         // 5: forest.v1.DeleteDestinationResponse
-	(*GetDestinationsRequest)(nil),            // 6: forest.v1.GetDestinationsRequest
-	(*GetDestinationsResponse)(nil),           // 7: forest.v1.GetDestinationsResponse
-	(*RevealDestinationMetadataRequest)(nil),  // 8: forest.v1.RevealDestinationMetadataRequest
-	(*RevealDestinationMetadataResponse)(nil), // 9: forest.v1.RevealDestinationMetadataResponse
-	(*ListDestinationTypesRequest)(nil),       // 10: forest.v1.ListDestinationTypesRequest
-	(*ListDestinationTypesResponse)(nil),      // 11: forest.v1.ListDestinationTypesResponse
-	(*Destination)(nil),                       // 12: forest.v1.Destination
-	(*DestinationType)(nil),                   // 13: forest.v1.DestinationType
-	(*MetadataFieldSchema)(nil),               // 14: forest.v1.MetadataFieldSchema
-	nil,                                       // 15: forest.v1.CreateDestinationRequest.MetadataEntry
-	nil,                                       // 16: forest.v1.UpdateDestinationRequest.MetadataEntry
-	nil,                                       // 17: forest.v1.Destination.MetadataEntry
+	(*CreateDestinationRequest)(nil),                // 0: forest.v1.CreateDestinationRequest
+	(*CreateDestinationResponse)(nil),               // 1: forest.v1.CreateDestinationResponse
+	(*UpdateDestinationRequest)(nil),                // 2: forest.v1.UpdateDestinationRequest
+	(*UpdateDestinationResponse)(nil),               // 3: forest.v1.UpdateDestinationResponse
+	(*DeleteDestinationRequest)(nil),                // 4: forest.v1.DeleteDestinationRequest
+	(*DeleteDestinationResponse)(nil),               // 5: forest.v1.DeleteDestinationResponse
+	(*GetDestinationsRequest)(nil),                  // 6: forest.v1.GetDestinationsRequest
+	(*GetDestinationsResponse)(nil),                 // 7: forest.v1.GetDestinationsResponse
+	(*RevealDestinationMetadataRequest)(nil),        // 8: forest.v1.RevealDestinationMetadataRequest
+	(*RevealDestinationMetadataResponse)(nil),       // 9: forest.v1.RevealDestinationMetadataResponse
+	(*MoveDestinationMetadataToSecretRequest)(nil),  // 10: forest.v1.MoveDestinationMetadataToSecretRequest
+	(*MoveDestinationMetadataToSecretResponse)(nil), // 11: forest.v1.MoveDestinationMetadataToSecretResponse
+	(*ListDestinationTypesRequest)(nil),             // 12: forest.v1.ListDestinationTypesRequest
+	(*ListDestinationTypesResponse)(nil),            // 13: forest.v1.ListDestinationTypesResponse
+	(*Destination)(nil),                             // 14: forest.v1.Destination
+	(*DestinationType)(nil),                         // 15: forest.v1.DestinationType
+	(*MetadataFieldSchema)(nil),                     // 16: forest.v1.MetadataFieldSchema
+	nil,                                             // 17: forest.v1.CreateDestinationRequest.MetadataEntry
+	nil,                                             // 18: forest.v1.UpdateDestinationRequest.MetadataEntry
+	nil,                                             // 19: forest.v1.Destination.MetadataEntry
 }
 var file_forest_v1_destinations_proto_depIdxs = []int32{
-	15, // 0: forest.v1.CreateDestinationRequest.metadata:type_name -> forest.v1.CreateDestinationRequest.MetadataEntry
-	13, // 1: forest.v1.CreateDestinationRequest.type:type_name -> forest.v1.DestinationType
-	16, // 2: forest.v1.UpdateDestinationRequest.metadata:type_name -> forest.v1.UpdateDestinationRequest.MetadataEntry
-	12, // 3: forest.v1.GetDestinationsResponse.destinations:type_name -> forest.v1.Destination
-	13, // 4: forest.v1.ListDestinationTypesResponse.types:type_name -> forest.v1.DestinationType
-	17, // 5: forest.v1.Destination.metadata:type_name -> forest.v1.Destination.MetadataEntry
-	13, // 6: forest.v1.Destination.type:type_name -> forest.v1.DestinationType
-	14, // 7: forest.v1.DestinationType.fields:type_name -> forest.v1.MetadataFieldSchema
+	17, // 0: forest.v1.CreateDestinationRequest.metadata:type_name -> forest.v1.CreateDestinationRequest.MetadataEntry
+	15, // 1: forest.v1.CreateDestinationRequest.type:type_name -> forest.v1.DestinationType
+	18, // 2: forest.v1.UpdateDestinationRequest.metadata:type_name -> forest.v1.UpdateDestinationRequest.MetadataEntry
+	14, // 3: forest.v1.GetDestinationsResponse.destinations:type_name -> forest.v1.Destination
+	15, // 4: forest.v1.ListDestinationTypesResponse.types:type_name -> forest.v1.DestinationType
+	19, // 5: forest.v1.Destination.metadata:type_name -> forest.v1.Destination.MetadataEntry
+	15, // 6: forest.v1.Destination.type:type_name -> forest.v1.DestinationType
+	16, // 7: forest.v1.DestinationType.fields:type_name -> forest.v1.MetadataFieldSchema
 	0,  // 8: forest.v1.DestinationService.CreateDestination:input_type -> forest.v1.CreateDestinationRequest
 	2,  // 9: forest.v1.DestinationService.UpdateDestination:input_type -> forest.v1.UpdateDestinationRequest
 	4,  // 10: forest.v1.DestinationService.DeleteDestination:input_type -> forest.v1.DeleteDestinationRequest
 	6,  // 11: forest.v1.DestinationService.GetDestinations:input_type -> forest.v1.GetDestinationsRequest
-	10, // 12: forest.v1.DestinationService.ListDestinationTypes:input_type -> forest.v1.ListDestinationTypesRequest
+	12, // 12: forest.v1.DestinationService.ListDestinationTypes:input_type -> forest.v1.ListDestinationTypesRequest
 	8,  // 13: forest.v1.DestinationService.RevealDestinationMetadata:input_type -> forest.v1.RevealDestinationMetadataRequest
-	1,  // 14: forest.v1.DestinationService.CreateDestination:output_type -> forest.v1.CreateDestinationResponse
-	3,  // 15: forest.v1.DestinationService.UpdateDestination:output_type -> forest.v1.UpdateDestinationResponse
-	5,  // 16: forest.v1.DestinationService.DeleteDestination:output_type -> forest.v1.DeleteDestinationResponse
-	7,  // 17: forest.v1.DestinationService.GetDestinations:output_type -> forest.v1.GetDestinationsResponse
-	11, // 18: forest.v1.DestinationService.ListDestinationTypes:output_type -> forest.v1.ListDestinationTypesResponse
-	9,  // 19: forest.v1.DestinationService.RevealDestinationMetadata:output_type -> forest.v1.RevealDestinationMetadataResponse
-	14, // [14:20] is the sub-list for method output_type
-	8,  // [8:14] is the sub-list for method input_type
+	10, // 14: forest.v1.DestinationService.MoveDestinationMetadataToSecret:input_type -> forest.v1.MoveDestinationMetadataToSecretRequest
+	1,  // 15: forest.v1.DestinationService.CreateDestination:output_type -> forest.v1.CreateDestinationResponse
+	3,  // 16: forest.v1.DestinationService.UpdateDestination:output_type -> forest.v1.UpdateDestinationResponse
+	5,  // 17: forest.v1.DestinationService.DeleteDestination:output_type -> forest.v1.DeleteDestinationResponse
+	7,  // 18: forest.v1.DestinationService.GetDestinations:output_type -> forest.v1.GetDestinationsResponse
+	13, // 19: forest.v1.DestinationService.ListDestinationTypes:output_type -> forest.v1.ListDestinationTypesResponse
+	9,  // 20: forest.v1.DestinationService.RevealDestinationMetadata:output_type -> forest.v1.RevealDestinationMetadataResponse
+	11, // 21: forest.v1.DestinationService.MoveDestinationMetadataToSecret:output_type -> forest.v1.MoveDestinationMetadataToSecretResponse
+	15, // [15:22] is the sub-list for method output_type
+	8,  // [8:15] is the sub-list for method input_type
 	8,  // [8:8] is the sub-list for extension type_name
 	8,  // [8:8] is the sub-list for extension extendee
 	0,  // [0:8] is the sub-list for field type_name
@@ -1045,7 +1198,7 @@ func file_forest_v1_destinations_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_forest_v1_destinations_proto_rawDesc), len(file_forest_v1_destinations_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   18,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

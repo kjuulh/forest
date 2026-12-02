@@ -370,6 +370,76 @@ async fn members_see_masked_metadata_and_no_form() {
 }
 
 #[tokio::test]
+async fn a_secret_reference_shows_as_a_chip_and_the_form_offers_the_orgs_secrets() {
+    let mut dest = destination("app prod&eu", "prod", true);
+    dest.metadata.insert(
+        "forest_token".into(),
+        "secret://testorg/forest-runs-token".into(),
+    );
+    dest.metadata
+        .insert("other".into(), "secret://elsewhere/nope".into());
+    let platform = MockPlatformClient::with_behavior(MockPlatformBehavior {
+        list_environments_result: Some(Ok(vec![environment("env-prod", "prod", 10)])),
+        list_destinations_result: Some(Ok(vec![dest])),
+        list_destination_types_result: Some(Ok(vec![terraform_type("terraform")])),
+        ..Default::default()
+    });
+    let (state, sessions) = test_state_with(MockForestClient::new(), platform);
+    let state = state.with_secrets_client(std::sync::Arc::new(MockSecretsClient::with_secret(
+        "testorg",
+        "forest-runs-token",
+        "value_never_rendered",
+    )));
+    let cookie = create_test_session(&sessions).await;
+    let response = build_router(state)
+        .oneshot(
+            Request::builder()
+                .uri(DETAIL)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(
+        html.contains(r#"href="/orgs/testorg/settings/secrets""#)
+            && html.contains("secret: forest-runs-token"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("secret: nope"),
+        "a reference into another org is not linked"
+    );
+    assert!(
+        html.contains(r#"<option value="secret://testorg/forest-runs-token">"#),
+        "{html}"
+    );
+    assert!(html.contains(r#"list="org-secret-references""#));
+    assert!(html.contains("move-to-secret-hint"), "{html}");
+    assert!(!html.contains("value_never_rendered"));
+}
+
+#[test]
+fn only_a_well_formed_reference_into_the_org_names_a_secret() {
+    use crate::views::destinations::referenced_secret;
+    assert_eq!(
+        referenced_secret("acme", "secret://acme/runs-token").as_deref(),
+        Some("runs-token")
+    );
+    assert_eq!(referenced_secret("acme", "secret://other/runs-token"), None);
+    assert_eq!(referenced_secret("acme", "secret://acme/a/b"), None);
+    assert_eq!(referenced_secret("acme", "plain"), None);
+}
+
+#[tokio::test]
 async fn an_untyped_destination_says_so() {
     let html = get(
         Setup::default(),
