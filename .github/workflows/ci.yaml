@@ -85,6 +85,20 @@ jobs:
 
           echo "building: $(jq -r 'if length == 0 then "nothing" else [.[].app] | join(", ") end' <<<"$include")"
 
+  docs:
+    name: docs structure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: OKF knowledge bundle and Diataxis docs site
+        run: |
+          bash .claude/skills/okf/scripts/validate.sh docs
+          bash .claude/skills/diataxis/scripts/check.sh apps/forest/docs/docs \
+            --mkdocs apps/forest/docs/mkdocs.yml --root-page quickstart.md \
+            getting-started=tutorial guides=how-to reference=reference \
+            concepts=explanation architecture=explanation
+
   frontend-tests:
     name: frontend tests
     needs: changes
@@ -162,8 +176,27 @@ jobs:
           workspaces: apps/forage
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Start a throwaway Postgres for forage-db
+        run: |
+          set -euo pipefail
+          name="forage-db-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker run -d --rm --name "$name" \
+            -e POSTGRES_DB=forage -e POSTGRES_USER=forage -e POSTGRES_PASSWORD=forage \
+            -p 127.0.0.1::5432 postgres:18-alpine >/dev/null
+          for _ in $(seq 1 30); do
+            docker exec "$name" pg_isready -U forage -d forage >/dev/null 2>&1 && break
+            sleep 1
+          done
+          port=$(docker port "$name" 5432/tcp | head -1 | cut -d: -f2)
+          echo "FORAGE_DB_TEST_CONTAINER=$name" >> "$GITHUB_ENV"
+          echo "FORAGE_TEST_DATABASE_URL=postgresql://forage:forage@127.0.0.1:$port/forage" >> "$GITHUB_ENV"
+
       - name: Test
-        run: cargo test --locked -p forage-ui -p forage-server
+        run: cargo test --locked -p forage-ui -p forage-server -p forage-core -p forage-db
+
+      - name: Stop the forage-db Postgres
+        if: always() && env.FORAGE_DB_TEST_CONTAINER != ''
+        run: docker rm -f "$FORAGE_DB_TEST_CONTAINER" >/dev/null 2>&1 || true
 
   forest-tests:
     name: forest tests
@@ -328,7 +361,7 @@ jobs:
 
   build-ok:
     name: build ok
-    needs: [changes, build-and-push, forage-tests]
+    needs: [changes, build-and-push, forage-tests, docs]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -337,6 +370,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           BUILDS: ${{ needs['build-and-push'].result }}
           FORAGE_TESTS: ${{ needs['forage-tests'].result }}
+          DOCS: ${{ needs.docs.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES  build-and-push=$BUILDS"
@@ -356,6 +390,11 @@ jobs:
             success|skipped) ;;
             *) echo "::error::forage tests reported '$FORAGE_TESTS'"; exit 1 ;;
           esac
+
+          if [ "$DOCS" != "success" ]; then
+            echo "::error::docs structure reported '$DOCS'"
+            exit 1
+          fi
 
           case "$BUILDS" in
             success|skipped) echo "builds ok" ;;

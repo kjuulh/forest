@@ -10,12 +10,14 @@ pub mod trigger_aggregate;
 
 pub mod artifact_registry;
 pub mod artifact_staging_registry;
+pub mod change_evidence;
 pub mod destination_aggregate;
 pub mod destination_registry;
 pub mod destination_selector;
 pub mod environment_registry;
 pub mod event_bus;
 pub mod event_subscription;
+pub mod integration_events;
 pub mod release_logs_registry;
 pub mod release_registry;
 

@@ -94,6 +94,10 @@ impl DestinationService {
                 artifact_files: state.artifact_staging_registry(),
                 tf_state: state.terraform_state_store(),
                 plans: terraform_plans::TerraformPlanStore::new(state.db.clone()),
+                integration_events: crate::services::integration_events::IntegrationEvents::new(
+                    state.db.clone(),
+                    state.event_store.clone(),
+                ),
             },
             release_logs_registry,
         )

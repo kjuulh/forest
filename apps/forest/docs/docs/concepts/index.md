@@ -1,6 +1,6 @@
 # Core Concepts
 
-Forest is built around a set of composable primitives. Understanding these concepts is key to using Forest effectively.
+Explanation: how Forest's parts fit together and why. Forest is built around a set of composable primitives. Understanding these concepts is key to using Forest effectively.
 
 ## Overview
 
@@ -25,6 +25,8 @@ Organisation
 | [Pipeline](pipelines.md) | A multi-stage deployment DAG |
 | [Trigger](triggers.md) | An automatic release rule based on patterns |
 | [Policy](policies.md) | A guardrail that gates releases |
+| [Integration event](integration-events.md) | A versioned record of a rollout that org integrations deliver to other tools |
+| [Organisation secret](organisation-secrets.md) | A write-only credential Forest features use on the organisation's behalf |
 
 ## How They Fit Together
 

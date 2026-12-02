@@ -45,3 +45,6 @@ mod slack_tests;
 mod token_tests;
 mod visibility_tests;
 mod webhook_delivery_tests;
+mod event_sink_pages_tests;
+mod secrets_pages_tests;
+mod event_sink_delivery_tests;

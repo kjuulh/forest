@@ -7,6 +7,7 @@ pub enum OrgSection {
     General,
     Members,
     Integrations,
+    Secrets,
     Access,
     Visibility,
     Rules,
@@ -16,10 +17,11 @@ pub enum OrgSection {
 }
 
 impl OrgSection {
-    pub const ALL: [OrgSection; 7] = [
+    pub const ALL: [OrgSection; 8] = [
         OrgSection::General,
         OrgSection::Members,
         OrgSection::Integrations,
+        OrgSection::Secrets,
         OrgSection::Access,
         OrgSection::Visibility,
         OrgSection::Rules,
@@ -31,6 +33,7 @@ impl OrgSection {
             OrgSection::General => "General",
             OrgSection::Members => "Members",
             OrgSection::Integrations => "Integrations",
+            OrgSection::Secrets => "Secrets",
             OrgSection::Access => "Access",
             OrgSection::Visibility => "Visibility",
             OrgSection::Rules => "Rules",
@@ -46,6 +49,7 @@ impl OrgSection {
             OrgSection::General => base,
             OrgSection::Members => format!("{base}/members"),
             OrgSection::Integrations => format!("{base}/integrations"),
+            OrgSection::Secrets => format!("{base}/secrets"),
             OrgSection::Access => format!("{base}/access"),
             OrgSection::Visibility => format!("{base}/visibility"),
             OrgSection::Rules => format!("{base}/rules"),

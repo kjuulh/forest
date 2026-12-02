@@ -13,7 +13,8 @@ use forest_grpc_interface::{
     release_health_service_server::ReleaseHealthServiceServer,
     release_pipeline_service_server::ReleasePipelineServiceServer,
     release_service_server::ReleaseServiceServer, runner_service_server::RunnerServiceServer,
-    signal_service_server::SignalServiceServer, status_service_server::StatusServiceServer,
+    secret_service_server::SecretServiceServer, signal_service_server::SignalServiceServer,
+    status_service_server::StatusServiceServer,
     terraform_state_service_server::TerraformStateServiceServer,
     trigger_service_server::TriggerServiceServer, users_service_server::UsersServiceServer,
 };
@@ -52,6 +53,7 @@ mod release_health;
 pub(crate) mod release_pipelines;
 mod release_signals;
 pub mod runner;
+mod secrets;
 mod status;
 mod terraform_state;
 mod triggers;
@@ -130,6 +132,9 @@ impl GrpcServer {
                 state: self.state.clone(),
             }))
             .add_service(EventServiceServer::new(events::EventsServer {
+                state: self.state.clone(),
+            }))
+            .add_service(SecretServiceServer::new(secrets::SecretsServer {
                 state: self.state.clone(),
             }))
             .add_service(EventSubscriptionServiceServer::new(

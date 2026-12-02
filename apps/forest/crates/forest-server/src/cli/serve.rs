@@ -40,10 +40,23 @@ pub struct ServeCommand {
     /// so the orchestrator's stop timeout must be at least that.
     #[arg(long, env = "FOREST_DRAIN_TIMEOUT_SECS", default_value_t = 90)]
     drain_timeout_secs: u64,
+
+    /// Days after which an organisation secret is re-sealed under a fresh
+    /// data key and the current KMS key material. At least 1.
+    #[arg(
+        long,
+        env = "FOREST_SECRETS_DATA_KEY_MAX_AGE_DAYS",
+        default_value_t = 90
+    )]
+    secrets_data_key_max_age_days: u64,
 }
 
 impl ServeCommand {
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.secrets_data_key_max_age_days >= 1,
+            "FOREST_SECRETS_DATA_KEY_MAX_AGE_DAYS must be at least 1"
+        );
         let runner_manager = RunnerManager::new();
         let drain = ReleaseDrain::new(Duration::from_secs(self.drain_timeout_secs));
 
@@ -54,6 +67,13 @@ impl ServeCommand {
         );
 
         notmad::Mad::builder()
+            .add_conditional(
+                state.secret_store.is_configured(),
+                crate::secrets::rotator::SecretRotator::new(
+                    state.secret_store.clone(),
+                    Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
+                ),
+            )
             .add(AfterDrain::new(
                 &drain,
                 grpc::GrpcServer {
@@ -88,6 +108,15 @@ impl ServeCommand {
             ))
             .add(ReleaseReaper::new(state, runner_manager.clone()))
             .add(OAuthReaper::new(state))
+            .add(
+                crate::services::integration_events::IntegrationEventRecorder::new(
+                    crate::services::integration_events::IntegrationEvents::new(
+                        state.db.clone(),
+                        state.event_store.clone(),
+                    ),
+                    state.nats.clone(),
+                ),
+            )
             .add(IntentCoordinator::new(state))
             .add(AfterDrain::new(&drain, state.drop_queue.clone()))
             .add(AfterDrain::new(

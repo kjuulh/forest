@@ -155,6 +155,8 @@ which compete with this one rather than redirecting to it. The skill lives in
 
 - [`apps/forest/`](apps/forest/) — the `forest` CLI and supporting libraries
 - [`apps/forage/`](apps/forage/) — the managed web UI ([forest.understory.sh](https://forest.understory.sh)). Directory name remains `forage` for now; the crate hasn't been renamed.
+- [`apps/forest/docs/docs/`](apps/forest/docs/docs/) — user docs: concepts, how-to guides and reference, for example [sending deployment events to Dash0](apps/forest/docs/docs/guides/integration-event-sinks.md)
+- [`docs/`](docs/index.md) — decisions taken and how forest and forage work, for maintainers
 
 ## Deploying forest and forage
 

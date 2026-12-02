@@ -31,6 +31,7 @@ pub mod release_reaper;
 pub mod replicas;
 pub mod runner_manager;
 pub mod scheduler;
+pub mod secrets;
 mod temp_dir;
 
 pub mod object_store;

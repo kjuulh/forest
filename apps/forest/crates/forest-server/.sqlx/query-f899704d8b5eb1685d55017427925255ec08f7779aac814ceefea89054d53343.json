@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE release_integrations SET recorded_event = $2, stream_version = $3\n                   WHERE release_id = $1 AND stream_version < $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f899704d8b5eb1685d55017427925255ec08f7779aac814ceefea89054d53343"
+}

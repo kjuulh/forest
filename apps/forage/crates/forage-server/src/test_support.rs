@@ -2562,3 +2562,168 @@ pub(crate) async fn create_test_session_no_orgs(sessions: &Arc<InMemorySessionSt
     let session_id = sessions.create(data).await.unwrap();
     format!("forage_session={}", session_id)
 }
+
+pub(crate) const TEST_EVENT_SINKS: &str = r#"[{
+    "name": "dash0-dev", "kind": "otlp_logs",
+    "endpoint": "https://ingress.eu-west-1.aws.dash0.com/v1/logs",
+    "headers": {"Dash0-Dataset": "default"},
+    "auth": {"scheme": "bearer"},
+    "organisations": ["testorg"]
+}]"#;
+
+#[derive(Clone)]
+pub(crate) struct StoredSecret {
+    pub organisation: String,
+    pub name: String,
+    pub value: String,
+    pub version: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct MockSecretsClient {
+    pub secrets: std::sync::Mutex<Vec<StoredSecret>>,
+    pub refuse_writes: bool,
+}
+
+impl MockSecretsClient {
+    pub fn with_secret(organisation: &str, name: &str, value: &str) -> Self {
+        let client = Self::default();
+        client.secrets.lock().unwrap().push(StoredSecret {
+            organisation: organisation.into(),
+            name: name.into(),
+            value: value.into(),
+            version: 1,
+        });
+        client
+    }
+
+    fn metadata(s: &StoredSecret) -> forage_core::platform::OrgSecret {
+        forage_core::platform::OrgSecret {
+            name: s.name.clone(),
+            version: s.version,
+            created_at: "2026-12-02T10:00:00Z".into(),
+            updated_at: "2026-12-02T11:00:00Z".into(),
+            updated_by: "testuser".into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl forage_core::platform::ForestSecrets for MockSecretsClient {
+    async fn list_secrets(
+        &self,
+        _access_token: &str,
+        organisation: &str,
+    ) -> Result<Vec<forage_core::platform::OrgSecret>, PlatformError> {
+        Ok(self
+            .secrets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.organisation == organisation)
+            .map(Self::metadata)
+            .collect())
+    }
+
+    async fn set_secret(
+        &self,
+        _access_token: &str,
+        organisation: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<forage_core::platform::OrgSecret, PlatformError> {
+        if self.refuse_writes {
+            return Err(PlatformError::PermissionDenied("admin required".into()));
+        }
+        let mut secrets = self.secrets.lock().unwrap();
+        if let Some(existing) = secrets
+            .iter_mut()
+            .find(|s| s.organisation == organisation && s.name == name)
+        {
+            existing.value = value.into();
+            existing.version += 1;
+            return Ok(Self::metadata(existing));
+        }
+        let stored = StoredSecret {
+            organisation: organisation.into(),
+            name: name.into(),
+            value: value.into(),
+            version: 1,
+        };
+        secrets.push(stored.clone());
+        Ok(Self::metadata(&stored))
+    }
+
+    async fn delete_secret(
+        &self,
+        _access_token: &str,
+        organisation: &str,
+        name: &str,
+    ) -> Result<(), PlatformError> {
+        let mut secrets = self.secrets.lock().unwrap();
+        let before = secrets.len();
+        secrets.retain(|s| !(s.organisation == organisation && s.name == name));
+        if secrets.len() == before {
+            return Err(PlatformError::NotFound(name.into()));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct MockIntegrationEvents {
+    pub events: Vec<forage_core::integrations::event_sink::IntegrationEventRecord>,
+}
+
+#[async_trait::async_trait]
+impl forage_core::integrations::event_sink::IntegrationEventSource for MockIntegrationEvents {
+    async fn recent_events(
+        &self,
+        organisation: &str,
+        limit: i32,
+    ) -> Result<Vec<forage_core::integrations::event_sink::IntegrationEventRecord>, String> {
+        Ok(self
+            .events
+            .iter()
+            .filter(|e| e.organisation == organisation)
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+}
+
+pub(crate) struct EventSinkTestState {
+    pub state: AppState,
+    pub sessions: Arc<InMemorySessionStore>,
+    pub integrations: Arc<InMemoryIntegrationStore>,
+    pub deliveries: Arc<forage_core::integrations::event_sink::delivery::InMemoryEventDeliveryStore>,
+}
+
+pub(crate) fn test_state_with_event_sinks(
+    sinks_json: &str,
+    events: Vec<forage_core::integrations::event_sink::IntegrationEventRecord>,
+) -> EventSinkTestState {
+    let (state, sessions, integrations) =
+        test_state_with_integrations(MockForestClient::new(), MockPlatformClient::new());
+    let deliveries = Arc::new(
+        forage_core::integrations::event_sink::delivery::InMemoryEventDeliveryStore::new(),
+    );
+    let sinks = forage_core::integrations::event_sink::SinkRegistry::parse(sinks_json)
+        .expect("test sinks parse");
+    let state = state
+        .with_event_sinks(
+            Arc::new(sinks),
+            deliveries.clone(),
+            Some(Arc::new(MockIntegrationEvents { events })),
+        )
+        .with_secrets_client(Arc::new(MockSecretsClient::with_secret(
+            "testorg",
+            "dash0",
+            "auth_never_rendered",
+        )));
+    EventSinkTestState {
+        state,
+        sessions,
+        integrations,
+        deliveries,
+    }
+}

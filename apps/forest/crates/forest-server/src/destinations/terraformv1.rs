@@ -32,7 +32,10 @@ use crate::{
         },
         terraform_plans::{SavedPlan, TerraformPlanStore},
     },
-    services::{artifact_staging_registry::ArtifactStagingRegistry, release_registry::ReleaseItem},
+    services::{
+        artifact_staging_registry::ArtifactStagingRegistry, change_evidence,
+        integration_events::IntegrationEvents, release_registry::ReleaseItem,
+    },
     temp_dir::TempDirectories,
 };
 
@@ -1014,6 +1017,7 @@ pub struct TerraformV1Destination {
     pub artifact_files: ArtifactStagingRegistry,
     pub tf_state: TerraformStateStore,
     pub plans: TerraformPlanStore,
+    pub integration_events: IntegrationEvents,
 }
 
 async fn work_dirs(
@@ -1305,7 +1309,7 @@ impl TerraformV1Destination {
             .backend_env_clearing_stale_lock(logger, release, destination)
             .await?;
         let staged = self.stage(release, destination).await?;
-        apply_roots(
+        let plans = stage_saved_roots(
             logger,
             destination,
             &env,
@@ -1313,7 +1317,30 @@ impl TerraformV1Destination {
             &staged.dirs,
             &saved,
         )
-        .await
+        .await?;
+        self.record_evidence(logger, release, &plans).await;
+        apply_staged_roots(logger, destination, &env, &staged.root, &staged.dirs).await
+    }
+
+    async fn record_evidence(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        plans: &[serde_json::Value],
+    ) {
+        let evidence = change_evidence::classify(plans);
+        logger.log_stdout(&format!(
+            "forest: this apply is classified as {} ({} changed resources)",
+            evidence.kind.as_str(),
+            evidence.resources.len()
+        ));
+        if let Err(e) = self
+            .integration_events
+            .record_evidence(release.id, evidence)
+            .await
+        {
+            tracing::warn!(release_id = %release.id, "could not record change evidence: {e:#}");
+        }
     }
 
     async fn run_unplanned(
@@ -1341,13 +1368,25 @@ impl TerraformV1Destination {
                         .context("terraform plan")?;
                 }
                 Mode::Apply => {
-                    tracing::info!("running terraform apply");
+                    tracing::info!("running terraform plan and apply");
                     run_command(
                         logger,
                         destination,
                         dir,
                         &env,
-                        &["apply", "-input=false", "-auto-approve"],
+                        &["plan", "-input=false", "-out", PLAN_FILE],
+                    )
+                    .await
+                    .context("terraform plan")?;
+                    let plan = show_plan(destination, dir, &env).await?;
+                    self.record_evidence(logger, release, std::slice::from_ref(&plan))
+                        .await;
+                    run_command(
+                        logger,
+                        destination,
+                        dir,
+                        &env,
+                        &["apply", "-input=false", PLAN_FILE],
                     )
                     .await
                     .context("terraform apply")?;
@@ -1420,6 +1459,20 @@ async fn apply_roots(
     dirs: &[std::path::PathBuf],
     saved: &[SavedPlan],
 ) -> anyhow::Result<()> {
+    stage_saved_roots(logger, destination, env, root, dirs, saved).await?;
+    apply_staged_roots(logger, destination, env, root, dirs).await
+}
+
+/// Restores each root's approved plan and initialises it, returning the plans
+/// as `terraform show -json` documents. Nothing is applied yet.
+async fn stage_saved_roots(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    env: &[(&str, String)],
+    root: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+    saved: &[SavedPlan],
+) -> anyhow::Result<Vec<serde_json::Value>> {
     let missing: Vec<String> = dirs
         .iter()
         .map(|dir| root_key(root, dir))
@@ -1433,6 +1486,7 @@ async fn apply_roots(
         );
     }
 
+    let mut plans = Vec::new();
     for dir in dirs {
         let key = root_key(root, dir);
         let plan = saved
@@ -1453,6 +1507,21 @@ async fn apply_roots(
             .await
             .context("terraform init")?;
 
+        plans.push(show_plan(destination, dir, env).await?);
+    }
+
+    Ok(plans)
+}
+
+async fn apply_staged_roots(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    env: &[(&str, String)],
+    root: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+) -> anyhow::Result<()> {
+    for dir in dirs {
+        let key = root_key(root, dir);
         run_command(
             logger,
             destination,
@@ -1471,6 +1540,31 @@ async fn apply_roots(
     }
 
     Ok(())
+}
+
+/// The saved plan in `dir` as JSON. Read without logging: plans carry secrets.
+async fn show_plan(
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<serde_json::Value> {
+    crate::release_drain::ensure_not_interrupted()?;
+
+    let output = command(destination, dir, env)
+        .await
+        .args(["show", "-json", "-no-color", PLAN_FILE])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("terraform show -json")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "terraform show -json failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("parse terraform show -json")
 }
 
 async fn run_command_capture(
@@ -2589,6 +2683,36 @@ resource "terraform_data" "probe" {
             !seen.lines().any(|l| l.starts_with("DATABASE_URL=")),
             "{seen}"
         );
+    }
+
+    #[tokio::test]
+    async fn staging_an_approved_plan_yields_its_changes_without_applying_them() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+
+        let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
+        let (_, saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
+            .await
+            .expect("plan");
+
+        let (apply_root, apply_dirs) = lay_out(state.path(), "approved");
+        let plans = stage_saved_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
+            .await
+            .expect("stage");
+
+        let evidence = change_evidence::classify(&plans);
+        assert_eq!(evidence.resources.len(), 1);
+        assert_eq!(evidence.resources[0].address, "terraform_data.x");
+        assert_eq!(evidence.resources[0].actions, vec!["create"]);
+        assert_eq!(
+            evidence.kind,
+            change_evidence::ChangeKind::Infrastructure,
+            "terraform_data is not a workload"
+        );
+        assert_eq!(state_output(state.path()), None, "staging applies nothing");
     }
 
     #[tokio::test]

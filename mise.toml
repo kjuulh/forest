@@ -51,3 +51,10 @@ run = "mise run test"
 description = "Run forage's test suite"
 dir = "apps/forage"
 run = "mise run test"
+
+[tasks."docs:check"]
+description = "Check the OKF knowledge bundle in docs/ and the Diataxis structure of the docs site"
+run = [
+  "bash .claude/skills/okf/scripts/validate.sh docs",
+  "bash .claude/skills/diataxis/scripts/check.sh apps/forest/docs/docs --mkdocs apps/forest/docs/mkdocs.yml --root-page quickstart.md getting-started=tutorial guides=how-to reference=reference concepts=explanation architecture=explanation",
+]

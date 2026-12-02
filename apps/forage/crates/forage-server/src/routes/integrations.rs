@@ -201,6 +201,8 @@ async fn list_integrations(
         org: org.clone(),
         error: query.error,
         integrations: rows,
+        event_sinks_available: state.event_deliveries.is_some()
+            && !state.event_sinks.for_org(&org).is_empty(),
     };
     Ok(Html(crate::views::pages::integrations::render(&page)).into_response())
 }
@@ -344,6 +346,15 @@ async fn integration_detail(
         },
         IntegrationConfig::GitHub { .. } => {
             return super::org_connections::github_connection_page(&state, &session, &org, &integration)
+                .await;
+        }
+        IntegrationConfig::EventSink { .. } => {
+            let query = super::event_sinks::DetailQuery {
+                saved: query.saved,
+                test: query.test,
+                error: query.error,
+            };
+            return super::event_sinks::detail_page(&state, &session, &org, &integration, query)
                 .await;
         }
     };

@@ -641,3 +641,19 @@ mod runner_token_tests {
         require_runner_token(Some(&hash("secret")), &presenting(Some("secret"))).unwrap();
     }
 }
+
+/// Subscription names Forest's own services own. Only the service account may
+/// create, change, read or acknowledge them, so an organisation member cannot
+/// pre-create, pause or drain the feed Forage delivers integrations from.
+pub const RESERVED_SUBSCRIPTION_PREFIX: &str = "forage-";
+
+pub fn require_subscription_name_access(actor: &Actor, name: &str) -> Result<(), tonic::Status> {
+    if name.starts_with(RESERVED_SUBSCRIPTION_PREFIX)
+        && !matches!(actor, Actor::ServiceAccount { .. })
+    {
+        return Err(tonic::Status::permission_denied(format!(
+            "subscription names starting with '{RESERVED_SUBSCRIPTION_PREFIX}' are reserved for Forest"
+        )));
+    }
+    Ok(())
+}

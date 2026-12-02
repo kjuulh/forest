@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+mire.workspace = true
 forage-core = { path = "../forage-core" }
 anyhow.workspace = true
 sqlx.workspace = true
@@ -15,3 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 moka.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

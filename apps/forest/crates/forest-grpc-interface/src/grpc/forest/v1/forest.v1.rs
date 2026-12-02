@@ -414,6 +414,46 @@ pub struct DeleteEnvironmentRequest {
 pub struct DeleteEnvironmentResponse {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListIntegrationEventsRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// Empty means every project in the organisation.
+    #[prost(string, tag="2")]
+    pub project: ::prost::alloc::string::String,
+    /// Capped at 100; 0 means 20.
+    #[prost(int32, tag="3")]
+    pub limit: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListIntegrationEventsResponse {
+    #[prost(message, repeated, tag="1")]
+    pub events: ::prost::alloc::vec::Vec<IntegrationEvent>,
+}
+/// A versioned record of something Forest did, for integrations to translate.
+/// The same event reaches durable subscribers as an OrgEvent with
+/// resource_type "integration_event", action = type and metadata keys
+/// event_id, schema and payload.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IntegrationEvent {
+    #[prost(string, tag="1")]
+    pub id: ::prost::alloc::string::String,
+    /// e.g. "deployment.succeeded".
+    #[prost(string, tag="2")]
+    pub r#type: ::prost::alloc::string::String,
+    /// e.g. "forest.integration_event.v1"; names the shape of payload.
+    #[prost(string, tag="3")]
+    pub schema: ::prost::alloc::string::String,
+    #[prost(string, tag="4")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="5")]
+    pub project: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub occurred_at: ::prost::alloc::string::String,
+    /// The full event as JSON, the document integration mappings receive.
+    #[prost(string, tag="7")]
+    pub payload: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SubscribeEventsRequest {
     #[prost(string, tag="1")]
     pub organisation: ::prost::alloc::string::String,
@@ -4662,6 +4702,76 @@ impl ReleaseOutcome {
             _ => None,
         }
     }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OrgSecret {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// Increments on every SetSecret.
+    #[prost(int64, tag="3")]
+    pub version: i64,
+    #[prost(string, tag="4")]
+    pub created_at: ::prost::alloc::string::String,
+    #[prost(string, tag="5")]
+    pub updated_at: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub updated_by: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetSecretRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// 1-128 characters of A-Z, a-z, 0-9, '-', '_' and '.'.
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// At most 64 KiB.
+    #[prost(string, tag="3")]
+    pub value: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetSecretResponse {
+    #[prost(message, optional, tag="1")]
+    pub secret: ::core::option::Option<OrgSecret>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListSecretsRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSecretsResponse {
+    #[prost(message, repeated, tag="1")]
+    pub secrets: ::prost::alloc::vec::Vec<OrgSecret>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeleteSecretRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeleteSecretResponse {
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResolveSecretRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// Why the value is needed, recorded in the audit event, e.g.
+    /// "integration:<id>/delivery:<id>".
+    #[prost(string, tag="3")]
+    pub purpose: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResolveSecretResponse {
+    #[prost(string, tag="1")]
+    pub value: ::prost::alloc::string::String,
+    #[prost(int64, tag="2")]
+    pub version: i64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Signal {

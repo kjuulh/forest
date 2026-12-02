@@ -38,6 +38,7 @@ pub struct IntegrationsPage {
     pub org: String,
     pub error: Option<String>,
     pub integrations: Vec<IntegrationRow>,
+    pub event_sinks_available: bool,
 }
 
 pub struct IntegrationRow {
@@ -53,6 +54,8 @@ impl IntegrationRow {
     pub fn events(&self) -> String {
         if self.kind == IntegrationType::GitHub {
             "Organisation connection".into()
+        } else if self.kind == IntegrationType::EventSink {
+            "Forest integration events".into()
         } else if self.enabled_rules == self.total_rules {
             "All events".into()
         } else if self.enabled_rules == 0 {

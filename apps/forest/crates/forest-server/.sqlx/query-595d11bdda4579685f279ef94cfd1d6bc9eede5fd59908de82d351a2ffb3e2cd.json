@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT organisation, name FROM org_secret_values\n                   WHERE sealed_at < $1\n                     AND (reseal_retry_at IS NULL OR reseal_retry_at <= clock_timestamp())\n                   ORDER BY sealed_at LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organisation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org_secret_values",
+            "name": "organisation"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org_secret_values",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "595d11bdda4579685f279ef94cfd1d6bc9eede5fd59908de82d351a2ffb3e2cd"
+}

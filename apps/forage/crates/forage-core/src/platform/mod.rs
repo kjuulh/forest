@@ -1253,6 +1253,41 @@ pub enum OAuthFlowError {
     ServerError(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgSecret {
+    pub name: String,
+    pub version: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
+/// Organisation secrets, called with the signed-in user's token so Forest
+/// enforces who may write. No method returns a value.
+#[async_trait::async_trait]
+pub trait ForestSecrets: Send + Sync {
+    async fn list_secrets(
+        &self,
+        access_token: &str,
+        organisation: &str,
+    ) -> Result<Vec<OrgSecret>, PlatformError>;
+
+    async fn set_secret(
+        &self,
+        access_token: &str,
+        organisation: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<OrgSecret, PlatformError>;
+
+    async fn delete_secret(
+        &self,
+        access_token: &str,
+        organisation: &str,
+        name: &str,
+    ) -> Result<(), PlatformError>;
+}
+
 #[async_trait::async_trait]
 pub trait ForestOAuthApps: Send + Sync {
     #[allow(clippy::too_many_arguments)]

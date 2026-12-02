@@ -1,0 +1,64 @@
+use forage_ui::AlertKind;
+use forage_ui::components::{BackToIntegrations, CredentialSelect, CsrfField, Flash, IntegrationLogo, Step, Steps};
+use forage_ui::layouts::Shell;
+use crate::views::org_settings::{integrations_href, message};
+props crate::views::event_sinks::InstallEventSinkPage { chrome, org, csrf_token, error, sinks, credentials, secrets_href, form };
+
+<Shell chrome={chrome}>
+  <section class="max-w-3xl mx-auto px-4 py-12">
+    <BackToIntegrations org={org} />
+    <div class="flex items-start gap-4 mb-8">
+      <IntegrationLogo kind="event_sink" box_class="w-14 h-14" icon_class="w-7 h-7 text-gray-600" />
+      <div>
+        <h1 class="text-2xl font-bold">Install event sink</h1>
+        <p class="text-sm text-gray-500 mt-1">Send Forest integration events from <strong>{org}</strong>, such as completed deployments, to a sink your operator has set up.</p>
+      </div>
+    </div>
+    {if let Some(error) = message(error) { <Flash kind={AlertKind::Error}>{error}</Flash> }}
+    <Steps title="How it works">
+      <Step n={1}>Forest records one event per destination when a deploy actually rolled out a new revision. Plan-only and no-op releases produce none.</Step>
+      <Step n={2}>Your Rhai mapping turns each event into the sink's payload. Return <code class="text-xs bg-gray-200 px-1 py-0.5 rounded">()</code> to skip an event.</Step>
+      <Step n={3}>Forage delivers each event at least once and retries failures for up to 24 hours. A failing sink never affects a deploy.</Step>
+      <Step n={4}>The operator sets the sink's endpoint. Its credential is one of your organisation's secrets, which the mapping never sees.</Step>
+    </Steps>
+    <form method="POST" action="{integrations_href(org)}/event-sink" class="space-y-5">
+      <CsrfField token={csrf_token} name="_csrf" />
+      <div>
+        <label for="name" class="block text-sm font-medium text-gray-700 mb-1">Name</label>
+        <input type="text" id="name" name="name" value={form.name} required placeholder="e.g. Dash0 deployments" class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent">
+      </div>
+      <div>
+        <label for="sink" class="block text-sm font-medium text-gray-700 mb-1">Sink</label>
+        <select id="sink" name="sink" required class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md bg-white">
+          {for s in sinks.iter() {
+            <option value={s.name} selected={s.selected}>{s.label}</option>
+          }}
+        </select>
+      </div>
+      <CredentialSelect names={credentials.as_slice()} selected={form.credential.as_str()} secrets_href={secrets_href.as_str()} />
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div>
+          <label for="projects" class="block text-sm font-medium text-gray-700 mb-1">Projects</label>
+          <input type="text" id="projects" name="projects" value={form.projects} placeholder="all" class="w-full px-3 py-2 text-sm font-mono border border-gray-300 rounded-md">
+        </div>
+        <div>
+          <label for="environments" class="block text-sm font-medium text-gray-700 mb-1">Environments</label>
+          <input type="text" id="environments" name="environments" value={form.environments} placeholder="all" class="w-full px-3 py-2 text-sm font-mono border border-gray-300 rounded-md">
+        </div>
+        <div>
+          <label for="event_types" class="block text-sm font-medium text-gray-700 mb-1">Event types</label>
+          <input type="text" id="event_types" name="event_types" value={form.event_types} placeholder="deployment.*" class="w-full px-3 py-2 text-sm font-mono border border-gray-300 rounded-md">
+        </div>
+      </div>
+      <p class="text-xs text-gray-400 -mt-3">Comma-separated. Empty matches everything; <code>deployment.*</code> matches every deployment event.</p>
+      <div>
+        <label for="mapping" class="block text-sm font-medium text-gray-700 mb-1">Mapping (Rhai)</label>
+        <textarea id="mapping" name="mapping" rows="24" required spellcheck="false" class="w-full px-3 py-2 text-xs font-mono border border-gray-300 rounded-md">{form.mapping}</textarea>
+        <p class="text-xs text-gray-400 mt-1">The script receives <code>event</code> and returns a map, an array of maps, or <code>()</code>. You can preview it against a real event after installing.</p>
+      </div>
+      <div class="pt-2">
+        <button type="submit" class="w-full px-4 py-2.5 text-sm font-medium bg-gray-900 text-white rounded-md hover:bg-gray-800 transition-colors">Install event sink</button>
+      </div>
+    </form>
+  </section>
+</Shell>

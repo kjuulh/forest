@@ -69,18 +69,25 @@ nav:
       - Pipelines: concepts/pipelines.md
       - Triggers: concepts/triggers.md
       - Policies: concepts/policies.md
+      - Integration Events: concepts/integration-events.md
+      - Organisation Secrets: concepts/organisation-secrets.md
   - Guides:
       - guides/index.md
       - Authoring Components: guides/authoring-components.md
       - Flux v2 Destination: guides/flux-destination.md
       - CUE Configuration: guides/cue-configuration.md
       - CI/CD Integration: guides/ci-cd.md
+      - Operate Organisation Secrets: guides/operate-organisation-secrets.md
       - Adopting Existing Infrastructure: guides/terraform-adoption.md
+      - Manage Organisation Secrets: guides/organisation-secrets.md
+      - Send Deployment Events to Dash0: guides/integration-event-sinks.md
   - Reference:
       - reference/index.md
       - CLI Reference: reference/cli.md
       - CUE Schema Reference: reference/cue-schema.md
       - Configuration Files: reference/configuration-files.md
+      - Integration Events: reference/integration-events.md
+      - Organisation Secrets: reference/organisation-secrets.md
   - Architecture:
       - architecture/index.md
       - Mire Migration Runbook: architecture/mire-migration.md

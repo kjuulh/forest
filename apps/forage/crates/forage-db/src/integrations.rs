@@ -141,7 +141,12 @@ impl IntegrationStore for PgIntegrationStore {
             }
         })?;
 
-        for nt in NOTIFICATION_TYPES {
+        let types = if input.integration_type.uses_notification_rules() {
+            NOTIFICATION_TYPES
+        } else {
+            &[]
+        };
+        for nt in types {
             sqlx::query(
                 "INSERT INTO notification_rules (id, integration_id, notification_type, enabled)
                  VALUES ($1, $2, $3, true)",

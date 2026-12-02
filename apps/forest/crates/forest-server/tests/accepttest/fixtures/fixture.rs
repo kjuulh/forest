@@ -99,6 +99,9 @@ fn base_test_config() -> forest_server::Config {
         web_app_url: Some("http://forage.test.invalid".into()),
         assertions: Default::default(),
         password_hashing: forest_server::PasswordHashing::InsecureFastForTests,
+        secret_keys: Some(forest_server::secrets::KeyConfig::Local {
+            master_key: zeroize::Zeroizing::new(vec![42u8; 32]),
+        }),
     }
 }
 

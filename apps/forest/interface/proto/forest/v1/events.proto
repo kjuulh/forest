@@ -8,6 +8,39 @@ service EventService {
   rpc SubscribeDurable(SubscribeDurableRequest) returns (stream OrgEvent);
 
   rpc AcknowledgeEvents(AcknowledgeEventsRequest) returns (AcknowledgeEventsResponse);
+
+  // Newest integration events first, for previewing an integration's mapping
+  // against something real. Delivery reads the durable subscription instead.
+  rpc ListIntegrationEvents(ListIntegrationEventsRequest) returns (ListIntegrationEventsResponse);
+}
+
+message ListIntegrationEventsRequest {
+  string organisation = 1;
+  // Empty means every project in the organisation.
+  string project = 2;
+  // Capped at 100; 0 means 20.
+  int32 limit = 3;
+}
+
+message ListIntegrationEventsResponse {
+  repeated IntegrationEvent events = 1;
+}
+
+// A versioned record of something Forest did, for integrations to translate.
+// The same event reaches durable subscribers as an OrgEvent with
+// resource_type "integration_event", action = type and metadata keys
+// event_id, schema and payload.
+message IntegrationEvent {
+  string id = 1;
+  // e.g. "deployment.succeeded".
+  string type = 2;
+  // e.g. "forest.integration_event.v1"; names the shape of payload.
+  string schema = 3;
+  string organisation = 4;
+  string project = 5;
+  string occurred_at = 6;
+  // The full event as JSON, the document integration mappings receive.
+  string payload = 7;
 }
 
 message SubscribeEventsRequest {

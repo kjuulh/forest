@@ -49,6 +49,7 @@ pub struct State {
     pub event_store: EventStore,
     pub object_store: crate::object_store::ObjectStore,
     pub dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
+    pub secret_store: crate::secrets::SecretStore,
 
     pub config: Config,
 }
@@ -83,6 +84,9 @@ pub struct Config {
     pub assertions: crate::assertions::AssertionSettings,
 
     pub password_hashing: PasswordHashing,
+
+    /// None leaves the secret store off: its RPCs fail with FailedPrecondition.
+    pub secret_keys: Option<crate::secrets::KeyConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -154,13 +158,20 @@ impl State {
                 .context("failed to initialize DNS resolver")?,
         );
 
+        let secret_store = crate::secrets::SecretStore::new(
+            pool.clone(),
+            event_store.clone(),
+            config.secret_keys.clone(),
+        );
+
         Ok(Self {
-            db: pool,
+            db: pool.clone(),
             nats,
             drop_queue: DropQueue::new(),
             event_store,
             object_store,
             dns_resolver,
+            secret_store,
             config,
         })
     }
@@ -188,13 +199,20 @@ impl State {
         let object_store = crate::object_store::ObjectStore::from_env()
             .context("failed to initialize S3 object store")?;
 
+        let secret_store = crate::secrets::SecretStore::new(
+            pool.clone(),
+            event_store.clone(),
+            config.secret_keys.clone(),
+        );
+
         Ok(Self {
-            db: pool,
+            db: pool.clone(),
             nats,
             drop_queue: DropQueue::new(),
             event_store,
             object_store,
             dns_resolver,
+            secret_store,
             config,
         })
     }
@@ -222,6 +240,7 @@ mod tests {
             web_app_url: None,
             assertions: Default::default(),
             password_hashing: PasswordHashing::InsecureFastForTests,
+            secret_keys: None,
         }
     }
 

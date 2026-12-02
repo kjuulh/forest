@@ -1,7 +1,9 @@
 # Reference
 
-Detailed reference documentation for Forest.
+Reference: exact descriptions of commands, schemas, files and APIs, to look up while you work.
 
 - [CLI Reference](cli.md) — Complete command reference
 - [CUE Schema Reference](cue-schema.md) — All SDK types and constraints
 - [Configuration Files](configuration-files.md) — File formats and locations
+- [Integration Events](integration-events.md) — Event schema, Rhai mapping contract, delivery statuses, operator configuration
+- [Organisation Secrets Reference](organisation-secrets.md) — Name rules, the SecretService API, audit events, server configuration and rotation commands

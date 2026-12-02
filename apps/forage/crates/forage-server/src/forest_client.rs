@@ -34,7 +34,17 @@ use tonic::Request;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 
-fn bearer_request<T>(access_token: &str, msg: T) -> Result<Request<T>, String> {
+/// Deadline for unary calls forage makes to forest on behalf of background
+/// work, so one slow call cannot outlast a delivery lease.
+pub(crate) const FOREST_CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) fn service_request<T>(token: &str, msg: T) -> Result<Request<T>, String> {
+    let mut req = bearer_request(token, msg)?;
+    req.set_timeout(FOREST_CALL_DEADLINE);
+    Ok(req)
+}
+
+pub(crate) fn bearer_request<T>(access_token: &str, msg: T) -> Result<Request<T>, String> {
     let mut req = Request::new(msg);
     let bearer: MetadataValue<_> = format!("Bearer {access_token}")
         .parse()
@@ -121,8 +131,23 @@ impl GrpcForestClient {
         OrgRuleSetServiceClient::new(self.channel.clone())
     }
 
+    pub(crate) fn secret_client(
+        &self,
+    ) -> forage_grpc::secret_service_client::SecretServiceClient<Channel> {
+        forage_grpc::secret_service_client::SecretServiceClient::new(self.channel.clone())
+    }
+
     pub fn event_client(&self) -> forage_grpc::event_service_client::EventServiceClient<Channel> {
         forage_grpc::event_service_client::EventServiceClient::new(self.channel.clone())
+    }
+
+    pub(crate) fn event_subscription_client(
+        &self,
+    ) -> forage_grpc::event_subscription_service_client::EventSubscriptionServiceClient<Channel>
+    {
+        forage_grpc::event_subscription_service_client::EventSubscriptionServiceClient::new(
+            self.channel.clone(),
+        )
     }
 
     fn registry_client(&self) -> RegistryServiceClient<Channel> {
@@ -183,7 +208,9 @@ impl GrpcForestClient {
         organisation: &str,
         project: Option<&str>,
         include_completed: bool,
-        convert_stage: fn(forage_grpc::PipelineStageState) -> forage_core::platform::PipelineRunStageState,
+        convert_stage: fn(
+            forage_grpc::PipelineStageState,
+        ) -> forage_core::platform::PipelineRunStageState,
     ) -> Result<Vec<forage_core::platform::ReleaseIntentState>, String> {
         let req = bearer_request(
             service_token,
@@ -210,11 +237,7 @@ impl GrpcForestClient {
                 artifact_id: ri.artifact_id,
                 project: ri.project,
                 created_at: ri.created_at,
-                stages: ri
-                    .stages
-                    .into_iter()
-                    .map(convert_stage)
-                    .collect(),
+                stages: ri.stages.into_iter().map(convert_stage).collect(),
                 steps: ri
                     .steps
                     .into_iter()
@@ -339,7 +362,9 @@ impl GrpcForestClient {
     }
 }
 
-fn convert_notification_preference(p: forage_grpc::NotificationPreference) -> NotificationPreference {
+fn convert_notification_preference(
+    p: forage_grpc::NotificationPreference,
+) -> NotificationPreference {
     let nt = forage_grpc::NotificationType::try_from(p.notification_type)
         .unwrap_or(forage_grpc::NotificationType::Unspecified);
     let ch = forage_grpc::NotificationChannel::try_from(p.channel)
@@ -1863,7 +1888,7 @@ fn convert_member(m: forage_grpc::OrganisationMember) -> OrgMember {
     }
 }
 
-fn map_platform_status(status: tonic::Status) -> PlatformError {
+pub(crate) fn map_platform_status(status: tonic::Status) -> PlatformError {
     match status.code() {
         tonic::Code::Unauthenticated => PlatformError::NotAuthenticated,
         tonic::Code::PermissionDenied => PlatformError::PermissionDenied(status.message().into()),
@@ -1876,7 +1901,10 @@ fn map_platform_status(status: tonic::Status) -> PlatformError {
     }
 }
 
-fn platform_authed_request<T>(access_token: &str, msg: T) -> Result<Request<T>, PlatformError> {
+pub(crate) fn platform_authed_request<T>(
+    access_token: &str,
+    msg: T,
+) -> Result<Request<T>, PlatformError> {
     if access_token.is_empty() {
         return Ok(Request::new(msg));
     }
@@ -4762,7 +4790,10 @@ mod tests {
             ..Default::default()
         };
         let superseded = stage(forage_grpc::PipelineRunStageStatus::Superseded);
-        assert_eq!(convert_pipeline_stage_state(superseded.clone()).status, "PENDING");
+        assert_eq!(
+            convert_pipeline_stage_state(superseded.clone()).status,
+            "PENDING"
+        );
         let s = convert_pipeline_stage_state_for_notifications(superseded);
         assert_eq!(s.status, "SUPERSEDED");
         assert_eq!(s.stage_type, "gate");

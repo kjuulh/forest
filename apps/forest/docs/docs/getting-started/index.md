@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide walks you through setting up Forest from scratch — installing the CLI, authenticating, creating a project, and performing your first release.
+Tutorials: lessons that take you from nothing to a working release, one step at a time. This guide walks you through setting up Forest from scratch — installing the CLI, authenticating, creating a project, and performing your first release.
 
 ## Overview
 

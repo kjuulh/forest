@@ -197,6 +197,18 @@ async fn another_organisation_cannot_read_or_move_the_event_stream() {
             .await
             .expect_err("another org must not move the cursor");
         assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+
+        let err = events
+            .list_integration_events(authed(
+                token,
+                ListIntegrationEventsRequest {
+                    organisation: owner.organisation.clone(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect_err("another org must not read the integration events");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
     }
 
     let cursor: i64 = sqlx::query_scalar(
@@ -269,5 +281,71 @@ async fn an_app_reads_only_its_own_organisations_notifications() {
         ))
         .await
         .expect_err("listening to another organisation is refused");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_account_creates_a_durable_subscription_for_any_organisation() {
+    use crate::accepttest::fixtures::{RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, restricted_fixture};
+
+    let fx = restricted_fixture().await.expect("fixture");
+    let organisation = format!("service-org-{}", uuid::Uuid::now_v7());
+    sqlx::query("INSERT INTO organisations (id, name) VALUES ($1, $2)")
+        .bind(uuid::Uuid::now_v7())
+        .bind(&organisation)
+        .execute(&fx.db)
+        .await
+        .expect("organisation");
+
+    let created = EventSubscriptionServiceClient::new(fx.channel.clone())
+        .create_event_subscription(authed(
+            RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY,
+            CreateEventSubscriptionRequest {
+                organisation: organisation.clone(),
+                name: "forage-integrations".into(),
+                resource_types: vec!["integration_event".into()],
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("a service account owns no app or user row, and must still create one")
+        .into_inner()
+        .subscription
+        .expect("subscription");
+
+    assert_eq!(created.organisation, organisation);
+    assert_eq!(created.resource_types, vec!["integration_event"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forest_reserved_subscription_names_are_refused_to_members() {
+    let fx = crate::accepttest::fixtures::fixture().await.unwrap();
+    let owner = a_member_of_a_new_organisation(&fx).await;
+
+    let err = EventSubscriptionServiceClient::new(fx.channel.clone())
+        .create_event_subscription(authed(
+            &owner.token,
+            CreateEventSubscriptionRequest {
+                organisation: owner.organisation.clone(),
+                name: "forage-integrations".into(),
+                resource_types: vec!["integration_event".into()],
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("a member must not claim Forage's subscription name");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+
+    let err = EventServiceClient::new(fx.channel.clone())
+        .acknowledge_events(authed(
+            &owner.token,
+            AcknowledgeEventsRequest {
+                organisation: owner.organisation.clone(),
+                subscription_name: "forage-integrations".into(),
+                sequence: 1,
+            },
+        ))
+        .await
+        .expect_err("a member must not move Forage's cursor");
     assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
 }

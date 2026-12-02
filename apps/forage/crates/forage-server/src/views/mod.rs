@@ -9,6 +9,8 @@ pub mod chrome;
 pub mod models;
 pub mod release;
 pub mod org_settings;
+pub mod event_sinks;
+pub mod secrets;
 pub mod project_settings;
 pub mod destinations;
 pub mod projects;

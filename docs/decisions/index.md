@@ -1,0 +1,5 @@
+* [Integration events](integration-events.md) - Forest publishes its own versioned events about what it did; org integrations translate them with Rhai, delivered at least once.
+* [Event sink credentials](event-sink-credentials.md) - An event sink integration names one of its organisation's own secrets as its credential, resolved per send by Forest's service account; operator sink config holds no credentials.
+* [Org secret store](org-secret-store.md) - Each organisation keeps write-only secrets in Forest, sealed with per-version data keys wrapped by KMS, and resolved only by Forest's own service account.
+* [Persistence on mire](persistence-mire.md) - New state in forest and forage is event-sourced with mire; plain tables are projections, destroyable secret material, or documented exceptions.
+* [Documentation structure](documentation-structure.md) - Decisions and how forest works live in the OKF bundle in docs/; user documentation lives in the docs site, one Diataxis type per directory, checked in CI.

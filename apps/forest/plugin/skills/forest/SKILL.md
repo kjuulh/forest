@@ -19,6 +19,7 @@ Read only the task's reference, relative to this skill's directory (not the user
 | Shared tools: `forest global add/run/update/pin/ban`, **tool prereleases**, shims, shell integration | [references/tools.md](references/tools.md) |
 | Releasing: prepare/annotate/release, environments, destinations, `--set`, promotion, rollback, reading `release show` | [references/releases.md](references/releases.md) |
 | Triggers, pipelines, plan approval, policies (soak, branch) | [references/pipelines-and-policies.md](references/pipelines-and-policies.md) |
+| Deployment markers (Dash0) or other integrations: event sinks, Rhai mappings, deliveries | [references/integrations.md](references/integrations.md) |
 | Something failed or looks wrong | [references/troubleshooting.md](references/troubleshooting.md) |
 
 ## Choose the surface

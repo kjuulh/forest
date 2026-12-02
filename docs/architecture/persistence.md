@@ -1,0 +1,77 @@
+---
+type: Architecture
+title: Persistence
+description: How forest and forage store state - mire event sourcing by default, the few deliberate raw-table exceptions, and the PostgreSQL rules every table follows.
+resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/event_store.rs
+tags: [persistence, mire, postgres, event-sourcing]
+status: stable
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-02T14:00:00Z }
+sources:
+  - id: mire
+    title: mire event store
+    resource: https://crates.io/crates/mire
+---
+
+**State that matters is event-sourced with mire**[^mire]. Plain tables exist only as projections of streams, as secret material that must be destroyable, or as the few documented exceptions below. Decided in [Persistence on mire](/decisions/persistence-mire.md).
+
+## Where the code lives
+
+| | forest-server | forage |
+|---|---|---|
+| Events, aggregates, commands | `apps/forest/crates/forest-server/src/domains/` | `apps/forage/crates/forage-core` (delivery aggregate) |
+| Write path (decide → record → save → project in one scope) | `services/*_aggregate.rs`, `secrets.rs`, `services/integration_events.rs` | `forage-db` |
+| Migrations | `apps/forest/crates/forest-server/migrations/` | `apps/forage/crates/forage-db/src/migrations/` |
+
+The two apps have **separate databases**. Forage never reads forest-server's tables; it goes through forest-server's gRPC API.
+
+## The write path
+
+One unit of work per command:
+
+1. Load the aggregate.
+2. Decide with a pure `mire::Command`. "Already satisfied" returns no events, which makes retries safe.
+3. Record the events and save them once.
+4. Apply each event's projection at its stream version, and write any side tables in the same `TransactionScope`.
+5. Commit.
+
+- Do slow I/O (KMS, HTTP, other services) **before** opening the scope. Optimistic concurrency then rejects a racing writer, which is reported as a conflict, never retried automatically.
+- Each read model has **one** `apply_*` function, and every write it makes is guarded by `stream_version`. A replay or an older event never moves a row backwards, and the read model can be rebuilt from its stream.
+- Stream ids are injective. Use `{org}/{name}` only where `/` cannot occur in either part, otherwise a UUID. Categories are named `<app>-<thing>` (`forest-org-secret`, `forest-release-integration`, `forage-event-delivery`).
+- A stream that grows without bound implements `mire::Snapshot` from day one. A bounded stream says why in its doc comment.
+- forest-server projects inline. There is no `ProjectionRunner` yet, so a rebuild is a deliberate, one-off job.
+
+## What never goes into an event
+
+The event log is append-only and replayed forever. **Secrets, credentials, ciphertext, wrapped keys and customer bodies never go into events.**
+- Put them in an ordinary table written in the same transaction, which a delete or rotation overwrites.
+- Reference them from the event by metadata only (version, key reference, who, when).
+- Example: `org_secret_values` beside the `forest-org-secret` stream ([Org secret store](/decisions/org-secret-store.md)).
+
+## Deliberate raw-table exceptions
+
+| Table | Why it is not a stream |
+|---|---|
+| `org_secret_values` | Secret material that must be destroyable |
+| `org_events` | The existing per-organisation feed and audit log behind durable subscriptions. It is append-only already, and secret use (`resolved`) is audited here rather than growing an aggregate stream per use |
+| Lease and claim columns (`event_deliveries.leased_until`) | Ephemeral queue mechanics on a projection; not rebuilt from events |
+| `release_states` / `release_events`, `terraform_plans`, sessions and tokens | Pre-mire stores. They are debt, to move stream by stream; don't extend them with new state |
+
+## PostgreSQL rules
+
+- **Migrations** are forward-only and timestamp-named. Never edit one that has shipped to a shared environment. Each new file starts with a comment saying why the table exists.
+- **Schema.** `CHECK` constraints instead of enum types, and `clock_timestamp()` for defaults. Index names follow `<table>_<purpose>_idx`. The organisation leads tenant-scoped keys and indexes.
+- **Tenancy.** Every tenant query filters by organisation, and authorization happens before the query (`grpc/authorize.rs`).
+- **Idempotency.** Use deterministic stream ids, already-satisfied commands, and unique keys with `ON CONFLICT DO NOTHING`.
+- **Queues.** `FOR UPDATE SKIP LOCKED` claims, a lease the outcome write must still hold, and attempts counted at claim time.
+- **Transactions** never span a network call.
+- **sqlx.** Queries use the compile-time macros. After changing one, run `cargo sqlx prepare -- --all-targets` from the crate, so the `.sqlx` offline cache the Docker build uses stays current. `apps/forest/CLAUDE.md` has the exact steps.
+- **Durable versus lossy.** Durable subscriptions over `org_events` are the source of truth for delivery. NATS messages are lossy wake-ups, so every consumer also polls.
+
+## Testing
+
+- Pure aggregate and command tests, including "the second call records nothing".
+- Projection tests that apply the same event twice, and an older one after a newer one.
+- Acceptance tests against a real Postgres with unique names per test. There is no database cleanup between tests.
+- A test that the event log holds no secret material wherever an aggregate sits next to sealed data.
+
+[^mire]: mire event store

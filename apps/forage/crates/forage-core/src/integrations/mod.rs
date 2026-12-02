@@ -1,6 +1,7 @@
 pub mod baseline;
 pub mod direct;
 pub mod email;
+pub mod event_sink;
 pub mod nats;
 pub mod router;
 pub mod signing;
@@ -32,6 +33,7 @@ pub enum IntegrationType {
     Webhook,
     #[serde(rename = "github")]
     GitHub,
+    EventSink,
 }
 
 impl IntegrationType {
@@ -40,6 +42,7 @@ impl IntegrationType {
             Self::Slack => "slack",
             Self::Webhook => "webhook",
             Self::GitHub => "github",
+            Self::EventSink => "event_sink",
         }
     }
 
@@ -48,8 +51,13 @@ impl IntegrationType {
             "slack" => Some(Self::Slack),
             "webhook" => Some(Self::Webhook),
             "github" => Some(Self::GitHub),
+            "event_sink" => Some(Self::EventSink),
             _ => None,
         }
+    }
+
+    pub fn uses_notification_rules(&self) -> bool {
+        !matches!(self, Self::EventSink)
     }
 
     pub fn display_name(&self) -> &'static str {
@@ -57,6 +65,7 @@ impl IntegrationType {
             Self::Slack => "Slack",
             Self::Webhook => "Webhook",
             Self::GitHub => "GitHub",
+            Self::EventSink => "Event sink",
         }
     }
 }
@@ -89,6 +98,16 @@ pub enum IntegrationConfig {
         installed_by_login: String,
         #[serde(default)]
         suspended: bool,
+    },
+    EventSink {
+        sink: String,
+        mapping: String,
+        #[serde(default)]
+        filters: event_sink::EventFilters,
+        /// The name of one of the organisation's own secrets, sent with the
+        /// sink's auth scheme. Never a value.
+        #[serde(default)]
+        credential: Option<String>,
     },
 }
 
@@ -578,7 +597,12 @@ impl IntegrationStore for InMemoryIntegrationStore {
         self.token_hashes.lock().unwrap().insert(token_hash, id.clone());
 
         let mut rules = self.rules.lock().unwrap();
-        for nt in NOTIFICATION_TYPES {
+        let types = if input.integration_type.uses_notification_rules() {
+            NOTIFICATION_TYPES
+        } else {
+            &[]
+        };
+        for nt in types {
             rules.push(NotificationRule {
                 id: uuid::Uuid::new_v4().to_string(),
                 integration_id: id.clone(),

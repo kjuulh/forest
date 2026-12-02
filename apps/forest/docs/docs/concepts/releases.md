@@ -122,6 +122,10 @@ Releases are stored as an append-only event log (`release_events` table) with a 
 - Consistent state even under concurrent access
 - NATS-based real-time notifications
 
+## Deployment Events
+
+After v0.3.19, a Terraform deploy classifies the plan it is about to apply. The release log shows `forest: this apply is classified as <none|infrastructure|rollout> (<n> changed resources)`. A deploy without a plan stage runs `plan -out` and applies that plan instead of `apply -auto-approve`. A `rollout` writes an integration event when the release finishes. See [Integration Events](integration-events.md).
+
 ## Release Reaper
 
 A background process monitors stuck releases:

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+zeroize.workspace = true
 forage-core = { path = "../forage-core" }
 forage-db = { path = "../forage-db" }
 forage-grpc = { path = "../forage-grpc", features = ["client", "server"] }
@@ -37,6 +38,8 @@ canopy-otel = { git = "https://github.com/understory-io/canopy-util-rs", version
 futures-util = "0.3"
 tokio-stream = "0.1"
 reqwest.workspace = true
+rhai.workspace = true
+rand.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 notmad.workspace = true

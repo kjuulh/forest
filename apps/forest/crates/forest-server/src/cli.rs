@@ -71,6 +71,16 @@ struct Command {
     #[arg(long, env = "FOREST_ASSERTION_SIGNING_KEY", hide_env_values = true)]
     assertion_signing_key: Option<String>,
 
+    /// AWS KMS key (id, ARN or alias) that wraps organisation secrets' data
+    /// keys. Preferred over FOREST_SECRETS_MASTER_KEY; set at most one.
+    #[arg(long, env = "FOREST_SECRETS_KMS_KEY_ID")]
+    secrets_kms_key_id: Option<String>,
+
+    /// Base64 of exactly 32 random bytes that wraps organisation secrets'
+    /// data keys, for servers without KMS. Losing it loses every secret.
+    #[arg(long, env = "FOREST_SECRETS_MASTER_KEY", hide_env_values = true)]
+    secrets_master_key: Option<String>,
+
     #[arg(
         long,
         env = "FOREST_ASSERTION_ISSUER",
@@ -208,6 +218,11 @@ pub async fn execute() -> anyhow::Result<()> {
         },
 
         password_hashing: crate::state::PasswordHashing::Production,
+
+        secret_keys: secret_keys(
+            cli.secrets_kms_key_id.as_deref(),
+            cli.secrets_master_key.as_deref(),
+        )?,
     };
 
     validate_config(&config)?;
@@ -217,6 +232,47 @@ pub async fn execute() -> anyhow::Result<()> {
     cli.command.execute(&state).await?;
 
     Ok(())
+}
+
+fn secret_keys(
+    kms_key_id: Option<&str>,
+    master_key: Option<&str>,
+) -> anyhow::Result<Option<crate::secrets::KeyConfig>> {
+    use crate::secrets::KeyConfig;
+    let kms_key_id = kms_key_id.filter(|v| !v.is_empty());
+    let master_key = master_key.filter(|v| !v.is_empty());
+    match (kms_key_id, master_key) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("set FOREST_SECRETS_KMS_KEY_ID or FOREST_SECRETS_MASTER_KEY, not both")
+        }
+        (Some(key_id), None) => {
+            tracing::info!("organisation secrets are wrapped with KMS key {key_id}");
+            Ok(Some(KeyConfig::Kms {
+                key_id: key_id.to_string(),
+            }))
+        }
+        (None, Some(key)) => {
+            let key = zeroize::Zeroizing::new(
+                BASE64_STANDARD
+                    .decode(key)
+                    .context("FOREST_SECRETS_MASTER_KEY was not base64")?,
+            );
+            anyhow::ensure!(
+                key.len() == 32,
+                "FOREST_SECRETS_MASTER_KEY must decode to exactly 32 bytes, got {}",
+                key.len()
+            );
+            tracing::info!("organisation secrets are wrapped with a local master key");
+            Ok(Some(KeyConfig::Local { master_key: key }))
+        }
+        (None, None) => {
+            tracing::warn!(
+                "neither FOREST_SECRETS_KMS_KEY_ID nor FOREST_SECRETS_MASTER_KEY is set; \
+                 the organisation secret store is off"
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn decode_assertion_signing_key(key: Option<&str>) -> anyhow::Result<Option<Vec<u8>>> {
@@ -256,3 +312,7 @@ fn audience_prefixes(prefixes: Vec<String>) -> anyhow::Result<Vec<String>> {
     }
     Ok(prefixes)
 }
+
+#[cfg(test)]
+#[path = "cli_secret_keys_tests.rs"]
+mod secret_keys_tests;
