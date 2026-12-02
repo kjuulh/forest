@@ -1,0 +1,22 @@
+[tools]
+go = "1.26"
+buf = "latest"
+
+[tasks.generate]
+description = "Regenerate the gRPC client from apps/forest/interface/proto"
+run = "buf generate"
+
+[tasks.test]
+description = "Unit tests"
+run = "go test ./..."
+
+[tasks.acc]
+description = "Acceptance tests against a throwaway forest-server built from this checkout (needs the local test stack)"
+run = "scripts/acc.sh"
+
+[tasks.build]
+run = "go build -o terraform-provider-forest ."
+
+[tasks.docs]
+description = "Regenerate the registry docs in docs/ from the schema, templates/ and examples/"
+run = "go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs@v0.25.0 generate --provider-name forest --rendered-provider-name Forest"

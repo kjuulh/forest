@@ -28,6 +28,7 @@ jobs:
       any: ${{ steps.matrix.outputs.any }}
       forest: ${{ steps.matrix.outputs.forest }}
       forage: ${{ steps.matrix.outputs.forage }}
+      terraform_provider: ${{ steps.matrix.outputs.terraform_provider }}
     steps:
       - uses: actions/checkout@v6
 
@@ -39,9 +40,14 @@ jobs:
           filters: |
             forest:
               - 'apps/forest/**'
+              - 'apps/terraform-provider-forest/**'
               - '.github/workflows/ci.yaml'
             forage:
               - 'apps/forage/**'
+              - '.github/workflows/ci.yaml'
+            terraform_provider:
+              - 'apps/terraform-provider-forest/**'
+              - 'apps/forest/interface/proto/**'
               - '.github/workflows/ci.yaml'
 
       - name: Build the matrix
@@ -50,6 +56,7 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           FOREST: ${{ steps.filter.outputs.forest }}
           FORAGE: ${{ steps.filter.outputs.forage }}
+          TERRAFORM_PROVIDER: ${{ steps.filter.outputs.terraform_provider }}
           FILTER: ${{ steps.filter.outcome }}
         run: |
           set -euo pipefail
@@ -77,6 +84,12 @@ jobs:
             fi
           done
 
+          if [ "$TERRAFORM_PROVIDER" = "true" ] || [ "$FILTER" != "success" ]; then
+            echo "terraform_provider=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "terraform_provider=false" >> "$GITHUB_OUTPUT"
+          fi
+
           matrix=$(jq -c -n --argjson include "$include" '{include: $include}')
           any=$(jq -r 'length > 0' <<<"$include")
 
@@ -84,6 +97,47 @@ jobs:
           echo "any=$any"       >> "$GITHUB_OUTPUT"
 
           echo "building: $(jq -r 'if length == 0 then "nothing" else [.[].app] | join(", ") end' <<<"$include")"
+
+  terraform-provider:
+    name: terraform provider
+    needs: changes
+    if: needs.changes.outputs.terraform_provider == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/terraform-provider-forest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/terraform-provider-forest/go.mod
+          cache-dependency-path: apps/terraform-provider-forest/go.sum
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.9
+          terraform_wrapper: false
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test ./...
+
+      - name: Build
+        run: go build -o terraform-provider-forest .
+
+      # Acceptance tests need a forest-server and its Postgres, NATS and MinIO;
+      # they run locally with `mise run acc`.
+      - name: The registry docs match the schema
+        run: |
+          go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs@v0.25.0 generate \
+            --provider-name forest --rendered-provider-name Forest
+          git diff --exit-code -- docs/ || {
+            echo "::error::docs/ is stale; run 'mise run docs' in apps/terraform-provider-forest"
+            exit 1
+          }
 
   docs:
     name: docs structure
@@ -349,6 +403,9 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.context }}/Dockerfile
+          # Only forest's Dockerfile reads it: the bundled Terraform provider.
+          build-contexts: |
+            terraform-provider-src=apps/terraform-provider-forest
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.image_tags.outputs.tags }}
           build-args: |

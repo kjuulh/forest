@@ -69,6 +69,7 @@ nav:
       - Pipelines: concepts/pipelines.md
       - Triggers: concepts/triggers.md
       - Policies: concepts/policies.md
+      - Presets: concepts/presets.md
       - Integration Events: concepts/integration-events.md
       - Organisation Secrets: concepts/organisation-secrets.md
   - Guides:
@@ -78,6 +79,7 @@ nav:
       - CUE Configuration: guides/cue-configuration.md
       - CI/CD Integration: guides/ci-cd.md
       - Operate Organisation Secrets: guides/operate-organisation-secrets.md
+      - Manage Forest with Terraform: guides/manage-forest-with-terraform.md
       - Adopting Existing Infrastructure: guides/terraform-adoption.md
       - Manage Organisation Secrets: guides/organisation-secrets.md
       - Send Deployment Events to Dash0: guides/integration-event-sinks.md

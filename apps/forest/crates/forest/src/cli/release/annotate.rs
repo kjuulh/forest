@@ -155,6 +155,8 @@ impl AnnotateCommand {
             }
         };
 
+        sync_project_metadata(state, &organisation, &project_name).await;
+
         let annotated = annotate(
             state,
             &AnnotateParams {
@@ -193,6 +195,45 @@ impl AnnotateCommand {
         eprintln!("$ forest release {slug} --destination <prod/k8s/eu-west-1/001>");
 
         Ok(())
+    }
+}
+
+/// Pushes `project.metadata` from forest.cue before the release exists, so
+/// presets (organisation rule sets select projects by tag) are in place when
+/// the release's triggers are matched. Best effort: a release never fails
+/// because its metadata could not be synced.
+async fn sync_project_metadata(state: &State, organisation: &str, project: &str) {
+    let Ok(current_dir) = std::env::current_dir() else {
+        return;
+    };
+    if !current_dir.join("forest.cue").exists() {
+        return;
+    }
+    let doc = match crate::cli::components::publish::export_forest_cue(&current_dir).await {
+        Ok(doc) => doc,
+        Err(e) => {
+            tracing::debug!("not syncing project metadata: {e:#}");
+            return;
+        }
+    };
+    let manifest = doc.get("project");
+    if manifest
+        .and_then(|p| p.get("name"))
+        .and_then(|v| v.as_str())
+        != Some(project)
+    {
+        return;
+    }
+    let Some(metadata) = manifest.and_then(|p| p.get("metadata")) else {
+        return;
+    };
+    let metadata = crate::cli::components::publish::extract_project_metadata(metadata);
+    if let Err(e) = state
+        .grpc_client()
+        .update_project(organisation, project, None, None, Some(metadata))
+        .await
+    {
+        eprintln!("warning: project metadata from forest.cue was not synced: {e:#}");
     }
 }
 

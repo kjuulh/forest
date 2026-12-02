@@ -211,8 +211,7 @@ impl PolicyAggregate {
     ) -> anyhow::Result<Uuid> {
         match root.state.status {
             PolicyStatus::Active => bail!("policy '{}' already exists", params.name),
-            PolicyStatus::Deleted => bail!("policy '{}' has been deleted", params.name),
-            PolicyStatus::NonExistent => {}
+            PolicyStatus::Deleted | PolicyStatus::NonExistent => {}
         }
 
         validate_policy_config(&params.policy_type, &params.config)?;
@@ -441,6 +440,17 @@ mod tests {
         PolicyAggregate::create(&mut root, default_params()).unwrap();
         PolicyAggregate::delete(&mut root).unwrap();
         assert_eq!(root.state.status, PolicyStatus::Deleted);
+    }
+
+    #[test]
+    fn create_after_delete_starts_a_new_policy() {
+        let mut root = new_root();
+        let first = PolicyAggregate::create(&mut root, default_params()).unwrap();
+        PolicyAggregate::delete(&mut root).unwrap();
+
+        let second = PolicyAggregate::create(&mut root, default_params()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(root.state.status, PolicyStatus::Active);
     }
 
     #[test]

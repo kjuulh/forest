@@ -1,0 +1,124 @@
+# Manage Forest with Terraform
+
+How to manage an organisation's Forest setup with the Forest Terraform provider: environments, destinations, triggers, release pipelines, policies, organisation rule sets, members and secrets. The provider lives in [`apps/terraform-provider-forest`](https://github.com/understory-io/forest/tree/main/apps/terraform-provider-forest). Its [registry-style docs](https://github.com/understory-io/forest/tree/main/apps/terraform-provider-forest/docs) list every argument and import ID.
+
+You need Terraform 1.11+ or OpenTofu 1.11+, because secret values use write-only arguments.
+
+## 1. Get a token
+
+Create an **app** in your organisation with `forest` or the Forest UI, then an app token for it. An app token is scoped to one organisation, so a plan can never change another. Keep it in your CI's secret store and pass it as `FOREST_TOKEN`; never commit it.
+
+Managing members (`forest_organisation_member`) needs an organisation admin's user token instead, because member changes are refused for app tokens.
+
+## 2. Configure the provider
+
+```hcl
+terraform {
+  required_providers {
+    forest = { source = "understory-io/forest" }
+  }
+}
+
+provider "forest" {
+  server       = "https://api.forest.understory.sh" # or FOREST_SERVER
+  organisation = "understory"                       # resources may override
+}
+```
+
+Until the provider is in a registry, install a release build into a filesystem mirror, or use `dev_overrides` with a local build (see the provider's README). Inside a Forest terraform destination it is already installed (see [Run it through Forest](#run-it-through-forest)).
+
+## 3. Adopt what already exists
+
+Import existing configuration rather than recreating it. Each resource page gives its import ID; most are `<organisation>/<name>` or `<organisation>/<project>/<name>`:
+
+```hcl
+import {
+  to = forest_environment.dev
+  id = "understory/dev"
+}
+
+resource "forest_environment" "dev" {
+  name = "dev"
+}
+```
+
+`terraform plan` should show no changes once the configuration matches. Pipeline stages, policy configs and rule-set specs are JSON (write them with `jsonencode`). The provider compares them by meaning, so formatting and field order don't show up as changes.
+
+## 4. Secrets
+
+```hcl
+resource "forest_organisation_secret" "dash0" {
+  name             = "dash0-ingest"
+  value_wo         = var.dash0_ingest_token
+  value_wo_version = "1"
+}
+```
+
+- `value_wo` is sent to Forest and never stored in state. Terraform can't tell whether a write-only value changed, so **bump `value_wo_version` to send a new value**.
+- An imported secret keeps the value it has in Forest until you bump the version.
+- `forest_destination.sensitive_metadata` works the same way, with `sensitive_metadata_version`.
+
+## Share triggers, pipelines and policies with presets
+
+Manage the shared ways of shipping, not each project's copy. A [preset](../concepts/presets.md) (`forest_org_rule_set`) gives every project carrying its tags the same triggers, pipelines and policies, and a project can still override any of them:
+
+```hcl
+resource "forest_org_rule_set" "data_service" {
+  name = "data-service"
+  spec = jsonencode({
+    selector = { tags = ["data-service"] }
+    triggers = [{
+      name                = "deploy-main-via-pipeline"
+      enabled             = true
+      branch_pattern      = "^main$"
+      source_type_pattern = "^ci$"
+      use_pipeline        = true
+    }]
+    release_pipelines = [{
+      name    = "dev-then-prod"
+      enabled = true
+      stages = [
+        { id = "deploy-dev", deploy = { environment = "data-dev" } },
+        { id = "deploy-prod", depends_on = ["deploy-dev"], deploy = { environment = "data-prod" } },
+      ]
+    }]
+  })
+}
+```
+
+Keep `forest_trigger`, `forest_release_pipeline` and `forest_policy` for the rare project that needs something no preset offers. A project's own resource with a preset's name wins over the preset.
+
+## Run it through Forest
+
+The configuration can deploy like any other Terraform project, through a `forest/terraform@1` destination: Forest plans it, waits for approval if the pipeline says so, applies it, and keeps its state. forest-server's image ships the provider (`registry.terraform.io/understory-io/forest`, version `0.1.0`) in a filesystem mirror, so a run installs it without a registry. Pin that source and version:
+
+```hcl
+terraform {
+  backend "http" {}
+  required_providers {
+    forest = { source = "registry.terraform.io/understory-io/forest", version = "0.1.0" }
+  }
+}
+
+variable "forest_token" {
+  type      = string
+  sensitive = true
+}
+
+provider "forest" {
+  server       = "https://api.forest.understory.sh"
+  organisation = "understory"
+  token        = var.forest_token
+}
+```
+
+The destination forwards its metadata as `TF_VAR_*`, so put the app token in the destination's sensitive metadata as `forest_token`; it never reaches the repository. Don't commit `.terraform.lock.hcl` for this provider: each server build ships its own binary, and a lock file from another build would refuse it.
+
+Create that destination by hand rather than in the same configuration, so an apply can't remove the destination it runs on.
+
+## Things to know
+
+- **Replacing a trigger or policy under the same name** needs forest-server after v0.3.19. Older servers keep a deleted trigger's or policy's name reserved, so the re-create fails.
+- **Removing plain metadata from a destination that has sensitive metadata** needs `sensitive_metadata` declared, so the provider can send the full set. Otherwise the plan errors rather than silently dropping the sensitive values.
+- **Triggers can't drop all their targets.** Forest keeps the previous targets when an update sends none; delete the trigger instead.
+- Integrations and event sinks are configured in the Forest UI. The provider doesn't manage them yet.

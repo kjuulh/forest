@@ -21,6 +21,7 @@ mod oauth_client_token_scope;
 mod oauth_device_flow;
 mod oauth_flow;
 mod oauth_unlink;
+mod org_rule_presets;
 mod org_secrets;
 mod plan_guard;
 mod policy_enforcement;

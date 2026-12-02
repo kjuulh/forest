@@ -23,9 +23,9 @@ use crate::{
     },
 };
 
-const RESOURCE_POLICY: &str = "policy";
-const RESOURCE_TRIGGER: &str = "trigger";
-const RESOURCE_RELEASE_PIPELINE: &str = "release_pipeline";
+pub const RESOURCE_POLICY: &str = "policy";
+pub const RESOURCE_TRIGGER: &str = "trigger";
+pub const RESOURCE_RELEASE_PIPELINE: &str = "release_pipeline";
 
 #[derive(Clone)]
 pub struct OrgRuleSetRegistry {
@@ -275,6 +275,22 @@ impl OrgRuleSetRegistry {
                 })?;
         }
 
+        Ok(())
+    }
+
+    /// Hands a materialized resource to its project: the rule set stops
+    /// updating it, so a project's own edit becomes its override. Deleting the
+    /// override lets the next reconcile materialize the rule set's copy again.
+    pub async fn detach(&self, resource_type: &str, resource_id: Uuid) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM organisation_rule_set_materializations
+             WHERE resource_type = $1 AND resource_id = $2",
+        )
+        .bind(resource_type)
+        .bind(resource_id)
+        .execute(&self.db)
+        .await
+        .with_context(|| format!("detach {resource_type} from its rule set"))?;
         Ok(())
     }
 

@@ -172,10 +172,7 @@ impl TriggerAggregate {
             TriggerStatus::Active => {
                 bail!("trigger '{}' already exists", params.name);
             }
-            TriggerStatus::Deleted => {
-                bail!("trigger '{}' has been deleted", params.name);
-            }
-            TriggerStatus::NonExistent => {}
+            TriggerStatus::Deleted | TriggerStatus::NonExistent => {}
         }
 
         validate_patterns(&params.patterns)?;
@@ -387,14 +384,15 @@ mod tests {
     }
 
     #[test]
-    fn create_rejects_if_deleted() {
+    fn create_after_delete_starts_a_new_trigger() {
         let mut root = new_root();
-        TriggerAggregate::create(&mut root, default_params()).unwrap();
+        let first = TriggerAggregate::create(&mut root, default_params()).unwrap();
         TriggerAggregate::delete(&mut root).unwrap();
 
-        let err = TriggerAggregate::create(&mut root, default_params());
-        assert!(err.is_err());
-        assert!(err.unwrap_err().to_string().contains("deleted"));
+        let second = TriggerAggregate::create(&mut root, default_params()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(root.state.status, TriggerStatus::Active);
+        assert_eq!(root.state.trigger_id, Some(second));
     }
 
     #[test]

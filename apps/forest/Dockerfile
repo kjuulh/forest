@@ -36,6 +36,24 @@ COPY . .
 
 RUN --mount=type=ssh cargo build --release --bin forest-server --bin forest-event-migration
 
+# Forest's own Terraform provider, so a forest/terraform@1 destination can
+# manage an organisation. Its source is the `terraform-provider-src` build
+# context (apps/terraform-provider-forest): CI passes it, and a local build
+# adds `--build-context terraform-provider-src=../terraform-provider-forest`.
+FROM golang:1.26-trixie AS terraform-provider
+
+ARG TERRAFORM_PROVIDER_VERSION=0.1.0
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+WORKDIR /src
+COPY --from=terraform-provider-src . .
+RUN mirror="/out/registry.terraform.io/understory-io/forest/${TERRAFORM_PROVIDER_VERSION}/${TARGETOS}_${TARGETARCH}" \
+    && mkdir -p "$mirror" \
+    && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -buildvcs=false \
+        -ldflags "-s -w -X main.version=${TERRAFORM_PROVIDER_VERSION}" \
+        -o "$mirror/terraform-provider-forest_v${TERRAFORM_PROVIDER_VERSION}" .
+
 FROM debian:13-slim AS production
 
 ENV TERRAFORM_EXE=tofu
@@ -62,6 +80,8 @@ WORKDIR /app
 
 COPY --from=builder /app/target/release/forest-server /usr/local/bin/forest-server
 COPY --from=builder /app/target/release/forest-event-migration /usr/local/bin/forest-event-migration
+COPY --from=terraform-provider /out /usr/local/share/forest/terraform-providers
+ENV FOREST_TERRAFORM_BUNDLED_PROVIDERS=/usr/local/share/forest/terraform-providers
 
 RUN groupadd -r appuser && useradd -r -g appuser appuser \
     && chown -R appuser:appuser /app \

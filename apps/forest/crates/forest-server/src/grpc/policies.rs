@@ -9,6 +9,7 @@ use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
         event_bus::{EventBusState, EventPayload},
+        org_rules::{self, OrgRuleSetRegistryState},
         policy::{self as policy_svc, PolicyConfig, PolicyRegistryState, PolicyType},
         policy_aggregate::PolicyAggregateServiceState,
         release_registry::ReleaseRegistryState,
@@ -295,6 +296,12 @@ impl PolicyService for PoliciesServer {
             .to_internal_error()?;
 
         self.state
+            .org_rule_set_registry()
+            .detach(org_rules::RESOURCE_POLICY, rec.id)
+            .await
+            .to_internal_error()?;
+
+        self.state
             .event_bus()
             .emit(EventPayload {
                 organisation: project.organisation.clone(),
@@ -344,6 +351,13 @@ impl PolicyService for PoliciesServer {
             .delete(&project_id, &req.name)
             .await
             .context("delete policy")
+            .to_internal_error()?;
+
+        self.state
+            .org_rule_set_registry()
+            .reconcile_project(&project.organisation, &project.project)
+            .await
+            .context("reconcile org rule sets for project")
             .to_internal_error()?;
 
         self.state

@@ -9,4 +9,5 @@ How-to guides: steps to reach a specific goal, for when you already know what yo
 - [Manage Organisation Secrets](organisation-secrets.md) — Add, replace and delete the write-only credentials integrations use
 - [Send Deployment Events to Dash0](integration-event-sinks.md) — Mark rollouts on Dash0 dashboards with an event sink integration
 - [Operate Organisation Secrets](operate-organisation-secrets.md) — Key providers, rotation and the incident runbook, for server operators
+- [Manage Forest with Terraform](manage-forest-with-terraform.md) — Environments, destinations, pipelines, policies, members and secrets as code
 - [Adopting Existing Infrastructure](terraform-adoption.md) — Move resources another Terraform state owns under a component, in configuration

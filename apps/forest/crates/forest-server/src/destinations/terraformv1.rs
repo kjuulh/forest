@@ -1765,16 +1765,13 @@ async fn command(
             .env("TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE", "true");
     }
 
-    if let Ok(mirror_url) = std::env::var("FOREST_TERRAFORM_PROVIDER_MIRROR_URL") {
+    let bundled = std::env::var_os("FOREST_TERRAFORM_BUNDLED_PROVIDERS")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_dir());
+    let mirror_url = std::env::var("FOREST_TERRAFORM_PROVIDER_MIRROR_URL").ok();
+    if let Some(config) = provider_installation(bundled.as_deref(), mirror_url.as_deref()) {
         let cli_config = path.join(".terraformrc");
-        tokio::fs::write(
-            &cli_config,
-            format!(
-                "provider_installation {{\n  network_mirror {{\n    url = \"{mirror_url}\"\n  }}\n}}\n"
-            ),
-        )
-        .await
-        .ok();
+        tokio::fs::write(&cli_config, config).await.ok();
         cmd.env("TF_CLI_CONFIG_FILE", &cli_config);
     }
 
@@ -1795,6 +1792,46 @@ async fn command(
     }
 
     cmd
+}
+
+/// Providers shipped in the forest-server image. Forest's own provider is one,
+/// so a project can manage its organisation through a terraform destination.
+const BUNDLED_PROVIDERS: &[&str] = &["registry.terraform.io/understory-io/forest"];
+
+/// The CLI configuration for provider installation: bundled providers come
+/// from the image's filesystem mirror, everything else from the network mirror
+/// or the registries.
+fn provider_installation(
+    bundled: Option<&std::path::Path>,
+    mirror_url: Option<&str>,
+) -> Option<String> {
+    if bundled.is_none() && mirror_url.is_none() {
+        return None;
+    }
+    let sources = BUNDLED_PROVIDERS
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut config = String::from("provider_installation {\n");
+    let exclude = match bundled {
+        Some(dir) => {
+            config.push_str(&format!(
+                "  filesystem_mirror {{\n    path    = \"{}\"\n    include = [{sources}]\n  }}\n",
+                dir.display()
+            ));
+            format!("\n    exclude = [{sources}]")
+        }
+        None => String::new(),
+    };
+    match mirror_url {
+        Some(url) => config.push_str(&format!(
+            "  network_mirror {{\n    url = \"{url}\"{exclude}\n  }}\n"
+        )),
+        None => config.push_str(&format!("  direct {{{exclude}\n  }}\n")),
+    }
+    config.push_str("}\n");
+    Some(config)
 }
 
 /// The part of forest-server's environment Terraform and its providers may
@@ -2138,6 +2175,33 @@ async fn write_aws_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_installation_is_left_to_terraform_without_a_mirror_or_bundle() {
+        assert_eq!(provider_installation(None, None), None);
+    }
+
+    #[test]
+    fn provider_installation_keeps_the_network_mirror_alone_when_nothing_is_bundled() {
+        assert_eq!(
+            provider_installation(None, Some("https://mirror.test/")).unwrap(),
+            "provider_installation {\n  network_mirror {\n    url = \"https://mirror.test/\"\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn provider_installation_takes_bundled_providers_from_the_image() {
+        let dir = std::path::Path::new("/usr/local/share/forest/terraform-providers");
+        assert_eq!(
+            provider_installation(Some(dir), None).unwrap(),
+            "provider_installation {\n  filesystem_mirror {\n    path    = \"/usr/local/share/forest/terraform-providers\"\n    include = [\"registry.terraform.io/understory-io/forest\"]\n  }\n  direct {\n    exclude = [\"registry.terraform.io/understory-io/forest\"]\n  }\n}\n"
+        );
+        assert!(
+            provider_installation(Some(dir), Some("https://mirror.test/"))
+                .unwrap()
+                .contains("  network_mirror {\n    url = \"https://mirror.test/\"\n    exclude = [\"registry.terraform.io/understory-io/forest\"]\n  }\n")
+        );
+    }
     use forest_models::DestinationType;
     use std::collections::HashMap;
 

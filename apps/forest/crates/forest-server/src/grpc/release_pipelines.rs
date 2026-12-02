@@ -9,6 +9,7 @@ use tonic::Response;
 use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
+        org_rules::{self, OrgRuleSetRegistryState},
         release_pipeline::{
             CreatePipelineParams, GateTimeout, PipelineStages, ReleasePipelineRegistryState,
             SignalRequirement, StageConfig, StageDefinition, UpdatePipelineParams,
@@ -280,6 +281,12 @@ impl ReleasePipelineService for ReleasePipelinesServer {
             .context("update release pipeline")
             .to_internal_error()?;
 
+        self.state
+            .org_rule_set_registry()
+            .detach(org_rules::RESOURCE_RELEASE_PIPELINE, rec.id)
+            .await
+            .to_internal_error()?;
+
         Ok(Response::new(UpdateReleasePipelineResponse {
             pipeline: Some(record_to_grpc(rec).to_internal_error()?),
         }))
@@ -318,6 +325,13 @@ impl ReleasePipelineService for ReleasePipelinesServer {
             .delete(&project_id, &req.name)
             .await
             .context("delete release pipeline")
+            .to_internal_error()?;
+
+        self.state
+            .org_rule_set_registry()
+            .reconcile_project(&project.organisation, &project.project)
+            .await
+            .context("reconcile org rule sets for project")
             .to_internal_error()?;
 
         Ok(Response::new(DeleteReleasePipelineResponse {}))

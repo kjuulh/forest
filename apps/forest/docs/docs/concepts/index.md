@@ -25,6 +25,7 @@ Organisation
 | [Pipeline](pipelines.md) | A multi-stage deployment DAG |
 | [Trigger](triggers.md) | An automatic release rule based on patterns |
 | [Policy](policies.md) | A guardrail that gates releases |
+| [Preset](presets.md) | Triggers, pipelines and policies every project with certain tags gets |
 | [Integration event](integration-events.md) | A versioned record of a rollout that org integrations deliver to other tools |
 | [Organisation secret](organisation-secrets.md) | A write-only credential Forest features use on the organisation's behalf |
 
