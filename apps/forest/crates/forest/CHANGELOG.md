@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.20](https://github.com/understory-io/forest/compare/v0.3.19...v0.3.20) (2026-12-02)
+
+
+### Features
+
+* integration events, org secret store, and Rhai-mapped event sinks (Dash0 first) ([#385](https://github.com/understory-io/forest/issues/385)) ([1afbde5](https://github.com/understory-io/forest/commit/1afbde57334feeb2239ea3ffe23b8cb7f9714c2f))
+* secret references, forest secret CLI, and moving metadata into secrets ([#388](https://github.com/understory-io/forest/issues/388)) ([49ce857](https://github.com/understory-io/forest/commit/49ce8575d0e80d4e3131752f91e20d7853654ce5))
+* **terraform-provider:** manage a Forest organisation with Terraform ([#387](https://github.com/understory-io/forest/issues/387)) ([707f896](https://github.com/understory-io/forest/commit/707f8961d47556c5e016f9ee6c2dfdbf8a7f9297))
+
+
+### Bug Fixes
+
+* **forage:** Google sign-in requires Google to have verified the email ([#383](https://github.com/understory-io/forest/issues/383)) ([6ed0be8](https://github.com/understory-io/forest/commit/6ed0be8783846d44c4e03dc23e6fbf15ff1ffa93))
+* **forest-server:** Terraform sees no server environment; AWS identity comes from the destination ([#386](https://github.com/understory-io/forest/issues/386)) ([c7309e4](https://github.com/understory-io/forest/commit/c7309e4158a70d44b7278fb2f41f4c9c9732f7be))
+
 ## [0.3.19](https://github.com/understory-io/forest/compare/v0.3.18...v0.3.19) (2026-12-01)
 
 
