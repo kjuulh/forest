@@ -46,6 +46,21 @@ Common types:
 | `forest/kubernetes@1` | Kubernetes deployment via manifests |
 | `forest/terraform@1` | Terraform apply/plan |
 
+## Terraform environment and AWS identity
+
+After v0.3.19, a `forest/terraform@1` run sees only system plumbing from forest-server's environment: `PATH`, `HOME`, temp directories, locale, time zone, CA bundle and proxies. It does not see the server's database URL, keys, `AWS_*` settings or `TF_*` settings. A project's Terraform is code its authors control.
+
+AWS access comes from the destination's metadata:
+
+| Metadata | Effect |
+|---|---|
+| `aws_region` | Sets `AWS_REGION` and `AWS_DEFAULT_REGION` for the run |
+| `aws_role_arn` | Terraform assumes this role. Without keys, it assumes it with forest-server's task role (the container credentials are passed for this) |
+| `aws_role_arn` + `aws_access_key_id` + `aws_secret_access_key` | Assumes the role starting from those keys; the task role is not passed |
+| `aws_credentials = "server"` | Opt-in: the run uses forest-server's own AWS identity directly. Use only for destinations that truly need it, since it lends every project on that destination the server's permissions |
+
+A destination with none of these gets no AWS credentials. Through v0.3.19, every run inherited the server's whole environment, including its AWS identity. A destination that relied on that now needs `aws_role_arn`, or `aws_credentials = "server"`.
+
 ## Terraform state
 
 A `forest/terraform@1` destination keeps state in forest-server, behind an

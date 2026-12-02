@@ -676,5 +676,8 @@ async fn check_drift_without_a_deploy_says_there_is_nothing_to_compare() {
         .expect_err("no deploy, nothing to compare");
 
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
-    assert!(status.message().contains("no successful deploy"), "{status:?}");
+    assert!(
+        status.message().contains("no successful deploy"),
+        "{status:?}"
+    );
 }

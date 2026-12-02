@@ -1654,6 +1654,7 @@ async fn command(
     let exe = resolve_terraform_exe();
 
     let mut cmd = tokio::process::Command::new(exe);
+    cmd.env_clear().envs(inherited_env(std::env::vars()));
     cmd.current_dir(path)
         .env("NO_COLOR", "1")
         .env("TF_IN_AUTOMATION", "true")
@@ -1683,12 +1684,10 @@ async fn command(
         cmd.env("TF_CLI_CONFIG_FILE", &cli_config);
     }
 
+    cmd.envs(destination_aws_env(destination, std::env::vars()));
     if let Some(aws_config) = write_aws_profile(path, destination).await {
         cmd.env("AWS_CONFIG_FILE", &aws_config)
-            .env("AWS_PROFILE", "forest")
-            .env_remove("AWS_ACCESS_KEY_ID")
-            .env_remove("AWS_SECRET_ACCESS_KEY")
-            .env_remove("AWS_SESSION_TOKEN");
+            .env("AWS_PROFILE", "forest");
     }
 
     if let Some(n) = parallelism(destination) {
@@ -1702,6 +1701,71 @@ async fn command(
     }
 
     cmd
+}
+
+/// The part of forest-server's environment Terraform and its providers may
+/// see: system plumbing only, never credentials or configuration. A project's
+/// Terraform is code its authors control, so the database URL, keys and the
+/// server's own AWS identity stay out; a destination brings its own.
+fn inherited_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    const SYSTEM: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ];
+    vars.filter(|(k, _)| SYSTEM.contains(&k.as_str())).collect()
+}
+
+const CONTAINER_CREDENTIALS: &[&str] = &[
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
+/// AWS settings from the destination. The task's container credentials are
+/// passed only when the destination needs them: to assume its `aws_role_arn`
+/// without static keys, or when it opts into running as Forest's own identity
+/// with `aws_credentials = "server"`.
+fn destination_aws_env(
+    destination: &Destination,
+    server_env: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let get = |k: &str| {
+        destination
+            .metadata
+            .get(k)
+            .map(String::as_str)
+            .unwrap_or_default()
+    };
+    let mut env = Vec::new();
+    if !get("aws_region").is_empty() {
+        env.push(("AWS_REGION".to_string(), get("aws_region").to_string()));
+        env.push((
+            "AWS_DEFAULT_REGION".to_string(),
+            get("aws_region").to_string(),
+        ));
+    }
+    let assumes_with_task_role = !get("aws_role_arn").is_empty()
+        && (get("aws_access_key_id").is_empty() || get("aws_secret_access_key").is_empty());
+    if assumes_with_task_role || get("aws_credentials") == "server" {
+        env.extend(server_env.filter(|(k, _)| CONTAINER_CREDENTIALS.contains(&k.as_str())));
+    }
+    env
 }
 
 fn parallelism(destination: &Destination) -> Option<u32> {
@@ -1765,6 +1829,18 @@ impl DestinationEdge for TerraformV1Destination {
                 label: "Terraform Workspace".into(),
                 description:
                     "Terraform workspace name. Defaults to the environment name when unset.".into(),
+                required: false,
+                field_type: "text".into(),
+                default_value: String::new(),
+                sensitive: false,
+            },
+            forest_models::MetadataFieldSchema {
+                name: "aws_credentials".into(),
+                label: "AWS credentials".into(),
+                description: "Set to \"server\" to let this destination's Terraform run as \
+                              forest-server's own AWS identity. Unset, it gets AWS credentials \
+                              only from aws_role_arn or its own keys."
+                    .into(),
                 required: false,
                 field_type: "text".into(),
                 default_value: String::new(),
@@ -2391,6 +2467,128 @@ output "o" {{
             .expect("apply the saved plan");
 
         assert_eq!(state_output(state.path()).as_deref(), Some("approved"));
+    }
+
+    fn server_env() -> Vec<(String, String)> {
+        [
+            ("PATH", "/usr/bin"),
+            ("HTTPS_PROXY", "http://proxy"),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "server-key"),
+            ("AWS_PROFILE", "server"),
+            (
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "/v2/credentials/x",
+            ),
+            ("TF_LOG", "info"),
+            ("TF_VAR_injected", "x"),
+            ("DATABASE_URL", "postgres://secret"),
+            ("FOREST_SERVICE_ACCOUNT_API_KEY", "secret"),
+            ("ACCESS_TOKEN_SECRET_KEY", "secret"),
+            ("S3_SECRET_KEY", "secret"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec()
+    }
+
+    fn names(env: Vec<(String, String)>) -> Vec<String> {
+        env.into_iter().map(|(k, _)| k).collect()
+    }
+
+    #[test]
+    fn terraform_inherits_system_plumbing_and_nothing_else() {
+        assert_eq!(
+            names(inherited_env(server_env().into_iter())),
+            ["PATH", "HTTPS_PROXY"]
+        );
+    }
+
+    #[test]
+    fn a_destination_without_aws_settings_gets_no_aws_identity() {
+        let dest = destination_with(&[]);
+        assert!(destination_aws_env(&dest, server_env().into_iter()).is_empty());
+    }
+
+    #[test]
+    fn a_destination_assuming_a_role_with_the_task_role_gets_the_container_credentials() {
+        let dest = destination_with(&[
+            ("aws_role_arn", "arn:aws:iam::1:role/r"),
+            ("aws_region", "eu-west-1"),
+        ]);
+        let env = destination_aws_env(&dest, server_env().into_iter());
+        assert!(env.contains(&("AWS_REGION".into(), "eu-west-1".into())));
+        assert_eq!(
+            names(env),
+            [
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_destination_with_its_own_keys_does_not_get_the_task_role() {
+        let dest = destination_with(&[
+            ("aws_role_arn", "arn:aws:iam::1:role/r"),
+            ("aws_access_key_id", "AKIAEXAMPLE"),
+            ("aws_secret_access_key", "secret"),
+        ]);
+        assert!(destination_aws_env(&dest, server_env().into_iter()).is_empty());
+    }
+
+    #[test]
+    fn running_as_the_server_identity_is_an_explicit_opt_in() {
+        let dest = destination_with(&[("aws_credentials", "server"), ("aws_region", "eu-west-1")]);
+        assert_eq!(
+            names(destination_aws_env(&dest, server_env().into_iter())),
+            [
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_projects_terraform_cannot_read_the_servers_database_url() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        assert!(
+            std::env::var("DATABASE_URL").is_ok(),
+            "the test environment sets DATABASE_URL"
+        );
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dev/^dev/x$/forest/terraform@1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.tf"),
+            r#"
+resource "terraform_data" "probe" {
+  provisioner "local-exec" {
+    command = "env > seen.env"
+  }
+}
+"#,
+        )
+        .unwrap();
+        let dirs = vec![dir.clone()];
+
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .expect("plan");
+        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+            .await
+            .expect("apply");
+
+        let seen = std::fs::read_to_string(dir.join("seen.env")).unwrap();
+        assert!(seen.lines().any(|l| l.starts_with("PATH=")));
+        assert!(
+            !seen.lines().any(|l| l.starts_with("DATABASE_URL=")),
+            "{seen}"
+        );
     }
 
     #[tokio::test]
