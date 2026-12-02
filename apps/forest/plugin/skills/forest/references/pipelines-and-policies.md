@@ -116,7 +116,7 @@ All of these commands change shared configuration. Propose the exact commands an
 
 An organisation rule set (a preset) gives every project whose `project.metadata.tags` include all of its selector's tags the preset's triggers, pipelines and policies, as ordinary project resources. Check for them before adding a trigger or pipeline by hand: the project may only need a tag in `forest.cue`.
 
-- Tags reach Forest with `forest publish`, and with `forest release annotate` before the release is recorded (forest CLI after v0.3.19; older CLIs sync only on publish). Removing a tag removes the preset's resources.
-- Override (forest-server after v0.3.19): editing or disabling a preset's resource on the project makes it the project's own, and the preset stops updating it. Deleting the project's copy brings the preset's back at once. A resource the project made itself before taking the tag is already an override. On older servers a preset overwrote edits on its next change.
+- Tags reach Forest with `forest publish`, and with `forest release annotate` before the release is recorded (forest CLI since v0.3.20; older CLIs sync only on publish). Removing a tag removes the preset's resources.
+- Override (forest-server since v0.3.20): editing or disabling a preset's resource on the project makes it the project's own, and the preset stops updating it. Deleting the project's copy brings the preset's back at once. A resource the project made itself before taking the tag is already an override. On older servers a preset overwrote edits on its next change.
 - To opt one project out of one preset resource, disable it; deleting an unedited one only recreates it. To leave a preset, remove the tag.
 - Presets are org configuration: change them where the org manages them (Understory: `infrastructure-forest`), and confirm with the user first.

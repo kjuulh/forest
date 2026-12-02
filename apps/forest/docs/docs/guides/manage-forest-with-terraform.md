@@ -60,7 +60,7 @@ resource "forest_organisation_secret" "dash0" {
 
 ### Secret references in destinations
 
-After v0.3.19, a destination refers to a secret instead of holding its value. Put the reference in `metadata`, not `sensitive_metadata`: it is only a name, and in `metadata` Terraform tracks it for drift.
+Since v0.3.20, a destination refers to a secret instead of holding its value. Put the reference in `metadata`, not `sensitive_metadata`: it is only a name, and in `metadata` Terraform tracks it for drift.
 
 ```hcl
 resource "forest_organisation_secret" "forest_runs_token" {
@@ -137,13 +137,13 @@ provider "forest" {
 }
 ```
 
-The destination forwards its metadata as `TF_VAR_*`. Store the app token as an organisation secret and set the destination's metadata `forest_token = secret://<organisation>/<secret>` (after v0.3.19; older servers need it as sensitive metadata); it never reaches the repository or the state. Don't commit `.terraform.lock.hcl` for this provider: each server build ships its own binary, and a lock file from another build would refuse it.
+The destination forwards its metadata as `TF_VAR_*`. Store the app token as an organisation secret and set the destination's metadata `forest_token = secret://<organisation>/<secret>` (since v0.3.20; older servers need it as sensitive metadata); it never reaches the repository or the state. Don't commit `.terraform.lock.hcl` for this provider: each server build ships its own binary, and a lock file from another build would refuse it.
 
 Create that destination by hand rather than in the same configuration, so an apply can't remove the destination it runs on.
 
 ## Things to know
 
-- **Replacing a trigger or policy under the same name** needs forest-server after v0.3.19. Older servers keep a deleted trigger's or policy's name reserved, so the re-create fails.
+- **Replacing a trigger or policy under the same name** needs forest-server v0.3.20 or later. Older servers keep a deleted trigger's or policy's name reserved, so the re-create fails.
 - **Removing plain metadata from a destination that has sensitive metadata** needs `sensitive_metadata` declared, so the provider can send the full set. Otherwise the plan errors rather than silently dropping the sensitive values.
 - **Triggers can't drop all their targets.** Forest keeps the previous targets when an update sends none; delete the trigger instead.
 - Integrations and event sinks are configured in the Forest UI. The provider doesn't manage them yet.

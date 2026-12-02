@@ -1,6 +1,6 @@
 # Manage Organisation Secrets
 
-After v0.3.19: how to store, replace and delete the credentials your organisation's integrations use, such as a Dash0 ingest token. Like GitHub Actions secrets, values are **write-only**: once saved, nobody can read a value back, organisation admins included. Integrations refer to a secret by its name.
+Since v0.3.20: how to store, replace and delete the credentials your organisation's integrations use, such as a Dash0 ingest token. Like GitHub Actions secrets, values are **write-only**: once saved, nobody can read a value back, organisation admins included. Integrations refer to a secret by its name.
 
 Background: [Organisation Secrets](../concepts/organisation-secrets.md). Server setup and the API: [Organisation Secrets reference](../reference/organisation-secrets.md).
 

@@ -123,7 +123,7 @@ DATABASE_URL=postgresql://devuser:devpassword@localhost:5432/dev
 NATS_URL=nats://localhost:4222
 FOREST_SERVICE_ACCOUNT_API_KEY=<optional>
 FOREST_RUNNER_TOKEN=<optional>
-# Organisation secrets (after v0.3.19): set one key provider, or leave both unset to keep the store off.
+# Organisation secrets (since v0.3.20): set one key provider, or leave both unset to keep the store off.
 # FOREST_SECRETS_MASTER_KEY=<openssl rand -base64 32>
 # FOREST_SECRETS_KMS_KEY_ID=<KMS key ARN or alias>
 # FOREST_SECRETS_DATA_KEY_MAX_AGE_DAYS=90

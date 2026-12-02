@@ -1,6 +1,6 @@
 # Integration events and event sinks
 
-forest-server after v0.3.19 (detect: the `classified as` log line); in Forage, a **Secrets** entry in Organisation settings. The Event sink card appears only when the operator offers a sink to the organisation.
+forest-server since v0.3.20 (detect: the `classified as` log line); in Forage, a **Secrets** entry in Organisation settings. The Event sink card appears only when the operator offers a sink to the organisation.
 
 ## What exists
 
@@ -18,7 +18,7 @@ forest-server after v0.3.19 (detect: the `classified as` log line); in Forage, a
   3. What does the delivery's status and last error say?
   4. Does the mapping's `service.name` match the service's own telemetry?
   A no-op redeploy correctly produces no marker.
-- **Credentials.** They are organisation secrets: write-only, encrypted by Forest, managed by org admins on the Secrets page, and picked by name as an integration's Credential. Nobody can read a value back. Never put a token in a mapping, `forest.cue` or a destination's metadata (after v0.3.19 a destination refers to a secret as `secret://<org>/<name>`; see `secrets.md`), and never print one. Guide: `apps/forest/docs/docs/guides/organisation-secrets.md`.
+- **Credentials.** They are organisation secrets: write-only, encrypted by Forest, managed by org admins on the Secrets page, and picked by name as an integration's Credential. Nobody can read a value back. Never put a token in a mapping, `forest.cue` or a destination's metadata (since v0.3.20 a destination refers to a secret as `secret://<org>/<name>`; see `secrets.md`), and never print one. Guide: `apps/forest/docs/docs/guides/organisation-secrets.md`.
 - **New sinks or organisations.** This is Forage operator configuration (`FORAGE_EVENT_SINKS` in infrastructure-platform), naming endpoint, headers and auth scheme but no credential. It is not a CLI command. Confirm with the user before changing it.
 
 There is no CLI for integrations yet; the Forage UI is the interface.

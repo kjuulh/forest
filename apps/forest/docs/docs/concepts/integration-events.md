@@ -1,6 +1,6 @@
 # Integration Events
 
-After v0.3.19, Forest tells other tools what it did through **integration events**: versioned records of outcomes that Forest is sure about. The first is "this release rolled a workload out". An organisation connects tools to those events with **event sink integrations**, each translating an event into the tool's payload with a small Rhai script. The first use is a deployment marker on Dash0 dashboards.
+Since v0.3.20, Forest tells other tools what it did through **integration events**: versioned records of outcomes that Forest is sure about. The first is "this release rolled a workload out". An organisation connects tools to those events with **event sink integrations**, each translating an event into the tool's payload with a small Rhai script. The first use is a deployment marker on Dash0 dashboards.
 
 ## Why not the release notifications?
 

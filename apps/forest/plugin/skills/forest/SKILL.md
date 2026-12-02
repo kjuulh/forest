@@ -19,7 +19,7 @@ Read only the task's reference, relative to this skill's directory (not the user
 | Shared tools: `forest global add/run/update/pin/ban`, **tool prereleases**, shims, shell integration | [references/tools.md](references/tools.md) |
 | Releasing: prepare/annotate/release, environments, destinations, `--set`, promotion, rollback, reading `release show` | [references/releases.md](references/releases.md) |
 | Triggers, pipelines, plan approval, policies (soak, branch), presets (org rule sets chosen by project tags) | [references/pipelines-and-policies.md](references/pipelines-and-policies.md) |
-| Organisation secrets: `forest secret set/list/delete`, `secret://` references in destination metadata, moving sensitive metadata into secrets (after v0.3.19) | [references/secrets.md](references/secrets.md) |
+| Organisation secrets: `forest secret set/list/delete`, `secret://` references in destination metadata, moving sensitive metadata into secrets (since v0.3.20) | [references/secrets.md](references/secrets.md) |
 | Deployment markers (Dash0) or other integrations: event sinks, Rhai mappings, deliveries | [references/integrations.md](references/integrations.md) |
 | Manage an org's environments, destinations, pipelines, policies, members or secrets as Terraform (`terraform-provider-forest`, `infrastructure-forest`) | [references/terraform-provider.md](references/terraform-provider.md) |
 | Something failed or looks wrong | [references/troubleshooting.md](references/troubleshooting.md) |

@@ -2,7 +2,7 @@
 
 An organisation's secrets are write-only values kept by Forest: org admins set and delete them, members list names and versions, and nobody can read a value back. Destinations, integrations and Terraform refer to a secret by name; Forest resolves the value at the moment of use and audits every use.
 
-Everything below is **after v0.3.19** (forest-server and CLI). Detect it with `forest secret --help` (the command exists) and `forest destination metadata --help`. On older servers a `secret://` value reaches Terraform as a literal string.
+Everything below is **since v0.3.20** (forest-server and CLI). Detect it with `forest secret --help` (the command exists) and `forest destination metadata --help`. On older servers a `secret://` value reaches Terraform as a literal string.
 
 ## CLI
 

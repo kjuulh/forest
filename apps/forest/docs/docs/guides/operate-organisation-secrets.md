@@ -1,6 +1,6 @@
 # Operate Organisation Secrets
 
-For people running forest-server (after v0.3.19). Organisation admins manage the secrets themselves: see [Manage organisation secrets](organisation-secrets.md). Background: [Organisation Secrets](../concepts/organisation-secrets.md).
+For people running forest-server (since v0.3.20). Organisation admins manage the secrets themselves: see [Manage organisation secrets](organisation-secrets.md). Background: [Organisation Secrets](../concepts/organisation-secrets.md).
 
 ## Choose a key provider
 

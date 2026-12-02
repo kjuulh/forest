@@ -16,7 +16,7 @@ project: sdk.#ForestProject & {
 }
 ```
 
-`forest release annotate` sends the project's metadata before it records the release, so a new tag takes effect on that release's triggers (forest CLI after v0.3.19). `forest publish` sends it too. Removing the tag removes the preset's resources from the project on the next sync.
+`forest release annotate` sends the project's metadata before it records the release, so a new tag takes effect on that release's triggers (forest CLI since v0.3.20). `forest publish` sends it too. Removing the tag removes the preset's resources from the project on the next sync.
 
 A selector can also include or exclude projects by name, match a name pattern or match other metadata. Tags are the usual way in, because the project owns the choice.
 

@@ -1,6 +1,6 @@
 # Integration Events Reference
 
-Forest after v0.3.19. Background: [Integration Events](../concepts/integration-events.md).
+Forest since v0.3.20. Background: [Integration Events](../concepts/integration-events.md).
 
 ## Event schema
 

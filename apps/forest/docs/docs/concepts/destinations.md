@@ -48,7 +48,7 @@ Common types:
 
 ## Terraform environment and AWS identity
 
-After v0.3.19, a `forest/terraform@1` run sees only system plumbing from forest-server's environment: `PATH`, `HOME`, temp directories, locale, time zone, CA bundle and proxies. It does not see the server's database URL, keys, `AWS_*` settings or `TF_*` settings. A project's Terraform is code its authors control.
+Since v0.3.20, a `forest/terraform@1` run sees only system plumbing from forest-server's environment: `PATH`, `HOME`, temp directories, locale, time zone, CA bundle and proxies. It does not see the server's database URL, keys, `AWS_*` settings or `TF_*` settings. A project's Terraform is code its authors control.
 
 AWS access comes from the destination's metadata:
 

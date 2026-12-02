@@ -1,6 +1,6 @@
 # Organisation Secrets Reference
 
-forest-server after v0.3.19. Background: [Organisation Secrets](../concepts/organisation-secrets.md).
+forest-server since v0.3.20. Background: [Organisation Secrets](../concepts/organisation-secrets.md).
 
 ## Names and values
 

@@ -1,6 +1,6 @@
 # Organisation Secrets
 
-After v0.3.19, each organisation can keep **secrets** in Forest: API tokens and keys that Forest features use on the organisation's behalf, such as an event sink's credential or a destination's deploy token. They work like GitHub Actions secrets:
+Since v0.3.20, each organisation can keep **secrets** in Forest: API tokens and keys that Forest features use on the organisation's behalf, such as an event sink's credential or a destination's deploy token. They work like GitHub Actions secrets:
 
 - **Write-only.** An organisation admin adds a value once and can replace or delete it. Nobody can read it back, admins included. Members see names, versions and who last changed each secret.
 - **Used, not handed out.** Only Forest itself reads a value, at the moment a feature needs it, for example when sending a delivery. Each read is recorded with its purpose.

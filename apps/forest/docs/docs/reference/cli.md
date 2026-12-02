@@ -395,7 +395,7 @@ every API client; the value itself is kept, and deploys still receive it. Read
 one back with `forest destination reveal`.
 
 A metadata value `secret://<organisation>/<name>` refers to an organisation
-secret and is resolved for each release (after v0.3.19). It is only a name, so
+secret and is resolved for each release (since v0.3.20). It is only a name, so
 it is shown even under a sensitive key. See
 [Organisation Secrets reference](organisation-secrets.md#secret-references).
 
@@ -410,7 +410,7 @@ forest destination reveal --organisation <ORG> --name <NAME> --key <KEY>
 
 ### `forest destination metadata move-to-secret`
 
-After v0.3.19, org Admin. Moves one stored metadata value into an organisation
+Since v0.3.20, org Admin. Moves one stored metadata value into an organisation
 secret on the server and replaces it with `secret://<ORG>/<SECRET>`. The value
 never reaches the CLI; the old value stays in the destination's history, so
 rotate the credential afterwards.
@@ -448,7 +448,7 @@ forest destination types
 
 ## `forest secret`
 
-After v0.3.19. Organisation secrets: write-only values that destinations and
+Since v0.3.20. Organisation secrets: write-only values that destinations and
 integrations refer to by name. Alias `forest secrets`. Each subcommand takes
 `-o/--organisation`, prompting when omitted.
 

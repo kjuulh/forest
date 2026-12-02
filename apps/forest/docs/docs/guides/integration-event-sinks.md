@@ -1,6 +1,6 @@
 # Send Deployment Events to Dash0
 
-How to put a marker on Dash0 dashboards each time Forest rolls one of your services out. It needs Forest after v0.3.19, and a Dash0 sink that the Forest operator has offered to your organisation. If the integrations page has no **Event sink** card, ask the operator ([For operators](#for-operators)).
+How to put a marker on Dash0 dashboards each time Forest rolls one of your services out. It needs Forest v0.3.20 or later, and a Dash0 sink that the Forest operator has offered to your organisation. If the integrations page has no **Event sink** card, ask the operator ([For operators](#for-operators)).
 
 Background: [Integration Events](../concepts/integration-events.md).
 

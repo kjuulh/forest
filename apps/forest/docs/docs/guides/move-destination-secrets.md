@@ -1,6 +1,6 @@
 # Move Destination Credentials into Secrets
 
-After v0.3.19: how to replace a credential a destination holds as sensitive metadata (an AWS secret key, a provider token, `forest_token`) with a reference to an organisation secret, without the value passing through your terminal.
+Since v0.3.20: how to replace a credential a destination holds as sensitive metadata (an AWS secret key, a provider token, `forest_token`) with a reference to an organisation secret, without the value passing through your terminal.
 
 You need to be an **organisation admin**. Background: [Organisation Secrets](../concepts/organisation-secrets.md).
 
