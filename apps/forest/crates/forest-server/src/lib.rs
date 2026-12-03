@@ -26,6 +26,7 @@ pub mod event_sinks;
 
 pub mod grpc;
 pub mod intent_coordinator;
+pub mod lifecycle;
 pub mod oauth_reaper;
 pub mod release_drain;
 pub mod release_reaper;

@@ -1,12 +1,16 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use forest_ecs_task::{EcsLifecycle, LocalTask, Timing};
+use forest_lifecycle::{Lifecycle, NoLifecycle};
 
 use crate::{
     checks::Checks,
     destinations::terraformv1::TerraformV1ServerState,
     grpc,
     intent_coordinator::IntentCoordinator,
+    lifecycle::LifecycleDriver,
     oauth_reaper::OAuthReaper,
-    release_drain::{AfterDrain, ReleaseDrain},
+    release_drain::{AfterDrain, HANDOVER_GRACE, INTERRUPT_GRACE, ReleaseDrain},
     release_reaper::ReleaseReaper,
     replicas::ReplicaHeartbeat,
     runner_manager::RunnerManager,
@@ -37,9 +41,22 @@ pub struct ServeCommand {
 
     /// Seconds in-flight releases get to finish after SIGTERM before they are
     /// interrupted and failed. The process exits within this plus 25 seconds,
-    /// so the orchestrator's stop timeout must be at least that.
-    #[arg(long, env = "FOREST_DRAIN_TIMEOUT_SECS", default_value_t = 90)]
+    /// so the platform's stop grace period must be at least that. A lifecycle
+    /// with a shorter stop budget lowers it to fit.
+    #[arg(long, env = "FOREST_DRAIN_TIMEOUT_SECS", default_value_t = 1200)]
     drain_timeout_secs: u64,
+
+    /// How the platform running this process tells it to stop claiming
+    /// releases. `none` relies on SIGTERM alone. `ecs` adds ECS task
+    /// protection while releases are held and pauses claiming once ECS stops
+    /// the task or a newer deployment of its service takes over.
+    #[arg(long, env = "FOREST_LIFECYCLE", value_enum, default_value_t = LifecycleKind::None)]
+    lifecycle: LifecycleKind,
+
+    /// Seconds ECS waits between SIGTERM and SIGKILL (the task's stopTimeout;
+    /// at most 120 on Fargate). Caps the drain so releases get SIGINT first.
+    #[arg(long, env = "FOREST_ECS_STOP_BUDGET_SECS", default_value_t = 120)]
+    ecs_stop_budget_secs: u64,
 
     /// Days after which an organisation secret is re-sealed under a fresh
     /// data key and the current KMS key material. At least 1.
@@ -51,6 +68,12 @@ pub struct ServeCommand {
     secrets_data_key_max_age_days: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum LifecycleKind {
+    None,
+    Ecs,
+}
+
 impl ServeCommand {
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -58,74 +81,114 @@ impl ServeCommand {
             "FOREST_SECRETS_DATA_KEY_MAX_AGE_DAYS must be at least 1"
         );
         let runner_manager = RunnerManager::new();
-        let drain = ReleaseDrain::new(Duration::from_secs(self.drain_timeout_secs));
+        let ecs = match self.lifecycle {
+            LifecycleKind::None => None,
+            LifecycleKind::Ecs => {
+                let task = LocalTask::from_env().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "FOREST_LIFECYCLE=ecs needs {} and {}, which only ECS sets",
+                        forest_ecs_task::METADATA_ENV,
+                        forest_ecs_task::AGENT_ENV
+                    )
+                })?;
+                Some(EcsLifecycle::new(
+                    Arc::new(task),
+                    Timing {
+                        stop_budget: Duration::from_secs(self.ecs_stop_budget_secs),
+                        ..Timing::default()
+                    },
+                ))
+            }
+        };
+        if ecs.is_none() && std::env::var_os(forest_ecs_task::METADATA_ENV).is_some() {
+            tracing::warn!(
+                drain_timeout_secs = self.drain_timeout_secs,
+                "running on ECS without FOREST_LIFECYCLE=ecs: deploys do not wait for releases, \
+                 and a drain longer than the task's stopTimeout ends in SIGKILL"
+            );
+        }
+        let lifecycle: Arc<dyn Lifecycle> = match &ecs {
+            Some(ecs) => Arc::new(ecs.clone()),
+            None => Arc::new(NoLifecycle::default()),
+        };
+        let drain = ReleaseDrain::with_lifecycle(
+            Duration::from_secs(self.drain_timeout_secs),
+            INTERRUPT_GRACE,
+            HANDOVER_GRACE,
+            lifecycle,
+        );
 
         tracing::info!(
-            drain_timeout_secs = self.drain_timeout_secs,
+            drain_timeout_secs = drain.timeout().as_secs(),
             shutdown_budget_secs = drain.shutdown_budget().as_secs(),
+            lifecycle = if ecs.is_some() { "ecs" } else { "none" },
             "graceful drain configured"
         );
 
-        notmad::Mad::builder()
-            .add_conditional(
-                state.secret_store.is_configured(),
-                crate::secrets::rotator::SecretRotator::new(
-                    state.secret_store.clone(),
-                    Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
+        let mut mad = notmad::Mad::builder();
+        if let Some(ecs) = ecs {
+            mad.add(AfterDrain::new(&drain, ecs));
+        }
+        mad.add_conditional(
+            state.secret_store.is_configured(),
+            crate::secrets::rotator::SecretRotator::new(
+                state.secret_store.clone(),
+                Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
+            ),
+        )
+        .add(AfterDrain::new(
+            &drain,
+            grpc::GrpcServer {
+                host: self.host,
+                state: state.clone(),
+                runner_manager: runner_manager.clone(),
+            },
+        ))
+        .add(AfterDrain::new(
+            &drain,
+            ServeHttp {
+                host: self.http_host,
+                object_store: state.object_store.clone(),
+                db: state.db.clone(),
+            },
+        ))
+        .add(AfterDrain::new(
+            &drain,
+            Checks {
+                state: state.clone(),
+                drain: drain.clone(),
+            },
+        ))
+        .add(AfterDrain::new(
+            &drain,
+            state.terraform_v1_server(self.terraform_host),
+        ))
+        .add(state.scheduler(
+            runner_manager.clone(),
+            self.disable_in_process,
+            drain.clone(),
+        ))
+        .add(ReleaseReaper::new(state, runner_manager.clone()))
+        .add(OAuthReaper::new(state))
+        .add(
+            crate::services::integration_events::IntegrationEventRecorder::new(
+                crate::services::integration_events::IntegrationEvents::new(
+                    state.db.clone(),
+                    state.event_store.clone(),
                 ),
-            )
-            .add(AfterDrain::new(
-                &drain,
-                grpc::GrpcServer {
-                    host: self.host,
-                    state: state.clone(),
-                    runner_manager: runner_manager.clone(),
-                },
-            ))
-            .add(AfterDrain::new(
-                &drain,
-                ServeHttp {
-                    host: self.http_host,
-                    object_store: state.object_store.clone(),
-                    db: state.db.clone(),
-                },
-            ))
-            .add(AfterDrain::new(
-                &drain,
-                Checks {
-                    state: state.clone(),
-                    drain: drain.clone(),
-                },
-            ))
-            .add(AfterDrain::new(
-                &drain,
-                state.terraform_v1_server(self.terraform_host),
-            ))
-            .add(state.scheduler(
-                runner_manager.clone(),
-                self.disable_in_process,
-                drain.clone(),
-            ))
-            .add(ReleaseReaper::new(state, runner_manager.clone()))
-            .add(OAuthReaper::new(state))
-            .add(
-                crate::services::integration_events::IntegrationEventRecorder::new(
-                    crate::services::integration_events::IntegrationEvents::new(
-                        state.db.clone(),
-                        state.event_store.clone(),
-                    ),
-                    state.nats.clone(),
-                ),
-            )
-            .add(IntentCoordinator::new(state))
-            .add(AfterDrain::new(&drain, state.drop_queue.clone()))
-            .add(AfterDrain::new(
-                &drain,
-                ReplicaHeartbeat::new(state.db.clone(), drain.clone()),
-            ))
-            .cancellation(Some(drain.shutdown_budget()))
-            .run()
-            .await?;
+                state.nats.clone(),
+            ),
+        )
+        .add(IntentCoordinator::new(state))
+        .add(AfterDrain::new(&drain, state.drop_queue.clone()))
+        .add(AfterDrain::new(
+            &drain,
+            ReplicaHeartbeat::new(state.db.clone(), drain.clone()),
+        ))
+        .add(AfterDrain::new(&drain, LifecycleDriver::new(drain.clone())))
+        .cancellation(Some(drain.shutdown_budget()))
+        .run()
+        .await?;
 
         Ok(())
     }

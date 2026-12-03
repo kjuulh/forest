@@ -364,6 +364,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-ecs"
+version = "1.154.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95278ccf395588c3d356bcf9e3d9409e90c926e314178b67e3d5964cd1780ebe"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http 1.4.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-kms"
 version = "1.127.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1740,6 +1765,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "forest-ecs-task"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-config",
+ "aws-sdk-ecs",
+ "axum",
+ "forest-lifecycle",
+ "notmad",
+ "reqwest 0.13.3",
+ "rustls 0.23.40",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "forest-grpc-interface"
 version = "0.1.0"
 dependencies = [
@@ -1753,6 +1798,15 @@ dependencies = [
 [[package]]
 name = "forest-hello"
 version = "0.1.0"
+
+[[package]]
+name = "forest-lifecycle"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "tokio",
+]
 
 [[package]]
 name = "forest-manifest"
@@ -1858,7 +1912,9 @@ dependencies = [
  "dotenvy",
  "drop-queue",
  "ed25519-dalek",
+ "forest-ecs-task",
  "forest-grpc-interface",
+ "forest-lifecycle",
  "forest-manifest",
  "forest-models",
  "forest-policy",
@@ -4037,6 +4093,8 @@ dependencies = [
  "rustls 0.23.40",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls 0.26.4",

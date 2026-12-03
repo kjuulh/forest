@@ -142,13 +142,32 @@ This prevents releases from being permanently stuck if a runner crashes. A reape
 
 ## Server restarts
 
-Since forest-server after v0.3.18, a server that receives SIGTERM (a deploy or scale-in) drains instead of dropping the releases it is running:
+forest-server is a binary that some deployment starts and stops: an ECS service, Kubernetes, systemd. Forest never creates, scales or stops its own replicas. What it promises is a drain contract.
+
+Since forest-server after v0.3.18, a server that receives SIGTERM drains instead of dropping the releases it is running:
 
 1. It stops claiming queued releases at once, so another replica picks them up, and its health check reports `accepting-releases` as unhealthy.
-2. Releases already running inside the server get `FOREST_DRAIN_TIMEOUT_SECS` (default 90 seconds, flag `--drain-timeout-secs`) to finish and are recorded as usual.
+2. Releases already running inside the server get the drain timeout to finish and are recorded as usual. The timeout is `FOREST_DRAIN_TIMEOUT_SECS` (flag `--drain-timeout-secs`): 1200 seconds (20 minutes) by default after v0.3.21, and 90 seconds in v0.3.21 and earlier.
 3. A release still running after that is interrupted: Terraform gets SIGINT and up to 15 seconds to stop cleanly, save its state and release its state lock.
 4. Whatever is left then fails immediately with "interrupted by forest-server shutdown" and a `RELEASE_FAILED` notification, rather than 90 seconds later as "release heartbeat lost". The next queued release for that destination starts on another replica.
 
+The server exits within the drain timeout plus 25 seconds, so the platform's stop grace period must be at least that: `terminationGracePeriodSeconds` on Kubernetes, `TimeoutStopSec` on systemd, `stopTimeout` on ECS on EC2. With the default, give it about 21 minutes, and a deploy waits up to 20 minutes for a running step.
+
+### Lifecycle adapters
+
+Some platforms cannot wait that long. After v0.3.21, `FOREST_LIFECYCLE` (flag `--lifecycle`) selects an adapter that hears from the platform earlier. The default, `none`, relies on SIGTERM alone.
+
+`ecs` is for ECS on Fargate, which sends SIGKILL at most 120 seconds after SIGTERM:
+
+- **Protection while busy.** Every release the server claims sets ECS task scale-in protection for 20 minutes from that claim, and protection is turned off once the server holds nothing. ECS deployments and scale-in skip protected tasks, so a deploy waits up to 20 minutes for the newest step instead of stopping the task under it. Protection is not renewed: after 20 minutes ECS may stop the task, and the SIGTERM steps above apply.
+- **Stopping claims early.** The server stops claiming once ECS marks its task to stop, which comes before SIGTERM. It also pauses while a newer deployment of its service is running a task, and claims again if that deployment fails or is rolled back. A paused server keeps serving everything else, including the Terraform state backend its running releases use.
+- **A claim it cannot protect is refused**, and the release stays queued for another replica. The task role needs `ecs:UpdateTaskProtection` and `ecs:DescribeTasks` on the cluster's tasks, and `ecs:DescribeServices` on the service.
+- **The drain after SIGTERM is cut to fit** `FOREST_ECS_STOP_BUDGET_SECS` (default 120; set it to the task's `stopTimeout`): about 85 seconds, so Terraform still gets SIGINT before ECS sends SIGKILL.
+
+Protection does not hold off `StopTask`, a failed health check, Fargate task retirement, a lost host or an out-of-memory kill. Those take the SIGTERM path, and on ECS that drain is the short one.
+
 Interrupted releases are failed, not re-queued: a half-applied Terraform run, a saved plan that no longer matches state, or a provider call already in flight is not safe to start again without someone looking at it. Re-run the release once you have checked the destination. If Terraform had to be killed rather than stopping on SIGINT, its state lock stayed held on forest-server v0.3.18 and earlier and needed `forest state unlock`; after v0.3.18 the replica releases the lock itself once Terraform has exited or been killed, and a lock left by a replica that disappeared is cleared by the next release once that replica has marked itself stopped or been silent for `FOREST_REPLICA_GONE_SECS` (default 20 minutes) (see [State locks](destinations.md#state-locks)). The reaper never removes locks.
 
-The server exits within the drain timeout plus 25 seconds, so the orchestrator's stop timeout must be at least that (120 seconds on ECS with the default). Remote runners are not failed when the server they are connected to shuts down: the server closes their stream after the drain and they reconnect to another replica. A runner reconnects only after the release it is running ends, so a remote release that outlives the drain by more than the 90-second heartbeat window is still reaped.
+Remote runners are not failed when the server they are connected to shuts down: the server closes their stream after the drain and they reconnect to another replica. A runner reconnects only after the release it is running ends, so a remote release that outlives the drain by more than the 90-second heartbeat window is still reaped.
+
+Why it works this way, and what comes next, is recorded in the `release-runners` decision in the repository's knowledge bundle (`docs/decisions/release-runners.md`).

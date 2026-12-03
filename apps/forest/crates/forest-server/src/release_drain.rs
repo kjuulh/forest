@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -8,15 +9,19 @@ use std::{
     time::Duration,
 };
 
+use forest_lifecycle::{Admission, Lifecycle, NoLifecycle};
 use futures::FutureExt;
 
 use notmad::{Component, ComponentInfo, MadError};
+use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(15);
 pub const HANDOVER_GRACE: Duration = Duration::from_secs(5);
 pub const EXIT_MARGIN: Duration = Duration::from_secs(5);
+/// Left unused of a lifecycle's stop budget, for SIGTERM delivery and teardown.
+pub const STOP_BUDGET_SLACK: Duration = Duration::from_secs(10);
 
 pub const INTERRUPTED: &str = "interrupted by forest-server shutdown";
 
@@ -30,6 +35,56 @@ pub enum DrainOutcome {
     Interrupted,
     HandedOver,
     Stuck,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    Draining,
+    Stopping,
+    Paused,
+}
+
+impl fmt::Display for Closed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Closed::Draining => "draining for shutdown",
+            Closed::Stopping => "the platform is stopping this process",
+            Closed::Paused => "the platform paused claiming",
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum Refusal {
+    Closed(Closed),
+    Lifecycle(anyhow::Error),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::Closed(closed) => closed.fmt(f),
+            Refusal::Lifecycle(e) => write!(f, "the lifecycle refused the claim: {e:#}"),
+        }
+    }
+}
+
+pub struct ClaimGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        self.inner.claims.send_modify(|held| *held -= 1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signalled {
+    Idle,
+    Busy,
+    /// A signal failed after it may have reached the platform.
+    Unknown,
 }
 
 #[derive(Clone)]
@@ -47,6 +102,11 @@ struct Inner {
     drained: CancellationToken,
     stopped_every_release: AtomicBool,
     tracker: TaskTracker,
+    stopping: AtomicBool,
+    paused: AtomicBool,
+    claims: watch::Sender<usize>,
+    lifecycle: Arc<dyn Lifecycle>,
+    busy: tokio::sync::Mutex<Signalled>,
 }
 
 impl ReleaseDrain {
@@ -59,6 +119,26 @@ impl ReleaseDrain {
         interrupt_grace: Duration,
         handover_grace: Duration,
     ) -> Self {
+        Self::with_lifecycle(
+            timeout,
+            interrupt_grace,
+            handover_grace,
+            Arc::new(NoLifecycle::default()),
+        )
+    }
+
+    pub fn with_lifecycle(
+        timeout: Duration,
+        interrupt_grace: Duration,
+        handover_grace: Duration,
+        lifecycle: Arc<dyn Lifecycle>,
+    ) -> Self {
+        let timeout = match lifecycle.stop_budget() {
+            Some(budget) => timeout.min(budget.saturating_sub(
+                interrupt_grace + handover_grace + EXIT_MARGIN + STOP_BUDGET_SLACK,
+            )),
+            None => timeout,
+        };
         Self {
             inner: Arc::new(Inner {
                 timeout,
@@ -70,8 +150,18 @@ impl ReleaseDrain {
                 drained: CancellationToken::new(),
                 stopped_every_release: AtomicBool::new(false),
                 tracker: TaskTracker::new(),
+                stopping: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+                claims: watch::Sender::new(0),
+                lifecycle,
+                busy: tokio::sync::Mutex::new(Signalled::Idle),
             }),
         }
+    }
+
+    /// May be lower than configured, to fit the lifecycle's stop budget.
+    pub fn timeout(&self) -> Duration {
+        self.inner.timeout
     }
 
     pub fn shutdown_budget(&self) -> Duration {
@@ -80,6 +170,103 @@ impl ReleaseDrain {
 
     pub fn is_draining(&self) -> bool {
         self.inner.draining.is_cancelled()
+    }
+
+    pub fn accepting_work(&self) -> Result<(), Closed> {
+        if self.is_draining() {
+            Err(Closed::Draining)
+        } else if self.inner.stopping.load(Ordering::SeqCst) {
+            Err(Closed::Stopping)
+        } else if self.inner.paused.load(Ordering::SeqCst) {
+            Err(Closed::Paused)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn mark_stopping(&self) {
+        if !self.inner.stopping.swap(true, Ordering::SeqCst) {
+            tracing::info!(
+                held = self.held(),
+                "the platform is stopping this process: no new releases are claimed, \
+                 in-flight releases continue"
+            );
+        }
+    }
+
+    pub fn set_admission(&self, admission: &Admission) {
+        let paused = matches!(admission, Admission::Paused(_));
+        if self.inner.paused.swap(paused, Ordering::SeqCst) == paused {
+            return;
+        }
+        match admission {
+            Admission::Paused(reason) => tracing::info!(
+                held = self.held(),
+                %reason,
+                "claiming paused: no new releases are claimed, in-flight releases continue"
+            ),
+            Admission::Accepting => tracing::info!("claiming resumed"),
+        }
+    }
+
+    /// Claims in progress plus releases running in this process.
+    pub fn held(&self) -> usize {
+        *self.inner.claims.borrow()
+    }
+
+    pub fn watch_held(&self) -> watch::Receiver<usize> {
+        self.inner.claims.subscribe()
+    }
+
+    pub fn lifecycle(&self) -> Arc<dyn Lifecycle> {
+        self.inner.lifecycle.clone()
+    }
+
+    /// Every claim signals busy, so a platform deadline counts from the newest
+    /// claim. Hold the guard until the release is finished or handed off.
+    pub async fn begin_claim(&self) -> Result<ClaimGuard, Refusal> {
+        self.accepting_work().map_err(Refusal::Closed)?;
+        self.inner.claims.send_modify(|held| *held += 1);
+        let guard = ClaimGuard {
+            inner: self.inner.clone(),
+        };
+        {
+            let mut busy = self.inner.busy.lock().await;
+            if let Err(e) = self.inner.lifecycle.on_busy(true).await {
+                *busy = Signalled::Unknown;
+                return Err(Refusal::Lifecycle(e));
+            }
+            *busy = Signalled::Busy;
+        }
+        match self.inner.lifecycle.is_stopping().await {
+            Ok(false) => {}
+            Ok(true) => {
+                self.mark_stopping();
+                return Err(Refusal::Closed(Closed::Stopping));
+            }
+            Err(e) => return Err(Refusal::Lifecycle(e)),
+        }
+        self.accepting_work().map_err(Refusal::Closed)?;
+        Ok(guard)
+    }
+
+    /// Signals idle once nothing is held. Safe to call repeatedly: it retries
+    /// a failed signal and does nothing when already idle.
+    pub async fn go_idle(&self) -> anyhow::Result<()> {
+        let mut busy = self.inner.busy.lock().await;
+        if *busy == Signalled::Idle || self.held() > 0 {
+            return Ok(());
+        }
+        match self.inner.lifecycle.on_busy(false).await {
+            Ok(()) => {
+                *busy = Signalled::Idle;
+                Ok(())
+            }
+            Err(e) => {
+                *busy = Signalled::Unknown;
+                Err(e)
+            }
+        }
     }
 
     pub fn draining(&self) -> CancellationToken {
@@ -451,6 +638,211 @@ mod tests {
             ensure_not_interrupted().is_ok(),
             "outside a release nothing is interrupted"
         );
+    }
+
+    mod claims {
+        use std::sync::Mutex;
+
+        use forest_ecs_task::{EcsLifecycle, Timing, fake::FakeTask};
+
+        use super::*;
+
+        fn ecs(task: &Arc<FakeTask>) -> ReleaseDrain {
+            ReleaseDrain::with_lifecycle(
+                DEFAULT_DRAIN_TIMEOUT,
+                INTERRUPT_GRACE,
+                HANDOVER_GRACE,
+                Arc::new(EcsLifecycle::new(task.clone(), Timing::default())),
+            )
+        }
+
+        #[tokio::test]
+        async fn stopping_closes_the_gate_for_good_and_a_pause_until_it_is_lifted() {
+            let drain = ReleaseDrain::new(DEFAULT_DRAIN_TIMEOUT);
+            assert_eq!(drain.accepting_work(), Ok(()));
+
+            drain.set_admission(&Admission::Paused("newer deployment".into()));
+            assert_eq!(drain.accepting_work(), Err(Closed::Paused));
+            assert!(matches!(
+                drain.begin_claim().await,
+                Err(Refusal::Closed(Closed::Paused))
+            ));
+            drain.set_admission(&Admission::Accepting);
+            assert_eq!(drain.accepting_work(), Ok(()));
+
+            drain.mark_stopping();
+            drain.set_admission(&Admission::Accepting);
+            assert_eq!(drain.accepting_work(), Err(Closed::Stopping));
+        }
+
+        #[tokio::test]
+        async fn a_claim_is_held_until_its_guard_drops() {
+            let drain = ReleaseDrain::new(DEFAULT_DRAIN_TIMEOUT);
+            let first = drain.begin_claim().await.unwrap();
+            let second = drain.begin_claim().await.unwrap();
+            assert_eq!(drain.held(), 2);
+            drop(first);
+            assert_eq!(drain.held(), 1);
+            drop(second);
+            assert_eq!(drain.held(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_task_ecs_stops_while_protection_lands_refuses_the_claim() {
+            let task = Arc::new(FakeTask::running());
+            let drain = ecs(&task);
+            task.stop_on_protect();
+
+            assert!(matches!(
+                drain.begin_claim().await,
+                Err(Refusal::Closed(Closed::Stopping))
+            ));
+            assert_eq!(drain.held(), 0, "the refused claim holds nothing");
+            assert_eq!(drain.accepting_work(), Err(Closed::Stopping));
+
+            drain.go_idle().await.unwrap();
+            assert!(
+                !task.protected(),
+                "the refused claim's protection is dropped"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_claim_that_cannot_be_protected_on_ecs_is_refused_and_only_that_claim() {
+            let task = Arc::new(FakeTask::running());
+            let drain = ecs(&task);
+            task.fail_protection(true);
+
+            assert!(matches!(
+                drain.begin_claim().await,
+                Err(Refusal::Lifecycle(_))
+            ));
+            assert_eq!(drain.held(), 0);
+            assert_eq!(drain.accepting_work(), Ok(()));
+
+            task.fail_protection(false);
+            drain.go_idle().await.unwrap();
+            assert_eq!(
+                task.protection_calls(),
+                vec![false],
+                "a failed request may have landed, so idle still unprotects"
+            );
+            drain
+                .begin_claim()
+                .await
+                .expect("admitted once protection works");
+        }
+
+        #[tokio::test]
+        async fn a_claim_whose_stop_check_fails_on_ecs_is_refused() {
+            let task = Arc::new(FakeTask::running());
+            let drain = ecs(&task);
+            task.fail_metadata(true);
+            assert!(matches!(
+                drain.begin_claim().await,
+                Err(Refusal::Lifecycle(_))
+            ));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn every_claim_restarts_the_protection_deadline_and_idle_ends_it() {
+            let task = Arc::new(FakeTask::running());
+            let drain = ecs(&task);
+
+            let a = drain.begin_claim().await.unwrap();
+            tokio::time::advance(Duration::from_secs(19 * 60)).await;
+            let claimed_b = tokio::time::Instant::now();
+            let b = drain.begin_claim().await.unwrap();
+
+            let last = *task.protection_expiries().last().unwrap();
+            assert!(
+                last >= claimed_b + Duration::from_secs(20 * 60),
+                "step B gets its own 20 minutes, not what is left of A's"
+            );
+
+            drop(a);
+            drain.go_idle().await.unwrap();
+            assert!(task.protected(), "B is still held");
+            drop(b);
+            drain.go_idle().await.unwrap();
+            assert_eq!(task.protection_calls(), vec![true, true, false]);
+        }
+
+        struct SlowLifecycle {
+            calls: Mutex<Vec<bool>>,
+            admission: watch::Sender<Admission>,
+            idle_started: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl Lifecycle for SlowLifecycle {
+            async fn on_busy(&self, busy: bool) -> anyhow::Result<()> {
+                if !busy {
+                    self.idle_started.notify_one();
+                }
+                tokio::time::sleep(Duration::from_millis(if busy { 30 } else { 50 })).await;
+                self.calls.lock().unwrap().push(busy);
+                Ok(())
+            }
+
+            async fn is_stopping(&self) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+
+            fn admission(&self) -> watch::Receiver<Admission> {
+                self.admission.subscribe()
+            }
+        }
+
+        #[tokio::test]
+        async fn interleaved_claims_and_idle_signals_leave_the_last_signal_matching_the_count() {
+            let lifecycle = Arc::new(SlowLifecycle {
+                calls: Mutex::new(Vec::new()),
+                admission: watch::Sender::new(Admission::Accepting),
+                idle_started: tokio::sync::Notify::new(),
+            });
+            let drain = ReleaseDrain::with_lifecycle(
+                DEFAULT_DRAIN_TIMEOUT,
+                INTERRUPT_GRACE,
+                HANDOVER_GRACE,
+                lifecycle.clone(),
+            );
+
+            let first = drain.begin_claim().await.unwrap();
+            drop(first);
+            let idle = tokio::spawn({
+                let drain = drain.clone();
+                async move { drain.go_idle().await }
+            });
+            lifecycle.idle_started.notified().await;
+            let second = drain.begin_claim().await.unwrap();
+            idle.await.unwrap().unwrap();
+            drain.go_idle().await.unwrap();
+
+            assert_eq!(drain.held(), 1);
+            assert_eq!(
+                *lifecycle.calls.lock().unwrap(),
+                vec![true, false, true],
+                "the claim that raced the idle signal sent its busy signal after it"
+            );
+            drop(second);
+            drain.go_idle().await.unwrap();
+            assert_eq!(lifecycle.calls.lock().unwrap().last(), Some(&false));
+        }
+
+        #[test]
+        fn the_drain_after_sigterm_fits_the_lifecycles_stop_budget() {
+            let task = Arc::new(FakeTask::running());
+            let fargate = ecs(&task);
+            assert_eq!(fargate.timeout(), Duration::from_secs(85));
+            assert!(
+                fargate.shutdown_budget() < Duration::from_secs(120),
+                "SIGINT and the handover finish before Fargate's SIGKILL"
+            );
+
+            let anywhere = ReleaseDrain::new(DEFAULT_DRAIN_TIMEOUT);
+            assert_eq!(anywhere.timeout(), Duration::from_secs(1200));
+        }
     }
 
     struct Probe {

@@ -143,10 +143,65 @@ jobs:
             --query 'service.deployments[0].[id,status,taskDefinition]' \
             --output text
 
-      - name: Wait for service stability
+      # A forest replica holding a release keeps ECS task protection for up to
+      # 20 minutes after its newest claim, and ECS waits for it before
+      # stopping the task. `aws ecs wait services-stable` gives up after 10
+      # minutes, so this waits for the new deployment's tasks to be healthy and
+      # then counts the deploy done once every task left from older deployments
+      # is either gone or protected, and names those tasks. A service whose
+      # tasks report no health status only finishes when fully stable.
+      - name: Wait for the deployment
         if: steps.guard.outputs.deploy == 'true'
+        env:
+          SERVICE: ${{ inputs.service }}
         run: |
-          aws ecs wait services-stable \
-            --cluster "$ECS_CLUSTER" \
-            --services "${{ inputs.service }}" \
-            --region "$AWS_REGION"
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 25 * 60 ))
+          while :; do
+            svc=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$SERVICE" \
+              --region "$AWS_REGION" --query 'services[0]' --output json)
+            primary=$(jq -r '.deployments[] | select(.status == "PRIMARY")' <<<"$svc")
+            primary_id=$(jq -r '.id' <<<"$primary")
+            rollout=$(jq -r '.rolloutState // ""' <<<"$primary")
+            running=$(jq -r '.runningCount' <<<"$primary")
+            desired=$(jq -r '.desiredCount' <<<"$primary")
+            deployments=$(jq '.deployments | length' <<<"$svc")
+
+            if [ "$rollout" = "FAILED" ]; then
+              echo "::error::deployment $primary_id failed: $(jq -r '.rolloutStateReason // ""' <<<"$primary")"
+              exit 1
+            fi
+            if [ "$deployments" -eq 1 ] && [ "$running" -eq "$desired" ]; then
+              echo "$SERVICE is stable on $primary_id"
+              exit 0
+            fi
+
+            arns=$(aws ecs list-tasks --cluster "$ECS_CLUSTER" --service-name "$SERVICE" \
+              --desired-status RUNNING --region "$AWS_REGION" --query 'taskArns' --output json)
+            if [ "$running" -ge "$desired" ] && [ "$(jq length <<<"$arns")" -gt 0 ]; then
+              tasks=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks $(jq -r '.[]' <<<"$arns") \
+                --region "$AWS_REGION" --output json)
+              healthy=$(jq --arg p "$primary_id" \
+                '[.tasks[] | select(.startedBy == $p)] | length > 0 and all(.healthStatus == "HEALTHY")' <<<"$tasks")
+              old=$(jq --arg p "$primary_id" '[.tasks[] | select(.startedBy != $p) | .taskArn]' <<<"$tasks")
+              if [ "$healthy" = true ] && [ "$(jq length <<<"$old")" -gt 0 ]; then
+                protection=$(aws ecs get-task-protection --cluster "$ECS_CLUSTER" \
+                  --tasks $(jq -r '.[]' <<<"$old") --region "$AWS_REGION" --output json)
+                if jq -e '[.protectedTasks[] | .protectionEnabled] | all' <<<"$protection" >/dev/null \
+                  && [ "$(jq '.protectedTasks | length' <<<"$protection")" -eq "$(jq length <<<"$old")" ]; then
+                  echo "$primary_id runs $running/$desired healthy; older tasks finish their releases under protection and stop by themselves:"
+                  jq -r '.protectedTasks[] | "  \(.taskArn) protected until \(.expirationDate)"' <<<"$protection"
+                  exit 0
+                fi
+              fi
+            fi
+
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::$SERVICE did not settle within 25 minutes"
+              aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$SERVICE" \
+                --region "$AWS_REGION" --query 'services[0].events[:10].[createdAt,message]' --output text
+              exit 1
+            fi
+            echo "waiting: $primary_id runs $running/$desired, $deployments deployments"
+            sleep 15
+          done

@@ -1858,6 +1858,8 @@ async fn command(
         .env("TF_HTTP_LOCK_METHOD", "POST")
         .env("TF_HTTP_UNLOCK_METHOD", "POST")
         .env("TF_HTTP_USERNAME", "forest-terraform-v1")
+        .env("TF_HTTP_RETRY_MAX", "10")
+        .env("TF_HTTP_RETRY_WAIT_MAX", "30")
         .env("CI", "true");
     for (k, v) in tf_envs {
         cmd.env(k, v);

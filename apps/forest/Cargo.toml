@@ -29,6 +29,8 @@ forest-policy = { path = "crates/forest-policy" }
 forest-build-core = { path = "crates/forest-build-core" }
 forest-grpc-interface = { path = "crates/forest-grpc-interface" }
 forest-manifest = { path = "crates/forest-manifest" }
+forest-ecs-task = { path = "crates/forest-ecs-task" }
+forest-lifecycle = { path = "crates/forest-lifecycle" }
 forest-runner = { path = "crates/forest-runner" }
 forest-sdk = { path = "crates/forest-sdk" }
 forest-sdk-codegen = { path = "crates/forest-sdk-codegen" }

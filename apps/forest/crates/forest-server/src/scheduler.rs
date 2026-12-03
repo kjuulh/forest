@@ -103,8 +103,8 @@ impl Scheduler {
 
 impl SchedulerInner {
     async fn handle_release(&self, release_id: Uuid) -> anyhow::Result<()> {
-        if self.drain.is_draining() {
-            tracing::info!(%release_id, "draining for shutdown — leaving release queued for another replica");
+        if let Err(closed) = self.drain.accepting_work() {
+            tracing::info!(%release_id, "{closed} — leaving release queued for another replica");
             return Ok(());
         }
         tracing::debug!(%release_id, "scheduler picked up release");
@@ -268,10 +268,13 @@ impl SchedulerInner {
             project: project_name,
         };
 
-        if self.drain.is_draining() {
-            tracing::info!(%release_id, "draining for shutdown — leaving release queued for another replica");
-            return Ok(());
-        }
+        let _claim = match self.drain.begin_claim().await {
+            Ok(claim) => claim,
+            Err(refusal) => {
+                tracing::info!(%release_id, "{refusal} — leaving release queued for another replica");
+                return Ok(());
+            }
+        };
 
         if let Some((runner_id, work_sender)) = self.runner_manager.try_assign(&dest_index).await {
             if let Err(e) = self
@@ -438,8 +441,8 @@ impl SchedulerInner {
             return Ok(());
         }
 
-        if self.drain.is_draining() {
-            tracing::info!(%release_id, "draining for shutdown — leaving release queued for another replica");
+        if let Err(closed) = self.drain.accepting_work() {
+            tracing::info!(%release_id, "{closed} — leaving release queued for another replica");
             return Ok(());
         }
 
@@ -723,7 +726,7 @@ impl Component for Scheduler {
 }
 
 async fn sweep_queued(inner: &SchedulerInner) -> anyhow::Result<()> {
-    if inner.drain.is_draining() {
+    if inner.drain.accepting_work().is_err() {
         return Ok(());
     }
 

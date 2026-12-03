@@ -8,6 +8,8 @@ forest-grpc-interface.workspace = true
 forest-manifest.workspace = true
 forest-models.workspace = true
 forest-policy.workspace = true
+forest-ecs-task.workspace = true
+forest-lifecycle.workspace = true
 forest-runner.workspace = true
 rustls.workspace = true
 mire.workspace = true
@@ -76,6 +78,8 @@ canopy-otel = { git = "https://github.com/understory-io/canopy-util-rs", version
 
 [dev-dependencies]
 tempfile = "3"
+forest-ecs-task = { workspace = true, features = ["fake"] }
+forest-lifecycle.workspace = true
 tower = { workspace = true, features = ["util"] }
 tokio-stream = "0.1"
 proptest = "1.11"

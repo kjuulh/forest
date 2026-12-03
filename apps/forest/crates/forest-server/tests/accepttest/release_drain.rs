@@ -6,7 +6,13 @@ use forest_grpc_interface::provider::{
     execute_event::Event,
 };
 use forest_grpc_interface::{CreateDestinationRequest, DestinationType};
-use forest_server::release_drain::{DrainOutcome, INTERRUPTED, ReleaseDrain};
+use std::sync::Arc;
+
+use forest_ecs_task::{EcsLifecycle, Timing, fake::FakeTask};
+use forest_lifecycle::Admission;
+use forest_server::release_drain::{
+    DrainOutcome, HANDOVER_GRACE, INTERRUPT_GRACE, INTERRUPTED, ReleaseDrain,
+};
 use forest_server::runner_manager::RunnerManager;
 use forest_server::scheduler::Scheduler;
 use futures::Stream;
@@ -225,6 +231,22 @@ impl Queued {
         hold.wait_for_a_claim(&self.fixture).await?;
         hold.tx.commit().await?;
         Ok(())
+    }
+
+    async fn release_the_hold(&mut self) -> anyhow::Result<()> {
+        let hold = self.hold.take().expect("the release is still held");
+        hold.tx.commit().await?;
+        Ok(())
+    }
+
+    async fn wait_for_a_refused_claim(&self, task: &FakeTask, scheduler: &Scheduler) {
+        for _ in 0..200 {
+            if task.protection_attempts() > 0 && scheduler.drain().held() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the scheduler never tried to claim the release");
     }
 
     async fn cancel_while_held(mut self) -> anyhow::Result<()> {
@@ -474,4 +496,110 @@ async fn a_draining_scheduler_claims_no_new_release() -> anyhow::Result<()> {
     assert_eq!(queued.assigned_events().await, 0);
 
     queued.cancel_while_held().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_scheduler_claims_no_new_release() -> anyhow::Result<()> {
+    let queued = Queued::new("finish").await?;
+    let drain = ReleaseDrain::new(Duration::from_secs(5));
+    drain.set_admission(&Admission::Paused("a newer deployment took over".into()));
+    let scheduler = queued.scheduler(drain);
+
+    scheduler.dispatch(queued.release_id);
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+
+    assert_eq!(
+        queued.status().await.0,
+        "QUEUED",
+        "a paused replica leaves the release for the current deployment"
+    );
+    assert_eq!(queued.assigned_events().await, 0);
+
+    queued.cancel_while_held().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_ecs_stops_while_its_claim_is_protected_leaves_the_release_queued()
+-> anyhow::Result<()> {
+    let mut queued = Queued::new("finish").await?;
+    let task = Arc::new(FakeTask::running());
+    task.stop_on_protect();
+    let scheduler = queued.scheduler(ReleaseDrain::with_lifecycle(
+        Duration::from_secs(5),
+        INTERRUPT_GRACE,
+        HANDOVER_GRACE,
+        Arc::new(EcsLifecycle::new(task.clone(), Timing::default())),
+    ));
+
+    queued.release_the_hold().await?;
+    scheduler.dispatch(queued.release_id);
+    queued.wait_for_a_refused_claim(&task, &scheduler).await;
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+
+    assert_eq!(task.protection_calls(), vec![true]);
+    assert_eq!(
+        queued.status().await.0,
+        "QUEUED",
+        "the re-check after protection saw STOPPED, so nothing was claimed"
+    );
+    assert_eq!(queued.assigned_events().await, 0);
+
+    queued.cleanup().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_that_cannot_be_protected_on_ecs_leaves_the_release_queued() -> anyhow::Result<()> {
+    let mut queued = Queued::new("finish").await?;
+    let task = Arc::new(FakeTask::running());
+    task.fail_protection(true);
+    let scheduler = queued.scheduler(ReleaseDrain::with_lifecycle(
+        Duration::from_secs(5),
+        INTERRUPT_GRACE,
+        HANDOVER_GRACE,
+        Arc::new(EcsLifecycle::new(task.clone(), Timing::default())),
+    ));
+
+    queued.release_the_hold().await?;
+    scheduler.dispatch(queued.release_id);
+    queued.wait_for_a_refused_claim(&task, &scheduler).await;
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+
+    assert_eq!(task.protection_calls(), Vec::<bool>::new());
+    assert_eq!(queued.status().await.0, "QUEUED");
+    assert_eq!(queued.assigned_events().await, 0);
+
+    queued.cleanup().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_process_release_stays_protected_until_it_finishes() -> anyhow::Result<()> {
+    let mut queued = Queued::new("finish").await?;
+    let task = Arc::new(FakeTask::running());
+    let scheduler = queued.scheduler(ReleaseDrain::with_lifecycle(
+        Duration::from_secs(20),
+        INTERRUPT_GRACE,
+        HANDOVER_GRACE,
+        Arc::new(EcsLifecycle::new(task.clone(), Timing::default())),
+    ));
+
+    scheduler.dispatch(queued.release_id);
+    queued.let_the_claim_through().await?;
+    queued.wait_until_running().await;
+    scheduler.drain().go_idle().await?;
+    assert_eq!(scheduler.drain().held(), 1, "the running release is held");
+    assert!(
+        task.protected(),
+        "an idle check while it runs keeps protection"
+    );
+
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+    assert_eq!(queued.status().await, ("SUCCEEDED".to_string(), None));
+    assert_eq!(scheduler.drain().held(), 0);
+    scheduler.drain().go_idle().await?;
+    assert_eq!(task.protection_calls(), vec![true, false]);
+
+    queued.cleanup().await;
+    Ok(())
 }
