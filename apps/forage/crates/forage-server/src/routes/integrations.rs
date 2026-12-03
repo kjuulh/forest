@@ -179,6 +179,9 @@ async fn list_integrations(
 
     let mut rows = Vec::new();
     for integ in integrations {
+        if integ.integration_type == IntegrationType::EventSink {
+            continue;
+        }
         let rules = store.list_rules(&integ.id).await.unwrap_or_default();
         rows.push(IntegrationRow {
             enabled_rules: rules.iter().filter(|r| r.enabled).count(),
@@ -188,6 +191,20 @@ async fn list_integrations(
             kind: integ.integration_type,
             enabled: integ.enabled,
         });
+    }
+
+    if let Some(sinks) = &state.event_sinks {
+        match sinks.list_event_sinks(&session.access_token, &org).await {
+            Ok(sinks) => rows.extend(sinks.into_iter().map(|s| IntegrationRow {
+                enabled_rules: 0,
+                total_rules: 0,
+                id: s.id,
+                name: s.name,
+                kind: IntegrationType::EventSink,
+                enabled: s.enabled,
+            })),
+            Err(e) => tracing::warn!(org = %org, error = %e, "listing event sinks from forest failed"),
+        }
     }
 
     let page = IntegrationsPage {
@@ -202,7 +219,7 @@ async fn list_integrations(
         error: query.error,
         integrations: rows,
         event_sinks_available: state.event_deliveries.is_some()
-            && !state.event_sinks.for_org(&org).is_empty(),
+            && !state.sink_kinds.for_org(&org).is_empty(),
     };
     Ok(Html(crate::views::pages::integrations::render(&page)).into_response())
 }
@@ -306,14 +323,38 @@ async fn integration_detail(
     require_integration_store(&state)?;
 
     let store = state.integration_store.as_ref().unwrap();
-    let integration = store.get_integration(&org, &id).await.map_err(|e| {
-        error_page(
-            &state,
-            axum::http::StatusCode::NOT_FOUND,
-            "Not found",
-            &report_error("get integration", &e),
-        )
-    })?;
+    let stored = store
+        .get_integration(&org, &id)
+        .await
+        .ok()
+        .filter(|i| i.integration_type != IntegrationType::EventSink);
+    let Some(integration) = stored else {
+        let query = super::event_sinks::DetailQuery {
+            saved: query.saved,
+            test: query.test,
+            error: query.error,
+        };
+        return match &state.event_sinks {
+            Some(sinks) => match sinks.get_event_sink(&session.access_token, &org, &id).await {
+                Ok(Some(sink)) => {
+                    super::event_sinks::detail_page(&state, &session, &org, &sink, query).await
+                }
+                Ok(None) => Err(error_page(
+                    &state,
+                    axum::http::StatusCode::NOT_FOUND,
+                    "Not found",
+                    "Integration not found.",
+                )),
+                Err(e) => Err(internal_error(&state, "get event sink", &e)),
+            },
+            None => Err(error_page(
+                &state,
+                axum::http::StatusCode::NOT_FOUND,
+                "Not found",
+                "Integration not found.",
+            )),
+        };
+    };
 
     let rules = store.list_rules(&id).await.unwrap_or_default();
     let deliveries = store.list_deliveries(&id, 20).await.unwrap_or_default();
@@ -349,13 +390,12 @@ async fn integration_detail(
                 .await;
         }
         IntegrationConfig::EventSink { .. } => {
-            let query = super::event_sinks::DetailQuery {
-                saved: query.saved,
-                test: query.test,
-                error: query.error,
-            };
-            return super::event_sinks::detail_page(&state, &session, &org, &integration, query)
-                .await;
+            return Err(error_page(
+                &state,
+                axum::http::StatusCode::NOT_FOUND,
+                "Not found",
+                "Integration not found.",
+            ));
         }
     };
     let sender = match &integration.config {

@@ -5,6 +5,7 @@ mod cli;
 mod compute_grpc;
 mod email_consumer;
 mod forest_client;
+mod forest_event_sinks;
 mod forest_secrets;
 mod oidc;
 mod notification_consumer;
@@ -76,22 +77,26 @@ async fn start_event_sinks(
         tracing::warn!(
             "FOREST_SERVICE_ACCOUNT_API_KEY not set — integration events are neither ingested nor delivered"
         );
-        return Ok(state.with_event_sinks(sinks, deliveries, None));
+        return Ok(state.with_event_delivery(sinks, deliveries, None));
     };
     let source = Arc::new(integration_events::ForestIntegrationEvents {
         grpc: forest_client.clone(),
         service_token: token.clone(),
     }) as Arc<dyn forage_core::integrations::event_sink::IntegrationEventSource>;
+    let definitions: Arc<dyn forage_core::integrations::event_sink::definitions::ForestEventSinks> =
+        forest_client.clone();
     mad.add(integration_events::IntegrationEventIngester {
         grpc: forest_client.clone(),
         service_token: token.clone(),
-        store: store.clone(),
+        store,
+        sinks: definitions.clone(),
         deliveries: deliveries.clone(),
     });
     mad.add(integration_events::EventDeliveryWorker {
-        store,
+        sinks: definitions,
+        service_token: token.clone(),
         deliveries: deliveries.clone(),
-        sinks: sinks.clone(),
+        kinds: sinks.clone(),
         secrets: Arc::new(forest_secrets::ForestSecretResolver {
             grpc: forest_client.clone(),
             service_token: token,
@@ -99,7 +104,7 @@ async fn start_event_sinks(
         http: integration_events::delivery_http_client(),
     });
     tracing::info!("event sink delivery enabled");
-    Ok(state.with_event_sinks(sinks, deliveries, Some(source)))
+    Ok(state.with_event_delivery(sinks, deliveries, Some(source)))
 }
 
 use forage_core::session::{FileSessionStore, SessionStore};
@@ -356,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
     .with_registry_client(forest_client.clone())
     .with_oauth_apps_client(forest_client.clone())
     .with_secrets_client(forest_client.clone())
+    .with_event_sinks_client(forest_client.clone())
     .with_forage_host(forage_host.clone());
 
     if let Some(key) = forest_client.service_account_key() {

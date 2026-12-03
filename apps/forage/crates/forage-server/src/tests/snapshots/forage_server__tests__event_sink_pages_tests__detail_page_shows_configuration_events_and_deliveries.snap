@@ -13,20 +13,21 @@ expression: masked_main(&html)
 <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke-width="2"></circle></svg>
 </div>
 <div>
-<h1 class="text-2xl font-bold">Dash0 deployments</h1>
+<h1 class="text-2xl font-bold">dash0-deployments</h1>
 <div class="flex items-center gap-2 mt-1">
 <span class="text-sm text-gray-500">Event sink · dash0-dev</span>
 <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-green-50 text-green-700">Active</span>
 </div>
+<p class="text-xs text-gray-400 mt-1">Can also be managed with Terraform: <code>forest_event_sink</code>, imported as <code>testorg/dash0-deployments</code>.</p>
 </div>
 </div>
 <div class="flex items-center gap-2 shrink-0">
-<form method="POST" action="/orgs/testorg/settings/integrations/UUID/toggle" class="inline">
+<form method="POST" action="/orgs/testorg/settings/integrations/UUID/event-sink/toggle" class="inline">
 <input type="hidden" name="_csrf" value="test-csrf">
 <input type="hidden" name="enabled" value="false">
 <button type="submit" class="px-3 py-1.5 text-sm border border-gray-300 rounded-md hover:bg-gray-50 transition-colors">Pause</button>
 </form>
-<form method="POST" action="/orgs/testorg/settings/integrations/UUID/delete" class="inline" data-confirm="Uninstall this integration? Its delivery history is deleted too.">
+<form method="POST" action="/orgs/testorg/settings/integrations/UUID/event-sink/delete" class="inline" data-confirm="Uninstall this event sink? Nothing more is delivered; its delivery history is kept.">
 <input type="hidden" name="_csrf" value="test-csrf">
 <button type="submit" class="px-3 py-1.5 text-sm text-red-600 border border-red-200 rounded-md hover:bg-red-50 transition-colors">Uninstall</button>
 </form>
@@ -40,10 +41,11 @@ expression: masked_main(&html)
 <h2 class="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-3">Configuration</h2>
 <form method="POST" action="/orgs/testorg/settings/integrations/UUID/event-sink" class="border border-gray-200 rounded-lg divide-y divide-gray-100">
 <input type="hidden" name="_csrf" value="test-csrf">
+<input type="hidden" name="revision" value="1">
 <div class="px-4 py-3 grid grid-cols-1 sm:grid-cols-2 gap-4">
 <div>
 <label for="name" class="block text-sm font-medium text-gray-700 mb-1">Name</label>
-<input type="text" id="name" name="name" value="Dash0 deployments" required class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+<input type="text" id="name" name="name" value="dash0-deployments" readonly class="w-full px-3 py-2 text-sm border border-gray-200 rounded-md bg-gray-50 text-gray-600">
 </div>
 <div>
 <label for="sink" class="block text-sm font-medium text-gray-700 mb-1">Sink</label>
@@ -80,6 +82,11 @@ expression: masked_main(&html)
 <div class="px-4 py-3">
 <label for="mapping" class="block text-sm font-medium text-gray-700 mb-1">Mapping (Rhai)</label>
 <textarea id="mapping" name="mapping" rows="24" spellcheck="false" class="w-full px-3 py-2 text-xs font-mono border border-gray-300 rounded-md">// Dash0 overlays dash0.deployment log events on dashboards as deployment annotations.
+// Translate Forest environment names to the deployment.environment.name your services report.
+let environment = switch event.environment {
+    // &quot;prod&quot; =&gt; &quot;production&quot;,
+    _ =&gt; event.environment,
+};
 let status = if event.type == &quot;deployment.succeeded&quot; { &quot;succeeded&quot; } else { &quot;failed&quot; };
 let revision = if type_of(event.revision) == &quot;map&quot; { event.revision } else { #{} };
 
@@ -87,11 +94,11 @@ let revision = if type_of(event.revision) == &quot;map&quot; { event.revision } 
     event_name: &quot;dash0.deployment&quot;,
     time: event.occurred_at,
     severity: if status == &quot;failed&quot; { &quot;WARN&quot; } else { &quot;INFO&quot; },
-    body: `${event.project} ${event.version} ${status} in ${event.environment}`,
+    body: `${event.project} ${event.version} ${status} in ${environment}`,
     resource: #{
         &quot;service.name&quot;: event.project,
         &quot;service.version&quot;: event.version,
-        &quot;deployment.environment.name&quot;: event.environment,
+        &quot;deployment.environment.name&quot;: environment,
         &quot;deployment.id&quot;: event.release.id,
         &quot;deployment.name&quot;: `${event.project}@${event.version}`,
     },
@@ -101,6 +108,7 @@ let revision = if type_of(event.revision) == &quot;map&quot; { event.revision } 
         &quot;vcs.ref.head.revision&quot;: revision.commit_sha,
         &quot;vcs.repository.url.full&quot;: revision.repo_url,
         &quot;forest.release.slug&quot;: event.release.slug,
+        &quot;forest.environment&quot;: event.environment,
     },
 }
 </textarea>

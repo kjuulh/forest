@@ -452,6 +452,184 @@ pub struct DeleteEnvironmentRequest {
 pub struct DeleteEnvironmentResponse {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EventSink {
+    /// Stable across updates. A sink deleted and created again gets a new id.
+    #[prost(string, tag="1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub name: ::prost::alloc::string::String,
+    /// A sink kind the operator offers the organisation, such as "dash0".
+    #[prost(string, tag="4")]
+    pub sink: ::prost::alloc::string::String,
+    /// Name of an organisation secret; empty when the sink sends none.
+    #[prost(string, tag="5")]
+    pub credential: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="6")]
+    pub filters: ::core::option::Option<EventSinkFilters>,
+    /// Rhai script turning one integration event into the sink's payload.
+    #[prost(string, tag="7")]
+    pub mapping: ::prost::alloc::string::String,
+    #[prost(bool, tag="8")]
+    pub enabled: bool,
+    /// Increments on every change; pass it as expected_revision to refuse a
+    /// stale update.
+    #[prost(int64, tag="9")]
+    pub revision: i64,
+    #[prost(string, tag="10")]
+    pub created_at: ::prost::alloc::string::String,
+    #[prost(string, tag="11")]
+    pub created_by: ::prost::alloc::string::String,
+    #[prost(string, tag="12")]
+    pub updated_at: ::prost::alloc::string::String,
+    #[prost(string, tag="13")]
+    pub updated_by: ::prost::alloc::string::String,
+}
+/// Empty lists match everything. An event_types entry ending in ".*" matches
+/// by prefix; no other wildcard exists.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EventSinkFilters {
+    #[prost(string, repeated, tag="1")]
+    pub projects: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag="2")]
+    pub environments: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag="3")]
+    pub event_types: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EventSinkDefinition {
+    #[prost(string, tag="1")]
+    pub sink: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub credential: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="3")]
+    pub filters: ::core::option::Option<EventSinkFilters>,
+    #[prost(string, tag="4")]
+    pub mapping: ::prost::alloc::string::String,
+    #[prost(bool, tag="5")]
+    pub enabled: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CreateEventSinkRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// 1-64 characters of A-Z, a-z, 0-9, '-', '_' and '.'.
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="3")]
+    pub definition: ::core::option::Option<EventSinkDefinition>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CreateEventSinkResponse {
+    #[prost(message, optional, tag="1")]
+    pub event_sink: ::core::option::Option<EventSink>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UpdateEventSinkRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, optional, tag="3")]
+    pub sink: ::core::option::Option<::prost::alloc::string::String>,
+    /// An empty credential clears it.
+    #[prost(string, optional, tag="4")]
+    pub credential: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag="5")]
+    pub filters: ::core::option::Option<EventSinkFilters>,
+    #[prost(string, optional, tag="6")]
+    pub mapping: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, optional, tag="7")]
+    pub enabled: ::core::option::Option<bool>,
+    /// When set, the update is refused with ABORTED unless the sink is still at
+    /// this revision.
+    #[prost(int64, optional, tag="8")]
+    pub expected_revision: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UpdateEventSinkResponse {
+    #[prost(message, optional, tag="1")]
+    pub event_sink: ::core::option::Option<EventSink>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeleteEventSinkRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeleteEventSinkResponse {
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetEventSinkRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(oneof="get_event_sink_request::Lookup", tags="2, 3")]
+    pub lookup: ::core::option::Option<get_event_sink_request::Lookup>,
+}
+/// Nested message and enum types in `GetEventSinkRequest`.
+pub mod get_event_sink_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Lookup {
+        #[prost(string, tag="2")]
+        Name(::prost::alloc::string::String),
+        #[prost(string, tag="3")]
+        Id(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetEventSinkResponse {
+    #[prost(message, optional, tag="1")]
+    pub event_sink: ::core::option::Option<EventSink>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListEventSinksRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// When set, only enabled sinks whose filters match this event.
+    #[prost(message, optional, tag="2")]
+    pub matching: ::core::option::Option<EventSinkMatch>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EventSinkMatch {
+    #[prost(string, tag="1")]
+    pub project: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub environment: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub event_type: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListEventSinksResponse {
+    #[prost(message, repeated, tag="1")]
+    pub event_sinks: ::prost::alloc::vec::Vec<EventSink>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ImportEventSinkRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// The sink's existing id, a UUID.
+    #[prost(string, tag="3")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="4")]
+    pub definition: ::core::option::Option<EventSinkDefinition>,
+    /// Who created it originally, recorded as the creator.
+    #[prost(string, tag="5")]
+    pub created_by: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ImportEventSinkResponse {
+    #[prost(message, optional, tag="1")]
+    pub event_sink: ::core::option::Option<EventSink>,
+    /// False when the id was already imported and nothing was recorded.
+    #[prost(bool, tag="2")]
+    pub imported: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListIntegrationEventsRequest {
     #[prost(string, tag="1")]
     pub organisation: ::prost::alloc::string::String,
@@ -4774,8 +4952,8 @@ pub struct OrgSecret {
     /// Empty allows any use within the organisation.
     #[prost(string, repeated, tag="10")]
     pub use_policy: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Destinations whose metadata refers to the secret. Forage's event-sink
-    /// integrations are not listed: forest-server cannot see them.
+    /// Destinations whose metadata refers to the secret, and event sinks that
+    /// send it as their credential.
     #[prost(message, repeated, tag="11")]
     pub used_by: ::prost::alloc::vec::Vec<SecretUsage>,
     /// The latest version is disabled, so every use fails until a new value is
@@ -4785,12 +4963,12 @@ pub struct OrgSecret {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SecretUsage {
-    /// "destination".
+    /// "destination" or "event_sink".
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub name: ::prost::alloc::string::String,
-    /// The metadata key holding the reference.
+    /// The metadata key holding the reference; "credential" for an event sink.
     #[prost(string, tag="3")]
     pub key: ::prost::alloc::string::String,
 }

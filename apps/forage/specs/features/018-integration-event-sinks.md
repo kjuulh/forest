@@ -43,7 +43,26 @@ deploy or another sink.
   InvalidArgument fail the delivery (a retry cannot fix them); any other error retries like a
   network error. Every forest call has a 10 s deadline.
 
-### 3. Event sink integration
+### 3. Event sink definitions (owned by Forest since the move to Forest)
+
+Definitions live in Forest (`EventSinkService`, decision `docs/decisions/event-sinks-in-forest.md`);
+Forage reads and writes them through Forest with the acting user's token and keeps delivery,
+preview, send-test and the delivery log.
+
+- R3.0a On start, before ingesting, Forage imports every `event_sink` row of its `integrations`
+  table into Forest with `ImportEventSink`, keeping the row's id, and marks the row
+  (`moved_to_forest_at`). Marked rows are never read again and stay until a later cleanup. A row
+  Forest refuses for good is logged; Forest being unavailable retries the pass every 30 s and
+  holds ingestion back meanwhile.
+- R3.0b Forest validates names, filters, the mapping and the credential. Forage checks only what
+  it alone knows: that the sink kind is offered to the organisation and, when the kind sends a
+  credential, that one is chosen.
+- R3.0c A sink's name is its identity and cannot be changed; the edit form submits the revision
+  it showed, and a save over a newer one is refused inline.
+- R3.0d Delivery rows are keyed by the sink's Forest id; they no longer reference the
+  `integrations` table.
+
+The original requirements below still describe the definition's fields.
 - R3.1 Type `event_sink`, config `{sink, mapping, filters: {projects, environments, event_types}, credential?}`.
 - R3.2 Empty filter lists match everything; `event_types` entries ending in `.*` match by prefix.
 - R3.3 Saving compiles the mapping; a script over 16 KiB or with a syntax error is rejected with the error shown in the form.
@@ -81,7 +100,7 @@ deploy or another sink.
   lease (claim count, lease token, lease expiry; queue columns, not rebuilt from events). An outcome
   is recorded only while its worker still holds the lease. One delivery's failure does not stop
   others; after 100 claims without an outcome a delivery fails without sending.
-- R5.6 Only a missing integration fails a delivery; other integration store errors retry.
+- R5.6 Only a sink Forest no longer has fails a delivery; Forest being unavailable retries it.
 - R5.7 Terminal deliveries leave the read model after `FORAGE_EVENT_DELIVERY_RETENTION_DAYS`
   (default 30); the event streams are kept.
 

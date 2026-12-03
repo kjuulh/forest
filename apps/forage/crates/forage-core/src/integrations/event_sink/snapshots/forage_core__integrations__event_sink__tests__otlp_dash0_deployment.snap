@@ -63,6 +63,12 @@ expression: body
                   }
                 },
                 {
+                  "key": "forest.environment",
+                  "value": {
+                    "stringValue": "dev"
+                  }
+                },
+                {
                   "key": "forest.release.slug",
                   "value": {
                     "stringValue": "brave-otter"

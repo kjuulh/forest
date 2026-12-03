@@ -8,6 +8,7 @@ use forage_core::auth::{ForestAuth, OidcExchange};
 use forage_core::compute::ComputeScheduler;
 use forage_core::integrations::IntegrationStore;
 use forage_core::integrations::event_sink::delivery::EventDeliveryStore;
+use forage_core::integrations::event_sink::definitions::ForestEventSinks;
 use forage_core::integrations::event_sink::{IntegrationEventSource, SinkRegistry};
 use forage_core::integrations::direct::{RecipientDirectory, SlackDirectory};
 use forage_core::platform::{ForestOAuthApps, ForestPlatform, ForestSecrets};
@@ -65,7 +66,8 @@ pub struct AppState {
     pub slack_directory: Option<Arc<dyn SlackDirectory>>,
     pub recipient_directory: Option<Arc<dyn RecipientDirectory>>,
     pub github_app: Option<Arc<crate::providers::GitHubApp>>,
-    pub event_sinks: Arc<SinkRegistry>,
+    pub sink_kinds: Arc<SinkRegistry>,
+    pub event_sinks: Option<Arc<dyn ForestEventSinks>>,
     pub event_deliveries: Option<Arc<dyn EventDeliveryStore>>,
     pub integration_events: Option<Arc<dyn IntegrationEventSource>>,
 }
@@ -105,7 +107,8 @@ impl AppState {
             slack_directory: None,
             recipient_directory: None,
             github_app: None,
-            event_sinks: Arc::new(SinkRegistry::default()),
+            sink_kinds: Arc::new(SinkRegistry::default()),
+            event_sinks: None,
             event_deliveries: None,
             integration_events: None,
         }
@@ -121,13 +124,18 @@ impl AppState {
         self
     }
 
-    pub fn with_event_sinks(
+    pub fn with_event_sinks_client(mut self, client: Arc<dyn ForestEventSinks>) -> Self {
+        self.event_sinks = Some(client);
+        self
+    }
+
+    pub fn with_event_delivery(
         mut self,
-        sinks: Arc<SinkRegistry>,
+        kinds: Arc<SinkRegistry>,
         deliveries: Arc<dyn EventDeliveryStore>,
         events: Option<Arc<dyn IntegrationEventSource>>,
     ) -> Self {
-        self.event_sinks = sinks;
+        self.sink_kinds = kinds;
         self.event_deliveries = Some(deliveries);
         self.integration_events = events;
         self

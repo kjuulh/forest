@@ -13,6 +13,9 @@ use forage_core::integrations::event_sink::{
     DASH0_TEMPLATE, EVENT_SCHEMA_V1, EventFilters, IntegrationEventRecord, SinkRegistry,
     fixture_event,
 };
+use forage_core::integrations::event_sink::definitions::{
+    EventSinkInput, ForestEventSinks, InMemoryEventSinks,
+};
 use forage_core::integrations::{
     CreateIntegrationInput, InMemoryIntegrationStore, IntegrationConfig, IntegrationStore,
     IntegrationType,
@@ -21,7 +24,10 @@ use tokio::net::TcpListener;
 
 use crate::integration_events::{
     EventDeliveryWorker, Ingested, delivery_http_client, ingest_org_event,
+    move_event_sinks_to_forest,
 };
+
+const TOKEN: &str = "service-token";
 
 #[derive(Clone, Default)]
 struct Receiver {
@@ -53,7 +59,7 @@ async fn start_receiver() -> (String, Receiver) {
 }
 
 struct Harness {
-    store: Arc<InMemoryIntegrationStore>,
+    store: Arc<InMemoryEventSinks>,
     deliveries: Arc<InMemoryEventDeliveryStore>,
     worker: EventDeliveryWorker,
     receiver: Receiver,
@@ -75,12 +81,13 @@ async fn harness(secret_exists: bool) -> Harness {
         secrets = secrets.with_secret("testorg", "dash0", "auth_test_token");
     }
     let secrets = Arc::new(secrets);
-    let store = Arc::new(InMemoryIntegrationStore::new());
+    let store = Arc::new(InMemoryEventSinks::new());
     let deliveries = Arc::new(InMemoryEventDeliveryStore::new());
     let worker = EventDeliveryWorker {
-        store: store.clone(),
+        sinks: store.clone(),
+        service_token: TOKEN.into(),
         deliveries: deliveries.clone(),
-        sinks: Arc::new(sinks),
+        kinds: Arc::new(sinks),
         secrets: secrets.clone(),
         http: delivery_http_client(),
     };
@@ -93,32 +100,36 @@ async fn harness(secret_exists: bool) -> Harness {
     }
 }
 
-async fn seed(store: &InMemoryIntegrationStore, mapping: &str, environments: &[&str]) -> String {
+async fn seed(store: &InMemoryEventSinks, mapping: &str, environments: &[&str]) -> String {
     seed_with(store, mapping, environments, Some("dash0")).await
 }
 
+fn input(mapping: &str, environments: &[&str], credential: Option<&str>) -> EventSinkInput {
+    EventSinkInput {
+        sink: "dash0-dev".into(),
+        credential: credential.map(String::from),
+        filters: EventFilters {
+            environments: environments.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        },
+        mapping: mapping.into(),
+        enabled: true,
+    }
+}
+
 async fn seed_with(
-    store: &InMemoryIntegrationStore,
+    store: &InMemoryEventSinks,
     mapping: &str,
     environments: &[&str],
     credential: Option<&str>,
 ) -> String {
     store
-        .create_integration(&CreateIntegrationInput {
-            organisation: "testorg".into(),
-            integration_type: IntegrationType::EventSink,
-            name: format!("sink-{}", uuid::Uuid::new_v4()),
-            config: IntegrationConfig::EventSink {
-                sink: "dash0-dev".into(),
-                mapping: mapping.into(),
-                filters: EventFilters {
-                    environments: environments.iter().map(|s| s.to_string()).collect(),
-                    ..Default::default()
-                },
-                credential: credential.map(String::from),
-            },
-            created_by: "u".into(),
-        })
+        .create_event_sink(
+            TOKEN,
+            "testorg",
+            &format!("sink-{}", uuid::Uuid::new_v4()),
+            input(mapping, environments, credential),
+        )
         .await
         .unwrap()
         .id
@@ -295,8 +306,18 @@ async fn one_failing_integration_does_not_stop_another() {
 async fn paused_integrations_do_not_deliver_real_events() {
     let h = harness(true).await;
     let id = seed(&h.store, DASH0_TEMPLATE, &[]).await;
+    let sink = h.store.all().into_iter().find(|s| s.id == id).unwrap();
     h.store
-        .set_integration_enabled("testorg", &id, false)
+        .update_event_sink(
+            TOKEN,
+            "testorg",
+            &sink.name,
+            EventSinkInput {
+                enabled: false,
+                ..sink.input()
+            },
+            None,
+        )
         .await
         .unwrap();
     h.deliveries
@@ -318,17 +339,17 @@ fn metadata(event: &IntegrationEventRecord) -> HashMap<String, String> {
 
 #[tokio::test]
 async fn ingesting_enqueues_once_per_matching_integration() {
-    let store = InMemoryIntegrationStore::new();
+    let store = InMemoryEventSinks::new();
     let deliveries = InMemoryEventDeliveryStore::new();
     let dev = seed(&store, DASH0_TEMPLATE, &["dev"]).await;
     let prod = seed(&store, DASH0_TEMPLATE, &["prod"]).await;
     let e = event();
 
-    let first = ingest_org_event(&store, &deliveries, "testorg", &metadata(&e))
+    let first = ingest_org_event(&store, TOKEN, &deliveries, "testorg", &metadata(&e))
         .await
         .unwrap();
     assert_eq!(first, Ingested::Enqueued(1));
-    let again = ingest_org_event(&store, &deliveries, "testorg", &metadata(&e))
+    let again = ingest_org_event(&store, TOKEN, &deliveries, "testorg", &metadata(&e))
         .await
         .unwrap();
     assert_eq!(again, Ingested::Enqueued(0));
@@ -344,7 +365,7 @@ async fn ingesting_enqueues_once_per_matching_integration() {
 
 #[tokio::test]
 async fn ingesting_ignores_unknown_schemas_and_other_orgs() {
-    let store = InMemoryIntegrationStore::new();
+    let store = InMemoryEventSinks::new();
     let deliveries = InMemoryEventDeliveryStore::new();
     seed(&store, DASH0_TEMPLATE, &[]).await;
     let e = event();
@@ -352,14 +373,14 @@ async fn ingesting_ignores_unknown_schemas_and_other_orgs() {
     let mut unknown = metadata(&e);
     unknown.insert("schema".into(), "forest.integration_event.v9".into());
     assert_eq!(
-        ingest_org_event(&store, &deliveries, "testorg", &unknown)
+        ingest_org_event(&store, TOKEN, &deliveries, "testorg", &unknown)
             .await
             .unwrap(),
         Ingested::Ignored
     );
 
     assert_eq!(
-        ingest_org_event(&store, &deliveries, "otherorg", &metadata(&e))
+        ingest_org_event(&store, TOKEN, &deliveries, "otherorg", &metadata(&e))
             .await
             .unwrap(),
         Ingested::Ignored
@@ -393,9 +414,10 @@ async fn status_after_one_pass_with(
         .await
         .unwrap();
     let worker = EventDeliveryWorker {
-        store: h.store.clone(),
+        sinks: h.store.clone(),
+        service_token: TOKEN.into(),
         deliveries: h.deliveries.clone(),
-        sinks: h.worker.sinks.clone(),
+        kinds: h.worker.kinds.clone(),
         secrets: Arc::new(FailingResolver(error)),
         http: delivery_http_client(),
     };
@@ -531,4 +553,163 @@ fn only_an_active_unfiltered_integration_event_subscription_is_ours() {
     ] {
         assert!(!subscription_is_ours(&broken));
     }
+}
+
+fn stored_sink(name: &str) -> CreateIntegrationInput {
+    CreateIntegrationInput {
+        organisation: "testorg".into(),
+        integration_type: IntegrationType::EventSink,
+        name: name.into(),
+        config: IntegrationConfig::EventSink {
+            sink: "dash0-dev".into(),
+            mapping: DASH0_TEMPLATE.into(),
+            filters: EventFilters {
+                event_types: vec!["deployment.*".into()],
+                ..Default::default()
+            },
+            credential: Some("dash0".into()),
+        },
+        created_by: "kasper".into(),
+    }
+}
+
+#[tokio::test]
+async fn stored_event_sinks_move_to_forest_once_with_their_ids() {
+    let store = InMemoryIntegrationStore::new();
+    let sinks = InMemoryEventSinks::new();
+    let stored = store.create_integration(&stored_sink("dash0")).await.unwrap();
+
+    let first = move_event_sinks_to_forest(&store, &sinks, TOKEN).await.unwrap();
+    let again = move_event_sinks_to_forest(&store, &sinks, TOKEN).await.unwrap();
+
+    assert_eq!((first, again), (1, 0));
+    assert_eq!(sinks.imported_ids(), vec![stored.id.clone()]);
+    let moved = &sinks.all()[0];
+    assert_eq!(moved.id, stored.id);
+    assert_eq!(moved.name, "dash0");
+    assert_eq!(moved.credential.as_deref(), Some("dash0"));
+    assert_eq!(moved.filters.event_types, vec!["deployment.*"]);
+    assert!(store.list_unmoved_event_sinks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_moved_sink_keeps_delivering_and_its_history_stays_attached() {
+    let h = harness(true).await;
+    let store = InMemoryIntegrationStore::new();
+    let stored = store.create_integration(&stored_sink("dash0")).await.unwrap();
+    h.deliveries
+        .enqueue(&event(), std::slice::from_ref(&stored.id))
+        .await
+        .unwrap();
+
+    move_event_sinks_to_forest(&store, h.store.as_ref(), TOKEN)
+        .await
+        .unwrap();
+    h.worker.run_once().await.unwrap();
+
+    let rows = h.deliveries.list_deliveries(&stored.id, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, EventDeliveryStatus::Delivered);
+    assert_eq!(h.receiver.requests.lock().unwrap().len(), 1);
+}
+
+type Sink = forage_core::integrations::event_sink::definitions::EventSink;
+type PlatformResult<T> = Result<T, forage_core::platform::PlatformError>;
+
+fn down<T>() -> PlatformResult<T> {
+    Err(forage_core::platform::PlatformError::Unavailable("down".into()))
+}
+
+struct UnavailableForest;
+
+#[async_trait::async_trait]
+impl ForestEventSinks for UnavailableForest {
+    async fn list_event_sinks(&self, _: &str, _: &str) -> PlatformResult<Vec<Sink>> {
+        down()
+    }
+    async fn list_all_event_sinks(&self, _: &str) -> PlatformResult<Vec<Sink>> {
+        down()
+    }
+    async fn matching_event_sinks(
+        &self,
+        _: &str,
+        _: &IntegrationEventRecord,
+    ) -> PlatformResult<Vec<Sink>> {
+        down()
+    }
+    async fn get_event_sink(&self, _: &str, _: &str, _: &str) -> PlatformResult<Option<Sink>> {
+        down()
+    }
+    async fn create_event_sink(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: EventSinkInput,
+    ) -> PlatformResult<Sink> {
+        down()
+    }
+    async fn update_event_sink(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: EventSinkInput,
+        _: Option<i64>,
+    ) -> PlatformResult<Sink> {
+        down()
+    }
+    async fn delete_event_sink(&self, _: &str, _: &str, _: &str) -> PlatformResult<()> {
+        down()
+    }
+    async fn import_event_sink(&self, _: &str, _: &Sink) -> PlatformResult<bool> {
+        down()
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_forest_leaves_stored_sinks_to_move_on_the_next_pass() {
+    let store = InMemoryIntegrationStore::new();
+    store.create_integration(&stored_sink("dash0")).await.unwrap();
+
+    assert!(
+        move_event_sinks_to_forest(&store, &UnavailableForest, TOKEN)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.list_unmoved_event_sinks().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unavailable_forest_retries_the_delivery_and_never_acknowledges_an_event() {
+    let h = harness(true).await;
+    let id = seed(&h.store, DASH0_TEMPLATE, &[]).await;
+    h.deliveries
+        .enqueue(&event(), std::slice::from_ref(&id))
+        .await
+        .unwrap();
+    let worker = EventDeliveryWorker {
+        sinks: Arc::new(UnavailableForest),
+        service_token: TOKEN.into(),
+        deliveries: h.deliveries.clone(),
+        kinds: h.worker.kinds.clone(),
+        secrets: h.secrets.clone(),
+        http: delivery_http_client(),
+    };
+
+    worker.run_once().await.unwrap();
+    let ingest = ingest_org_event(
+        &UnavailableForest,
+        TOKEN,
+        h.deliveries.as_ref(),
+        "testorg",
+        &metadata(&fixture_event("testorg")),
+    )
+    .await;
+
+    assert_eq!(
+        h.deliveries.list_deliveries(&id, 10).await.unwrap()[0].status,
+        EventDeliveryStatus::Retrying
+    );
+    assert!(ingest.is_err());
 }

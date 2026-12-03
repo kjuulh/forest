@@ -9,6 +9,7 @@ use super::mapping::{self, MappingOutcome};
 use super::otlp;
 use super::secrets::*;
 use super::*;
+use crate::integrations::{Integration, IntegrationConfig, IntegrationType};
 
 fn deployment_event(kind: &str) -> Value {
     json!({
@@ -35,49 +36,6 @@ fn deployment_event(kind: &str) -> Value {
         "error": if kind == "deployment.failed" { json!("apply failed") } else { Value::Null },
         "changes": { "kind": "rollout", "resources": [] }
     })
-}
-
-#[test]
-fn empty_filters_match_every_event() {
-    assert!(EventFilters::default().matches(&deployment_event("deployment.succeeded")));
-}
-
-#[test]
-fn filters_match_project_environment_and_type_prefix() {
-    let f = EventFilters {
-        projects: vec!["understory-agent".into()],
-        environments: vec!["dev".into()],
-        event_types: vec!["deployment.*".into()],
-    };
-    assert!(f.matches(&deployment_event("deployment.succeeded")));
-    assert!(f.matches(&deployment_event("deployment.failed")));
-
-    let prod_only = EventFilters {
-        environments: vec!["prod".into()],
-        ..f.clone()
-    };
-    assert!(!prod_only.matches(&deployment_event("deployment.succeeded")));
-
-    let other = EventFilters {
-        projects: vec!["other".into()],
-        ..f.clone()
-    };
-    assert!(!other.matches(&deployment_event("deployment.succeeded")));
-
-    let exact = EventFilters {
-        event_types: vec!["deployment.failed".into()],
-        ..f
-    };
-    assert!(!exact.matches(&deployment_event("deployment.succeeded")));
-}
-
-#[test]
-fn prefix_glob_does_not_match_a_longer_word() {
-    let f = EventFilters {
-        event_types: vec!["deploy.*".into()],
-        ..Default::default()
-    };
-    assert!(!f.matches(&deployment_event("deployment.succeeded")));
 }
 
 #[test]
@@ -273,7 +231,24 @@ fn dash0_template_maps_a_succeeded_deployment() {
     assert_eq!(record["attributes"]["deployment.status"], "succeeded");
     assert_eq!(record["attributes"]["vcs.ref.head.revision"], "1a2b3c4d");
     assert_eq!(record["attributes"]["forest.release.slug"], "brave-otter");
+    assert_eq!(record["attributes"]["forest.environment"], "dev");
     assert_eq!(record["severity"], "INFO");
+}
+
+#[test]
+fn dash0_template_translates_environment_names_from_its_table() {
+    let script = DASH0_TEMPLATE.replace(
+        r#"// "prod" => "production","#,
+        r#""dev" => "development","#,
+    );
+    let run = mapping::run(&script, &deployment_event("deployment.succeeded"));
+    let MappingOutcome::Payload(record) = run.outcome else {
+        panic!("expected payload, got {:?}", run.outcome);
+    };
+    assert_ne!(script, DASH0_TEMPLATE);
+    assert_eq!(record["resource"]["deployment.environment.name"], "development");
+    assert_eq!(record["body"], "understory-agent main-1a2b3c4 succeeded in development");
+    assert_eq!(record["attributes"]["forest.environment"], "dev");
 }
 
 #[test]
@@ -411,38 +386,59 @@ fn unknown_schema_is_ignored_and_garbage_is_an_error() {
 }
 
 #[test]
-fn only_enabled_event_sinks_with_matching_filters_receive_an_event() {
-    let ev =
-        IntegrationEventRecord::from_payload(deployment_event("deployment.succeeded")).unwrap();
-    let mk = |id: &str, enabled: bool, envs: Vec<&str>| Integration {
-        id: id.into(),
+fn a_stored_event_sink_integration_becomes_a_forest_sink_with_the_same_id() {
+    let integration = Integration {
+        id: "0b6c3c1e-8f2a-4c55-9b7e-1d2f3a4b5c6d".into(),
         organisation: "understory".into(),
         integration_type: IntegrationType::EventSink,
-        name: id.into(),
+        name: "dash0".into(),
         config: IntegrationConfig::EventSink {
-            sink: "dash0-dev".into(),
+            sink: "dash0".into(),
             mapping: DASH0_TEMPLATE.into(),
             filters: EventFilters {
-                environments: envs.into_iter().map(String::from).collect(),
+                event_types: vec!["deployment.*".into()],
                 ..Default::default()
             },
-            credential: Some("dash0".into()),
+            credential: Some("dash0-ingest".into()),
         },
-        enabled,
+        enabled: true,
+        created_by: "kasper".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        api_token: None,
+    };
+
+    let sink = definitions::from_integration(&integration).unwrap();
+
+    assert_eq!(sink.id, integration.id);
+    assert_eq!(sink.organisation, "understory");
+    assert_eq!(sink.name, "dash0");
+    assert_eq!(sink.credential.as_deref(), Some("dash0-ingest"));
+    assert_eq!(sink.filters.event_types, vec!["deployment.*"]);
+    assert_eq!(sink.created_by, "kasper");
+    assert!(sink.enabled);
+}
+
+#[test]
+fn only_event_sink_integrations_are_imported() {
+    let webhook = Integration {
+        id: "x".into(),
+        organisation: "understory".into(),
+        integration_type: IntegrationType::Webhook,
+        name: "hook".into(),
+        config: IntegrationConfig::Webhook {
+            url: "https://example.com".into(),
+            secret: None,
+            headers: HashMap::new(),
+        },
+        enabled: true,
         created_by: "u".into(),
         created_at: String::new(),
         updated_at: String::new(),
         api_token: None,
     };
-    let integrations = vec![
-        mk("a", true, vec!["dev"]),
-        mk("b", false, vec!["dev"]),
-        mk("c", true, vec!["prod"]),
-    ];
-    assert_eq!(
-        matching_integrations(&integrations, &ev),
-        vec!["a".to_string()]
-    );
+
+    assert!(definitions::from_integration(&webhook).is_none());
 }
 
 #[test]

@@ -7,14 +7,14 @@ use forage_core::integrations::event_sink::delivery::{
     AttemptOutcome, ClaimedDelivery, EventDelivery, EventDeliveryStore, MAX_CLAIMS, attempt_result,
     classify_response, classify_transport_error,
 };
+use forage_core::integrations::IntegrationStore;
+use forage_core::integrations::event_sink::definitions::{self, ForestEventSinks};
 use forage_core::integrations::event_sink::secrets::{SecretError, SecretResolver};
 use forage_core::integrations::event_sink::{
     DURABLE_SUBSCRIPTION, EVENT_RESOURCE_TYPE, IntegrationEventRecord, IntegrationEventSource,
-    SinkKind, SinkRegistry, mapping, matching_integrations, otlp,
+    SinkKind, SinkRegistry, mapping, otlp,
 };
-use forage_core::integrations::{
-    IntegrationConfig, IntegrationError, IntegrationStore, IntegrationType,
-};
+use forage_core::platform::PlatformError;
 use notmad::{Component, ComponentInfo, MadError};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_RECONNECT: Duration = Duration::from_secs(60);
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MIGRATION_RETRY: Duration = Duration::from_secs(30);
 
 pub struct ForestIntegrationEvents {
     pub grpc: Arc<GrpcForestClient>,
@@ -76,7 +77,8 @@ pub enum Ingested {
 }
 
 pub async fn ingest_org_event(
-    store: &dyn IntegrationStore,
+    sinks: &dyn ForestEventSinks,
+    service_token: &str,
     deliveries: &dyn EventDeliveryStore,
     organisation: &str,
     metadata: &HashMap<String, String>,
@@ -96,11 +98,14 @@ pub async fn ingest_org_event(
         tracing::warn!(org = %organisation, event_org = %event.organisation, event = %event.id, "ignoring integration event for another organisation");
         return Ok(Ingested::Ignored);
     }
-    let integrations = store
-        .list_integrations(organisation)
+    let targets: Vec<String> = sinks
+        .matching_event_sinks(service_token, &event)
         .await
-        .map_err(|e| format!("list integrations: {e}"))?;
-    let targets = matching_integrations(&integrations, &event);
+        .map_err(|e| format!("list matching event sinks: {e}"))?
+        .into_iter()
+        .filter(|s| s.organisation == organisation)
+        .map(|s| s.id)
+        .collect();
     if targets.is_empty() {
         return Ok(Ingested::Enqueued(0));
     }
@@ -112,10 +117,53 @@ pub async fn ingest_org_event(
     Ok(Ingested::Enqueued(n))
 }
 
+/// Copies every stored `event_sink` integration to Forest with its id, then
+/// marks the row so it is not read again. A row Forest refuses for good (an
+/// invalid definition, a name taken by another sink) is logged and left for a
+/// person; `Err` means Forest was unavailable and the pass should be retried.
+pub async fn move_event_sinks_to_forest(
+    store: &dyn IntegrationStore,
+    sinks: &dyn ForestEventSinks,
+    service_token: &str,
+) -> Result<usize, String> {
+    let rows = store
+        .list_unmoved_event_sinks()
+        .await
+        .map_err(|e| format!("list stored event sinks: {e}"))?;
+    let mut moved = 0;
+    for row in rows {
+        let Some(sink) = definitions::from_integration(&row) else {
+            continue;
+        };
+        match sinks.import_event_sink(service_token, &sink).await {
+            Ok(imported) => {
+                store
+                    .mark_event_sink_moved(&row.id)
+                    .await
+                    .map_err(|e| format!("mark event sink moved: {e}"))?;
+                moved += 1;
+                tracing::info!(org = %row.organisation, integration = %row.id, name = %row.name, imported, "event sink moved to forest");
+            }
+            Err(
+                e @ (PlatformError::InvalidArgument(_)
+                | PlatformError::AlreadyExists(_)
+                | PlatformError::NotFound(_)
+                | PlatformError::PermissionDenied(_)
+                | PlatformError::NotAuthenticated),
+            ) => {
+                tracing::error!(org = %row.organisation, integration = %row.id, name = %row.name, error = %e, "forest refused this event sink; it is not delivered until it is recreated in forest");
+            }
+            Err(e) => return Err(format!("import event sink {}: {e}", row.id)),
+        }
+    }
+    Ok(moved)
+}
+
 pub struct IntegrationEventIngester {
     pub grpc: Arc<GrpcForestClient>,
     pub service_token: String,
     pub store: Arc<dyn IntegrationStore>,
+    pub sinks: Arc<dyn ForestEventSinks>,
     pub deliveries: Arc<dyn EventDeliveryStore>,
 }
 
@@ -125,6 +173,24 @@ impl Component for IntegrationEventIngester {
     }
 
     async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
+        loop {
+            match move_event_sinks_to_forest(
+                self.store.as_ref(),
+                self.sinks.as_ref(),
+                &self.service_token,
+            )
+            .await
+            {
+                Ok(_) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "moving event sinks to forest failed; integration events wait until it succeeds");
+                    tokio::select! {
+                        _ = cancellation_token.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(MIGRATION_RETRY) => {}
+                    }
+                }
+            }
+        }
         let mut running: HashMap<String, JoinHandle<()>> = HashMap::new();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         loop {
@@ -153,7 +219,7 @@ impl Component for IntegrationEventIngester {
                 let worker = OrgIngest {
                     grpc: self.grpc.clone(),
                     service_token: self.service_token.clone(),
-                    store: self.store.clone(),
+                    sinks: self.sinks.clone(),
                     deliveries: self.deliveries.clone(),
                     organisation: org.clone(),
                 };
@@ -170,15 +236,15 @@ impl Component for IntegrationEventIngester {
 
 impl IntegrationEventIngester {
     async fn organisations_with_sinks(&self) -> Result<HashSet<String>, String> {
-        let integrations = self
-            .store
-            .list_integrations_of_type(IntegrationType::EventSink)
+        let sinks = self
+            .sinks
+            .list_all_event_sinks(&self.service_token)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(integrations
+        Ok(sinks
             .into_iter()
-            .filter(|i| i.enabled)
-            .map(|i| i.organisation)
+            .filter(|s| s.enabled)
+            .map(|s| s.organisation)
             .collect())
     }
 }
@@ -186,7 +252,7 @@ impl IntegrationEventIngester {
 struct OrgIngest {
     grpc: Arc<GrpcForestClient>,
     service_token: String,
-    store: Arc<dyn IntegrationStore>,
+    sinks: Arc<dyn ForestEventSinks>,
     deliveries: Arc<dyn EventDeliveryStore>,
     organisation: String,
 }
@@ -304,7 +370,8 @@ impl OrgIngest {
             let event = item.map_err(|e| format!("stream: {}", e.message()))?;
             if event.resource_type == EVENT_RESOURCE_TYPE {
                 ingest_org_event(
-                    self.store.as_ref(),
+                    self.sinks.as_ref(),
+                    &self.service_token,
                     self.deliveries.as_ref(),
                     &self.organisation,
                     &event.metadata,
@@ -328,9 +395,10 @@ impl OrgIngest {
 }
 
 pub struct EventDeliveryWorker {
-    pub store: Arc<dyn IntegrationStore>,
+    pub sinks: Arc<dyn ForestEventSinks>,
+    pub service_token: String,
     pub deliveries: Arc<dyn EventDeliveryStore>,
-    pub sinks: Arc<SinkRegistry>,
+    pub kinds: Arc<SinkRegistry>,
     pub secrets: Arc<dyn SecretResolver>,
     pub http: reqwest::Client,
 }
@@ -454,32 +522,28 @@ impl EventDeliveryWorker {
             status: None,
             error,
         };
-        let integration = match self
-            .store
-            .get_integration(&delivery.organisation, &delivery.integration_id)
+        let definition = match self
+            .sinks
+            .get_event_sink(
+                &self.service_token,
+                &delivery.organisation,
+                &delivery.integration_id,
+            )
             .await
         {
-            Ok(i) => i,
-            Err(IntegrationError::NotFound(_)) => {
-                return failed("the integration no longer exists".into());
-            }
-            Err(e) => return classify_transport_error(&format!("integration store: {e}")),
+            Ok(Some(d)) => d,
+            Ok(None) => return failed("the event sink no longer exists".into()),
+            Err(e) => return classify_transport_error(&format!("forest event sinks: {e}")),
         };
-        if !integration.enabled && !delivery.is_test {
-            return failed("the integration is paused".into());
+        if !definition.enabled && !delivery.is_test {
+            return failed("the event sink is paused".into());
         }
-        let IntegrationConfig::EventSink {
-            sink,
-            mapping: script,
-            credential,
-            ..
-        } = &integration.config
-        else {
-            return failed("the integration is not an event sink".into());
-        };
-        let Some(sink) = self.sinks.get(&delivery.organisation, sink) else {
+        let script = &definition.mapping;
+        let credential = &definition.credential;
+        let Some(sink) = self.kinds.get(&delivery.organisation, &definition.sink) else {
             return failed(format!(
-                "the sink '{sink}' is not offered to this organisation"
+                "the sink '{}' is not offered to this organisation",
+                definition.sink
             ));
         };
 
@@ -506,7 +570,7 @@ impl EventDeliveryWorker {
         }
         if let Some(auth) = &sink.auth {
             let Some(name) = credential.as_deref().filter(|n| !n.is_empty()) else {
-                return failed("the integration has no credential, which its sink requires".into());
+                return failed("the event sink has no credential, which its sink requires".into());
             };
             let purpose =
                 credential_purpose(&delivery.integration_id, &delivery.id, delivery.is_test);

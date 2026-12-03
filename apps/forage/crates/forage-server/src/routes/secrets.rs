@@ -7,9 +7,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum_extra::extract::Form;
 use forage_core::integrations::event_sink::secrets::{MAX_SECRET_VALUE, validate_secret_name};
-use std::collections::HashMap;
 
-use forage_core::integrations::IntegrationConfig;
 use forage_core::platform::{
     ForestSecrets, PlatformError, SecretSettingsUpdate, normalise_policy_lines,
 };
@@ -53,30 +51,6 @@ struct DetailQuery {
     updated: Option<String>,
     disabled: Option<i64>,
 }
-
-/// Forest cannot see Forage's integrations, so Forage adds the event sinks
-/// that send each secret to its "used by".
-async fn integrations_using_secrets(state: &AppState, org: &str) -> HashMap<String, Vec<String>> {
-    let Some(store) = &state.integration_store else {
-        return HashMap::new();
-    };
-    let integrations = match store.list_integrations(org).await {
-        Ok(i) => i,
-        Err(e) => {
-            tracing::warn!(org = %org, error = %e, "could not list integrations for secret usage");
-            return HashMap::new();
-        }
-    };
-    let mut uses: HashMap<String, Vec<String>> = HashMap::new();
-    for integration in integrations {
-        if let IntegrationConfig::EventSink { credential: Some(secret), .. } = &integration.config {
-            uses.entry(secret.clone()).or_default().push(integration.name.clone());
-        }
-    }
-    uses
-}
-
-
 
 /// Holds a submitted value, so it deliberately has no `Debug`.
 #[derive(Deserialize)]
@@ -179,7 +153,6 @@ async fn render(
             ),
             e => internal_error(state, "list secrets", &e),
         })?;
-    let integrations = integrations_using_secrets(state, org).await;
     let page = OrgSecretsPage {
         chrome: crate::views::org_settings::chrome(
             state,
@@ -193,7 +166,7 @@ async fn render(
         secrets: secrets
             .iter()
             .map(|s| {
-                SecretRow::from_secret(s, integrations.get(&s.name).map(Vec::as_slice).unwrap_or(&[]))
+                SecretRow::from_secret(s)
             })
             .collect(),
         can_manage: is_admin(cached_org),
@@ -354,7 +327,6 @@ async fn render_detail(
         .list_secret_versions(&session.access_token, org, name)
         .await
         .map_err(|e| fetch_error(e, "list secret versions"))?;
-    let integrations = integrations_using_secrets(state, org).await;
 
     let page = OrgSecretPage {
         chrome: crate::views::org_settings::chrome(
@@ -368,10 +340,7 @@ async fn render_detail(
         csrf_token: session.csrf_token.clone(),
         rotate_after_days: secret.rotate_after_days.map(|d| d.to_string()).unwrap_or_default(),
         policy_text: secret.use_policy.join("\n"),
-        secret: SecretRow::from_secret(
-            &secret,
-            integrations.get(&secret.name).map(Vec::as_slice).unwrap_or(&[]),
-        ),
+        secret: SecretRow::from_secret(&secret),
         versions: versions.iter().map(VersionRow::from_version).collect(),
         can_manage: is_admin(cached_org),
         notice: r.notice,

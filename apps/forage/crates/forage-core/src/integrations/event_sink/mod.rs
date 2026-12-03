@@ -1,3 +1,4 @@
+pub mod definitions;
 pub mod delivery;
 pub mod delivery_domain;
 pub mod mapping;
@@ -9,7 +10,6 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Integration, IntegrationConfig, IntegrationType};
 
 pub const EVENT_SCHEMA_V1: &str = "forest.integration_event.v1";
 
@@ -49,13 +49,6 @@ impl EventFilters {
     pub fn event_types_text(&self) -> String {
         self.event_types.join(", ")
     }
-
-    pub fn matches(&self, event: &Value) -> bool {
-        let field = |k: &str| event.get(k).and_then(Value::as_str).unwrap_or("");
-        list_matches(&self.projects, field("project"), false)
-            && list_matches(&self.environments, field("environment"), false)
-            && list_matches(&self.event_types, field("type"), true)
-    }
 }
 
 fn split_list(s: &str) -> Vec<String> {
@@ -64,14 +57,6 @@ fn split_list(s: &str) -> Vec<String> {
         .filter(|v| !v.is_empty())
         .map(String::from)
         .collect()
-}
-
-fn list_matches(list: &[String], value: &str, globs: bool) -> bool {
-    list.is_empty()
-        || list.iter().any(|want| match want.strip_suffix('*') {
-            Some(prefix) if globs && prefix.ends_with('.') => value.starts_with(prefix),
-            _ => want == value,
-        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,25 +227,6 @@ impl IntegrationEventRecord {
             serde_json::from_str(raw).map_err(|e| format!("integration event payload: {e}"))?;
         Self::from_payload(payload).map(Some)
     }
-}
-
-pub fn matching_integrations(
-    integrations: &[Integration],
-    event: &IntegrationEventRecord,
-) -> Vec<String> {
-    integrations
-        .iter()
-        .filter(|i| {
-            i.enabled
-                && i.integration_type == IntegrationType::EventSink
-                && i.organisation == event.organisation
-        })
-        .filter(|i| match &i.config {
-            IntegrationConfig::EventSink { filters, .. } => filters.matches(&event.payload),
-            _ => false,
-        })
-        .map(|i| i.id.clone())
-        .collect()
 }
 
 #[async_trait::async_trait]

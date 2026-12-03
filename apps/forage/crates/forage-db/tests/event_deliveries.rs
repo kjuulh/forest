@@ -38,16 +38,7 @@ async fn fixture() -> Option<Fixture> {
     let pool = sqlx::PgPool::connect(&url).await.expect("connect");
     let events = mire::EventStore::new(pool.clone());
     let org = format!("org-{}", uuid::Uuid::new_v4());
-    let integration = PgIntegrationStore::new(
-        pool.clone(),
-        forage_db::IntegrationKeys::new(
-            forage_db::Sealer::Local(
-                forage_db::LocalKey::from_config(b"test-integration-key-0123456789abcdef").unwrap(),
-            ),
-            None,
-            None,
-        ),
-    )
+    let integration = integration_store(&pool)
         .create_integration(&CreateIntegrationInput {
             organisation: org.clone(),
             integration_type: IntegrationType::EventSink,
@@ -71,6 +62,19 @@ async fn fixture() -> Option<Fixture> {
         integration_id: integration.id,
         event,
     })
+}
+
+fn integration_store(pool: &sqlx::PgPool) -> PgIntegrationStore {
+    PgIntegrationStore::new(
+        pool.clone(),
+        forage_db::IntegrationKeys::new(
+            forage_db::Sealer::Local(
+                forage_db::LocalKey::from_config(b"test-integration-key-0123456789abcdef").unwrap(),
+            ),
+            None,
+            None,
+        ),
+    )
 }
 
 macro_rules! fixture_or_skip {
@@ -317,4 +321,37 @@ async fn terminal_deliveries_past_retention_leave_the_read_model() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_forest_sink_with_no_stored_integration_row_gets_deliveries() {
+    let f = fixture_or_skip!();
+    let forest_sink = uuid::Uuid::now_v7().to_string();
+
+    let n = f
+        .store
+        .enqueue(&f.event, std::slice::from_ref(&forest_sink))
+        .await
+        .expect("enqueue without an integrations row");
+
+    assert_eq!(n, 1);
+    assert_eq!(f.store.list_deliveries(&forest_sink, 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stored_event_sink_is_listed_for_moving_until_it_is_marked() {
+    let f = fixture_or_skip!();
+    let store = integration_store(&f.pool);
+
+    let unmoved = store.list_unmoved_event_sinks().await.unwrap();
+    assert!(unmoved.iter().any(|i| i.id == f.integration_id));
+    assert!(unmoved.iter().all(|i| i.integration_type == IntegrationType::EventSink));
+
+    store.mark_event_sink_moved(&f.integration_id).await.unwrap();
+    store.mark_event_sink_moved(&f.integration_id).await.unwrap();
+
+    let unmoved = store.list_unmoved_event_sinks().await.unwrap();
+    assert!(!unmoved.iter().any(|i| i.id == f.integration_id));
+    f.enqueue().await;
+    assert_eq!(f.row().await.integration_id, f.integration_id, "history stays attached");
 }

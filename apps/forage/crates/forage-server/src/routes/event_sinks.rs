@@ -3,18 +3,19 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
+use std::sync::Arc;
+
+use forage_core::integrations::IntegrationError;
+use forage_core::integrations::event_sink::definitions::{
+    EventSink, EventSinkInput, ForestEventSinks,
+};
 use forage_core::integrations::event_sink::{
     EventFilters, IntegrationEventRecord, fixture_event, mapping,
 };
-use forage_core::integrations::{
-    CreateIntegrationInput, Integration, IntegrationConfig, IntegrationError, IntegrationType,
-    validate_integration_name,
-};
+use forage_core::platform::PlatformError;
 use serde::Deserialize;
 
-use super::integrations::{
-    require_admin, require_integration_store, require_org_membership, validate_csrf,
-};
+use super::integrations::{require_admin, require_org_membership, validate_csrf};
 use super::{error_page, internal_error};
 use crate::auth::Session;
 use crate::state::AppState;
@@ -51,6 +52,14 @@ pub fn router() -> Router<AppState> {
             "/orgs/{org}/settings/integrations/{id}/deliveries/{delivery}/resend",
             post(resend),
         )
+        .route(
+            "/orgs/{org}/settings/integrations/{id}/event-sink/toggle",
+            post(toggle),
+        )
+        .route(
+            "/orgs/{org}/settings/integrations/{id}/event-sink/delete",
+            post(delete),
+        )
 }
 
 #[derive(Deserialize)]
@@ -70,6 +79,8 @@ struct SinkForm {
     event_types: String,
     #[serde(default)]
     event_id: String,
+    #[serde(default)]
+    revision: Option<i64>,
 }
 
 impl SinkForm {
@@ -88,12 +99,13 @@ impl SinkForm {
         EventFilters::from_text(&self.projects, &self.environments, &self.event_types)
     }
 
-    fn config(&self) -> IntegrationConfig {
-        IntegrationConfig::EventSink {
+    fn input(&self, enabled: bool) -> EventSinkInput {
+        EventSinkInput {
             sink: self.sink.clone(),
-            mapping: self.mapping.clone(),
-            filters: self.filters(),
             credential: Some(self.credential.trim().to_string()).filter(|c| !c.is_empty()),
+            filters: self.filters(),
+            mapping: self.mapping.clone(),
+            enabled,
         }
     }
 }
@@ -110,6 +122,12 @@ struct CsrfForm {
     _csrf: String,
 }
 
+#[derive(Deserialize)]
+struct ToggleForm {
+    _csrf: String,
+    enabled: String,
+}
+
 #[derive(Deserialize, Default)]
 pub(super) struct DetailQuery {
     #[serde(default)]
@@ -122,7 +140,7 @@ pub(super) struct DetailQuery {
 
 fn sink_options(state: &AppState, org: &str, selected: &str) -> Vec<SinkOption> {
     state
-        .event_sinks
+        .sink_kinds
         .for_org(org)
         .into_iter()
         .map(|s| SinkOption {
@@ -133,8 +151,37 @@ fn sink_options(state: &AppState, org: &str, selected: &str) -> Vec<SinkOption> 
         .collect()
 }
 
+pub(super) fn sinks_client(state: &AppState) -> Result<Arc<dyn ForestEventSinks>, Response> {
+    state.event_sinks.clone().ok_or_else(|| {
+        error_page(
+            state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Not available",
+            "Event sinks are managed in Forest, which this Forage is not connected to.",
+        )
+    })
+}
+
+fn platform_error(state: &AppState, what: &str, e: PlatformError) -> Response {
+    match e {
+        PlatformError::PermissionDenied(_) | PlatformError::NotAuthenticated => error_page(
+            state,
+            StatusCode::FORBIDDEN,
+            "Access denied",
+            "You must be an admin to manage integrations.",
+        ),
+        PlatformError::NotFound(_) => error_page(
+            state,
+            StatusCode::NOT_FOUND,
+            "Not found",
+            "Integration not found.",
+        ),
+        e => internal_error(state, what, &e),
+    }
+}
+
 fn require_sinks(state: &AppState, org: &str) -> Result<(), Response> {
-    if state.event_deliveries.is_some() && !state.event_sinks.for_org(org).is_empty() {
+    if state.event_deliveries.is_some() && !state.sink_kinds.for_org(org).is_empty() {
         Ok(())
     } else {
         Err(error_page(
@@ -146,9 +193,9 @@ fn require_sinks(state: &AppState, org: &str) -> Result<(), Response> {
     }
 }
 
-/// The session caches the user's role; a change to which secret a sink
-/// sends, or a send, must not outlive a demotion, so mutations re-read the
-/// role from forest with the user's own token.
+/// The session caches the user's role, and a send must not outlive a
+/// demotion, so sends re-read the role from forest with the user's own token.
+/// Definition changes need no re-check: Forest authorises them itself.
 async fn require_fresh_admin(
     state: &AppState,
     session: &Session,
@@ -200,33 +247,30 @@ async fn credential_names(state: &AppState, session: &Session, org: &str) -> Vec
     }
 }
 
-fn validate_form(
-    state: &AppState,
-    org: &str,
-    form: &SinkForm,
-    credentials: &[String],
-) -> Result<(), String> {
-    validate_integration_name(&form.name).map_err(|e| e.to_string())?;
-    let Some(sink) = state.event_sinks.get(org, &form.sink) else {
+fn validate_form(state: &AppState, org: &str, form: &SinkForm) -> Result<(), String> {
+    let Some(sink) = state.sink_kinds.get(org, &form.sink) else {
         return Err(format!(
             "The sink '{}' is not offered to this organisation.",
             form.sink
         ));
     };
-    mapping::compile(&form.mapping).map_err(|e| format!("The mapping does not compile: {e}"))?;
-    let credential = form.credential.trim();
-    if sink.auth.is_some() && credential.is_empty() {
+    if sink.auth.is_some() && form.credential.trim().is_empty() {
         return Err(format!(
             "The sink '{}' sends a credential: choose one of the organisation's secrets.",
             sink.name
         ));
     }
-    if !credential.is_empty() && !credentials.iter().any(|c| c == credential) {
-        return Err(format!(
-            "The secret '{credential}' does not exist in this organisation."
-        ));
-    }
     Ok(())
+}
+
+fn rejection(e: &PlatformError) -> Option<String> {
+    match e {
+        PlatformError::InvalidArgument(m) => Some(m.clone()),
+        PlatformError::AlreadyExists(_) => {
+            Some("An event sink with this name already exists.".into())
+        }
+        _ => None,
+    }
 }
 
 async fn install_page(
@@ -236,10 +280,10 @@ async fn install_page(
 ) -> Result<Response, Response> {
     let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
     require_admin(&state, cached_org)?;
-    require_integration_store(&state)?;
+    sinks_client(&state)?;
     require_sinks(&state, &org)?;
 
-    let sinks = state.event_sinks.for_org(&org);
+    let sinks = state.sink_kinds.for_org(&org);
     let first = sinks.first().expect("checked above");
     let form = EventSinkForm {
         name: String::new(),
@@ -305,97 +349,76 @@ async fn create(
 ) -> Result<Response, Response> {
     let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
     require_admin(&state, cached_org)?;
-    require_integration_store(&state)?;
+    let client = sinks_client(&state)?;
     require_sinks(&state, &org)?;
     validate_csrf(&session, &form._csrf)?;
-    require_fresh_admin(&state, &session, &org).await?;
 
-    let credentials = credential_names(&state, &session, &org).await;
-    if let Err(e) = validate_form(&state, &org, &form, &credentials) {
-        return Ok(render_install(
-            &state,
+    let invalid = |state: &AppState, credentials, error| {
+        render_install(
+            state,
             &session,
             &org,
             &form.sink,
             credentials,
             form.view(),
-            Some(e),
+            Some(error),
             StatusCode::UNPROCESSABLE_ENTITY,
-        ));
+        )
+    };
+    if let Err(e) = validate_form(&state, &org, &form) {
+        let credentials = credential_names(&state, &session, &org).await;
+        return Ok(invalid(&state, credentials, e));
     }
 
-    let store = state.integration_store.as_ref().unwrap();
-    let created = store
-        .create_integration(&CreateIntegrationInput {
-            organisation: org.clone(),
-            integration_type: IntegrationType::EventSink,
-            name: form.name.clone(),
-            config: form.config(),
-            created_by: session.user.user_id.clone(),
-        })
+    let created = client
+        .create_event_sink(
+            &session.access_token,
+            &org,
+            form.name.trim(),
+            form.input(true),
+        )
         .await;
     match created {
         Ok(created) => {
-            tracing::info!(org = %org, integration = %created.id, by = %session.user.user_id, "event sink integration created");
+            tracing::info!(org = %org, event_sink = %created.id, by = %session.user.user_id, "event sink created");
             Ok(Redirect::to(&integration_href(&org, &created.id)).into_response())
         }
-        Err(IntegrationError::Duplicate(_)) => Ok(render_install(
-            &state,
-            &session,
-            &org,
-            &form.sink,
-            credentials,
-            form.view(),
-            Some(format!(
-                "An integration named '{}' already exists.",
-                form.name
-            )),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )),
-        Err(e) => Err(internal_error(&state, "create event sink", &e)),
+        Err(e) => match rejection(&e) {
+            Some(message) => {
+                let credentials = credential_names(&state, &session, &org).await;
+                Ok(invalid(&state, credentials, message))
+            }
+            None => Err(platform_error(&state, "create event sink", e)),
+        },
     }
 }
 
-async fn load(state: &AppState, org: &str, id: &str) -> Result<Integration, Response> {
-    let store = state.integration_store.as_ref().unwrap();
-    let integration = store.get_integration(org, id).await.map_err(|_| {
-        error_page(
-            state,
-            StatusCode::NOT_FOUND,
-            "Not found",
-            "Integration not found.",
-        )
-    })?;
-    if integration.integration_type != IntegrationType::EventSink {
-        return Err(error_page(
-            state,
-            StatusCode::BAD_REQUEST,
-            "Not available",
-            "This action applies to event sink integrations only.",
-        ));
-    }
-    Ok(integration)
+async fn load(state: &AppState, session: &Session, org: &str, id: &str) -> Result<EventSink, Response> {
+    let client = sinks_client(state)?;
+    client
+        .get_event_sink(&session.access_token, org, id)
+        .await
+        .map_err(|e| platform_error(state, "get event sink", e))?
+        .ok_or_else(|| {
+            error_page(
+                state,
+                StatusCode::NOT_FOUND,
+                "Not found",
+                "This event sink does not exist.",
+            )
+        })
 }
 
-fn stored_form(integration: &Integration) -> (String, EventSinkForm) {
-    let IntegrationConfig::EventSink {
-        sink,
-        mapping,
-        filters,
-        credential,
-    } = &integration.config
-    else {
-        unreachable!("load() only returns event sinks");
-    };
+fn stored_form(sink: &EventSink) -> (String, EventSinkForm) {
     (
-        sink.clone(),
+        sink.sink.clone(),
         EventSinkForm {
-            name: integration.name.clone(),
-            credential: credential.clone().unwrap_or_default(),
-            mapping: mapping.clone(),
-            projects: filters.projects_text(),
-            environments: filters.environments_text(),
-            event_types: filters.event_types_text(),
+            name: sink.name.clone(),
+            credential: sink.credential.clone().unwrap_or_default(),
+            mapping: sink.mapping.clone(),
+            projects: sink.filters.projects_text(),
+            environments: sink.filters.environments_text(),
+            event_types: sink.filters.event_types_text(),
         },
     )
 }
@@ -446,7 +469,7 @@ async fn render_detail(
     state: &AppState,
     session: &Session,
     org: &str,
-    integration: &Integration,
+    integration: &EventSink,
     detail: DetailState,
     query: DetailQuery,
 ) -> Result<Response, Response> {
@@ -490,9 +513,10 @@ async fn render_detail(
         org: org.to_string(),
         csrf_token: session.csrf_token.clone(),
         id: integration.id.clone(),
+        revision: integration.revision,
         enabled: integration.enabled,
         sink_endpoint: state
-            .event_sinks
+            .sink_kinds
             .get(org, &detail.sink)
             .map(|s| s.endpoint.clone()),
         sinks: sink_options(state, org, &detail.sink),
@@ -520,7 +544,7 @@ pub(super) async fn detail_page(
     state: &AppState,
     session: &Session,
     org: &str,
-    integration: &Integration,
+    integration: &EventSink,
     query: DetailQuery,
 ) -> Result<Response, Response> {
     let (sink, form) = stored_form(integration);
@@ -550,13 +574,32 @@ async fn update(
 ) -> Result<Response, Response> {
     let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
     require_admin(&state, cached_org)?;
-    require_integration_store(&state)?;
+    let client = sinks_client(&state)?;
     validate_csrf(&session, &form._csrf)?;
-    require_fresh_admin(&state, &session, &org).await?;
-    let integration = load(&state, &org, &id).await?;
+    let integration = load(&state, &session, &org, &id).await?;
 
-    let credentials = credential_names(&state, &session, &org).await;
-    if let Err(e) = validate_form(&state, &org, &form, &credentials) {
+    let error = match validate_form(&state, &org, &form) {
+        Err(e) => Some(e),
+        Ok(()) => match client
+            .update_event_sink(
+                &session.access_token,
+                &org,
+                &integration.name,
+                form.input(integration.enabled),
+                form.revision,
+            )
+            .await
+        {
+            Ok(_) => None,
+            Err(e) => match rejection(&e) {
+                Some(message) => Some(message),
+                None => return Err(platform_error(&state, "update event sink", e)),
+            },
+        },
+    };
+    if let Some(error) = error {
+        let mut view = form.view();
+        view.name = integration.name.clone();
         return render_detail(
             &state,
             &session,
@@ -564,8 +607,8 @@ async fn update(
             &integration,
             DetailState {
                 sink: form.sink.clone(),
-                form: form.view(),
-                form_error: Some(e),
+                form: view,
+                form_error: Some(error),
                 preview: None,
                 selected_event: form.event_id.clone(),
                 status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -574,14 +617,51 @@ async fn update(
         )
         .await;
     }
-
-    let store = state.integration_store.as_ref().unwrap();
-    store
-        .update_integration_config(&org, &id, &form.name, &form.config())
-        .await
-        .map_err(|e| internal_error(&state, "update event sink", &e))?;
-    tracing::info!(org = %org, integration = %id, by = %session.user.user_id, "event sink integration updated");
+    tracing::info!(org = %org, event_sink = %id, by = %session.user.user_id, "event sink updated");
     Ok(Redirect::to(&format!("{}?saved=1", integration_href(&org, &id))).into_response())
+}
+
+async fn toggle(
+    State(state): State<AppState>,
+    session: Session,
+    Path((org, id)): Path<(String, String)>,
+    Form(form): Form<ToggleForm>,
+) -> Result<Response, Response> {
+    let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
+    require_admin(&state, cached_org)?;
+    let client = sinks_client(&state)?;
+    validate_csrf(&session, &form._csrf)?;
+    let sink = load(&state, &session, &org, &id).await?;
+
+    let input = EventSinkInput {
+        enabled: form.enabled == "true",
+        ..sink.input()
+    };
+    client
+        .update_event_sink(&session.access_token, &org, &sink.name, input, None)
+        .await
+        .map_err(|e| platform_error(&state, "toggle event sink", e))?;
+    Ok(Redirect::to(&integration_href(&org, &id)).into_response())
+}
+
+async fn delete(
+    State(state): State<AppState>,
+    session: Session,
+    Path((org, id)): Path<(String, String)>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, Response> {
+    let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
+    require_admin(&state, cached_org)?;
+    let client = sinks_client(&state)?;
+    validate_csrf(&session, &form._csrf)?;
+    let sink = load(&state, &session, &org, &id).await?;
+
+    client
+        .delete_event_sink(&session.access_token, &org, &sink.name)
+        .await
+        .map_err(|e| platform_error(&state, "delete event sink", e))?;
+    tracing::info!(org = %org, event_sink = %id, by = %session.user.user_id, "event sink deleted");
+    Ok(Redirect::to(&integrations_href(&org)).into_response())
 }
 
 async fn preview(
@@ -592,16 +672,15 @@ async fn preview(
 ) -> Result<Response, Response> {
     let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
     require_admin(&state, cached_org)?;
-    require_integration_store(&state)?;
     validate_csrf(&session, &form._csrf)?;
-    let integration = load(&state, &org, &id).await?;
+    let integration = load(&state, &session, &org, &id).await?;
 
     let events = recent_events(&state, &org).await;
     let event = pick_event(&events, &org, &form.event_id);
     let run = mapping::run(&form.mapping, &event.payload);
     let outcome = match run.outcome {
         mapping::MappingOutcome::Payload(payload) => {
-            let sink = state.event_sinks.get(&org, &form.sink);
+            let sink = state.sink_kinds.get(&org, &form.sink);
             let body = match sink.map(|s| s.kind) {
                 Some(forage_core::integrations::event_sink::SinkKind::OtlpLogs) => {
                     forage_core::integrations::event_sink::otlp::to_logs_request(
@@ -636,7 +715,10 @@ async fn preview(
         &integration,
         DetailState {
             sink: form.sink.clone(),
-            form: form.view(),
+            form: EventSinkForm {
+                name: integration.name.clone(),
+                ..form.view()
+            },
             form_error: None,
             preview: Some(PreviewView {
                 event_label: label,
@@ -659,10 +741,9 @@ async fn send_test(
 ) -> Result<Response, Response> {
     let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
     require_admin(&state, cached_org)?;
-    require_integration_store(&state)?;
     validate_csrf(&session, &form._csrf)?;
     require_fresh_admin(&state, &session, &org).await?;
-    let integration = load(&state, &org, &id).await?;
+    let integration = load(&state, &session, &org, &id).await?;
     let Some(deliveries) = &state.event_deliveries else {
         return Err(error_page(
             &state,
@@ -690,10 +771,9 @@ async fn resend(
 ) -> Result<Response, Response> {
     let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
     require_admin(&state, cached_org)?;
-    require_integration_store(&state)?;
     validate_csrf(&session, &form._csrf)?;
     require_fresh_admin(&state, &session, &org).await?;
-    let integration = load(&state, &org, &id).await?;
+    let integration = load(&state, &session, &org, &id).await?;
     let Some(deliveries) = &state.event_deliveries else {
         return Ok(Redirect::to(&integrations_href(&org)).into_response());
     };

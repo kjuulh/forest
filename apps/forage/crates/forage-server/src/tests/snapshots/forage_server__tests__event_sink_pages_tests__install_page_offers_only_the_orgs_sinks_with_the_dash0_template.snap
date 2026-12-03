@@ -42,7 +42,8 @@ expression: masked_main(&html)
 <input type="hidden" name="_csrf" value="test-csrf">
 <div>
 <label for="name" class="block text-sm font-medium text-gray-700 mb-1">Name</label>
-<input type="text" id="name" name="name" value="" required placeholder="e.g. Dash0 deployments" class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent">
+<input type="text" id="name" name="name" value="" required placeholder="e.g. dash0" class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent">
+<p class="text-xs text-gray-400 mt-1">Up to 64 letters, digits, <code>-</code>, <code>_</code> and <code>.</code>. The name cannot be changed later.</p>
 </div>
 <div>
 <label for="sink" class="block text-sm font-medium text-gray-700 mb-1">Sink</label>
@@ -76,6 +77,11 @@ expression: masked_main(&html)
 <div>
 <label for="mapping" class="block text-sm font-medium text-gray-700 mb-1">Mapping (Rhai)</label>
 <textarea id="mapping" name="mapping" rows="24" required spellcheck="false" class="w-full px-3 py-2 text-xs font-mono border border-gray-300 rounded-md">// Dash0 overlays dash0.deployment log events on dashboards as deployment annotations.
+// Translate Forest environment names to the deployment.environment.name your services report.
+let environment = switch event.environment {
+    // &quot;prod&quot; =&gt; &quot;production&quot;,
+    _ =&gt; event.environment,
+};
 let status = if event.type == &quot;deployment.succeeded&quot; { &quot;succeeded&quot; } else { &quot;failed&quot; };
 let revision = if type_of(event.revision) == &quot;map&quot; { event.revision } else { #{} };
 
@@ -83,11 +89,11 @@ let revision = if type_of(event.revision) == &quot;map&quot; { event.revision } 
     event_name: &quot;dash0.deployment&quot;,
     time: event.occurred_at,
     severity: if status == &quot;failed&quot; { &quot;WARN&quot; } else { &quot;INFO&quot; },
-    body: `${event.project} ${event.version} ${status} in ${event.environment}`,
+    body: `${event.project} ${event.version} ${status} in ${environment}`,
     resource: #{
         &quot;service.name&quot;: event.project,
         &quot;service.version&quot;: event.version,
-        &quot;deployment.environment.name&quot;: event.environment,
+        &quot;deployment.environment.name&quot;: environment,
         &quot;deployment.id&quot;: event.release.id,
         &quot;deployment.name&quot;: `${event.project}@${event.version}`,
     },
@@ -97,6 +103,7 @@ let revision = if type_of(event.revision) == &quot;map&quot; { event.revision } 
         &quot;vcs.ref.head.revision&quot;: revision.commit_sha,
         &quot;vcs.repository.url.full&quot;: revision.repo_url,
         &quot;forest.release.slug&quot;: event.release.slug,
+        &quot;forest.environment&quot;: event.environment,
     },
 }
 </textarea>
@@ -104,6 +111,7 @@ let revision = if type_of(event.revision) == &quot;map&quot; { event.revision } 
 </div>
 <div class="pt-2">
 <button type="submit" class="w-full px-4 py-2.5 text-sm font-medium bg-gray-900 text-white rounded-md hover:bg-gray-800 transition-colors">Install event sink</button>
+<p class="text-xs text-gray-400 mt-2">Event sinks can also be managed with Terraform, as <code>forest_event_sink</code> resources.</p>
 </div>
 </form>
 </section>

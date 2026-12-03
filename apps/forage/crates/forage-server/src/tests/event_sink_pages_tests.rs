@@ -1,5 +1,8 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use forage_core::integrations::event_sink::definitions::{
+    EventSinkInput, ForestEventSinks, InMemoryEventSinks,
+};
 use forage_core::integrations::event_sink::delivery::EventDeliveryStore;
 use forage_core::integrations::event_sink::{
     DASH0_TEMPLATE, EventFilters, IntegrationEventRecord, fixture_event,
@@ -65,27 +68,30 @@ fn post(uri: &str, cookie: &str, form: &[(&str, &str)]) -> Request<Body> {
         .unwrap()
 }
 
+fn sink_input(mapping: &str) -> EventSinkInput {
+    EventSinkInput {
+        sink: "dash0-dev".into(),
+        credential: Some("dash0".into()),
+        filters: EventFilters {
+            environments: vec!["dev".into()],
+            event_types: vec!["deployment.*".into()],
+            ..Default::default()
+        },
+        mapping: mapping.into(),
+        enabled: true,
+    }
+}
+
 async fn seed(t: &EventSinkTestState, mapping: &str) -> String {
-    t.integrations
-        .create_integration(&CreateIntegrationInput {
-            organisation: "testorg".into(),
-            integration_type: IntegrationType::EventSink,
-            name: "Dash0 deployments".into(),
-            config: IntegrationConfig::EventSink {
-                sink: "dash0-dev".into(),
-                mapping: mapping.into(),
-                filters: EventFilters {
-                    environments: vec!["dev".into()],
-                    event_types: vec!["deployment.*".into()],
-                    ..Default::default()
-                },
-                credential: Some("dash0".into()),
-            },
-            created_by: "user-123".into(),
-        })
+    t.sinks
+        .create_event_sink("token", "testorg", "dash0-deployments", sink_input(mapping))
         .await
         .unwrap()
         .id
+}
+
+fn stored(t: &EventSinkTestState, id: &str) -> forage_core::integrations::event_sink::definitions::EventSink {
+    t.sinks.all().into_iter().find(|s| s.id == id).expect("sink exists")
 }
 
 fn real_event() -> IntegrationEventRecord {
@@ -145,15 +151,15 @@ async fn creating_with_a_broken_mapping_shows_the_error_and_keeps_the_input() {
         .oneshot(post(
             "/orgs/testorg/settings/integrations/event-sink",
             &cookie,
-            &[("_csrf", "test-csrf"), ("name", "Dash0"), ("sink", "dash0-dev"), ("mapping", "let x = ;"), ("environments", "dev")],
+            &[("_csrf", "test-csrf"), ("name", "Dash0"), ("sink", "dash0-dev"), ("credential", "dash0"), ("mapping", "let x = ;"), ("environments", "dev")],
         ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let html = body_text(resp).await;
-    assert!(html.contains("The mapping does not compile"), "{html}");
+    assert!(html.contains("the mapping does not compile"), "{html}");
     assert!(html.contains("let x = ;"));
-    assert!(t.integrations.list_integrations("testorg").await.unwrap().is_empty());
+    assert!(t.sinks.all().is_empty());
 }
 
 #[tokio::test]
@@ -195,11 +201,14 @@ async fn creating_an_event_sink_stores_mapping_and_filters_without_rules() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let created = &t.integrations.list_integrations("testorg").await.unwrap()[0];
-    assert_eq!(created.integration_type, IntegrationType::EventSink);
-    let IntegrationConfig::EventSink { filters, .. } = &created.config else { panic!() };
-    assert_eq!(filters.projects, vec!["understory-agent"]);
-    assert!(t.integrations.list_rules(&created.id).await.unwrap().is_empty());
+    let created = &t.sinks.all()[0];
+    let location = resp.headers().get("location").unwrap().to_str().unwrap();
+    assert_eq!(location, format!("/orgs/testorg/settings/integrations/{}", created.id));
+    assert_eq!(created.name, "Dash0");
+    assert_eq!(created.filters.projects, vec!["understory-agent"]);
+    assert_eq!(created.credential.as_deref(), Some("dash0"));
+    assert!(created.enabled);
+    assert!(t.integrations.list_integrations("testorg").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -234,6 +243,7 @@ async fn detail_page_shows_configuration_events_and_deliveries() {
     assert!(html.contains("deployment.succeeded · understory-agent dev"));
     assert!(html.contains("Pending"));
     assert!(html.contains(r#"<option value="dash0" selected"#), "the stored credential is selected");
+    assert!(html.contains("forest_event_sink"), "says the sink can be managed by Terraform");
     assert_clean(&html);
     insta::assert_snapshot!(masked_main(&html));
 }
@@ -296,14 +306,13 @@ async fn saving_rejects_a_broken_mapping_inline() {
         .oneshot(post(
             &format!("/orgs/testorg/settings/integrations/{id}/event-sink"),
             &cookie,
-            &[("_csrf", "test-csrf"), ("name", "Dash0 deployments"), ("sink", "dash0-dev"), ("mapping", "#{ a: ")],
+            &[("_csrf", "test-csrf"), ("name", "dash0-deployments"), ("sink", "dash0-dev"), ("credential", "dash0"), ("mapping", "#{ a: ")],
         ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let stored = t.integrations.get_integration("testorg", &id).await.unwrap();
-    let IntegrationConfig::EventSink { mapping, .. } = stored.config else { panic!() };
-    assert_eq!(mapping, "()");
+    assert!(body_text(resp).await.contains("the mapping does not compile"));
+    assert_eq!(stored(&t, &id).mapping, "()");
 }
 
 #[tokio::test]
@@ -316,15 +325,15 @@ async fn saving_updates_mapping_and_filters() {
         .oneshot(post(
             &format!("/orgs/testorg/settings/integrations/{id}/event-sink"),
             &cookie,
-            &[("_csrf", "test-csrf"), ("name", "Renamed"), ("sink", "dash0-dev"), ("credential", "dash0"), ("mapping", DASH0_TEMPLATE), ("environments", "dev, prod")],
+            &[("_csrf", "test-csrf"), ("name", "Renamed"), ("sink", "dash0-dev"), ("credential", "dash0"), ("mapping", DASH0_TEMPLATE), ("environments", "dev, prod"), ("revision", "1")],
         ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let stored = t.integrations.get_integration("testorg", &id).await.unwrap();
-    assert_eq!(stored.name, "Renamed");
-    let IntegrationConfig::EventSink { filters, .. } = stored.config else { panic!() };
-    assert_eq!(filters.environments, vec!["dev", "prod"]);
+    let sink = stored(&t, &id);
+    assert_eq!(sink.name, "dash0-deployments", "a sink's name is its identity in Forest");
+    assert_eq!(sink.filters.environments, vec!["dev", "prod"]);
+    assert_eq!(sink.mapping, DASH0_TEMPLATE);
 }
 
 #[tokio::test]
@@ -381,7 +390,7 @@ async fn only_failed_deliveries_can_be_resent() {
 }
 
 #[tokio::test]
-async fn event_sink_actions_reject_other_integration_types() {
+async fn event_sink_actions_do_not_reach_other_integration_types() {
     let t = test_state_with_event_sinks(TEST_EVENT_SINKS, vec![]);
     let webhook = t
         .integrations
@@ -408,7 +417,7 @@ async fn event_sink_actions_reject_other_integration_types() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -439,8 +448,8 @@ async fn a_sink_that_sends_a_credential_requires_an_existing_org_secret() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(body_text(resp).await.contains("does not exist in this organisation"));
-    assert!(t.integrations.list_integrations("testorg").await.unwrap().is_empty());
+    assert!(body_text(resp).await.contains("is not a secret of organisation testorg"));
+    assert!(t.sinks.all().is_empty());
 }
 
 #[tokio::test]
@@ -457,4 +466,129 @@ async fn the_install_form_offers_the_orgs_secrets_by_name_only() {
     assert!(html.contains(r#"<option value="dash0""#));
     assert!(html.contains("/orgs/testorg/settings/secrets"));
     assert!(!html.contains("auth_never_rendered"));
+}
+
+#[tokio::test]
+async fn the_integrations_page_lists_forest_sinks_and_not_stored_rows() {
+    let t = test_state_with_event_sinks(TEST_EVENT_SINKS, vec![]);
+    let id = seed(&t, DASH0_TEMPLATE).await;
+    t.integrations
+        .create_integration(&CreateIntegrationInput {
+            organisation: "testorg".into(),
+            integration_type: IntegrationType::EventSink,
+            name: "legacy-row".into(),
+            config: IntegrationConfig::EventSink {
+                sink: "dash0-dev".into(),
+                mapping: "()".into(),
+                filters: EventFilters::default(),
+                credential: None,
+            },
+            created_by: "u".into(),
+        })
+        .await
+        .unwrap();
+    let cookie = create_test_session(&t.sessions).await;
+    let app = crate::build_router(t.state.clone());
+
+    let html = body_text(
+        app.oneshot(get("/orgs/testorg/settings/integrations", &cookie))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    assert!(html.contains("dash0-deployments"), "{html}");
+    assert!(html.contains(&format!("/orgs/testorg/settings/integrations/{id}")));
+    assert!(!html.contains("legacy-row"));
+}
+
+#[tokio::test]
+async fn pausing_and_uninstalling_change_the_sink_in_forest() {
+    let t = test_state_with_event_sinks(TEST_EVENT_SINKS, vec![]);
+    let id = seed(&t, DASH0_TEMPLATE).await;
+    let cookie = create_test_session(&t.sessions).await;
+    let app = crate::build_router(t.state.clone());
+
+    let resp = app
+        .clone()
+        .oneshot(post(
+            &format!("/orgs/testorg/settings/integrations/{id}/event-sink/toggle"),
+            &cookie,
+            &[("_csrf", "test-csrf"), ("enabled", "false")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let paused = stored(&t, &id);
+    assert!(!paused.enabled);
+    assert_eq!(paused.mapping, DASH0_TEMPLATE);
+
+    let resp = app
+        .oneshot(post(
+            &format!("/orgs/testorg/settings/integrations/{id}/event-sink/delete"),
+            &cookie,
+            &[("_csrf", "test-csrf")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(t.sinks.all().is_empty());
+}
+
+#[tokio::test]
+async fn a_save_forest_refuses_for_lack_of_admin_is_forbidden() {
+    let t = test_state_with_event_sink_definitions(
+        TEST_EVENT_SINKS,
+        vec![],
+        InMemoryEventSinks::new()
+            .with_secret("testorg", "dash0")
+            .refusing_writes(),
+    );
+    let cookie = create_test_session(&t.sessions).await;
+    let app = crate::build_router(t.state.clone());
+
+    let resp = app
+        .oneshot(post(
+            "/orgs/testorg/settings/integrations/event-sink",
+            &cookie,
+            &[
+                ("_csrf", "test-csrf"),
+                ("name", "dash0"),
+                ("sink", "dash0-dev"),
+                ("credential", "dash0"),
+                ("mapping", DASH0_TEMPLATE),
+            ],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(t.sinks.all().is_empty());
+}
+
+#[tokio::test]
+async fn a_save_over_a_newer_revision_is_refused_inline() {
+    let t = test_state_with_event_sinks(TEST_EVENT_SINKS, vec![]);
+    let id = seed(&t, "()").await;
+    let cookie = create_test_session(&t.sessions).await;
+    let app = crate::build_router(t.state.clone());
+
+    let resp = app
+        .oneshot(post(
+            &format!("/orgs/testorg/settings/integrations/{id}/event-sink"),
+            &cookie,
+            &[
+                ("_csrf", "test-csrf"),
+                ("name", "dash0-deployments"),
+                ("sink", "dash0-dev"),
+                ("credential", "dash0"),
+                ("mapping", DASH0_TEMPLATE),
+                ("revision", "0"),
+            ],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stored(&t, &id).mapping, "()");
 }

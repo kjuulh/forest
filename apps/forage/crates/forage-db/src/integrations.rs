@@ -149,6 +149,32 @@ pub struct ResealReport {
 
 #[async_trait::async_trait]
 impl IntegrationStore for PgIntegrationStore {
+    async fn list_unmoved_event_sinks(&self) -> Result<Vec<Integration>, IntegrationError> {
+        let rows: Vec<IntegrationRow> = sqlx::query_as(
+            "SELECT id, organisation, integration_type, name, config_encrypted, enabled, created_by, created_at, updated_at
+             FROM integrations
+             WHERE integration_type = 'event_sink' AND moved_to_forest_at IS NULL
+             ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| IntegrationError::Store(e.to_string()))?;
+        Ok(self.rows_to_integrations(rows).await)
+    }
+
+    async fn mark_event_sink_moved(&self, id: &str) -> Result<(), IntegrationError> {
+        let iid = Uuid::parse_str(id).map_err(|_| IntegrationError::NotFound(id.to_string()))?;
+        sqlx::query(
+            "UPDATE integrations SET moved_to_forest_at = now()
+             WHERE id = $1 AND integration_type = 'event_sink' AND moved_to_forest_at IS NULL",
+        )
+        .bind(iid)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| IntegrationError::Store(e.to_string()))?;
+        Ok(())
+    }
+
     async fn list_integrations(
         &self,
         organisation: &str,

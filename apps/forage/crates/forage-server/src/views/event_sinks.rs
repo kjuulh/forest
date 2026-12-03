@@ -90,6 +90,7 @@ pub struct EventSinkDetailPage {
     pub org: String,
     pub csrf_token: String,
     pub id: String,
+    pub revision: i64,
     pub enabled: bool,
     pub sink_name: String,
     pub sink_endpoint: Option<String>,

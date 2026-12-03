@@ -428,6 +428,12 @@ pub trait IntegrationStore: Send + Sync {
         &self,
         installation_id: i64,
     ) -> Result<Option<(String, String)>, IntegrationError>;
+
+    /// Stored `event_sink` rows not yet copied to Forest. Copied rows stay in
+    /// the table until a later cleanup, but nothing reads them.
+    async fn list_unmoved_event_sinks(&self) -> Result<Vec<Integration>, IntegrationError>;
+
+    async fn mark_event_sink_moved(&self, id: &str) -> Result<(), IntegrationError>;
 }
 
 pub fn generate_api_token() -> String {
@@ -504,6 +510,7 @@ pub struct InMemoryIntegrationStore {
     release_locks: std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     directory_matches: std::sync::Mutex<HashMap<(String, String), baseline::DirectoryMatch>>,
     github_installations: std::sync::Mutex<HashMap<i64, (String, String)>>,
+    moved_event_sinks: std::sync::Mutex<Vec<String>>,
 }
 
 impl InMemoryIntegrationStore {
@@ -520,6 +527,7 @@ impl InMemoryIntegrationStore {
             release_locks: std::sync::Mutex::new(HashMap::new()),
             directory_matches: std::sync::Mutex::new(HashMap::new()),
             github_installations: std::sync::Mutex::new(HashMap::new()),
+            moved_event_sinks: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -534,6 +542,26 @@ pub const TOKEN_PREFIX: &str = "fgi_";
 
 #[async_trait::async_trait]
 impl IntegrationStore for InMemoryIntegrationStore {
+    async fn list_unmoved_event_sinks(&self) -> Result<Vec<Integration>, IntegrationError> {
+        let moved = self.moved_event_sinks.lock().unwrap().clone();
+        Ok(self
+            .integrations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| i.integration_type == IntegrationType::EventSink && !moved.contains(&i.id))
+            .cloned()
+            .collect())
+    }
+
+    async fn mark_event_sink_moved(&self, id: &str) -> Result<(), IntegrationError> {
+        let mut moved = self.moved_event_sinks.lock().unwrap();
+        if !moved.iter().any(|m| m == id) {
+            moved.push(id.to_string());
+        }
+        Ok(())
+    }
+
     async fn list_integrations(
         &self,
         organisation: &str,

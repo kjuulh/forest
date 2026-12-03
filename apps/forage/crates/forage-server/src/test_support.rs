@@ -2828,12 +2828,27 @@ pub(crate) struct EventSinkTestState {
     pub sessions: Arc<InMemorySessionStore>,
     pub integrations: Arc<InMemoryIntegrationStore>,
     pub deliveries: Arc<forage_core::integrations::event_sink::delivery::InMemoryEventDeliveryStore>,
+    pub sinks: Arc<forage_core::integrations::event_sink::definitions::InMemoryEventSinks>,
 }
 
 pub(crate) fn test_state_with_event_sinks(
     sinks_json: &str,
     events: Vec<forage_core::integrations::event_sink::IntegrationEventRecord>,
 ) -> EventSinkTestState {
+    test_state_with_event_sink_definitions(
+        sinks_json,
+        events,
+        forage_core::integrations::event_sink::definitions::InMemoryEventSinks::new()
+            .with_secret("testorg", "dash0"),
+    )
+}
+
+pub(crate) fn test_state_with_event_sink_definitions(
+    sinks_json: &str,
+    events: Vec<forage_core::integrations::event_sink::IntegrationEventRecord>,
+    definitions: forage_core::integrations::event_sink::definitions::InMemoryEventSinks,
+) -> EventSinkTestState {
+    let definitions = Arc::new(definitions);
     let (state, sessions, integrations) =
         test_state_with_integrations(MockForestClient::new(), MockPlatformClient::new());
     let deliveries = Arc::new(
@@ -2842,7 +2857,7 @@ pub(crate) fn test_state_with_event_sinks(
     let sinks = forage_core::integrations::event_sink::SinkRegistry::parse(sinks_json)
         .expect("test sinks parse");
     let state = state
-        .with_event_sinks(
+        .with_event_delivery(
             Arc::new(sinks),
             deliveries.clone(),
             Some(Arc::new(MockIntegrationEvents { events })),
@@ -2851,11 +2866,13 @@ pub(crate) fn test_state_with_event_sinks(
             "testorg",
             "dash0",
             "auth_never_rendered",
-        )));
+        )))
+        .with_event_sinks_client(definitions.clone());
     EventSinkTestState {
         state,
         sessions,
         integrations,
         deliveries,
+        sinks: definitions,
     }
 }

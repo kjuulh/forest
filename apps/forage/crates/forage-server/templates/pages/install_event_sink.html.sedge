@@ -25,7 +25,8 @@ props crate::views::event_sinks::InstallEventSinkPage { chrome, org, csrf_token,
       <CsrfField token={csrf_token} name="_csrf" />
       <div>
         <label for="name" class="block text-sm font-medium text-gray-700 mb-1">Name</label>
-        <input type="text" id="name" name="name" value={form.name} required placeholder="e.g. Dash0 deployments" class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent">
+        <input type="text" id="name" name="name" value={form.name} required placeholder="e.g. dash0" class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent">
+        <p class="text-xs text-gray-400 mt-1">Up to 64 letters, digits, <code>-</code>, <code>_</code> and <code>.</code>. The name cannot be changed later.</p>
       </div>
       <div>
         <label for="sink" class="block text-sm font-medium text-gray-700 mb-1">Sink</label>
@@ -58,6 +59,7 @@ props crate::views::event_sinks::InstallEventSinkPage { chrome, org, csrf_token,
       </div>
       <div class="pt-2">
         <button type="submit" class="w-full px-4 py-2.5 text-sm font-medium bg-gray-900 text-white rounded-md hover:bg-gray-800 transition-colors">Install event sink</button>
+        <p class="text-xs text-gray-400 mt-2">Event sinks can also be managed with Terraform, as <code>forest_event_sink</code> resources.</p>
       </div>
     </form>
   </section>

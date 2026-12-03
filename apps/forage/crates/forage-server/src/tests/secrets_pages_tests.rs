@@ -256,43 +256,24 @@ fn configured_secret() -> StoredSecret {
     s.description = "Dash0 ingest token".into();
     s.rotate_after_days = Some(1);
     s.use_policy = vec!["integration:abc".into(), "destination:prod-*".into()];
-    s.used_by = vec![forage_core::platform::SecretUsage {
-        kind: "destination".into(),
-        name: "prod-eu".into(),
-        key: "dash0_token".into(),
-    }];
+    s.used_by = vec![
+        forage_core::platform::SecretUsage {
+            kind: "destination".into(),
+            name: "prod-eu".into(),
+            key: "dash0_token".into(),
+        },
+        forage_core::platform::SecretUsage {
+            kind: "event_sink".into(),
+            name: "dash0-deployments".into(),
+            key: "credential".into(),
+        },
+    ];
     s
-}
-
-async fn setup_with_integration(secrets: MockSecretsClient) -> Setup {
-    use forage_core::integrations::{
-        CreateIntegrationInput, IntegrationConfig, IntegrationStore, IntegrationType,
-    };
-    let secrets = Arc::new(secrets);
-    let (state, sessions, integrations) =
-        test_state_with_integrations(MockForestClient::new(), MockPlatformClient::new());
-    integrations
-        .create_integration(&CreateIntegrationInput {
-            organisation: "testorg".into(),
-            integration_type: IntegrationType::EventSink,
-            name: "Dash0 deployments".into(),
-            config: IntegrationConfig::EventSink {
-                sink: "dash0-dev".into(),
-                mapping: String::new(),
-                filters: Default::default(),
-                credential: Some("dash0".into()),
-            },
-            created_by: "user-123".into(),
-        })
-        .await
-        .unwrap();
-    let state = state.with_secrets_client(secrets.clone());
-    Setup { app: crate::build_router(state), sessions, secrets }
 }
 
 #[tokio::test]
 async fn the_list_shows_settings_rotation_and_who_uses_each_secret() {
-    let s = setup_with_integration(MockSecretsClient::with(configured_secret())).await;
+    let s = setup(MockSecretsClient::with(configured_secret()));
     let cookie = create_test_session(&s.sessions).await;
     let html = body_text(s.app.oneshot(get("/orgs/testorg/settings/secrets", &cookie)).await.unwrap()).await;
 
@@ -300,7 +281,7 @@ async fn the_list_shows_settings_rotation_and_who_uses_each_secret() {
     assert!(html.contains("Rotation due"));
     assert!(html.contains("integration:abc, destination:prod-*"));
     assert!(html.contains("destination prod-eu"), "destinations Forest reports");
-    assert!(html.contains("integration Dash0 deployments"), "integrations Forage knows");
+    assert!(html.contains("event sink dash0-deployments"), "event sinks Forest reports");
     assert!(html.contains(r#"href="/orgs/testorg/settings/secrets/dash0""#));
     assert!(!html.contains(VALUE));
 }
@@ -309,7 +290,7 @@ async fn the_list_shows_settings_rotation_and_who_uses_each_secret() {
 async fn the_secret_page_shows_versions_and_settings_never_the_value() {
     let mut secret = configured_secret();
     secret.disabled = vec![2];
-    let s = setup_with_integration(MockSecretsClient::with(secret)).await;
+    let s = setup(MockSecretsClient::with(secret));
     let cookie = create_test_session(&s.sessions).await;
     let resp = s.app.oneshot(get("/orgs/testorg/settings/secrets/dash0", &cookie)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

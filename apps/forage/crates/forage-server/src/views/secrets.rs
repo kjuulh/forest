@@ -21,19 +21,15 @@ pub struct SecretRow {
 }
 
 impl SecretRow {
-    pub fn from_secret(s: &OrgSecret, integrations: &[String]) -> Self {
-        let mut used_by: Vec<UsageRow> = s
+    pub fn from_secret(s: &OrgSecret) -> Self {
+        let used_by: Vec<UsageRow> = s
             .used_by
             .iter()
             .map(|u| UsageRow {
-                label: format!("{} {}", u.kind, u.name),
+                label: format!("{} {}", u.kind.replace('_', " "), u.name),
                 detail: u.key.clone(),
             })
             .collect();
-        used_by.extend(integrations.iter().map(|name| UsageRow {
-            label: format!("integration {name}"),
-            detail: "credential".into(),
-        }));
         Self {
             name: s.name.clone(),
             version: s.version,
