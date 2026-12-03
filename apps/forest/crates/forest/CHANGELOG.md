@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.21](https://github.com/understory-io/forest/compare/v0.3.20...v0.3.21) (2026-12-03)
+
+
+### Features
+
+* secret use policies, versions and metadata ([#390](https://github.com/understory-io/forest/issues/390)) ([3eaf0c3](https://github.com/understory-io/forest/commit/3eaf0c34dd87275fb582817e888d5f2c1c95fe22))
+
+
+### Bug Fixes
+
+* no plaintext credentials in Forage integration config or Flux git URLs ([#391](https://github.com/understory-io/forest/issues/391)) ([338e326](https://github.com/understory-io/forest/commit/338e3260f93265ce8b7d8841fbf2269dc1e0492e))
+
 ## [0.3.20](https://github.com/understory-io/forest/compare/v0.3.19...v0.3.20) (2026-12-02)
 
 

@@ -6,7 +6,7 @@ repository = "https://git.kjuulh.io/kjuulh/forest"
 readme = "../../README.md"
 license = "MIT"
 
-version = "0.3.20"
+version = "0.3.21"
 
 [dependencies]
 forest-grpc-interface.workspace = true
