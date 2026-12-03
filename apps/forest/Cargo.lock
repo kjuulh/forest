@@ -1695,6 +1695,7 @@ dependencies = [
  "forest-grpc-interface",
  "forest-manifest",
  "forest-models",
+ "forest-policy",
  "forest-sdk",
  "forest-sdk-codegen",
  "futures",

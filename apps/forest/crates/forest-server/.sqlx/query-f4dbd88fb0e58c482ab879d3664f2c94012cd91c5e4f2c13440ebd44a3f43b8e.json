@@ -1,0 +1,124 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT organisation, name, version, hash, status, published_at, published_by,\n                      retired_at, retired_by\n               FROM policy_scripts WHERE organisation = $1 ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organisation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "organisation"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "hash"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "published_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "published_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "published_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "published_by"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "retired_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "retired_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "retired_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_scripts",
+            "name": "retired_by"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "f4dbd88fb0e58c482ab879d3664f2c94012cd91c5e4f2c13440ebd44a3f43b8e"
+}

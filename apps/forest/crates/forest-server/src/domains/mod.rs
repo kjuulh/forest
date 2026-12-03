@@ -5,6 +5,7 @@ pub mod device_login;
 pub mod event_sink;
 pub mod org_secret;
 pub mod policy;
+pub mod policy_script;
 pub mod release_integration;
 pub mod release_policy;
 pub mod trigger;

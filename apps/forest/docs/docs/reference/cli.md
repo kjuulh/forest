@@ -477,6 +477,26 @@ Details: [Organisation Secrets reference](organisation-secrets.md#cli).
 
 ---
 
+## `forest policy`
+
+After v0.3.21 (detect: `forest --help` lists `policy`). Release-decision
+policies: Rhai scripts stored per organisation. Nothing evaluates them against
+releases yet. Not the guardrails of `forest project policy`. Alias
+`forest policies`. The server commands take `-o/--organisation`, prompting when
+omitted.
+
+| Command | Meaning |
+| --- | --- |
+| `forest policy publish --name <NAME> --file <PATH>` | Compile and store as the next version (org Admin). Identical content publishes nothing. |
+| `forest policy list` | Latest version, status, who published, and sha256 of each policy. Honours `--format`. |
+| `forest policy show --name <NAME> [--version <N>]` | One version's script on stdout, its metadata on stderr; `--format json` prints both as one object. |
+| `forest policy retire --name <NAME>` | Mark retired (org Admin). Versions stay readable. |
+| `forest policy test <SCRIPT> --fixtures <DIR>` | Run the script against each `*.json` fixture locally, never contacting a server. Exits non-zero when a fixture fails. |
+
+Details: [Release Decision Policies reference](release-decision-policies.md).
+
+---
+
 ## `forest environment`
 
 Manage environments.

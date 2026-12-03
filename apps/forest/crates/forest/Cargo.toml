@@ -12,6 +12,7 @@ version = "0.3.21"
 forest-grpc-interface.workspace = true
 forest-manifest.workspace = true
 forest-models.workspace = true
+forest-policy.workspace = true
 forest-sdk.workspace = true
 forest-sdk-codegen.workspace = true
 

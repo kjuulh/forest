@@ -5,7 +5,7 @@ description: A policy is a sandboxed Rhai script over a redacted plan and releas
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-policy/src/lib.rs
 tags: [policies, approvals, pipelines, rhai]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-03T19:50:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-03T20:05:00Z }
 ---
 
 **A policy is a pure function from a release's facts to a decision. The plan-approval gate and a pipeline `policy` stage are two call sites of the same function, with the same inputs, outcomes, limits, audit record and shadow mode.** Requested by Kasper on 3 December 2026: approval logic as code (auto-approve image-only diffs, deny destroys), usable as a pipeline stage, and pipelines that can route a release between environments or refuse it with a reason.
@@ -28,7 +28,7 @@ Plan approval is a boolean today: a plan stage auto-approves or parks for a huma
 
 ## Status
 
-Built: the `forest-policy` crate (reduction, `image_only`, engine, outcomes, combine, fixtures) *(this change)*. Not built: structured plan capture at plan time, storage and audit events, the `approval_policies` field on plan stages, the `policy` stage type with routes, `forest policy test`, the org-preset wiring.
+Built: the `forest-policy` crate (reduction, `image_only`, engine, outcomes, combine, fixtures); the reduced plan recorded per release when a plan stage saves it; org policy storage: the `forest-policy-script` stream (each publish compiled first, versioned, sha256-hashed, identical content a no-op, retire keeps versions readable), its `policy_scripts` and `policy_script_versions` projections, `PolicyScriptService` (publish and retire need org admin, list and get org member) and `forest policy publish|list|show|retire|test`, where `test` runs fixtures locally *(this change)*. Not built: evaluating a stored policy against a release (nothing reads them yet), audit events, the `approval_policies` field on plan stages, the `policy` stage type with routes, the org-preset wiring.
 
 ## Consequences
 

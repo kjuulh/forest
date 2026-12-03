@@ -27,6 +27,7 @@ pub mod notification_registry;
 pub mod oauth_apps;
 pub mod org_rules;
 pub mod organisations;
+pub mod policy_scripts;
 pub mod registration_policy;
 pub mod release_author;
 pub mod release_event_store;

@@ -102,6 +102,22 @@ Missing same-artifact source deployment remains a `QUEUED` prerequisite, not app
 
 `--force` never bypasses a policy. A forced release behind an unmet soak simply stays `QUEUED`. Older docs show `--branch` and `--environment` on these commands, and an `external_approval` type with `--required-approvals`; the real flags are `--branch-pattern` and `--target-environment`.
 
+## Release decision policies (after v0.3.21)
+
+Detect: `forest --help` lists `policy`. `forest policy` (alias `policies`) stores an organisation's **release decision policies**: Rhai scripts that return approve, require_human, deny or a route for a release and its redacted plan. They are not the guardrails of `forest project policy`, which work as above. **Nothing evaluates them against releases yet**: publishing one changes no release, approval or pipeline, and plan approval stays manual or `auto_approve`.
+
+```bash
+forest policy test <script.rhai> --fixtures <dir>          # local only, never contacts a server; exit 1 when a fixture fails
+forest policy publish -o <org> --name <name> --file <script.rhai>   # human org Admin (not an app token); compiles first; same content = no new version; max 200 versions
+forest policy list -o <org>
+forest policy show -o <org> --name <name> [--version <n>]    # script on stdout, metadata on stderr
+forest policy retire -o <org> --name <name>                 # org Admin; versions stay readable
+```
+
+- Names: 1–63 of `a-z`, `0-9`, `-`, starting with a letter or digit. Scripts: at most 32 KiB, must compile.
+- A fixture is one JSON file: `{"release": {...}, "terraform_plan": <terraform show -json>?, "expect": {"outcome": "approve"}}`. Only the outcome is compared. Forest's `image-only` policy and its fixtures are in `apps/forest/crates/forest-policy/fixtures/`.
+- Run `forest policy test` before `publish`: the server checks only that the script compiles, not your fixtures. Publish and retire act on shared org config; confirm with the user first.
+
 ## Setup and approval guardrails
 
 1. Compare anchored destination selectors in `forest.cue` with `forest destination list -o <org>`.

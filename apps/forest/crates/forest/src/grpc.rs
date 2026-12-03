@@ -10,6 +10,7 @@ use forest_grpc_interface::{
     notification_service_client::NotificationServiceClient,
     o_auth_apps_service_client::OAuthAppsServiceClient,
     organisation_service_client::OrganisationServiceClient,
+    policy_script_service_client::PolicyScriptServiceClient,
     policy_service_client::PolicyServiceClient, registry_service_client::RegistryServiceClient,
     release_pipeline_service_client::ReleasePipelineServiceClient,
     release_service_client::ReleaseServiceClient, secret_service_client::SecretServiceClient,
@@ -102,6 +103,7 @@ pub struct GrpcClient {
     release_client: OnceCell<ReleaseServiceClient<AuthMiddleware<Channel>>>,
     destination_client: OnceCell<DestinationServiceClient<AuthMiddleware<Channel>>>,
     secret_client: OnceCell<SecretServiceClient<AuthMiddleware<Channel>>>,
+    policy_script_client: OnceCell<PolicyScriptServiceClient<AuthMiddleware<Channel>>>,
     organisation_client: OnceCell<OrganisationServiceClient<AuthMiddleware<Channel>>>,
     oauth_apps_client: OnceCell<OAuthAppsServiceClient<AuthMiddleware<Channel>>>,
     users_client: OnceCell<UsersServiceClient<Channel>>,
@@ -693,6 +695,101 @@ impl GrpcClient {
             .await?;
 
         Ok(client.clone())
+    }
+
+    async fn policy_script_client(
+        &self,
+    ) -> anyhow::Result<PolicyScriptServiceClient<AuthMiddleware<Channel>>> {
+        let client = self
+            .policy_script_client
+            .get_or_try_init(move || async move {
+                let channel = self.auth_channel(self.channel().await?);
+                Ok::<_, anyhow::Error>(PolicyScriptServiceClient::new(channel))
+            })
+            .await?;
+
+        Ok(client.clone())
+    }
+
+    pub async fn publish_policy_script(
+        &self,
+        organisation: &str,
+        name: &str,
+        script: &str,
+    ) -> anyhow::Result<PublishPolicyScriptResponse> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .publish_policy_script(PublishPolicyScriptRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                script: script.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("publish policy script (grpc)")?;
+
+        Ok(response.into_inner())
+    }
+
+    pub async fn retire_policy_script(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> anyhow::Result<PolicyScript> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .retire_policy_script(RetirePolicyScriptRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("retire policy script (grpc)")?;
+
+        response
+            .into_inner()
+            .policy_script
+            .context("the server returned no policy script")
+    }
+
+    pub async fn list_policy_scripts(
+        &self,
+        organisation: &str,
+    ) -> anyhow::Result<Vec<PolicyScript>> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .list_policy_scripts(ListPolicyScriptsRequest {
+                organisation: organisation.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("list policy scripts (grpc)")?;
+
+        Ok(response.into_inner().policy_scripts)
+    }
+
+    pub async fn get_policy_script(
+        &self,
+        organisation: &str,
+        name: &str,
+        version: Option<u32>,
+    ) -> anyhow::Result<GetPolicyScriptResponse> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .get_policy_script(GetPolicyScriptRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                version,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("get policy script (grpc)")?;
+
+        Ok(response.into_inner())
     }
 
     async fn secret_client(&self) -> anyhow::Result<SecretServiceClient<AuthMiddleware<Channel>>> {
@@ -3198,6 +3295,7 @@ impl GrpcClientState for State {
                 release_client: OnceCell::const_new(),
                 destination_client: OnceCell::const_new(),
                 secret_client: OnceCell::const_new(),
+                policy_script_client: OnceCell::const_new(),
                 organisation_client: OnceCell::const_new(),
                 oauth_apps_client: OnceCell::const_new(),
                 users_client: OnceCell::const_new(),

@@ -186,6 +186,24 @@ pub async fn require_visibility_admin(
     Ok(())
 }
 
+/// Who may publish or retire an organisation's release-decision policies: a
+/// human admin or a service account, never an app token. Any member can mint
+/// one, and these policies may decide whether that member's release is
+/// approved.
+pub async fn require_policy_admin(
+    db: &PgPool,
+    actor: &Actor,
+    organisation: &str,
+) -> Result<(), tonic::Status> {
+    if let Actor::App { .. } = actor {
+        return Err(tonic::Status::permission_denied(
+            "changing release-decision policies needs an organisation admin, not an app token",
+        ));
+    }
+    require_org_access(db, actor, organisation, OrgRole::Admin).await?;
+    Ok(())
+}
+
 pub async fn can_change_visibility(
     db: &PgPool,
     actor: &Actor,

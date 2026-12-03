@@ -4227,6 +4227,108 @@ pub struct AcceptJoinOfferResponse {
     #[prost(message, optional, tag="1")]
     pub member: ::core::option::Option<OrganisationMember>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PolicyScript {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// The latest version. Increments on every publish that changes the content.
+    #[prost(uint32, tag="3")]
+    pub version: u32,
+    /// sha256 of the latest version's script, lowercase hex.
+    #[prost(string, tag="4")]
+    pub hash: ::prost::alloc::string::String,
+    /// "active" or "retired".
+    #[prost(string, tag="5")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub published_at: ::prost::alloc::string::String,
+    #[prost(string, tag="7")]
+    pub published_by: ::prost::alloc::string::String,
+    /// Empty unless retired.
+    #[prost(string, tag="8")]
+    pub retired_at: ::prost::alloc::string::String,
+    #[prost(string, tag="9")]
+    pub retired_by: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PolicyScriptVersion {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(uint32, tag="3")]
+    pub version: u32,
+    #[prost(string, tag="4")]
+    pub hash: ::prost::alloc::string::String,
+    #[prost(string, tag="5")]
+    pub script: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub published_at: ::prost::alloc::string::String,
+    #[prost(string, tag="7")]
+    pub published_by: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PublishPolicyScriptRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// 1-63 characters of a-z, 0-9 and '-', starting with a letter or digit.
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// Rhai source, at most 32 KiB.
+    #[prost(string, tag="3")]
+    pub script: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PublishPolicyScriptResponse {
+    #[prost(uint32, tag="1")]
+    pub version: u32,
+    #[prost(string, tag="2")]
+    pub hash: ::prost::alloc::string::String,
+    /// False when the latest version already had this content.
+    #[prost(bool, tag="3")]
+    pub published: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RetirePolicyScriptRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RetirePolicyScriptResponse {
+    #[prost(message, optional, tag="1")]
+    pub policy_script: ::core::option::Option<PolicyScript>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListPolicyScriptsRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListPolicyScriptsResponse {
+    #[prost(message, repeated, tag="1")]
+    pub policy_scripts: ::prost::alloc::vec::Vec<PolicyScript>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetPolicyScriptRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// Absent for the latest version.
+    #[prost(uint32, optional, tag="3")]
+    pub version: ::core::option::Option<u32>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetPolicyScriptResponse {
+    #[prost(message, optional, tag="1")]
+    pub policy_script: ::core::option::Option<PolicyScript>,
+    #[prost(message, optional, tag="2")]
+    pub version: ::core::option::Option<PolicyScriptVersion>,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetComponentsRequest {
 }

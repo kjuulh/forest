@@ -10,6 +10,7 @@ use forest_grpc_interface::{
     o_auth_apps_service_server::OAuthAppsServiceServer,
     org_rule_set_service_server::OrgRuleSetServiceServer,
     organisation_service_server::OrganisationServiceServer,
+    policy_script_service_server::PolicyScriptServiceServer,
     policy_service_server::PolicyServiceServer, registry_service_server::RegistryServiceServer,
     release_health_service_server::ReleaseHealthServiceServer,
     release_pipeline_service_server::ReleasePipelineServiceServer,
@@ -48,6 +49,7 @@ mod oauth_apps;
 mod org_rules;
 mod organisations;
 mod policies;
+mod policy_scripts;
 mod registry;
 mod release;
 mod release_drift;
@@ -125,6 +127,11 @@ impl GrpcServer {
             .add_service(PolicyServiceServer::new(policies::PoliciesServer {
                 state: self.state.clone(),
             }))
+            .add_service(PolicyScriptServiceServer::new(
+                policy_scripts::PolicyScriptsServer {
+                    state: self.state.clone(),
+                },
+            ))
             .add_service(ReleasePipelineServiceServer::new(
                 release_pipelines::ReleasePipelinesServer {
                     state: self.state.clone(),

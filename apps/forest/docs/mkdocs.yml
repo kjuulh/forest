@@ -91,6 +91,7 @@ nav:
       - Configuration Files: reference/configuration-files.md
       - Integration Events: reference/integration-events.md
       - Organisation Secrets: reference/organisation-secrets.md
+      - Release Decision Policies: reference/release-decision-policies.md
   - Architecture:
       - architecture/index.md
       - Mire Migration Runbook: architecture/mire-migration.md

@@ -81,6 +81,14 @@ This command has no artifact selector: soak is reported against the most recent 
 
 When the server cannot evaluate policies, for example on a database error, it fails closed. An explicit release is refused, a trigger does not fire, and a queued release stays queued.
 
+## Release decision policies
+
+After v0.3.21 an organisation can also store **release decision policies**: Rhai scripts that judge a release's facts and its redacted Terraform plan, and return approve, require a human, deny, or a route. They are meant to replace a human click where the answer is mechanical, such as approving a prod plan that only moves container images.
+
+Today they are stored and tested only. `forest policy publish` keeps each version and its sha256, and `forest policy test` runs a script against fixture files on your machine. **No release is evaluated against a policy yet**, so publishing one changes nothing about how releases run. When evaluation arrives, every policy starts in shadow mode: its decision is recorded, not acted on.
+
+They are separate from the guardrails on this page, which stay as they are. Commands and fixture format: [Release Decision Policies reference](../reference/release-decision-policies.md).
+
 ## CLI commands
 
 ```bash
