@@ -17,6 +17,51 @@ pub struct DestinationServer {
     pub state: State,
 }
 
+/// A use policy names destinations, environments and projects, all of which
+/// members can create. So only an admin may change a destination that refers
+/// (after the change) to a secret whose policy is non-empty; otherwise a
+/// member could name a destination to match the policy, or repoint one that
+/// already refers to the secret, and receive its value.
+async fn require_admin_for_restricted_secrets(
+    state: &State,
+    actor: &crate::actor::Actor,
+    organisation: &str,
+    metadata: &std::collections::HashMap<String, String>,
+) -> Result<(), tonic::Status> {
+    let mut restricted: Vec<String> = Vec::new();
+    for value in metadata.values() {
+        let Some(Ok(reference)) = forest_models::SecretReference::parse(value) else {
+            continue;
+        };
+        if reference.organisation != organisation {
+            continue;
+        }
+        let secret = state
+            .secret_store
+            .get(organisation, &reference.name)
+            .await
+            .map_err(crate::grpc::secrets::to_status)?;
+        if secret.is_some_and(|s| !s.policy.is_empty()) {
+            restricted.push(reference.name);
+        }
+    }
+    if restricted.is_empty() {
+        return Ok(());
+    }
+    restricted.sort();
+    restricted.dedup();
+    authorize::require_org_access(&state.db, actor, organisation, authorize::OrgRole::Admin)
+        .await
+        .map(|_| ())
+        .map_err(|_| {
+            tonic::Status::permission_denied(format!(
+                "secret {} has a use policy, so only an organisation admin may change a \
+                 destination that refers to it",
+                restricted.join(", ")
+            ))
+        })
+}
+
 #[async_trait::async_trait]
 impl DestinationService for DestinationServer {
     async fn create_destination(
@@ -44,6 +89,13 @@ impl DestinationService for DestinationServer {
 
         crate::secret_refs::validate_metadata(&req.organisation, &req.metadata)
             .map_err(tonic::Status::invalid_argument)?;
+        let warnings = crate::secret_refs::raw_credential_warnings(
+            &req.organisation,
+            &req.name,
+            &req.metadata,
+        );
+        require_admin_for_restricted_secrets(&self.state, &actor, &req.organisation, &req.metadata)
+            .await?;
 
         let dest_type: forest_models::DestinationType = req
             .r#type
@@ -108,6 +160,7 @@ impl DestinationService for DestinationServer {
 
         Ok(Response::new(CreateDestinationResponse {
             widened_projects,
+            warnings,
         }))
     }
 
@@ -130,8 +183,38 @@ impl DestinationService for DestinationServer {
 
         crate::secret_refs::validate_metadata(&req.organisation, &req.metadata)
             .map_err(tonic::Status::invalid_argument)?;
+        let warnings = crate::secret_refs::raw_credential_warnings(
+            &req.organisation,
+            &req.name,
+            &req.metadata,
+        );
+        let changes_metadata = !(req.merge_metadata && req.metadata.is_empty());
+        if changes_metadata || req.set_sensitive_keys {
+            let existing = self
+                .state
+                .destination_aggregate_service()
+                .get_by_name(&req.organisation, &req.name)
+                .await
+                .context("get destination")
+                .to_internal_error()?
+                .ok_or_else(|| tonic::Status::not_found("destination not found"))?;
+            let effective = if req.merge_metadata {
+                let mut merged = existing.metadata;
+                merged.extend(req.metadata.clone());
+                merged
+            } else {
+                req.metadata.clone()
+            };
+            require_admin_for_restricted_secrets(
+                &self.state,
+                &actor,
+                &req.organisation,
+                &effective,
+            )
+            .await?;
+        }
 
-        if !(req.merge_metadata && req.metadata.is_empty()) {
+        if changes_metadata {
             self.state
                 .destination_aggregate_service()
                 .update_metadata(
@@ -166,7 +249,7 @@ impl DestinationService for DestinationServer {
             })
             .await;
 
-        Ok(Response::new(UpdateDestinationResponse {}))
+        Ok(Response::new(UpdateDestinationResponse { warnings }))
     }
 
     async fn delete_destination(

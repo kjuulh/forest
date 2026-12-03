@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE org_secrets\n                   SET status = 'deleted', updated_at = $3, updated_by = $4, stream_version = $5,\n                       description = '', rotate_after_days = NULL, policy = '{}'\n                   WHERE organisation = $1 AND name = $2 AND stream_version < $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c17a69f2626e4ed5dc4239da9a70472030eb713e17676863994032cae3cbed23"
+}

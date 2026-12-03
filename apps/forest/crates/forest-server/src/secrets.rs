@@ -12,9 +12,11 @@ use serde_json::json;
 use sqlx::PgPool;
 use zeroize::Zeroizing;
 
+pub use crate::domains::org_secret::SecretSettings;
 use crate::domains::org_secret::{
     self, OrgSecret, OrgSecretCommand, OrgSecretError, OrgSecretEvent, OrgSecretStatus,
 };
+use forest_models::secret_policy::{SecretUse, Selector};
 pub use keys::KeyConfig;
 use keys::{KeyWrapper, WrappedKey};
 
@@ -31,6 +33,20 @@ pub enum SecretError {
     NotFound(String),
     #[error("the secret changed while this request ran; retry it")]
     Conflict,
+    #[error(
+        "secret '{name}' may not be used by {used_by}: its use policy allows only {}",
+        .policy.join(", ")
+    )]
+    Denied {
+        name: String,
+        used_by: String,
+        policy: Vec<String>,
+    },
+    #[error(
+        "version {version} of secret '{name}' is disabled and is its latest version; set a new \
+         value to use the secret again"
+    )]
+    Disabled { name: String, version: i64 },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -49,8 +65,35 @@ pub struct SecretMetadata {
     pub name: String,
     pub version: i64,
     pub created_at: DateTime<Utc>,
+    /// When the value was last set; settings changes do not move it.
     pub updated_at: DateTime<Utc>,
     pub updated_by: String,
+    pub description: String,
+    pub rotate_after_days: Option<u32>,
+    pub policy: Vec<String>,
+    pub latest_disabled: bool,
+}
+
+impl SecretMetadata {
+    pub fn rotation_due(&self, now: DateTime<Utc>) -> bool {
+        self.rotate_after_days
+            .is_some_and(|days| now - self.updated_at > chrono::Duration::days(days.into()))
+    }
+}
+
+pub struct SecretVersion {
+    pub version: i64,
+    pub set_at: DateTime<Utc>,
+    pub set_by: String,
+    pub disabled_at: Option<DateTime<Utc>>,
+    pub disabled_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretUsage {
+    pub kind: &'static str,
+    pub name: String,
+    pub key: String,
 }
 
 pub struct ResolvedSecret {
@@ -171,6 +214,20 @@ impl SecretStore {
         value: &str,
         set_by: &str,
     ) -> Result<SecretMetadata, SecretError> {
+        self.set_with(organisation, name, value, SecretSettings::default(), set_by)
+            .await
+    }
+
+    /// Sets the value and applies `settings` in one commit, so a new secret
+    /// is never usable before its policy is in place.
+    pub async fn set_with(
+        &self,
+        organisation: &str,
+        name: &str,
+        value: &str,
+        settings: SecretSettings,
+        set_by: &str,
+    ) -> Result<SecretMetadata, SecretError> {
         validate_name(name)?;
         if value.is_empty() || value.len() > MAX_VALUE_BYTES {
             return Err(SecretError::Invalid(format!(
@@ -182,7 +239,7 @@ impl SecretStore {
 
         let root = self.load(organisation, name).await?;
         let at = Utc::now();
-        let events = OrgSecretCommand::Set {
+        let mut events = OrgSecretCommand::Set {
             organisation: organisation.to_string(),
             name: name.to_string(),
             set_by: set_by.to_string(),
@@ -191,6 +248,21 @@ impl SecretStore {
         .handle(&root.state)
         .map_err(|e| domain_error(e, name))?;
         let version = root.state.version + 1;
+        if !settings.is_empty() {
+            let mut after_set = root.state.clone();
+            for event in &events {
+                mire::Aggregate::apply(&mut after_set, event);
+            }
+            events.extend(
+                OrgSecretCommand::Configure {
+                    settings,
+                    by: set_by.to_string(),
+                    at,
+                }
+                .handle(&after_set)
+                .map_err(|e| domain_error(e, name))?,
+            );
+        }
 
         let sealed = self
             .seal(organisation, name, version, value.as_bytes())
@@ -213,6 +285,76 @@ impl SecretStore {
 
     pub async fn list(&self, organisation: &str) -> Result<Vec<SecretMetadata>, SecretError> {
         Ok(projection::list(&self.db, organisation).await?)
+    }
+
+    pub async fn used_by(
+        &self,
+        organisation: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<SecretUsage>>, SecretError> {
+        Ok(projection::used_by(&self.db, organisation).await?)
+    }
+
+    pub async fn versions(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> Result<Vec<SecretVersion>, SecretError> {
+        validate_name(name)?;
+        if projection::get(&self.db, organisation, name)
+            .await?
+            .is_none()
+        {
+            return Err(SecretError::NotFound(name.to_string()));
+        }
+        Ok(projection::versions(&self.db, organisation, name).await?)
+    }
+
+    pub async fn configure(
+        &self,
+        organisation: &str,
+        name: &str,
+        settings: SecretSettings,
+        by: &str,
+    ) -> Result<SecretMetadata, SecretError> {
+        validate_name(name)?;
+        let root = self.load(organisation, name).await?;
+        let events = OrgSecretCommand::Configure {
+            settings,
+            by: by.to_string(),
+            at: Utc::now(),
+        }
+        .handle(&root.state)
+        .map_err(|e| domain_error(e, name))?;
+        if !events.is_empty() {
+            self.commit(root, events, None, organisation, name).await?;
+        }
+        projection::get(&self.db, organisation, name)
+            .await?
+            .ok_or_else(|| SecretError::NotFound(name.to_string()))
+    }
+
+    /// The emergency revoke. A disabled version never resolves again; when it
+    /// is the latest, the secret fails closed until a new value is set.
+    pub async fn disable_version(
+        &self,
+        organisation: &str,
+        name: &str,
+        version: i64,
+        by: &str,
+    ) -> Result<(), SecretError> {
+        validate_name(name)?;
+        let root = self.load(organisation, name).await?;
+        let events = OrgSecretCommand::DisableVersion {
+            version,
+            by: by.to_string(),
+            at: Utc::now(),
+        }
+        .handle(&root.state)
+        .map_err(|e| domain_error(e, name))?;
+        if !events.is_empty() {
+            self.commit(root, events, None, organisation, name).await?;
+        }
+        Ok(())
     }
 
     pub async fn delete(
@@ -330,19 +472,64 @@ impl SecretStore {
         }
     }
 
-    /// The plaintext value. Every call is recorded as an org event with its
-    /// purpose; callers must already have authorised the caller.
+    /// The plaintext value. Every call, allowed or refused, is recorded as an
+    /// org event with its purpose; callers must already have authorised the
+    /// caller. `used_by` is checked against the secret's use policy, and the
+    /// latest version must not be disabled: there is no fallback to an older
+    /// one.
     pub async fn resolve(
         &self,
         organisation: &str,
         name: &str,
         purpose: &str,
+        used_by: &SecretUse,
     ) -> Result<ResolvedSecret, SecretError> {
         validate_name(name)?;
         let keys = self.keys()?;
         let stored = read_value(&self.db, organisation, name)
             .await?
             .ok_or_else(|| SecretError::NotFound(name.to_string()))?;
+        let purpose: String = purpose.chars().take(MAX_PURPOSE_CHARS).collect();
+
+        let (policy, disabled) = projection::access(&self.db, organisation, name, stored.version)
+            .await?
+            .ok_or_else(|| SecretError::NotFound(name.to_string()))?;
+        let refusal = if disabled {
+            Some(SecretError::Disabled {
+                name: name.to_string(),
+                version: stored.version,
+            })
+        } else {
+            let selectors: Vec<Selector> = policy
+                .iter()
+                .filter_map(|s| Selector::parse(s).ok())
+                .collect();
+            (!used_by.allowed_by(&selectors) || selectors.len() != policy.len()).then(|| {
+                SecretError::Denied {
+                    name: name.to_string(),
+                    used_by: used_by.to_string(),
+                    policy: policy.clone(),
+                }
+            })
+        };
+        if let Some(refusal) = refusal {
+            let mut conn = self.db.acquire().await.context("acquire")?;
+            insert_audit(
+                &mut conn,
+                organisation,
+                name,
+                "denied",
+                json!({
+                    "name": name,
+                    "version": stored.version.to_string(),
+                    "purpose": purpose,
+                    "used_by": used_by.to_string(),
+                    "reason": refusal.to_string(),
+                }),
+            )
+            .await?;
+            return Err(refusal);
+        }
 
         let data_key = keys
             .unwrap(
@@ -363,14 +550,18 @@ impl SecretStore {
             String::from_utf8(plaintext.to_vec()).context("secret value is not UTF-8")?,
         );
 
-        let purpose: String = purpose.chars().take(MAX_PURPOSE_CHARS).collect();
         let mut conn = self.db.acquire().await.context("acquire")?;
         insert_audit(
             &mut conn,
             organisation,
             name,
             "resolved",
-            json!({ "name": name, "version": stored.version.to_string(), "purpose": purpose }),
+            json!({
+                "name": name,
+                "version": stored.version.to_string(),
+                "purpose": purpose,
+                "used_by": used_by.to_string(),
+            }),
         )
         .await?;
 
@@ -384,6 +575,11 @@ impl SecretStore {
 fn domain_error(e: OrgSecretError, name: &str) -> SecretError {
     match e {
         OrgSecretError::NotFound => SecretError::NotFound(name.to_string()),
+        OrgSecretError::NoSuchVersion(v) => {
+            SecretError::NotFound(format!("version {v} of secret '{name}'"))
+        }
+        OrgSecretError::Invalid(m) => SecretError::Invalid(m),
+        OrgSecretError::PolicyChanged => SecretError::Conflict,
     }
 }
 
@@ -472,6 +668,12 @@ async fn write_value(
             .await
             .context("store sealed secret")?;
         }
+        (
+            OrgSecretEvent::MetadataUpdated { .. }
+            | OrgSecretEvent::PolicySet { .. }
+            | OrgSecretEvent::VersionDisabled { .. },
+            _,
+        ) => {}
         (OrgSecretEvent::Deleted { .. }, _) => {
             sqlx::query!(
                 "DELETE FROM org_secret_values WHERE organisation = $1 AND name = $2",
@@ -516,6 +718,34 @@ async fn audit(
         } => (
             "deleted",
             json!({ "name": name, "version": version.to_string(), "by": deleted_by }),
+        ),
+        OrgSecretEvent::MetadataUpdated {
+            description,
+            rotate_after_days,
+            updated_by,
+            ..
+        } => (
+            "metadata_updated",
+            json!({
+                "name": name,
+                "description": description,
+                "rotate_after_days": rotate_after_days.map(|d| d.to_string()).unwrap_or_default(),
+                "by": updated_by,
+            }),
+        ),
+        OrgSecretEvent::PolicySet {
+            selectors, set_by, ..
+        } => (
+            "policy_set",
+            json!({ "name": name, "policy": selectors.join(","), "by": set_by }),
+        ),
+        OrgSecretEvent::VersionDisabled {
+            version,
+            disabled_by,
+            ..
+        } => (
+            "version_disabled",
+            json!({ "name": name, "version": version.to_string(), "by": disabled_by }),
         ),
     };
     insert_audit(conn, organisation, name, action, metadata).await

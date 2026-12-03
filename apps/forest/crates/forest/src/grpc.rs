@@ -712,6 +712,7 @@ impl GrpcClient {
         organisation: &str,
         name: &str,
         value: &str,
+        settings: SecretSettingsRequest,
     ) -> anyhow::Result<OrgSecret> {
         let response = self
             .secret_client()
@@ -720,6 +721,11 @@ impl GrpcClient {
                 organisation: organisation.to_string(),
                 name: name.to_string(),
                 value: value.to_string(),
+                description: settings.description,
+                rotate_after_days: settings.rotate_after_days,
+                use_policy: settings
+                    .use_policy
+                    .map(|selectors| SecretUsePolicy { selectors }),
             })
             .await
             .map_err(grpc_err)
@@ -743,6 +749,92 @@ impl GrpcClient {
             .context("list secrets (grpc)")?;
 
         Ok(response.into_inner().secrets)
+    }
+
+    pub async fn get_secret(&self, organisation: &str, name: &str) -> anyhow::Result<OrgSecret> {
+        let response = self
+            .secret_client()
+            .await?
+            .get_secret(GetSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("get secret (grpc)")?;
+
+        response
+            .into_inner()
+            .secret
+            .context("the server returned no secret")
+    }
+
+    pub async fn update_secret(
+        &self,
+        organisation: &str,
+        name: &str,
+        settings: SecretSettingsRequest,
+    ) -> anyhow::Result<OrgSecret> {
+        let response = self
+            .secret_client()
+            .await?
+            .update_secret(UpdateSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                description: settings.description,
+                rotate_after_days: settings.rotate_after_days,
+                use_policy: settings
+                    .use_policy
+                    .map(|selectors| SecretUsePolicy { selectors }),
+                expected_use_policy: None,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("update secret (grpc)")?;
+
+        response
+            .into_inner()
+            .secret
+            .context("the server returned no secret")
+    }
+
+    pub async fn list_secret_versions(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> anyhow::Result<Vec<SecretVersion>> {
+        let response = self
+            .secret_client()
+            .await?
+            .list_secret_versions(ListSecretVersionsRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("list secret versions (grpc)")?;
+
+        Ok(response.into_inner().versions)
+    }
+
+    pub async fn disable_secret_version(
+        &self,
+        organisation: &str,
+        name: &str,
+        version: i64,
+    ) -> anyhow::Result<()> {
+        self.secret_client()
+            .await?
+            .disable_secret_version(DisableSecretVersionRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                version,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("disable secret version (grpc)")?;
+
+        Ok(())
     }
 
     pub async fn delete_secret(&self, organisation: &str, name: &str) -> anyhow::Result<()> {
@@ -1974,7 +2066,7 @@ impl GrpcClient {
         metadata: HashMap<String, String>,
         sensitive_keys: Vec<String>,
         destination_type: DestinationType,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<CreateDestinationResponse> {
         let response = self
             .destination_client()
             .await?
@@ -1990,7 +2082,7 @@ impl GrpcClient {
             .map_err(grpc_err)
             .context("create destination (grpc)")?;
 
-        Ok(response.into_inner().widened_projects)
+        Ok(response.into_inner())
     }
 
     pub async fn update_destination(
@@ -2000,8 +2092,9 @@ impl GrpcClient {
         metadata: HashMap<String, String>,
         sensitive_keys: Option<Vec<String>>,
         merge_metadata: bool,
-    ) -> anyhow::Result<()> {
-        self.destination_client()
+    ) -> anyhow::Result<Vec<String>> {
+        let response = self
+            .destination_client()
             .await?
             .update_destination(UpdateDestinationRequest {
                 name: name.to_string(),
@@ -2015,7 +2108,7 @@ impl GrpcClient {
             .map_err(grpc_err)
             .context("update destination (grpc)")?;
 
-        Ok(())
+        Ok(response.into_inner().warnings)
     }
 
     pub async fn reveal_destination_metadata(
@@ -3253,4 +3346,14 @@ impl From<crate::models::reference::Reference> for forest_grpc_interface::Ref {
             repo_url: value.repo_url,
         }
     }
+}
+
+/// Secret settings to send; `None` leaves one as it is on the server.
+#[derive(Debug, Default, Clone)]
+pub struct SecretSettingsRequest {
+    pub description: Option<String>,
+    /// 0 clears the interval.
+    pub rotate_after_days: Option<u32>,
+    /// An empty list allows any use within the organisation.
+    pub use_policy: Option<Vec<String>>,
 }

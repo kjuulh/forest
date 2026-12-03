@@ -2577,6 +2577,27 @@ pub(crate) struct StoredSecret {
     pub name: String,
     pub value: String,
     pub version: i64,
+    pub description: String,
+    pub rotate_after_days: Option<u32>,
+    pub use_policy: Vec<String>,
+    pub disabled: Vec<i64>,
+    pub used_by: Vec<forage_core::platform::SecretUsage>,
+}
+
+impl StoredSecret {
+    pub fn new(organisation: &str, name: &str, value: &str) -> Self {
+        Self {
+            organisation: organisation.into(),
+            name: name.into(),
+            value: value.into(),
+            version: 1,
+            description: String::new(),
+            rotate_after_days: None,
+            use_policy: Vec::new(),
+            disabled: Vec::new(),
+            used_by: Vec::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2588,12 +2609,17 @@ pub(crate) struct MockSecretsClient {
 impl MockSecretsClient {
     pub fn with_secret(organisation: &str, name: &str, value: &str) -> Self {
         let client = Self::default();
-        client.secrets.lock().unwrap().push(StoredSecret {
-            organisation: organisation.into(),
-            name: name.into(),
-            value: value.into(),
-            version: 1,
-        });
+        client
+            .secrets
+            .lock()
+            .unwrap()
+            .push(StoredSecret::new(organisation, name, value));
+        client
+    }
+
+    pub fn with(secret: StoredSecret) -> Self {
+        let client = Self::default();
+        client.secrets.lock().unwrap().push(secret);
         client
     }
 
@@ -2604,7 +2630,27 @@ impl MockSecretsClient {
             created_at: "2026-12-02T10:00:00Z".into(),
             updated_at: "2026-12-02T11:00:00Z".into(),
             updated_by: "testuser".into(),
+            description: s.description.clone(),
+            rotate_after_days: s.rotate_after_days,
+            rotation_due: s.rotate_after_days == Some(1),
+            use_policy: s.use_policy.clone(),
+            used_by: s.used_by.clone(),
+            latest_version_disabled: s.disabled.contains(&s.version),
         }
+    }
+
+    fn find<T>(
+        &self,
+        organisation: &str,
+        name: &str,
+        f: impl FnOnce(&mut StoredSecret) -> Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
+        let mut secrets = self.secrets.lock().unwrap();
+        let secret = secrets
+            .iter_mut()
+            .find(|s| s.organisation == organisation && s.name == name)
+            .ok_or_else(|| PlatformError::NotFound(name.into()))?;
+        f(secret)
     }
 }
 
@@ -2644,12 +2690,7 @@ impl forage_core::platform::ForestSecrets for MockSecretsClient {
             existing.version += 1;
             return Ok(Self::metadata(existing));
         }
-        let stored = StoredSecret {
-            organisation: organisation.into(),
-            name: name.into(),
-            value: value.into(),
-            version: 1,
-        };
+        let stored = StoredSecret::new(organisation, name, value);
         secrets.push(stored.clone());
         Ok(Self::metadata(&stored))
     }
@@ -2667,6 +2708,97 @@ impl forage_core::platform::ForestSecrets for MockSecretsClient {
             return Err(PlatformError::NotFound(name.into()));
         }
         Ok(())
+    }
+
+    async fn get_secret(
+        &self,
+        _access_token: &str,
+        organisation: &str,
+        name: &str,
+    ) -> Result<forage_core::platform::OrgSecret, PlatformError> {
+        self.find(organisation, name, |s| Ok(Self::metadata(s)))
+    }
+
+    async fn update_secret(
+        &self,
+        _access_token: &str,
+        organisation: &str,
+        name: &str,
+        settings: forage_core::platform::SecretSettingsUpdate,
+    ) -> Result<forage_core::platform::OrgSecret, PlatformError> {
+        if self.refuse_writes {
+            return Err(PlatformError::PermissionDenied("admin required".into()));
+        }
+        self.find(organisation, name, |s| {
+            if let (Some(_), Some(expected)) = (&settings.use_policy, &settings.expected_use_policy) {
+                let mut current = s.use_policy.clone();
+                current.sort();
+                if &current != expected {
+                    return Err(PlatformError::InvalidArgument(
+                        "The use policy changed since this page was opened.".into(),
+                    ));
+                }
+            }
+            if let Some(policy) = &settings.use_policy
+                && policy.iter().any(|p| !p.contains(':'))
+            {
+                return Err(PlatformError::InvalidArgument(
+                    "'x' is not a valid use-policy selector".into(),
+                ));
+            }
+            if let Some(d) = settings.description {
+                s.description = d;
+            }
+            if let Some(days) = settings.rotate_after_days {
+                s.rotate_after_days = (days > 0).then_some(days);
+            }
+            if let Some(policy) = settings.use_policy {
+                s.use_policy = policy;
+            }
+            Ok(Self::metadata(s))
+        })
+    }
+
+    async fn list_secret_versions(
+        &self,
+        _access_token: &str,
+        organisation: &str,
+        name: &str,
+    ) -> Result<Vec<forage_core::platform::OrgSecretVersion>, PlatformError> {
+        self.find(organisation, name, |s| {
+            Ok((1..=s.version)
+                .rev()
+                .map(|v| forage_core::platform::OrgSecretVersion {
+                    version: v,
+                    set_at: "2026-12-02T11:00:00Z".into(),
+                    set_by: "testuser".into(),
+                    disabled: s.disabled.contains(&v),
+                    disabled_at: String::new(),
+                    disabled_by: String::new(),
+                })
+                .collect())
+        })
+    }
+
+    async fn disable_secret_version(
+        &self,
+        _access_token: &str,
+        organisation: &str,
+        name: &str,
+        version: i64,
+    ) -> Result<(), PlatformError> {
+        if self.refuse_writes {
+            return Err(PlatformError::PermissionDenied("admin required".into()));
+        }
+        self.find(organisation, name, |s| {
+            if version < 1 || version > s.version {
+                return Err(PlatformError::NotFound(format!("version {version}")));
+            }
+            if !s.disabled.contains(&version) {
+                s.disabled.push(version);
+            }
+            Ok(())
+        })
     }
 }
 

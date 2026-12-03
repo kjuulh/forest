@@ -289,6 +289,68 @@ resource "forest_organisation_secret" "s" {
 	})
 }
 
+func TestAccOrganisationSecretSettingsAndPolicy(t *testing.T) {
+	accPreCheck(t)
+	name := accName("POLICY")
+	cfg := func(extra string) string {
+		return fmt.Sprintf(`
+resource "forest_organisation_secret" "s" {
+  name             = %q
+  value_wo         = "policy-secret-value"
+  value_wo_version = "1"
+%s
+}`, name, extra)
+	}
+	const sk = "forest_organisation_secret.s"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: accProviders,
+		TerraformVersionChecks:   writeOnly,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(`
+  description       = "Dash0 ingest"
+  rotate_after_days = 90
+  use_policy        = ["destination:prod-*", "integration:abc"]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sk, "description", "Dash0 ingest"),
+					resource.TestCheckResourceAttr(sk, "rotate_after_days", "90"),
+					resource.TestCheckResourceAttr(sk, "rotation_due", "false"),
+					resource.TestCheckResourceAttr(sk, "use_policy.#", "2"),
+					resource.TestCheckTypeSetElemAttr(sk, "use_policy.*", "destination:prod-*"),
+					resource.TestCheckResourceAttr(sk, "used_by.#", "0"),
+					resource.TestCheckResourceAttr(sk, "version", "1"),
+					stateNeverContains("policy-secret-value"),
+				),
+			},
+			{
+				Config: cfg(`
+  use_policy = ["project:api"]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sk, "description", ""),
+					resource.TestCheckResourceAttr(sk, "rotate_after_days", "0"),
+					resource.TestCheckResourceAttr(sk, "use_policy.#", "1"),
+					resource.TestCheckResourceAttr(sk, "version", "1"),
+				),
+			},
+			{
+				Config: cfg(""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sk, "use_policy.#", "1"),
+					resource.TestCheckTypeSetElemAttr(sk, "use_policy.*", "project:api"),
+				),
+			},
+			{
+				Config: cfg(`
+  use_policy = []`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sk, "use_policy.#", "0"),
+					resource.TestCheckResourceAttr(sk, "version", "1"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccOrganisationDataSource(t *testing.T) {
 	f := accPreCheck(t)
 	resource.Test(t, resource.TestCase{

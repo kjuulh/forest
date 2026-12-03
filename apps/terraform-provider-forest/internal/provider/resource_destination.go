@@ -143,7 +143,7 @@ func (r *destinationResource) Create(ctx context.Context, req resource.CreateReq
 	}
 	cctx, cancel := r.client.call(ctx)
 	defer cancel()
-	_, err = r.client.Destinations.CreateDestination(cctx, &forestv1.CreateDestinationRequest{
+	created, err := r.client.Destinations.CreateDestination(cctx, &forestv1.CreateDestinationRequest{
 		Organisation:  org,
 		Name:          plan.Name.ValueString(),
 		Environment:   plan.Environment.ValueString(),
@@ -154,6 +154,9 @@ func (r *destinationResource) Create(ctx context.Context, req resource.CreateReq
 	if err != nil {
 		resp.Diagnostics.AddError("Create destination", err.Error())
 		return
+	}
+	for _, w := range created.GetWarnings() {
+		resp.Diagnostics.AddWarning("Raw credential in destination metadata", w)
 	}
 	plan.Organisation = types.StringValue(org)
 	r.refresh(ctx, &plan, &resp.Diagnostics)
@@ -221,9 +224,13 @@ func (r *destinationResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 	cctx, cancel := r.client.call(ctx)
 	defer cancel()
-	if _, err := r.client.Destinations.UpdateDestination(cctx, update); err != nil {
+	updated, err := r.client.Destinations.UpdateDestination(cctx, update)
+	if err != nil {
 		resp.Diagnostics.AddError("Update destination", err.Error())
 		return
+	}
+	for _, w := range updated.GetWarnings() {
+		resp.Diagnostics.AddWarning("Raw credential in destination metadata", w)
 	}
 	r.refresh(ctx, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {

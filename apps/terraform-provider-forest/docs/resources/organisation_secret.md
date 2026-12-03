@@ -19,6 +19,13 @@ resource "forest_organisation_secret" "dash0" {
   # Write-only: never stored in state. Bump the version to send a new value.
   value_wo         = var.dash0_ingest_token
   value_wo_version = "1"
+
+  description       = "Dash0 ingest token for deployment markers"
+  rotate_after_days = 90
+
+  # Only these may resolve the secret; every other use fails closed.
+  # Leave it out to allow any destination or integration in the organisation.
+  use_policy = ["destination:prod-*", "environment:production"]
 }
 ```
 
@@ -33,15 +40,30 @@ resource "forest_organisation_secret" "dash0" {
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
+- `description` (String) What the secret is for, shown to organisation members.
 - `organisation` (String) Organisation the resource belongs to. Defaults to the provider's `organisation`.
+- `rotate_after_days` (Number) Flag the secret as due for rotation this many days after its value was last set; 0 for none.
+- `use_policy` (Set of String) Who may use the secret: `destination:<name>`, `environment:<name>`, `project:<name>` or `integration:<id>`, with `*` matching any characters but `/` and `**` matching any characters. A use matching any selector is allowed and every other use fails closed; only an organisation admin may then point a destination at the secret. `[]` allows any destination or integration in the organisation. Leaving the attribute out does not manage the policy: Terraform keeps whatever Forest has (any use, for a new secret) and never resets it.
 - `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value. Write-only (Terraform 1.11+); required when creating. Change `value_wo_version` to send a new value.
 - `value_wo_version` (String) Any value; changing it sends `value_wo` again.
 
 ### Read-Only
 
-- `updated_at` (String)
+- `latest_version_disabled` (Boolean) The latest version was disabled, so every use fails until a new value is set.
+- `rotation_due` (Boolean) `rotate_after_days` is set and the value is older than that.
+- `updated_at` (String) When the value was last set.
 - `updated_by` (String)
+- `used_by` (List of Object) Destinations whose metadata refers to the secret (`kind`, `name`, metadata `key`). Forage integrations are not listed. (see [below for nested schema](#nestedatt--used_by))
 - `version` (Number) Forest's version of the value; increments on every change.
+
+<a id="nestedatt--used_by"></a>
+### Nested Schema for `used_by`
+
+Read-Only:
+
+- `key` (String)
+- `kind` (String)
+- `name` (String)
 
 ## Import
 

@@ -395,7 +395,10 @@ every API client; the value itself is kept, and deploys still receive it. Read
 one back with `forest destination reveal`.
 
 A metadata value `secret://<organisation>/<name>` refers to an organisation
-secret and is resolved for each release (since v0.3.20). It is only a name, so
+secret and is resolved for each release (since v0.3.20); after v0.3.20,
+`secret://<organisation>/<name>#<key>` picks one field of a JSON secret, and
+`create`/`update` print a `warning:` for a raw value under a key named like a
+credential. It is only a name, so
 it is shown even under a sensitive key. See
 [Organisation Secrets reference](organisation-secrets.md#secret-references).
 
@@ -455,8 +458,16 @@ integrations refer to by name. Alias `forest secrets`. Each subcommand takes
 | Command | Meaning |
 | --- | --- |
 | `forest secret set <NAME> [--from-file <PATH>]` | Create or replace (org Admin). The value comes from stdin or the file, never an argument; a terminal on stdin is refused; one trailing newline is dropped. |
-| `forest secret list` | Name, version, last update, who, and the `secret://` reference. Honours `--format`. |
+| `forest secret list` | Name, version, last update, who, and the `secret://` reference; after v0.3.20 also description, rotation, use policy and the destinations that use it. Honours `--format`. |
+| `forest secret show <NAME>` | One secret, as `list` shows it. After v0.3.20. |
+| `forest secret update <NAME> [--description <TEXT>] [--rotate-after-days <N>]` | Change settings, not the value (org Admin). After v0.3.20. |
+| `forest secret policy <NAME> [--allow <SELECTOR>]... [--allow-any]` | Show, replace or clear who may use the secret (org Admin to change). After v0.3.20. |
+| `forest secret versions <NAME>` | Versions, who set each, which are disabled. After v0.3.20. |
+| `forest secret disable-version <NAME> <VERSION>` | Emergency revoke of one version, permanent (org Admin). After v0.3.20. |
 | `forest secret delete <NAME>` | Delete (org Admin). Destinations referring to it fail their next release. |
+
+After v0.3.20, `forest secret set` also takes `--description`, `--rotate-after-days`
+and `--allow`, applied together with the value.
 
 ```bash
 printf '%s' "$TOKEN" | forest secret set forest-runs-token -o acme

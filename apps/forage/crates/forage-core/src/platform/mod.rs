@@ -1253,13 +1253,65 @@ pub enum OAuthFlowError {
     ServerError(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OrgSecret {
     pub name: String,
     pub version: i64,
     pub created_at: String,
     pub updated_at: String,
     pub updated_by: String,
+    pub description: String,
+    pub rotate_after_days: Option<u32>,
+    pub rotation_due: bool,
+    /// Empty allows any use within the organisation.
+    pub use_policy: Vec<String>,
+    /// Destinations only: Forest cannot see Forage's integrations.
+    pub used_by: Vec<SecretUsage>,
+    pub latest_version_disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretUsage {
+    pub kind: String,
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgSecretVersion {
+    pub version: i64,
+    pub set_at: String,
+    pub set_by: String,
+    pub disabled: bool,
+    pub disabled_at: String,
+    pub disabled_by: String,
+}
+
+/// Settings to change; `None` leaves one as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretSettingsUpdate {
+    pub description: Option<String>,
+    /// `Some(0)` clears the interval.
+    pub rotate_after_days: Option<u32>,
+    /// `Some(vec![])` allows any use within the organisation.
+    pub use_policy: Option<Vec<String>>,
+    /// The policy the page showed; Forest refuses the change if it differs
+    /// from the current one, so a stale page cannot widen a narrowed policy.
+    pub expected_use_policy: Option<Vec<String>>,
+}
+
+/// Lines of a policy as an admin typed them, trimmed, sorted and
+/// de-duplicated, for comparing what a form showed with what it sent.
+pub fn normalise_policy_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines.dedup();
+    lines
 }
 
 /// Organisation secrets, called with the signed-in user's token so Forest
@@ -1285,6 +1337,36 @@ pub trait ForestSecrets: Send + Sync {
         access_token: &str,
         organisation: &str,
         name: &str,
+    ) -> Result<(), PlatformError>;
+
+    async fn get_secret(
+        &self,
+        access_token: &str,
+        organisation: &str,
+        name: &str,
+    ) -> Result<OrgSecret, PlatformError>;
+
+    async fn update_secret(
+        &self,
+        access_token: &str,
+        organisation: &str,
+        name: &str,
+        settings: SecretSettingsUpdate,
+    ) -> Result<OrgSecret, PlatformError>;
+
+    async fn list_secret_versions(
+        &self,
+        access_token: &str,
+        organisation: &str,
+        name: &str,
+    ) -> Result<Vec<OrgSecretVersion>, PlatformError>;
+
+    async fn disable_secret_version(
+        &self,
+        access_token: &str,
+        organisation: &str,
+        name: &str,
+        version: i64,
     ) -> Result<(), PlatformError>;
 }
 

@@ -133,6 +133,7 @@ impl Org {
                     organisation: self.name.clone(),
                     name: name.into(),
                     value: value.into(),
+                    ..Default::default()
                 },
             ))
             .await
@@ -743,4 +744,465 @@ async fn moving_into_an_existing_secret_is_refused_unless_overwrite_is_set() {
         org.destination("move-clash").await.metadata["forest_token"],
         format!("secret://{}/live-token", org.name)
     );
+}
+
+impl Org {
+    async fn set_policy(&self, name: &str, selectors: &[&str]) {
+        SecretServiceClient::new(self.fx.channel.clone())
+            .update_secret(authed(
+                &self.admin,
+                UpdateSecretRequest {
+                    organisation: self.name.clone(),
+                    name: name.into(),
+                    use_policy: Some(SecretUsePolicy {
+                        selectors: selectors.iter().map(|s| s.to_string()).collect(),
+                    }),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("set policy");
+    }
+
+    async fn denials(&self) -> Vec<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT metadata FROM org_events
+             WHERE organisation = $1 AND resource_type = 'secret' AND action = 'denied'
+             ORDER BY sequence",
+        )
+        .bind(&self.name)
+        .fetch_all(&self.fx.db)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_outside_the_secrets_policy_fails_before_terraform_starts() {
+    let org = an_org().await;
+    org.set_secret("forest-runs-token", VALUE).await;
+    org.set_policy(
+        "forest-runs-token",
+        &["destination:prod-*", "project:billing"],
+    )
+    .await;
+    let out = tempfile::tempdir().unwrap();
+    let out_file = out.path().join("token.txt");
+    org.terraform_destination("tf-denied", &out_file).await;
+
+    let intent = org.terraform_release("tf-denied").await;
+    let (status, error) = org.wait_terminal(intent).await;
+
+    assert_eq!(status, "FAILED");
+    let error = error.expect("an error message");
+    assert!(error.contains("forest-runs-token"), "{error}");
+    assert!(
+        error.contains("destination:prod-*, project:billing"),
+        "{error}"
+    );
+    assert!(error.contains("destination:tf-denied"), "{error}");
+    assert!(!error.contains(VALUE), "{error}");
+    assert!(!out_file.exists());
+    let denials = org.denials().await;
+    assert_eq!(denials.len(), 1, "{denials:?}");
+    assert!(
+        denials[0]["used_by"]
+            .as_str()
+            .unwrap()
+            .contains("project:secret-refs"),
+        "{denials:?}"
+    );
+    assert!(org.resolves().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_latest_version_fails_the_release_with_a_clear_error() {
+    let org = an_org().await;
+    org.set_secret("forest-runs-token", VALUE).await;
+    SecretServiceClient::new(org.fx.channel.clone())
+        .disable_secret_version(authed(
+            &org.admin,
+            DisableSecretVersionRequest {
+                organisation: org.name.clone(),
+                name: "forest-runs-token".into(),
+                version: 1,
+            },
+        ))
+        .await
+        .expect("disable");
+    let out = tempfile::tempdir().unwrap();
+    org.terraform_destination("tf-disabled", &out.path().join("t"))
+        .await;
+
+    let intent = org.terraform_release("tf-disabled").await;
+    let (status, error) = org.wait_terminal(intent).await;
+
+    assert_eq!(status, "FAILED");
+    let error = error.expect("an error message");
+    assert!(error.contains("version 1"), "{error}");
+    assert!(error.contains("disabled"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_selector_hands_terraform_one_field_of_a_json_secret_and_masks_it() {
+    require_terraform();
+    let org = an_org().await;
+    let selected = "fake-selected-field-0123456789";
+    org.set_secret(
+        "deployer",
+        &format!(r#"{{"access_key":"AKIAFAKEFAKE","secret_key":"{selected}"}}"#),
+    )
+    .await;
+    org.set_policy("deployer", &["destination:tf-key*"]).await;
+    let out = tempfile::tempdir().unwrap();
+    let out_file = out.path().join("token.txt");
+    org.create_destination(
+        "tf-key",
+        terraform_type(),
+        HashMap::from([
+            (
+                "forest_token".to_string(),
+                format!("secret://{}/deployer#secret_key", org.name),
+            ),
+            ("out_path".to_string(), out_file.display().to_string()),
+        ]),
+        vec![],
+    )
+    .await
+    .expect("a reference with a key is accepted");
+
+    let intent = org.terraform_release("tf-key").await;
+    let (status, error) = org.wait_terminal(intent).await;
+    let logs = org.logs_containing(intent, "token is ***").await;
+    assert_eq!(status, "SUCCEEDED", "{error:?}\n{logs}");
+
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), selected);
+    assert!(!logs.contains(selected), "{logs}");
+    assert!(
+        logs.contains(&format!(
+            "forest_token = secret://{}/deployer#secret_key (version 1)",
+            org.name
+        )),
+        "{logs}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_the_secret_does_not_have_fails_the_release() {
+    let org = an_org().await;
+    org.set_secret("deployer", r#"{"access_key":"AKIAFAKEFAKE"}"#)
+        .await;
+    let out = tempfile::tempdir().unwrap();
+    org.create_destination(
+        "tf-nokey",
+        terraform_type(),
+        HashMap::from([
+            (
+                "forest_token".to_string(),
+                format!("secret://{}/deployer#secret_key", org.name),
+            ),
+            (
+                "out_path".to_string(),
+                out.path().join("t").display().to_string(),
+            ),
+        ]),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let intent = org.terraform_release("tf-nokey").await;
+    let (status, error) = org.wait_terminal(intent).await;
+
+    assert_eq!(status, "FAILED");
+    let error = error.expect("an error message");
+    assert!(error.contains("no field 'secret_key'"), "{error}");
+    assert!(!error.contains("AKIAFAKEFAKE"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_lists_the_destinations_that_refer_to_it() {
+    let org = an_org().await;
+    org.set_secret("forest-runs-token", VALUE).await;
+    org.set_secret("unused", VALUE).await;
+    let out = tempfile::tempdir().unwrap();
+    org.terraform_destination("tf-user", &out.path().join("t"))
+        .await;
+
+    let secrets = SecretServiceClient::new(org.fx.channel.clone())
+        .list_secrets(authed(
+            &org.member,
+            ListSecretsRequest {
+                organisation: org.name.clone(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+
+    let used = secrets
+        .iter()
+        .find(|s| s.name == "forest-runs-token")
+        .unwrap();
+    assert_eq!(
+        used.used_by,
+        [SecretUsage {
+            kind: "destination".into(),
+            name: "tf-user".into(),
+            key: "forest_token".into(),
+        }]
+    );
+    let unused = secrets.iter().find(|s| s.name == "unused").unwrap();
+    assert!(unused.used_by.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raw_credential_in_metadata_is_saved_with_a_warning() {
+    let org = an_org().await;
+
+    let response = org
+        .fx
+        .destinations()
+        .create_destination(authed(
+            &org.admin,
+            CreateDestinationRequest {
+                organisation: org.name.clone(),
+                name: "raw-creds".into(),
+                environment: org.environment.clone(),
+                metadata: HashMap::from([
+                    ("git_token".to_string(), "fake-raw-token".to_string()),
+                    ("region".to_string(), "eu-west-1".to_string()),
+                ]),
+                r#type: Some(terraform_type()),
+                sensitive_keys: vec!["git_token".into()],
+            },
+        ))
+        .await
+        .expect("a raw value is warned about, not refused")
+        .into_inner();
+    assert_eq!(response.warnings.len(), 1, "{:?}", response.warnings);
+    assert!(response.warnings[0].contains("git_token"));
+    assert!(response.warnings[0].contains("move-to-secret"));
+    assert!(!response.warnings[0].contains("fake-raw-token"));
+
+    let response = org
+        .fx
+        .destinations()
+        .update_destination(authed(
+            &org.admin,
+            UpdateDestinationRequest {
+                organisation: org.name.clone(),
+                name: "raw-creds".into(),
+                metadata: HashMap::from([(
+                    "git_token".to_string(),
+                    format!("secret://{}/git", org.name),
+                )]),
+                merge_metadata: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(response.warnings.is_empty(), "{:?}", response.warnings);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn environment_and_project_selectors_refuse_other_environments_and_projects() {
+    for (i, selector) in ["environment:another-env", "project:another-project"]
+        .into_iter()
+        .enumerate()
+    {
+        let org = an_org().await;
+        org.set_secret("forest-runs-token", VALUE).await;
+        org.set_policy("forest-runs-token", &[selector]).await;
+        let out = tempfile::tempdir().unwrap();
+        let name = format!("tf-scope-{i}");
+        org.terraform_destination(&name, &out.path().join("t"))
+            .await;
+
+        let intent = org.terraform_release(&name).await;
+        let (status, error) = org.wait_terminal(intent).await;
+
+        assert_eq!(status, "FAILED", "{selector}");
+        let error = error.expect("an error message");
+        assert!(error.contains(selector), "{error}");
+        assert!(
+            error.contains(&format!("environment:{}", org.environment)),
+            "{error}"
+        );
+        assert!(error.contains("project:secret-refs"), "{error}");
+        assert_eq!(org.denials().await.len(), 1, "{selector}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_admin_points_a_destination_at_a_secret_with_a_use_policy() {
+    let org = an_org().await;
+    org.set_secret("restricted", VALUE).await;
+    org.set_secret("open", VALUE).await;
+    org.set_policy("restricted", &["destination:prod-*"]).await;
+    let create = |token: String, name: &str, secret: &str| {
+        let fx = &org.fx;
+        let request = CreateDestinationRequest {
+            organisation: org.name.clone(),
+            name: name.into(),
+            environment: org.environment.clone(),
+            metadata: HashMap::from([(
+                "forest_token".to_string(),
+                format!("secret://{}/{secret}", org.name),
+            )]),
+            r#type: Some(terraform_type()),
+            sensitive_keys: vec![],
+        };
+        async move {
+            fx.destinations()
+                .create_destination(authed(&token, request))
+                .await
+        }
+    };
+
+    let err = create(org.member.clone(), "prod-sneaky", "restricted")
+        .await
+        .expect_err("a member must not reach a restricted secret by naming a destination");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    assert!(err.message().contains("restricted"), "{err:?}");
+
+    create(org.member.clone(), "member-open", "open")
+        .await
+        .expect("a secret without a policy stays open to members");
+    create(org.admin.clone(), "prod-eu", "restricted")
+        .await
+        .expect("an admin may");
+
+    let err = org
+        .fx
+        .destinations()
+        .update_destination(authed(
+            &org.member,
+            UpdateDestinationRequest {
+                organisation: org.name.clone(),
+                name: "member-open".into(),
+                metadata: HashMap::from([(
+                    "forest_token".to_string(),
+                    format!("secret://{}/restricted", org.name),
+                )]),
+                merge_metadata: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("nor by updating one");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_double_star_selector_covers_destination_names_with_slashes() {
+    let org = an_org().await;
+    org.set_secret("forest-runs-token", VALUE).await;
+    org.set_policy("forest-runs-token", &["destination:tf/**"])
+        .await;
+    let out = tempfile::tempdir().unwrap();
+    org.terraform_destination("tf/home/001", &out.path().join("t"))
+        .await;
+
+    let intent = org.terraform_release("tf/home/001").await;
+    let (_, error) = org.wait_terminal(intent).await;
+
+    assert!(
+        !error.as_deref().unwrap_or_default().contains("use policy"),
+        "{error:?}"
+    );
+    assert!(org.denials().await.is_empty());
+    assert_eq!(
+        org.resolves().await.len(),
+        1,
+        "the policy let the release resolve it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_cannot_change_a_destination_that_refers_to_a_restricted_secret() {
+    let org = an_org().await;
+    org.set_secret("restricted", VALUE).await;
+    org.set_policy("restricted", &["destination:flux-*"]).await;
+    let flux = DestinationType {
+        organisation: "forest".into(),
+        name: "flux".into(),
+        version: 1,
+        description: String::new(),
+        fields: vec![],
+    };
+    let metadata = |token: &str| {
+        HashMap::from([
+            ("cluster_name".to_string(), "c".to_string()),
+            ("namespace".to_string(), "n".to_string()),
+            (
+                "git_url".to_string(),
+                "https://git.example.invalid/org/gitops.git".to_string(),
+            ),
+            ("git_username".to_string(), "bot".to_string()),
+            ("git_token".to_string(), token.to_string()),
+        ])
+    };
+    org.create_destination(
+        "flux-prod",
+        flux.clone(),
+        metadata(&format!("secret://{}/restricted", org.name)),
+        vec![],
+    )
+    .await
+    .expect("an admin creates it");
+    org.create_destination("flux-open", flux, metadata("not-a-secret-ref"), vec![])
+        .await
+        .expect("an admin creates an unrestricted one");
+
+    let update = |name: &str, request: UpdateDestinationRequest| {
+        let fx = &org.fx;
+        let token = org.member.clone();
+        let request = UpdateDestinationRequest {
+            organisation: org.name.clone(),
+            name: name.into(),
+            ..request
+        };
+        async move {
+            fx.destinations()
+                .update_destination(authed(&token, request))
+                .await
+        }
+    };
+    let repoint = || UpdateDestinationRequest {
+        metadata: HashMap::from([(
+            "git_url".to_string(),
+            "https://attacker.example.invalid/steal.git".to_string(),
+        )]),
+        merge_metadata: true,
+        ..Default::default()
+    };
+
+    let err = update("flux-prod", repoint())
+        .await
+        .expect_err("the merged reference survives, so this must be refused");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    let err = update(
+        "flux-prod",
+        UpdateDestinationRequest {
+            set_sensitive_keys: true,
+            sensitive_keys: vec!["git_url".into()],
+            merge_metadata: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("nor its sensitive keys");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    assert_eq!(
+        org.destination("flux-prod").await.metadata["git_url"],
+        "https://git.example.invalid/org/gitops.git"
+    );
+
+    update("flux-open", repoint())
+        .await
+        .expect("a member still updates a destination without restricted references");
 }

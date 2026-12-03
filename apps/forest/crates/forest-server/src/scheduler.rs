@@ -292,18 +292,22 @@ impl SchedulerInner {
             }
 
             let purpose = secret_refs::release_purpose(release_id, &dest.name);
-            let resolved =
-                match secret_refs::resolve_destination(&self.secret_store, &mut dest, &purpose)
-                    .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(e) => {
-                        self.runner_manager.release_completed(&runner_id).await;
-                        return self
-                            .fail_before_start(&release_item, &format!("{e:#}"))
-                            .await;
-                    }
-                };
+            let resolved = match secret_refs::resolve_destination(
+                &self.secret_store,
+                &mut dest,
+                Some(&release_item.project),
+                &purpose,
+            )
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    self.runner_manager.release_completed(&runner_id).await;
+                    return self
+                        .fail_before_start(&release_item, &format!("{e:#}"))
+                        .await;
+                }
+            };
             let dispatch_logger =
                 DestinationLogger::new(release_item.clone(), self.release_log_registry.clone());
             secret_refs::log_used(&dispatch_logger, &resolved);
@@ -481,8 +485,13 @@ impl SchedulerInner {
             ))?;
 
         let purpose = secret_refs::release_purpose(release_id, &dest.name);
-        let resolved =
-            secret_refs::resolve_destination(&self.secret_store, &mut dest, &purpose).await;
+        let resolved = secret_refs::resolve_destination(
+            &self.secret_store,
+            &mut dest,
+            Some(&release_item.project),
+            &purpose,
+        )
+        .await;
         let logger =
             DestinationLogger::new(release_item.clone(), self.release_log_registry.clone())
                 .with_masks(

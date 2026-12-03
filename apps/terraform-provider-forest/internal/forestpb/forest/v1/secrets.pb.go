@@ -26,12 +26,28 @@ type OrgSecret struct {
 	Organisation string                 `protobuf:"bytes,1,opt,name=organisation,proto3" json:"organisation,omitempty"`
 	Name         string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// Increments on every SetSecret.
-	Version       int64  `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
-	CreatedAt     string `protobuf:"bytes,4,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	UpdatedAt     string `protobuf:"bytes,5,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	UpdatedBy     string `protobuf:"bytes,6,opt,name=updated_by,json=updatedBy,proto3" json:"updated_by,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Version   int64  `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
+	CreatedAt string `protobuf:"bytes,4,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	// When the value was last set. Settings changes do not move it.
+	UpdatedAt   string `protobuf:"bytes,5,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	UpdatedBy   string `protobuf:"bytes,6,opt,name=updated_by,json=updatedBy,proto3" json:"updated_by,omitempty"`
+	Description string `protobuf:"bytes,7,opt,name=description,proto3" json:"description,omitempty"`
+	// Days after updated_at by which the value should be replaced; 0 when unset.
+	RotateAfterDays uint32 `protobuf:"varint,8,opt,name=rotate_after_days,json=rotateAfterDays,proto3" json:"rotate_after_days,omitempty"`
+	// rotate_after_days is set and updated_at is older than that.
+	RotationDue bool `protobuf:"varint,9,opt,name=rotation_due,json=rotationDue,proto3" json:"rotation_due,omitempty"`
+	// Selectors of the use policy: destination:<name>, environment:<name>,
+	// project:<name> or integration:<id>, with '*' matching any characters.
+	// Empty allows any use within the organisation.
+	UsePolicy []string `protobuf:"bytes,10,rep,name=use_policy,json=usePolicy,proto3" json:"use_policy,omitempty"`
+	// Destinations whose metadata refers to the secret. Forage's event-sink
+	// integrations are not listed: forest-server cannot see them.
+	UsedBy []*SecretUsage `protobuf:"bytes,11,rep,name=used_by,json=usedBy,proto3" json:"used_by,omitempty"`
+	// The latest version is disabled, so every use fails until a new value is
+	// set.
+	LatestVersionDisabled bool `protobuf:"varint,12,opt,name=latest_version_disabled,json=latestVersionDisabled,proto3" json:"latest_version_disabled,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *OrgSecret) Reset() {
@@ -106,20 +122,260 @@ func (x *OrgSecret) GetUpdatedBy() string {
 	return ""
 }
 
+func (x *OrgSecret) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *OrgSecret) GetRotateAfterDays() uint32 {
+	if x != nil {
+		return x.RotateAfterDays
+	}
+	return 0
+}
+
+func (x *OrgSecret) GetRotationDue() bool {
+	if x != nil {
+		return x.RotationDue
+	}
+	return false
+}
+
+func (x *OrgSecret) GetUsePolicy() []string {
+	if x != nil {
+		return x.UsePolicy
+	}
+	return nil
+}
+
+func (x *OrgSecret) GetUsedBy() []*SecretUsage {
+	if x != nil {
+		return x.UsedBy
+	}
+	return nil
+}
+
+func (x *OrgSecret) GetLatestVersionDisabled() bool {
+	if x != nil {
+		return x.LatestVersionDisabled
+	}
+	return false
+}
+
+type SecretUsage struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// "destination".
+	Kind string `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// The metadata key holding the reference.
+	Key           string `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SecretUsage) Reset() {
+	*x = SecretUsage{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SecretUsage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SecretUsage) ProtoMessage() {}
+
+func (x *SecretUsage) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SecretUsage.ProtoReflect.Descriptor instead.
+func (*SecretUsage) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *SecretUsage) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *SecretUsage) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SecretUsage) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+// Wraps the selectors so a request can tell "leave the policy alone" (absent)
+// from "allow any use" (present and empty).
+type SecretUsePolicy struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Selectors     []string               `protobuf:"bytes,1,rep,name=selectors,proto3" json:"selectors,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SecretUsePolicy) Reset() {
+	*x = SecretUsePolicy{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SecretUsePolicy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SecretUsePolicy) ProtoMessage() {}
+
+func (x *SecretUsePolicy) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SecretUsePolicy.ProtoReflect.Descriptor instead.
+func (*SecretUsePolicy) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *SecretUsePolicy) GetSelectors() []string {
+	if x != nil {
+		return x.Selectors
+	}
+	return nil
+}
+
+type SecretVersion struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Version  int64                  `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	SetAt    string                 `protobuf:"bytes,2,opt,name=set_at,json=setAt,proto3" json:"set_at,omitempty"`
+	SetBy    string                 `protobuf:"bytes,3,opt,name=set_by,json=setBy,proto3" json:"set_by,omitempty"`
+	Disabled bool                   `protobuf:"varint,4,opt,name=disabled,proto3" json:"disabled,omitempty"`
+	// Empty unless disabled.
+	DisabledAt    string `protobuf:"bytes,5,opt,name=disabled_at,json=disabledAt,proto3" json:"disabled_at,omitempty"`
+	DisabledBy    string `protobuf:"bytes,6,opt,name=disabled_by,json=disabledBy,proto3" json:"disabled_by,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SecretVersion) Reset() {
+	*x = SecretVersion{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SecretVersion) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SecretVersion) ProtoMessage() {}
+
+func (x *SecretVersion) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SecretVersion.ProtoReflect.Descriptor instead.
+func (*SecretVersion) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *SecretVersion) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *SecretVersion) GetSetAt() string {
+	if x != nil {
+		return x.SetAt
+	}
+	return ""
+}
+
+func (x *SecretVersion) GetSetBy() string {
+	if x != nil {
+		return x.SetBy
+	}
+	return ""
+}
+
+func (x *SecretVersion) GetDisabled() bool {
+	if x != nil {
+		return x.Disabled
+	}
+	return false
+}
+
+func (x *SecretVersion) GetDisabledAt() string {
+	if x != nil {
+		return x.DisabledAt
+	}
+	return ""
+}
+
+func (x *SecretVersion) GetDisabledBy() string {
+	if x != nil {
+		return x.DisabledBy
+	}
+	return ""
+}
+
 type SetSecretRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	Organisation string                 `protobuf:"bytes,1,opt,name=organisation,proto3" json:"organisation,omitempty"`
 	// 1-128 characters of A-Z, a-z, 0-9, '-', '_' and '.'.
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// At most 64 KiB.
-	Value         string `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Value string `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	// Applied with the value in one change; absent fields stay as they are.
+	Description *string `protobuf:"bytes,4,opt,name=description,proto3,oneof" json:"description,omitempty"`
+	// 0 clears the interval.
+	RotateAfterDays *uint32          `protobuf:"varint,5,opt,name=rotate_after_days,json=rotateAfterDays,proto3,oneof" json:"rotate_after_days,omitempty"`
+	UsePolicy       *SecretUsePolicy `protobuf:"bytes,6,opt,name=use_policy,json=usePolicy,proto3" json:"use_policy,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SetSecretRequest) Reset() {
 	*x = SetSecretRequest{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[1]
+	mi := &file_forest_v1_secrets_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -131,7 +387,7 @@ func (x *SetSecretRequest) String() string {
 func (*SetSecretRequest) ProtoMessage() {}
 
 func (x *SetSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[1]
+	mi := &file_forest_v1_secrets_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -144,7 +400,7 @@ func (x *SetSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSecretRequest.ProtoReflect.Descriptor instead.
 func (*SetSecretRequest) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{1}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *SetSecretRequest) GetOrganisation() string {
@@ -168,6 +424,27 @@ func (x *SetSecretRequest) GetValue() string {
 	return ""
 }
 
+func (x *SetSecretRequest) GetDescription() string {
+	if x != nil && x.Description != nil {
+		return *x.Description
+	}
+	return ""
+}
+
+func (x *SetSecretRequest) GetRotateAfterDays() uint32 {
+	if x != nil && x.RotateAfterDays != nil {
+		return *x.RotateAfterDays
+	}
+	return 0
+}
+
+func (x *SetSecretRequest) GetUsePolicy() *SecretUsePolicy {
+	if x != nil {
+		return x.UsePolicy
+	}
+	return nil
+}
+
 type SetSecretResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Secret        *OrgSecret             `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`
@@ -177,7 +454,7 @@ type SetSecretResponse struct {
 
 func (x *SetSecretResponse) Reset() {
 	*x = SetSecretResponse{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[2]
+	mi := &file_forest_v1_secrets_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -189,7 +466,7 @@ func (x *SetSecretResponse) String() string {
 func (*SetSecretResponse) ProtoMessage() {}
 
 func (x *SetSecretResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[2]
+	mi := &file_forest_v1_secrets_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -202,7 +479,7 @@ func (x *SetSecretResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSecretResponse.ProtoReflect.Descriptor instead.
 func (*SetSecretResponse) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{2}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *SetSecretResponse) GetSecret() *OrgSecret {
@@ -221,7 +498,7 @@ type ListSecretsRequest struct {
 
 func (x *ListSecretsRequest) Reset() {
 	*x = ListSecretsRequest{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[3]
+	mi := &file_forest_v1_secrets_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -233,7 +510,7 @@ func (x *ListSecretsRequest) String() string {
 func (*ListSecretsRequest) ProtoMessage() {}
 
 func (x *ListSecretsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[3]
+	mi := &file_forest_v1_secrets_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -246,7 +523,7 @@ func (x *ListSecretsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSecretsRequest.ProtoReflect.Descriptor instead.
 func (*ListSecretsRequest) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{3}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ListSecretsRequest) GetOrganisation() string {
@@ -265,7 +542,7 @@ type ListSecretsResponse struct {
 
 func (x *ListSecretsResponse) Reset() {
 	*x = ListSecretsResponse{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[4]
+	mi := &file_forest_v1_secrets_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -277,7 +554,7 @@ func (x *ListSecretsResponse) String() string {
 func (*ListSecretsResponse) ProtoMessage() {}
 
 func (x *ListSecretsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[4]
+	mi := &file_forest_v1_secrets_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -290,7 +567,7 @@ func (x *ListSecretsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSecretsResponse.ProtoReflect.Descriptor instead.
 func (*ListSecretsResponse) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{4}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListSecretsResponse) GetSecrets() []*OrgSecret {
@@ -298,6 +575,426 @@ func (x *ListSecretsResponse) GetSecrets() []*OrgSecret {
 		return x.Secrets
 	}
 	return nil
+}
+
+type GetSecretRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Organisation  string                 `protobuf:"bytes,1,opt,name=organisation,proto3" json:"organisation,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetSecretRequest) Reset() {
+	*x = GetSecretRequest{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSecretRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSecretRequest) ProtoMessage() {}
+
+func (x *GetSecretRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSecretRequest.ProtoReflect.Descriptor instead.
+func (*GetSecretRequest) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *GetSecretRequest) GetOrganisation() string {
+	if x != nil {
+		return x.Organisation
+	}
+	return ""
+}
+
+func (x *GetSecretRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type GetSecretResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Secret        *OrgSecret             `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetSecretResponse) Reset() {
+	*x = GetSecretResponse{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSecretResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSecretResponse) ProtoMessage() {}
+
+func (x *GetSecretResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSecretResponse.ProtoReflect.Descriptor instead.
+func (*GetSecretResponse) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *GetSecretResponse) GetSecret() *OrgSecret {
+	if x != nil {
+		return x.Secret
+	}
+	return nil
+}
+
+type UpdateSecretRequest struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Organisation string                 `protobuf:"bytes,1,opt,name=organisation,proto3" json:"organisation,omitempty"`
+	Name         string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// Absent fields stay as they are; an empty description clears it.
+	Description *string `protobuf:"bytes,3,opt,name=description,proto3,oneof" json:"description,omitempty"`
+	// 0 clears the interval.
+	RotateAfterDays *uint32          `protobuf:"varint,4,opt,name=rotate_after_days,json=rotateAfterDays,proto3,oneof" json:"rotate_after_days,omitempty"`
+	UsePolicy       *SecretUsePolicy `protobuf:"bytes,5,opt,name=use_policy,json=usePolicy,proto3" json:"use_policy,omitempty"`
+	// The policy the caller last read. When set with use_policy, the change is
+	// refused with ABORTED unless the current policy still equals it.
+	ExpectedUsePolicy *SecretUsePolicy `protobuf:"bytes,6,opt,name=expected_use_policy,json=expectedUsePolicy,proto3" json:"expected_use_policy,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *UpdateSecretRequest) Reset() {
+	*x = UpdateSecretRequest{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateSecretRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateSecretRequest) ProtoMessage() {}
+
+func (x *UpdateSecretRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateSecretRequest.ProtoReflect.Descriptor instead.
+func (*UpdateSecretRequest) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *UpdateSecretRequest) GetOrganisation() string {
+	if x != nil {
+		return x.Organisation
+	}
+	return ""
+}
+
+func (x *UpdateSecretRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *UpdateSecretRequest) GetDescription() string {
+	if x != nil && x.Description != nil {
+		return *x.Description
+	}
+	return ""
+}
+
+func (x *UpdateSecretRequest) GetRotateAfterDays() uint32 {
+	if x != nil && x.RotateAfterDays != nil {
+		return *x.RotateAfterDays
+	}
+	return 0
+}
+
+func (x *UpdateSecretRequest) GetUsePolicy() *SecretUsePolicy {
+	if x != nil {
+		return x.UsePolicy
+	}
+	return nil
+}
+
+func (x *UpdateSecretRequest) GetExpectedUsePolicy() *SecretUsePolicy {
+	if x != nil {
+		return x.ExpectedUsePolicy
+	}
+	return nil
+}
+
+type UpdateSecretResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Secret        *OrgSecret             `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateSecretResponse) Reset() {
+	*x = UpdateSecretResponse{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateSecretResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateSecretResponse) ProtoMessage() {}
+
+func (x *UpdateSecretResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateSecretResponse.ProtoReflect.Descriptor instead.
+func (*UpdateSecretResponse) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *UpdateSecretResponse) GetSecret() *OrgSecret {
+	if x != nil {
+		return x.Secret
+	}
+	return nil
+}
+
+type ListSecretVersionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Organisation  string                 `protobuf:"bytes,1,opt,name=organisation,proto3" json:"organisation,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSecretVersionsRequest) Reset() {
+	*x = ListSecretVersionsRequest{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSecretVersionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSecretVersionsRequest) ProtoMessage() {}
+
+func (x *ListSecretVersionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSecretVersionsRequest.ProtoReflect.Descriptor instead.
+func (*ListSecretVersionsRequest) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListSecretVersionsRequest) GetOrganisation() string {
+	if x != nil {
+		return x.Organisation
+	}
+	return ""
+}
+
+func (x *ListSecretVersionsRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type ListSecretVersionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Versions      []*SecretVersion       `protobuf:"bytes,1,rep,name=versions,proto3" json:"versions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSecretVersionsResponse) Reset() {
+	*x = ListSecretVersionsResponse{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSecretVersionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSecretVersionsResponse) ProtoMessage() {}
+
+func (x *ListSecretVersionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSecretVersionsResponse.ProtoReflect.Descriptor instead.
+func (*ListSecretVersionsResponse) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ListSecretVersionsResponse) GetVersions() []*SecretVersion {
+	if x != nil {
+		return x.Versions
+	}
+	return nil
+}
+
+type DisableSecretVersionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Organisation  string                 `protobuf:"bytes,1,opt,name=organisation,proto3" json:"organisation,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Version       int64                  `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DisableSecretVersionRequest) Reset() {
+	*x = DisableSecretVersionRequest{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DisableSecretVersionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DisableSecretVersionRequest) ProtoMessage() {}
+
+func (x *DisableSecretVersionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DisableSecretVersionRequest.ProtoReflect.Descriptor instead.
+func (*DisableSecretVersionRequest) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *DisableSecretVersionRequest) GetOrganisation() string {
+	if x != nil {
+		return x.Organisation
+	}
+	return ""
+}
+
+func (x *DisableSecretVersionRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DisableSecretVersionRequest) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+type DisableSecretVersionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DisableSecretVersionResponse) Reset() {
+	*x = DisableSecretVersionResponse{}
+	mi := &file_forest_v1_secrets_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DisableSecretVersionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DisableSecretVersionResponse) ProtoMessage() {}
+
+func (x *DisableSecretVersionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_secrets_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DisableSecretVersionResponse.ProtoReflect.Descriptor instead.
+func (*DisableSecretVersionResponse) Descriptor() ([]byte, []int) {
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{15}
 }
 
 type DeleteSecretRequest struct {
@@ -310,7 +1007,7 @@ type DeleteSecretRequest struct {
 
 func (x *DeleteSecretRequest) Reset() {
 	*x = DeleteSecretRequest{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[5]
+	mi := &file_forest_v1_secrets_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -322,7 +1019,7 @@ func (x *DeleteSecretRequest) String() string {
 func (*DeleteSecretRequest) ProtoMessage() {}
 
 func (x *DeleteSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[5]
+	mi := &file_forest_v1_secrets_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -335,7 +1032,7 @@ func (x *DeleteSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSecretRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSecretRequest) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{5}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *DeleteSecretRequest) GetOrganisation() string {
@@ -360,7 +1057,7 @@ type DeleteSecretResponse struct {
 
 func (x *DeleteSecretResponse) Reset() {
 	*x = DeleteSecretResponse{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[6]
+	mi := &file_forest_v1_secrets_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -372,7 +1069,7 @@ func (x *DeleteSecretResponse) String() string {
 func (*DeleteSecretResponse) ProtoMessage() {}
 
 func (x *DeleteSecretResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[6]
+	mi := &file_forest_v1_secrets_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -385,7 +1082,7 @@ func (x *DeleteSecretResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSecretResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSecretResponse) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{6}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{17}
 }
 
 type ResolveSecretRequest struct {
@@ -394,14 +1091,18 @@ type ResolveSecretRequest struct {
 	Name         string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// Why the value is needed, recorded in the audit event, e.g.
 	// "integration:<id>/delivery:<id>".
-	Purpose       string `protobuf:"bytes,3,opt,name=purpose,proto3" json:"purpose,omitempty"`
+	Purpose string `protobuf:"bytes,3,opt,name=purpose,proto3" json:"purpose,omitempty"`
+	// The integration the value is for, checked against integration:<id>
+	// selectors of the use policy. When empty, an "integration:<id>/" prefix of
+	// purpose is used.
+	IntegrationId string `protobuf:"bytes,4,opt,name=integration_id,json=integrationId,proto3" json:"integration_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ResolveSecretRequest) Reset() {
 	*x = ResolveSecretRequest{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[7]
+	mi := &file_forest_v1_secrets_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -413,7 +1114,7 @@ func (x *ResolveSecretRequest) String() string {
 func (*ResolveSecretRequest) ProtoMessage() {}
 
 func (x *ResolveSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[7]
+	mi := &file_forest_v1_secrets_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -426,7 +1127,7 @@ func (x *ResolveSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveSecretRequest.ProtoReflect.Descriptor instead.
 func (*ResolveSecretRequest) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{7}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ResolveSecretRequest) GetOrganisation() string {
@@ -450,6 +1151,13 @@ func (x *ResolveSecretRequest) GetPurpose() string {
 	return ""
 }
 
+func (x *ResolveSecretRequest) GetIntegrationId() string {
+	if x != nil {
+		return x.IntegrationId
+	}
+	return ""
+}
+
 type ResolveSecretResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Value         string                 `protobuf:"bytes,1,opt,name=value,proto3" json:"value,omitempty"`
@@ -460,7 +1168,7 @@ type ResolveSecretResponse struct {
 
 func (x *ResolveSecretResponse) Reset() {
 	*x = ResolveSecretResponse{}
-	mi := &file_forest_v1_secrets_proto_msgTypes[8]
+	mi := &file_forest_v1_secrets_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -472,7 +1180,7 @@ func (x *ResolveSecretResponse) String() string {
 func (*ResolveSecretResponse) ProtoMessage() {}
 
 func (x *ResolveSecretResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_secrets_proto_msgTypes[8]
+	mi := &file_forest_v1_secrets_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -485,7 +1193,7 @@ func (x *ResolveSecretResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveSecretResponse.ProtoReflect.Descriptor instead.
 func (*ResolveSecretResponse) Descriptor() ([]byte, []int) {
-	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{8}
+	return file_forest_v1_secrets_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ResolveSecretResponse) GetValue() string {
@@ -506,7 +1214,7 @@ var File_forest_v1_secrets_proto protoreflect.FileDescriptor
 
 const file_forest_v1_secrets_proto_rawDesc = "" +
 	"\n" +
-	"\x17forest/v1/secrets.proto\x12\tforest.v1\"\xba\x01\n" +
+	"\x17forest/v1/secrets.proto\x12\tforest.v1\"\xb3\x03\n" +
 	"\tOrgSecret\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
@@ -516,31 +1224,92 @@ const file_forest_v1_secrets_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\x05 \x01(\tR\tupdatedAt\x12\x1d\n" +
 	"\n" +
-	"updated_by\x18\x06 \x01(\tR\tupdatedBy\"`\n" +
+	"updated_by\x18\x06 \x01(\tR\tupdatedBy\x12 \n" +
+	"\vdescription\x18\a \x01(\tR\vdescription\x12*\n" +
+	"\x11rotate_after_days\x18\b \x01(\rR\x0frotateAfterDays\x12!\n" +
+	"\frotation_due\x18\t \x01(\bR\vrotationDue\x12\x1d\n" +
+	"\n" +
+	"use_policy\x18\n" +
+	" \x03(\tR\tusePolicy\x12/\n" +
+	"\aused_by\x18\v \x03(\v2\x16.forest.v1.SecretUsageR\x06usedBy\x126\n" +
+	"\x17latest_version_disabled\x18\f \x01(\bR\x15latestVersionDisabled\"G\n" +
+	"\vSecretUsage\x12\x12\n" +
+	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x10\n" +
+	"\x03key\x18\x03 \x01(\tR\x03key\"/\n" +
+	"\x0fSecretUsePolicy\x12\x1c\n" +
+	"\tselectors\x18\x01 \x03(\tR\tselectors\"\xb5\x01\n" +
+	"\rSecretVersion\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\x03R\aversion\x12\x15\n" +
+	"\x06set_at\x18\x02 \x01(\tR\x05setAt\x12\x15\n" +
+	"\x06set_by\x18\x03 \x01(\tR\x05setBy\x12\x1a\n" +
+	"\bdisabled\x18\x04 \x01(\bR\bdisabled\x12\x1f\n" +
+	"\vdisabled_at\x18\x05 \x01(\tR\n" +
+	"disabledAt\x12\x1f\n" +
+	"\vdisabled_by\x18\x06 \x01(\tR\n" +
+	"disabledBy\"\x99\x02\n" +
 	"\x10SetSecretRequest\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
-	"\x05value\x18\x03 \x01(\tR\x05value\"A\n" +
+	"\x05value\x18\x03 \x01(\tR\x05value\x12%\n" +
+	"\vdescription\x18\x04 \x01(\tH\x00R\vdescription\x88\x01\x01\x12/\n" +
+	"\x11rotate_after_days\x18\x05 \x01(\rH\x01R\x0frotateAfterDays\x88\x01\x01\x129\n" +
+	"\n" +
+	"use_policy\x18\x06 \x01(\v2\x1a.forest.v1.SecretUsePolicyR\tusePolicyB\x0e\n" +
+	"\f_descriptionB\x14\n" +
+	"\x12_rotate_after_days\"A\n" +
 	"\x11SetSecretResponse\x12,\n" +
 	"\x06secret\x18\x01 \x01(\v2\x14.forest.v1.OrgSecretR\x06secret\"8\n" +
 	"\x12ListSecretsRequest\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\"E\n" +
 	"\x13ListSecretsResponse\x12.\n" +
-	"\asecrets\x18\x01 \x03(\v2\x14.forest.v1.OrgSecretR\asecrets\"M\n" +
+	"\asecrets\x18\x01 \x03(\v2\x14.forest.v1.OrgSecretR\asecrets\"J\n" +
+	"\x10GetSecretRequest\x12\"\n" +
+	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"A\n" +
+	"\x11GetSecretResponse\x12,\n" +
+	"\x06secret\x18\x01 \x01(\v2\x14.forest.v1.OrgSecretR\x06secret\"\xd2\x02\n" +
+	"\x13UpdateSecretRequest\x12\"\n" +
+	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12%\n" +
+	"\vdescription\x18\x03 \x01(\tH\x00R\vdescription\x88\x01\x01\x12/\n" +
+	"\x11rotate_after_days\x18\x04 \x01(\rH\x01R\x0frotateAfterDays\x88\x01\x01\x129\n" +
+	"\n" +
+	"use_policy\x18\x05 \x01(\v2\x1a.forest.v1.SecretUsePolicyR\tusePolicy\x12J\n" +
+	"\x13expected_use_policy\x18\x06 \x01(\v2\x1a.forest.v1.SecretUsePolicyR\x11expectedUsePolicyB\x0e\n" +
+	"\f_descriptionB\x14\n" +
+	"\x12_rotate_after_days\"D\n" +
+	"\x14UpdateSecretResponse\x12,\n" +
+	"\x06secret\x18\x01 \x01(\v2\x14.forest.v1.OrgSecretR\x06secret\"S\n" +
+	"\x19ListSecretVersionsRequest\x12\"\n" +
+	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"R\n" +
+	"\x1aListSecretVersionsResponse\x124\n" +
+	"\bversions\x18\x01 \x03(\v2\x18.forest.v1.SecretVersionR\bversions\"o\n" +
+	"\x1bDisableSecretVersionRequest\x12\"\n" +
+	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\x03R\aversion\"\x1e\n" +
+	"\x1cDisableSecretVersionResponse\"M\n" +
 	"\x13DeleteSecretRequest\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"\x16\n" +
-	"\x14DeleteSecretResponse\"h\n" +
+	"\x14DeleteSecretResponse\"\x8f\x01\n" +
 	"\x14ResolveSecretRequest\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
-	"\apurpose\x18\x03 \x01(\tR\apurpose\"G\n" +
+	"\apurpose\x18\x03 \x01(\tR\apurpose\x12%\n" +
+	"\x0eintegration_id\x18\x04 \x01(\tR\rintegrationId\"G\n" +
 	"\x15ResolveSecretResponse\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\tR\x05value\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\x03R\aversion2\xca\x02\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion2\xaf\x05\n" +
 	"\rSecretService\x12F\n" +
 	"\tSetSecret\x12\x1b.forest.v1.SetSecretRequest\x1a\x1c.forest.v1.SetSecretResponse\x12L\n" +
-	"\vListSecrets\x12\x1d.forest.v1.ListSecretsRequest\x1a\x1e.forest.v1.ListSecretsResponse\x12O\n" +
+	"\vListSecrets\x12\x1d.forest.v1.ListSecretsRequest\x1a\x1e.forest.v1.ListSecretsResponse\x12F\n" +
+	"\tGetSecret\x12\x1b.forest.v1.GetSecretRequest\x1a\x1c.forest.v1.GetSecretResponse\x12O\n" +
+	"\fUpdateSecret\x12\x1e.forest.v1.UpdateSecretRequest\x1a\x1f.forest.v1.UpdateSecretResponse\x12a\n" +
+	"\x12ListSecretVersions\x12$.forest.v1.ListSecretVersionsRequest\x1a%.forest.v1.ListSecretVersionsResponse\x12g\n" +
+	"\x14DisableSecretVersion\x12&.forest.v1.DisableSecretVersionRequest\x1a'.forest.v1.DisableSecretVersionResponse\x12O\n" +
 	"\fDeleteSecret\x12\x1e.forest.v1.DeleteSecretRequest\x1a\x1f.forest.v1.DeleteSecretResponse\x12R\n" +
 	"\rResolveSecret\x12\x1f.forest.v1.ResolveSecretRequest\x1a .forest.v1.ResolveSecretResponseB\xc7\x01\n" +
 	"\rcom.forest.v1B\fSecretsProtoP\x01Zcgithub.com/understory-io/forest/apps/terraform-provider-forest/internal/forestpb/forest/v1;forestv1\xa2\x02\x03FXX\xaa\x02\tForest.V1\xca\x02\tForest\\V1\xe2\x02\x15Forest\\V1\\GPBMetadata\xea\x02\n" +
@@ -558,34 +1327,60 @@ func file_forest_v1_secrets_proto_rawDescGZIP() []byte {
 	return file_forest_v1_secrets_proto_rawDescData
 }
 
-var file_forest_v1_secrets_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_forest_v1_secrets_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_forest_v1_secrets_proto_goTypes = []any{
-	(*OrgSecret)(nil),             // 0: forest.v1.OrgSecret
-	(*SetSecretRequest)(nil),      // 1: forest.v1.SetSecretRequest
-	(*SetSecretResponse)(nil),     // 2: forest.v1.SetSecretResponse
-	(*ListSecretsRequest)(nil),    // 3: forest.v1.ListSecretsRequest
-	(*ListSecretsResponse)(nil),   // 4: forest.v1.ListSecretsResponse
-	(*DeleteSecretRequest)(nil),   // 5: forest.v1.DeleteSecretRequest
-	(*DeleteSecretResponse)(nil),  // 6: forest.v1.DeleteSecretResponse
-	(*ResolveSecretRequest)(nil),  // 7: forest.v1.ResolveSecretRequest
-	(*ResolveSecretResponse)(nil), // 8: forest.v1.ResolveSecretResponse
+	(*OrgSecret)(nil),                    // 0: forest.v1.OrgSecret
+	(*SecretUsage)(nil),                  // 1: forest.v1.SecretUsage
+	(*SecretUsePolicy)(nil),              // 2: forest.v1.SecretUsePolicy
+	(*SecretVersion)(nil),                // 3: forest.v1.SecretVersion
+	(*SetSecretRequest)(nil),             // 4: forest.v1.SetSecretRequest
+	(*SetSecretResponse)(nil),            // 5: forest.v1.SetSecretResponse
+	(*ListSecretsRequest)(nil),           // 6: forest.v1.ListSecretsRequest
+	(*ListSecretsResponse)(nil),          // 7: forest.v1.ListSecretsResponse
+	(*GetSecretRequest)(nil),             // 8: forest.v1.GetSecretRequest
+	(*GetSecretResponse)(nil),            // 9: forest.v1.GetSecretResponse
+	(*UpdateSecretRequest)(nil),          // 10: forest.v1.UpdateSecretRequest
+	(*UpdateSecretResponse)(nil),         // 11: forest.v1.UpdateSecretResponse
+	(*ListSecretVersionsRequest)(nil),    // 12: forest.v1.ListSecretVersionsRequest
+	(*ListSecretVersionsResponse)(nil),   // 13: forest.v1.ListSecretVersionsResponse
+	(*DisableSecretVersionRequest)(nil),  // 14: forest.v1.DisableSecretVersionRequest
+	(*DisableSecretVersionResponse)(nil), // 15: forest.v1.DisableSecretVersionResponse
+	(*DeleteSecretRequest)(nil),          // 16: forest.v1.DeleteSecretRequest
+	(*DeleteSecretResponse)(nil),         // 17: forest.v1.DeleteSecretResponse
+	(*ResolveSecretRequest)(nil),         // 18: forest.v1.ResolveSecretRequest
+	(*ResolveSecretResponse)(nil),        // 19: forest.v1.ResolveSecretResponse
 }
 var file_forest_v1_secrets_proto_depIdxs = []int32{
-	0, // 0: forest.v1.SetSecretResponse.secret:type_name -> forest.v1.OrgSecret
-	0, // 1: forest.v1.ListSecretsResponse.secrets:type_name -> forest.v1.OrgSecret
-	1, // 2: forest.v1.SecretService.SetSecret:input_type -> forest.v1.SetSecretRequest
-	3, // 3: forest.v1.SecretService.ListSecrets:input_type -> forest.v1.ListSecretsRequest
-	5, // 4: forest.v1.SecretService.DeleteSecret:input_type -> forest.v1.DeleteSecretRequest
-	7, // 5: forest.v1.SecretService.ResolveSecret:input_type -> forest.v1.ResolveSecretRequest
-	2, // 6: forest.v1.SecretService.SetSecret:output_type -> forest.v1.SetSecretResponse
-	4, // 7: forest.v1.SecretService.ListSecrets:output_type -> forest.v1.ListSecretsResponse
-	6, // 8: forest.v1.SecretService.DeleteSecret:output_type -> forest.v1.DeleteSecretResponse
-	8, // 9: forest.v1.SecretService.ResolveSecret:output_type -> forest.v1.ResolveSecretResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	1,  // 0: forest.v1.OrgSecret.used_by:type_name -> forest.v1.SecretUsage
+	2,  // 1: forest.v1.SetSecretRequest.use_policy:type_name -> forest.v1.SecretUsePolicy
+	0,  // 2: forest.v1.SetSecretResponse.secret:type_name -> forest.v1.OrgSecret
+	0,  // 3: forest.v1.ListSecretsResponse.secrets:type_name -> forest.v1.OrgSecret
+	0,  // 4: forest.v1.GetSecretResponse.secret:type_name -> forest.v1.OrgSecret
+	2,  // 5: forest.v1.UpdateSecretRequest.use_policy:type_name -> forest.v1.SecretUsePolicy
+	2,  // 6: forest.v1.UpdateSecretRequest.expected_use_policy:type_name -> forest.v1.SecretUsePolicy
+	0,  // 7: forest.v1.UpdateSecretResponse.secret:type_name -> forest.v1.OrgSecret
+	3,  // 8: forest.v1.ListSecretVersionsResponse.versions:type_name -> forest.v1.SecretVersion
+	4,  // 9: forest.v1.SecretService.SetSecret:input_type -> forest.v1.SetSecretRequest
+	6,  // 10: forest.v1.SecretService.ListSecrets:input_type -> forest.v1.ListSecretsRequest
+	8,  // 11: forest.v1.SecretService.GetSecret:input_type -> forest.v1.GetSecretRequest
+	10, // 12: forest.v1.SecretService.UpdateSecret:input_type -> forest.v1.UpdateSecretRequest
+	12, // 13: forest.v1.SecretService.ListSecretVersions:input_type -> forest.v1.ListSecretVersionsRequest
+	14, // 14: forest.v1.SecretService.DisableSecretVersion:input_type -> forest.v1.DisableSecretVersionRequest
+	16, // 15: forest.v1.SecretService.DeleteSecret:input_type -> forest.v1.DeleteSecretRequest
+	18, // 16: forest.v1.SecretService.ResolveSecret:input_type -> forest.v1.ResolveSecretRequest
+	5,  // 17: forest.v1.SecretService.SetSecret:output_type -> forest.v1.SetSecretResponse
+	7,  // 18: forest.v1.SecretService.ListSecrets:output_type -> forest.v1.ListSecretsResponse
+	9,  // 19: forest.v1.SecretService.GetSecret:output_type -> forest.v1.GetSecretResponse
+	11, // 20: forest.v1.SecretService.UpdateSecret:output_type -> forest.v1.UpdateSecretResponse
+	13, // 21: forest.v1.SecretService.ListSecretVersions:output_type -> forest.v1.ListSecretVersionsResponse
+	15, // 22: forest.v1.SecretService.DisableSecretVersion:output_type -> forest.v1.DisableSecretVersionResponse
+	17, // 23: forest.v1.SecretService.DeleteSecret:output_type -> forest.v1.DeleteSecretResponse
+	19, // 24: forest.v1.SecretService.ResolveSecret:output_type -> forest.v1.ResolveSecretResponse
+	17, // [17:25] is the sub-list for method output_type
+	9,  // [9:17] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_forest_v1_secrets_proto_init() }
@@ -593,13 +1388,15 @@ func file_forest_v1_secrets_proto_init() {
 	if File_forest_v1_secrets_proto != nil {
 		return
 	}
+	file_forest_v1_secrets_proto_msgTypes[4].OneofWrappers = []any{}
+	file_forest_v1_secrets_proto_msgTypes[10].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_forest_v1_secrets_proto_rawDesc), len(file_forest_v1_secrets_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

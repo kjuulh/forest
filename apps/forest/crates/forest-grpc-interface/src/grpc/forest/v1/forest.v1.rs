@@ -212,6 +212,10 @@ pub struct CreateDestinationRequest {
 pub struct CreateDestinationResponse {
     #[prost(string, repeated, tag="1")]
     pub widened_projects: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Advice that did not stop the change, such as a raw value under a key that
+    /// looks like a credential, which should be an organisation secret instead.
+    #[prost(string, repeated, tag="2")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateDestinationRequest {
@@ -230,8 +234,11 @@ pub struct UpdateDestinationRequest {
     #[prost(bool, tag="6")]
     pub merge_metadata: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateDestinationResponse {
+    /// As CreateDestinationResponse.warnings, for the metadata this request sent.
+    #[prost(string, repeated, tag="1")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeleteDestinationRequest {
@@ -4738,7 +4745,7 @@ impl ReleaseOutcome {
         }
     }
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OrgSecret {
     #[prost(string, tag="1")]
     pub organisation: ::prost::alloc::string::String,
@@ -4749,10 +4756,66 @@ pub struct OrgSecret {
     pub version: i64,
     #[prost(string, tag="4")]
     pub created_at: ::prost::alloc::string::String,
+    /// When the value was last set. Settings changes do not move it.
     #[prost(string, tag="5")]
     pub updated_at: ::prost::alloc::string::String,
     #[prost(string, tag="6")]
     pub updated_by: ::prost::alloc::string::String,
+    #[prost(string, tag="7")]
+    pub description: ::prost::alloc::string::String,
+    /// Days after updated_at by which the value should be replaced; 0 when unset.
+    #[prost(uint32, tag="8")]
+    pub rotate_after_days: u32,
+    /// rotate_after_days is set and updated_at is older than that.
+    #[prost(bool, tag="9")]
+    pub rotation_due: bool,
+    /// Selectors of the use policy: destination:<name>, environment:<name>,
+    /// project:<name> or integration:<id>, with '*' matching any characters.
+    /// Empty allows any use within the organisation.
+    #[prost(string, repeated, tag="10")]
+    pub use_policy: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Destinations whose metadata refers to the secret. Forage's event-sink
+    /// integrations are not listed: forest-server cannot see them.
+    #[prost(message, repeated, tag="11")]
+    pub used_by: ::prost::alloc::vec::Vec<SecretUsage>,
+    /// The latest version is disabled, so every use fails until a new value is
+    /// set.
+    #[prost(bool, tag="12")]
+    pub latest_version_disabled: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SecretUsage {
+    /// "destination".
+    #[prost(string, tag="1")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// The metadata key holding the reference.
+    #[prost(string, tag="3")]
+    pub key: ::prost::alloc::string::String,
+}
+/// Wraps the selectors so a request can tell "leave the policy alone" (absent)
+/// from "allow any use" (present and empty).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SecretUsePolicy {
+    #[prost(string, repeated, tag="1")]
+    pub selectors: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SecretVersion {
+    #[prost(int64, tag="1")]
+    pub version: i64,
+    #[prost(string, tag="2")]
+    pub set_at: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub set_by: ::prost::alloc::string::String,
+    #[prost(bool, tag="4")]
+    pub disabled: bool,
+    /// Empty unless disabled.
+    #[prost(string, tag="5")]
+    pub disabled_at: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub disabled_by: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetSecretRequest {
@@ -4764,8 +4827,16 @@ pub struct SetSecretRequest {
     /// At most 64 KiB.
     #[prost(string, tag="3")]
     pub value: ::prost::alloc::string::String,
+    /// Applied with the value in one change; absent fields stay as they are.
+    #[prost(string, optional, tag="4")]
+    pub description: ::core::option::Option<::prost::alloc::string::String>,
+    /// 0 clears the interval.
+    #[prost(uint32, optional, tag="5")]
+    pub rotate_after_days: ::core::option::Option<u32>,
+    #[prost(message, optional, tag="6")]
+    pub use_policy: ::core::option::Option<SecretUsePolicy>,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSecretResponse {
     #[prost(message, optional, tag="1")]
     pub secret: ::core::option::Option<OrgSecret>,
@@ -4779,6 +4850,66 @@ pub struct ListSecretsRequest {
 pub struct ListSecretsResponse {
     #[prost(message, repeated, tag="1")]
     pub secrets: ::prost::alloc::vec::Vec<OrgSecret>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetSecretRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetSecretResponse {
+    #[prost(message, optional, tag="1")]
+    pub secret: ::core::option::Option<OrgSecret>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UpdateSecretRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    /// Absent fields stay as they are; an empty description clears it.
+    #[prost(string, optional, tag="3")]
+    pub description: ::core::option::Option<::prost::alloc::string::String>,
+    /// 0 clears the interval.
+    #[prost(uint32, optional, tag="4")]
+    pub rotate_after_days: ::core::option::Option<u32>,
+    #[prost(message, optional, tag="5")]
+    pub use_policy: ::core::option::Option<SecretUsePolicy>,
+    /// The policy the caller last read. When set with use_policy, the change is
+    /// refused with ABORTED unless the current policy still equals it.
+    #[prost(message, optional, tag="6")]
+    pub expected_use_policy: ::core::option::Option<SecretUsePolicy>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateSecretResponse {
+    #[prost(message, optional, tag="1")]
+    pub secret: ::core::option::Option<OrgSecret>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListSecretVersionsRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSecretVersionsResponse {
+    #[prost(message, repeated, tag="1")]
+    pub versions: ::prost::alloc::vec::Vec<SecretVersion>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DisableSecretVersionRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(int64, tag="3")]
+    pub version: i64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DisableSecretVersionResponse {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeleteSecretRequest {
@@ -4800,6 +4931,11 @@ pub struct ResolveSecretRequest {
     /// "integration:<id>/delivery:<id>".
     #[prost(string, tag="3")]
     pub purpose: ::prost::alloc::string::String,
+    /// The integration the value is for, checked against integration:<id>
+    /// selectors of the use policy. When empty, an "integration:<id>/" prefix of
+    /// purpose is used.
+    #[prost(string, tag="4")]
+    pub integration_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ResolveSecretResponse {

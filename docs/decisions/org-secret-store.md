@@ -33,8 +33,8 @@ Destination credentials have the same problem today, and this store is where the
 
   | Who | May |
   |---|---|
-  | Org admins | Set and delete secrets |
-  | Members | List names, versions and who last changed each |
+  | Org admins | Set and delete secrets, change settings and use policy, disable versions |
+  | Members | List names, versions, who last changed each, settings, use policy and which destinations use each |
   | Forest's service account (Forage) | Call `ResolveSecret`, the only RPC that returns a value |
   | forest-server's release scheduler | Resolve a destination's `secret://` references for a release, in-process |
 
@@ -94,12 +94,8 @@ The incident runbook is in the operator guide, [Operate organisation secrets](ht
 - Destinations refer to secrets with `secret://<org>/<name>` metadata values, resolved by forest-server per release (in-process, and at dispatch for runners) with purpose `release:<id>/destination:<name>`. So forest-server's scheduler is now a resolver alongside Forage's service account; no user-facing RPC returns a value. Existing sensitive metadata moves into a secret server-side with `MoveDestinationMetadataToSecret` (org admins); the old plaintext stays in the destination's event history, so the credential must be rotated afterwards. Decided in [Destinations refer to org secrets by URI](/decisions/terraform-secret-references.md).
 - The CLI manages secrets: `forest secret set|list|delete` (values from stdin or a file, never argv) and `forest destination metadata move-to-secret`.
 - Losing the KMS key, or the local master key, loses every secret. There is no escrow.
-- Not built yet:
-  - per-project or per-destination use policy (today any integration or destination in the organisation may name any of its secrets);
-  - `#key` selectors into structured secrets;
-  - Vault/OpenBao backends.
-
-  Each lands as its own decision.
+- Use policies, version disabling, `#key` selectors, descriptions and rotation intervals: [Secret use policies, versions and metadata](/decisions/secret-use-policies.md).
+- Not built yet: Vault/OpenBao backends, each landing as its own decision.
 
 [^envelope]: AWS KMS envelope encryption
 [^kms-context]: AWS KMS encryption context

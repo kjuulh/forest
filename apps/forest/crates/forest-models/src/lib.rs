@@ -1,4 +1,6 @@
+pub mod secret_policy;
 pub mod secret_reference;
+pub mod sensitive_key;
 pub mod users;
 
 pub use secret_reference::SecretReference;

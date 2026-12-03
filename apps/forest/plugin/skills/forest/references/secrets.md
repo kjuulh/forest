@@ -19,6 +19,24 @@ All take `-o/--organisation` (prompted for when omitted).
 - A name is 1-128 characters of `A-Z a-z 0-9 - _ .`.
 - `set`, `delete` and `move-to-secret` change shared state immediately; confirm with the user first. Never paste a value into chat, logs, `forest.cue` or metadata.
 
+### After v0.3.20: settings, policies and versions
+
+Detect: `forest secret --help` lists `policy`, `versions` and `disable-version`.
+
+| Command | Does | Who |
+|---|---|---|
+| `forest secret set <name> [--description <text>] [--rotate-after-days <n>] [--allow <selector>]...` | Value plus settings in one change | org Admin |
+| `forest secret show <name>` | One secret: description, rotation (`due` when the value is older than the interval), use policy, `Used by` (destinations and the metadata key) | member |
+| `forest secret update <name> [--description <text>] [--rotate-after-days <n>]` | Settings only; the value and version stay. `""` / `0` clear | org Admin |
+| `forest secret policy <name>` | Prints the use policy (`any use in <org>` when empty) | member |
+| `forest secret policy <name> --allow <selector>... \| --allow-any` | Replaces or clears the use policy | org Admin |
+| `forest secret versions <name>` | Versions newest first, who set each, which are disabled; never values | member |
+| `forest secret disable-version <name> <version>` | Emergency revoke, permanent. If it is the latest version every use fails until a new value is set; there is no fallback to an older version | org Admin |
+
+- **Use policy selectors**: `destination:<name>`, `environment:<name>`, `project:<name>`, `integration:<id>`; `*` matches any characters but `/`, `**` any characters (destination names like `flux-dev/home/001`). A use matching any selector is allowed; every other use fails closed and is audited as `denied`. Empty (the default for every existing secret) allows any use in the organisation. Narrowing a policy can break releases of destinations that use the secret: check `Used by` first. Once a secret has a policy, only an org Admin may create or change (any metadata or sensitive key) a destination that refers to it (`PermissionDenied` for members), because members choose destination names and could repoint such a destination.
+- `list`/`show` say `Used by` lists destinations only; Forage's Secrets page also shows the event-sink integrations that send the secret.
+- `policy --allow`, `update` and `disable-version` change shared state immediately; confirm with the user first.
+
 ## References in destination metadata
 
 A metadata **value** `secret://<organisation>/<name>` refers to a secret; the key is unchanged:
@@ -29,7 +47,9 @@ forest destination update -o acme --name prod-infra --metadata forest_token=secr
 
 - Only the destination's own organisation: a reference to another organisation is refused on create/update and at release.
 - Resolved on the server for each release (purpose `release:<id>/destination:<name>`, visible in the secret's audit log): before the destination runs in-process, and at dispatch for runners, which get the value in the job payload and never call the store. Terraform sees it as `TF_VAR_<key>`; AWS key metadata (`aws_access_key_id`, `aws_secret_access_key`) may be references too.
-- A missing secret, a server without a secret store, or a malformed reference fails the release **before Terraform starts**; the error names the key and the secret.
+- A missing secret, a server without a secret store, or a malformed reference fails the release **before Terraform starts**; the error names the key and the secret. After v0.3.20 so do a use outside the secret's policy (the error names the policy and the use: destination, environment, project), a disabled latest version, and a missing `#key`.
+- After v0.3.20, `secret://<org>/<name>#<key>` hands the destination one top-level string field of a JSON-object secret (for example one secret `{"access_key": …, "secret_key": …}` feeding `aws_access_key_id` and `aws_secret_access_key`). Only the selected field is masked and used.
+- After v0.3.20, `forest destination create/update` print `warning: metadata key '<key>' looks like a credential and holds a raw value…` when a raw value sits under a key named like a credential (`*_token`, `*_secret`, `*_password`, `*_key`, …). It is advice, the change is saved; suggest `move-to-secret`.
 - Resolved values are shown as `***` in release logs, plan output and errors.
 - A reference is only a name: `destination list` shows it even under a sensitive key, and it belongs in Terraform's `metadata`, not `sensitive_metadata`.
 - Rotation: `forest secret set` the new value; the next release uses it. No destination change.

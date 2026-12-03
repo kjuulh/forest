@@ -7,20 +7,76 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum_extra::extract::Form;
 use forage_core::integrations::event_sink::secrets::{MAX_SECRET_VALUE, validate_secret_name};
-use forage_core::platform::{ForestSecrets, PlatformError};
+use std::collections::HashMap;
+
+use forage_core::integrations::IntegrationConfig;
+use forage_core::platform::{
+    ForestSecrets, PlatformError, SecretSettingsUpdate, normalise_policy_lines,
+};
 use forage_core::session::CachedOrg;
 use serde::Deserialize;
 
 use super::{error_page, internal_error, require_org_membership};
 use crate::auth::{self, Session};
 use crate::state::AppState;
-use crate::views::secrets::{OrgSecretsPage, SecretRow, secrets_href};
+use crate::views::secrets::{
+    OrgSecretPage, OrgSecretsPage, SecretRow, VersionRow, secret_href, secrets_href,
+};
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/orgs/{org}/settings/secrets", get(page).post(set))
+        .route("/orgs/{org}/settings/secrets/{name}", get(detail))
         .route("/orgs/{org}/settings/secrets/{name}/delete", post(delete))
+        .route("/orgs/{org}/settings/secrets/{name}/settings", post(update_settings))
+        .route(
+            "/orgs/{org}/settings/secrets/{name}/versions/{version}/disable",
+            post(disable_version),
+        )
 }
+
+#[derive(Deserialize)]
+struct SettingsForm {
+    _csrf: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    rotate_after_days: String,
+    #[serde(default)]
+    policy: String,
+    #[serde(default)]
+    policy_seen: String,
+}
+
+#[derive(Deserialize, Default)]
+struct DetailQuery {
+    updated: Option<String>,
+    disabled: Option<i64>,
+}
+
+/// Forest cannot see Forage's integrations, so Forage adds the event sinks
+/// that send each secret to its "used by".
+async fn integrations_using_secrets(state: &AppState, org: &str) -> HashMap<String, Vec<String>> {
+    let Some(store) = &state.integration_store else {
+        return HashMap::new();
+    };
+    let integrations = match store.list_integrations(org).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(org = %org, error = %e, "could not list integrations for secret usage");
+            return HashMap::new();
+        }
+    };
+    let mut uses: HashMap<String, Vec<String>> = HashMap::new();
+    for integration in integrations {
+        if let IntegrationConfig::EventSink { credential: Some(secret), .. } = &integration.config {
+            uses.entry(secret.clone()).or_default().push(integration.name.clone());
+        }
+    }
+    uses
+}
+
+
 
 /// Holds a submitted value, so it deliberately has no `Debug`.
 #[derive(Deserialize)]
@@ -123,6 +179,7 @@ async fn render(
             ),
             e => internal_error(state, "list secrets", &e),
         })?;
+    let integrations = integrations_using_secrets(state, org).await;
     let page = OrgSecretsPage {
         chrome: crate::views::org_settings::chrome(
             state,
@@ -133,7 +190,12 @@ async fn render(
         ),
         org: org.to_string(),
         csrf_token: session.csrf_token.clone(),
-        secrets: secrets.iter().map(SecretRow::from_secret).collect(),
+        secrets: secrets
+            .iter()
+            .map(|s| {
+                SecretRow::from_secret(s, integrations.get(&s.name).map(Vec::as_slice).unwrap_or(&[]))
+            })
+            .collect(),
         can_manage: is_admin(cached_org),
         saved: r.query.saved.filter(|n| validate_secret_name(n)),
         deleted: r.query.deleted.filter(|n| validate_secret_name(n)),
@@ -254,6 +316,184 @@ async fn delete(
                 .await
             }
             None => Err(internal_error(&state, "delete secret", &e)),
+        },
+    }
+}
+
+struct DetailRender {
+    status: StatusCode,
+    notice: Option<String>,
+    error: Option<String>,
+}
+
+async fn render_detail(
+    state: &AppState,
+    session: &Session,
+    org: &str,
+    name: &str,
+    cached_org: &CachedOrg,
+    r: DetailRender,
+) -> Result<Response, Response> {
+    let client = require_client(state)?;
+    let not_found = || error_page(state, StatusCode::NOT_FOUND, "Not found", "That secret does not exist.");
+    let fetch_error = |e: PlatformError, what: &str| match e {
+        PlatformError::NotFound(_) => not_found(),
+        PlatformError::PermissionDenied(_) => error_page(
+            state,
+            StatusCode::FORBIDDEN,
+            "Access denied",
+            "You don't have access to this organisation.",
+        ),
+        e => internal_error(state, what, &e),
+    };
+    let secret = client
+        .get_secret(&session.access_token, org, name)
+        .await
+        .map_err(|e| fetch_error(e, "get secret"))?;
+    let versions = client
+        .list_secret_versions(&session.access_token, org, name)
+        .await
+        .map_err(|e| fetch_error(e, "list secret versions"))?;
+    let integrations = integrations_using_secrets(state, org).await;
+
+    let page = OrgSecretPage {
+        chrome: crate::views::org_settings::chrome(
+            state,
+            session,
+            org,
+            format!("{name} - Secrets - {org} - Forest"),
+            "Organisation secret".into(),
+        ),
+        org: org.to_string(),
+        csrf_token: session.csrf_token.clone(),
+        rotate_after_days: secret.rotate_after_days.map(|d| d.to_string()).unwrap_or_default(),
+        policy_text: secret.use_policy.join("\n"),
+        secret: SecretRow::from_secret(
+            &secret,
+            integrations.get(&secret.name).map(Vec::as_slice).unwrap_or(&[]),
+        ),
+        versions: versions.iter().map(VersionRow::from_version).collect(),
+        can_manage: is_admin(cached_org),
+        notice: r.notice,
+        error: r.error,
+    };
+    Ok((r.status, Html(crate::views::pages::org_secret::render(&page))).into_response())
+}
+
+async fn detail(
+    State(state): State<AppState>,
+    session: Session,
+    Path((org, name)): Path<(String, String)>,
+    Query(query): Query<DetailQuery>,
+) -> Result<Response, Response> {
+    let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
+    if !validate_secret_name(&name) {
+        return Err(error_page(&state, StatusCode::NOT_FOUND, "Not found", "That secret does not exist."));
+    }
+    let notice = match (query.updated, query.disabled) {
+        (_, Some(v)) => Some(format!("Version {v} disabled.")),
+        (Some(_), None) => Some("Settings saved.".to_string()),
+        _ => None,
+    };
+    render_detail(
+        &state,
+        &session,
+        &org,
+        &name,
+        cached_org,
+        DetailRender { status: StatusCode::OK, notice, error: None },
+    )
+    .await
+}
+
+async fn update_settings(
+    State(state): State<AppState>,
+    session: Session,
+    Path((org, name)): Path<(String, String)>,
+    Form(form): Form<SettingsForm>,
+) -> Result<Response, Response> {
+    let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
+    require_admin(&state, cached_org)?;
+    validate_csrf(&state, &session, &form._csrf)?;
+    let client = require_client(&state)?;
+    if !validate_secret_name(&name) {
+        return Err(error_page(&state, StatusCode::BAD_REQUEST, "Invalid request", "Invalid secret name."));
+    }
+
+    let failed = |status, error: String| DetailRender { status, notice: None, error: Some(error) };
+    let rotate_after_days = match form.rotate_after_days.trim() {
+        "" => 0,
+        days => match days.parse::<u32>() {
+            Ok(d) => d,
+            Err(_) => {
+                return render_detail(
+                    &state,
+                    &session,
+                    &org,
+                    &name,
+                    cached_org,
+                    failed(StatusCode::UNPROCESSABLE_ENTITY, "The rotation interval is a whole number of days.".into()),
+                )
+                .await;
+            }
+        },
+    };
+    let policy = normalise_policy_lines(&form.policy);
+    let seen = normalise_policy_lines(&form.policy_seen);
+    let policy_changed = policy != seen;
+    let settings = SecretSettingsUpdate {
+        description: Some(form.description.trim().to_string()),
+        rotate_after_days: Some(rotate_after_days),
+        use_policy: policy_changed.then_some(policy),
+        expected_use_policy: policy_changed.then_some(seen),
+    };
+
+    match client.update_secret(&session.access_token, &org, &name, settings).await {
+        Ok(_) => {
+            tracing::info!(org = %org, secret = %name, by = %session.user.user_id, "organisation secret settings changed");
+            Ok(Redirect::to(&format!("{}?updated=1", secret_href(&org, &name))).into_response())
+        }
+        Err(e) => match refusal(&e) {
+            Some((status, message)) => {
+                render_detail(&state, &session, &org, &name, cached_org, failed(status, message)).await
+            }
+            None => Err(internal_error(&state, "update secret", &e)),
+        },
+    }
+}
+
+async fn disable_version(
+    State(state): State<AppState>,
+    session: Session,
+    Path((org, name, version)): Path<(String, String, i64)>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, Response> {
+    let cached_org = require_org_membership(&state, &session.user.orgs, &org)?;
+    require_admin(&state, cached_org)?;
+    validate_csrf(&state, &session, &form._csrf)?;
+    let client = require_client(&state)?;
+    if !validate_secret_name(&name) {
+        return Err(error_page(&state, StatusCode::BAD_REQUEST, "Invalid request", "Invalid secret name."));
+    }
+
+    match client.disable_secret_version(&session.access_token, &org, &name, version).await {
+        Ok(()) => {
+            tracing::warn!(org = %org, secret = %name, version, by = %session.user.user_id, "organisation secret version disabled");
+            Ok(Redirect::to(&format!("{}?disabled={version}", secret_href(&org, &name))).into_response())
+        }
+        Err(e) => match refusal(&e) {
+            Some((status, message)) => {
+                render_detail(
+                    &state,
+                    &session,
+                    &org,
+                    &name,
+                    cached_org,
+                    DetailRender { status, notice: None, error: Some(message) },
+                )
+                .await
+            }
+            None => Err(internal_error(&state, "disable secret version", &e)),
         },
     }
 }

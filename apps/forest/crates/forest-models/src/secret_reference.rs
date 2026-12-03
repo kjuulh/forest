@@ -6,6 +6,9 @@ pub const SECRET_SCHEME: &str = "secret://";
 pub struct SecretReference {
     pub organisation: String,
     pub name: String,
+    /// `#<key>`: one top-level string field of a secret whose value is a JSON
+    /// object.
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +29,10 @@ pub fn is_valid_secret_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+pub fn is_valid_secret_key(key: &str) -> bool {
+    is_valid_secret_name(key)
+}
+
 fn is_valid_organisation(organisation: &str) -> bool {
     !organisation.is_empty()
         && organisation
@@ -38,7 +45,13 @@ impl SecretReference {
         Self {
             organisation: organisation.to_string(),
             name: name.to_string(),
+            key: None,
         }
+    }
+
+    pub fn with_key(mut self, key: &str) -> Self {
+        self.key = Some(key.to_string());
+        self
     }
 
     pub fn is_reference(value: &str) -> bool {
@@ -52,11 +65,15 @@ impl SecretReference {
         let rest = value.strip_prefix(SECRET_SCHEME)?;
         let invalid = |why: &str| {
             Some(Err(InvalidSecretReference(format!(
-                "'{value}' is not a valid secret reference: {why}; the form is secret://<organisation>/<name>"
+                "'{value}' is not a valid secret reference: {why}; the form is secret://<organisation>/<name>[#<key>]"
             ))))
         };
         let Some((organisation, name)) = rest.split_once('/') else {
             return invalid("it names no secret");
+        };
+        let (name, key) = match name.split_once('#') {
+            Some((name, key)) => (name, Some(key)),
+            None => (name, None),
         };
         if !is_valid_organisation(organisation) {
             return invalid(
@@ -66,13 +83,28 @@ impl SecretReference {
         if !is_valid_secret_name(name) {
             return invalid("a secret name is 1-128 characters of A-Z, a-z, 0-9, '-', '_' and '.'");
         }
-        Some(Ok(Self::new(organisation, name)))
+        if let Some(key) = key
+            && !is_valid_secret_key(key)
+        {
+            return invalid(
+                "a key after '#' is 1-128 characters of A-Z, a-z, 0-9, '-', '_' and '.'",
+            );
+        }
+        let reference = Self::new(organisation, name);
+        Some(Ok(match key {
+            Some(key) => reference.with_key(key),
+            None => reference,
+        }))
     }
 }
 
 impl Display for SecretReference {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{SECRET_SCHEME}{}/{}", self.organisation, self.name)
+        write!(f, "{SECRET_SCHEME}{}/{}", self.organisation, self.name)?;
+        if let Some(key) = &self.key {
+            write!(f, "#{key}")?;
+        }
+        Ok(())
     }
 }
 
@@ -107,6 +139,19 @@ mod tests {
     }
 
     #[test]
+    fn a_key_selects_one_field_of_a_json_secret() {
+        assert_eq!(
+            SecretReference::parse("secret://understory/deployer#secret_key"),
+            Some(Ok(
+                SecretReference::new("understory", "deployer").with_key("secret_key")
+            ))
+        );
+        let r = SecretReference::new("a", "b").with_key("k.1");
+        assert_eq!(r.to_string(), "secret://a/b#k.1");
+        assert_eq!(SecretReference::parse(&r.to_string()), Some(Ok(r)));
+    }
+
+    #[test]
     fn a_malformed_reference_is_an_error_not_a_plain_value() {
         for bad in [
             "secret://",
@@ -114,7 +159,9 @@ mod tests {
             "secret://org/",
             "secret:///name",
             "secret://org/a/b",
-            "secret://org/name#key",
+            "secret://org/name#",
+            "secret://org/name#a#b",
+            "secret://org/name#has space",
             "secret://org/has space",
             "secret://o rg/name",
         ] {
@@ -133,7 +180,8 @@ mod tests {
             panic!("expected an error");
         };
         assert!(
-            e.to_string().contains("secret://<organisation>/<name>"),
+            e.to_string()
+                .contains("secret://<organisation>/<name>[#<key>]"),
             "{e}"
         );
     }

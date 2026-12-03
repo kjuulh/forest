@@ -97,9 +97,13 @@ pub(crate) async fn check_drift(
                 "drift:{}/{}/destination:{}",
                 project.organisation, project.project, dest.name
             );
-            let resolved =
-                crate::secret_refs::resolve_destination(&state.secret_store, &mut dest, &purpose)
-                    .await?;
+            let resolved = crate::secret_refs::resolve_destination(
+                &state.secret_store,
+                &mut dest,
+                Some(&project.project),
+                &purpose,
+            )
+            .await?;
             svc.drift(
                 &DestinationLogger::detached().with_masks(resolved.masks),
                 &deployed,

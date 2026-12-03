@@ -108,8 +108,11 @@ func (x *CreateDestinationRequest) GetSensitiveKeys() []string {
 type CreateDestinationResponse struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	WidenedProjects []string               `protobuf:"bytes,1,rep,name=widened_projects,json=widenedProjects,proto3" json:"widened_projects,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Advice that did not stop the change, such as a raw value under a key that
+	// looks like a credential, which should be an organisation secret instead.
+	Warnings      []string `protobuf:"bytes,2,rep,name=warnings,proto3" json:"warnings,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateDestinationResponse) Reset() {
@@ -145,6 +148,13 @@ func (*CreateDestinationResponse) Descriptor() ([]byte, []int) {
 func (x *CreateDestinationResponse) GetWidenedProjects() []string {
 	if x != nil {
 		return x.WidenedProjects
+	}
+	return nil
+}
+
+func (x *CreateDestinationResponse) GetWarnings() []string {
+	if x != nil {
+		return x.Warnings
 	}
 	return nil
 }
@@ -236,7 +246,9 @@ func (x *UpdateDestinationRequest) GetMergeMetadata() bool {
 }
 
 type UpdateDestinationResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As CreateDestinationResponse.warnings, for the metadata this request sent.
+	Warnings      []string `protobuf:"bytes,1,rep,name=warnings,proto3" json:"warnings,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -269,6 +281,13 @@ func (x *UpdateDestinationResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use UpdateDestinationResponse.ProtoReflect.Descriptor instead.
 func (*UpdateDestinationResponse) Descriptor() ([]byte, []int) {
 	return file_forest_v1_destinations_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *UpdateDestinationResponse) GetWarnings() []string {
+	if x != nil {
+		return x.Warnings
+	}
+	return nil
 }
 
 type DeleteDestinationRequest struct {
@@ -1045,9 +1064,10 @@ const file_forest_v1_destinations_proto_rawDesc = "" +
 	"\x0esensitive_keys\x18\x06 \x03(\tR\rsensitiveKeys\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"F\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"b\n" +
 	"\x19CreateDestinationResponse\x12)\n" +
-	"\x10widened_projects\x18\x01 \x03(\tR\x0fwidenedProjects\"\xda\x02\n" +
+	"\x10widened_projects\x18\x01 \x03(\tR\x0fwidenedProjects\x12\x1a\n" +
+	"\bwarnings\x18\x02 \x03(\tR\bwarnings\"\xda\x02\n" +
 	"\x18UpdateDestinationRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12M\n" +
 	"\bmetadata\x18\x02 \x03(\v21.forest.v1.UpdateDestinationRequest.MetadataEntryR\bmetadata\x12\"\n" +
@@ -1057,8 +1077,9 @@ const file_forest_v1_destinations_proto_rawDesc = "" +
 	"\x0emerge_metadata\x18\x06 \x01(\bR\rmergeMetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x1b\n" +
-	"\x19UpdateDestinationResponse\"R\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"7\n" +
+	"\x19UpdateDestinationResponse\x12\x1a\n" +
+	"\bwarnings\x18\x01 \x03(\tR\bwarnings\"R\n" +
 	"\x18DeleteDestinationRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\"\n" +
 	"\forganisation\x18\x02 \x01(\tR\forganisation\"\x1b\n" +
