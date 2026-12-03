@@ -26,6 +26,11 @@ message PlanStageConfig {
     bool auto_approve = 2;
     // A destroy plan stage can never auto-approve.
     bool destroy = 3;
+    // Organisation policy scripts evaluated once the stage's plans finish.
+    repeated string approval_policies = 4;
+    // Empty or "shadow": the decision is recorded and the stage parks or
+    // auto-approves as it would without it. "enforce" is refused for now.
+    string approval_policy_mode = 5;
 }
 
 message SignalRequirement {

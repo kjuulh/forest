@@ -11,8 +11,9 @@ use crate::{
     services::{
         org_rules::{self, OrgRuleSetRegistryState},
         release_pipeline::{
-            CreatePipelineParams, GateTimeout, PipelineStages, ReleasePipelineRegistryState,
-            SignalRequirement, StageConfig, StageDefinition, UpdatePipelineParams,
+            ApprovalPolicyMode, CreatePipelineParams, GateTimeout, PipelineStages,
+            ReleasePipelineRegistryState, SignalRequirement, StageConfig, StageDefinition,
+            UpdatePipelineParams,
         },
         release_registry::ReleaseRegistryState,
     },
@@ -42,10 +43,17 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
                 } => Some(pipeline_stage::Config::Plan(PlanStageConfig {
                     environment: environment.clone(),
                     auto_approve: *auto_approve,
                     destroy: *destroy,
+                    approval_policies: approval_policies.clone(),
+                    approval_policy_mode: approval_policy_mode_to_proto(
+                        approval_policies,
+                        *approval_policy_mode,
+                    ),
                 })),
                 StageConfig::Gate {
                     requires,
@@ -65,6 +73,27 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
             }
         })
         .collect()
+}
+
+pub(crate) fn plan_from_proto(stage_id: &str, c: PlanStageConfig) -> anyhow::Result<StageConfig> {
+    Ok(StageConfig::Plan {
+        environment: c.environment,
+        auto_approve: c.auto_approve,
+        destroy: c.destroy,
+        approval_policies: c.approval_policies,
+        approval_policy_mode: ApprovalPolicyMode::parse(stage_id, &c.approval_policy_mode)?,
+    })
+}
+
+pub(crate) fn approval_policy_mode_to_proto(
+    approval_policies: &[String],
+    mode: ApprovalPolicyMode,
+) -> String {
+    if approval_policies.is_empty() {
+        String::new()
+    } else {
+        mode.as_str().to_string()
+    }
 }
 
 pub(crate) fn gate_timeout_from_proto(v: i32) -> GateTimeout {
@@ -135,11 +164,7 @@ fn stages_from_proto(proto_stages: Vec<PipelineStage>) -> anyhow::Result<Pipelin
             Some(pipeline_stage::Config::Wait(c)) => StageConfig::Wait {
                 duration_seconds: c.duration_seconds,
             },
-            Some(pipeline_stage::Config::Plan(c)) => StageConfig::Plan {
-                environment: c.environment,
-                auto_approve: c.auto_approve,
-                destroy: c.destroy,
-            },
+            Some(pipeline_stage::Config::Plan(c)) => plan_from_proto(&ps.id, c)?,
             Some(pipeline_stage::Config::Gate(c)) => StageConfig::Gate {
                 requires: requirements_from_proto(c.requires),
                 timeout_seconds: c.timeout_seconds,

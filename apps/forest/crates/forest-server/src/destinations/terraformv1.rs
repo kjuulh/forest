@@ -1613,11 +1613,14 @@ async fn apply_staged_roots(
 
 const POLICY_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Identifies the saved plans a reduced plan describes.
-pub(crate) fn saved_plans_digest(saved: &[SavedPlan]) -> String {
+/// Identifies the saved plans a reduced plan describes. Order-independent:
+/// the plan stage hashes them in staging order, a reader in the store's.
+pub fn saved_plans_digest(saved: &[SavedPlan]) -> String {
     use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&SavedPlan> = saved.iter().collect();
+    sorted.sort_by(|a, b| a.work_dir.as_bytes().cmp(b.work_dir.as_bytes()));
     let mut hash = Sha256::new();
-    for plan in saved {
+    for plan in sorted {
         hash.update(plan.work_dir.as_bytes());
         hash.update([0]);
         hash.update(&plan.plan);
@@ -3156,6 +3159,24 @@ resource "local_file" "x" {{
         assert_eq!(
             root_key(root, &root.join("dev/^dev/.*$/forest/terraform@1")),
             "dev/^dev/.*$/forest/terraform@1"
+        );
+    }
+
+    #[test]
+    fn the_saved_plan_digest_does_not_depend_on_the_order_plans_are_listed_in() {
+        let plan = |dir: &str| SavedPlan {
+            work_dir: dir.into(),
+            plan: dir.as_bytes().to_vec(),
+            lock_file: None,
+            has_changes: true,
+        };
+        assert_eq!(
+            saved_plans_digest(&[plan("a"), plan("b")]),
+            saved_plans_digest(&[plan("b"), plan("a")])
+        );
+        assert_ne!(
+            saved_plans_digest(&[plan("a")]),
+            saved_plans_digest(&[plan("a"), plan("b")])
         );
     }
 }

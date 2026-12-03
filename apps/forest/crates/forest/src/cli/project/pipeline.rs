@@ -62,6 +62,10 @@ enum JsonStageConfig {
         auto_approve: bool,
         #[serde(default)]
         destroy: bool,
+        #[serde(default)]
+        approval_policies: Vec<String>,
+        #[serde(default)]
+        approval_policy_mode: String,
     },
     Gate {
         requires: Vec<JsonSignalRequirement>,
@@ -134,10 +138,14 @@ pub fn parse_stages_from_json(json: &str) -> anyhow::Result<Vec<PipelineStage>> 
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
                 } => pipeline_stage::Config::Plan(PlanStageConfig {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
                 }),
                 JsonStageConfig::Gate {
                     requires,
@@ -186,7 +194,17 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
             }
             Some(pipeline_stage::Config::Plan(c)) => {
                 let auto = if c.auto_approve { ", auto" } else { "" };
-                format!("plan({}{})", c.environment, auto)
+                let policies = if c.approval_policies.is_empty() {
+                    String::new()
+                } else {
+                    let mode = if c.approval_policy_mode.is_empty() {
+                        "shadow"
+                    } else {
+                        c.approval_policy_mode.as_str()
+                    };
+                    format!(", policies {} ({mode})", c.approval_policies.join("+"))
+                };
+                format!("plan({}{}{})", c.environment, auto, policies)
             }
             Some(pipeline_stage::Config::Gate(c)) => {
                 let reqs: Vec<String> = c
@@ -217,4 +235,39 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
         parts.push(format!("{}: {}{}", s.id, type_str, deps));
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_stage_carries_its_approval_policies_to_the_server() {
+        let stages = parse_stages_from_json(
+            r#"{"plan-prod": {"type": "plan", "environment": "prod",
+                "approval_policies": ["image-only"], "approval_policy_mode": "shadow"}}"#,
+        )
+        .unwrap();
+        let Some(pipeline_stage::Config::Plan(plan)) = &stages[0].config else {
+            panic!("expected a plan stage");
+        };
+        assert_eq!(plan.approval_policies, vec!["image-only".to_string()]);
+        assert_eq!(plan.approval_policy_mode, "shadow");
+        assert_eq!(
+            format_stages(&stages),
+            "plan-prod: plan(prod, policies image-only (shadow))"
+        );
+    }
+
+    #[test]
+    fn a_plan_stage_without_policies_reads_as_before() {
+        let stages =
+            parse_stages_from_json(r#"{"plan-prod": {"type": "plan", "environment": "prod"}}"#)
+                .unwrap();
+        let Some(pipeline_stage::Config::Plan(plan)) = &stages[0].config else {
+            panic!("expected a plan stage");
+        };
+        assert!(plan.approval_policies.is_empty());
+        assert_eq!(format_stages(&stages), "plan-prod: plan(prod)");
+    }
 }

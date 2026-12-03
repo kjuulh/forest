@@ -28,6 +28,7 @@ mod org_secrets;
 mod plan_guard;
 mod policy_enforcement;
 mod policy_scripts;
+mod policy_shadow_gate;
 mod registration_domain;
 mod release_destination_scoping;
 mod release_drain;

@@ -2972,6 +2972,56 @@ pub struct GetPlanOutputResponse {
     pub status: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="3")]
     pub outputs: ::prost::alloc::vec::Vec<PlanDestinationOutput>,
+    /// Unset when the stage names no approval policies or they have not run.
+    #[prost(message, optional, tag="4")]
+    pub policy_decision: ::core::option::Option<ApprovalPolicyDecision>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApprovalPolicyDecision {
+    /// approve, require_human, deny or route.
+    #[prost(string, tag="1")]
+    pub outcome: ::prost::alloc::string::String,
+    #[prost(string, optional, tag="2")]
+    pub route: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag="3")]
+    pub reason: ::prost::alloc::string::String,
+    /// shadow: recorded, never acted on.
+    #[prost(string, tag="4")]
+    pub mode: ::prost::alloc::string::String,
+    #[prost(bool, tag="5")]
+    pub enforced: bool,
+    #[prost(string, tag="6")]
+    pub decided_at: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag="7")]
+    pub evaluations: ::prost::alloc::vec::Vec<ApprovalPolicyEvaluation>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ApprovalPolicyEvaluation {
+    #[prost(string, tag="1")]
+    pub release_id: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub destination_name: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub policy: ::prost::alloc::string::String,
+    /// Unset when the policy could not be loaded.
+    #[prost(uint32, optional, tag="4")]
+    pub version: ::core::option::Option<u32>,
+    #[prost(string, optional, tag="5")]
+    pub hash: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag="6")]
+    pub input_digest: ::prost::alloc::string::String,
+    #[prost(string, tag="7")]
+    pub outcome: ::prost::alloc::string::String,
+    #[prost(string, optional, tag="8")]
+    pub route: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag="9")]
+    pub reason: ::prost::alloc::string::String,
+    #[prost(string, optional, tag="10")]
+    pub error: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint64, tag="11")]
+    pub duration_ms: u64,
+    #[prost(string, repeated, tag="12")]
+    pub log: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PlanDestinationOutput {
@@ -3582,6 +3632,13 @@ pub struct PlanStageConfig {
     /// A destroy plan stage can never auto-approve.
     #[prost(bool, tag="3")]
     pub destroy: bool,
+    /// Organisation policy scripts evaluated once the stage's plans finish.
+    #[prost(string, repeated, tag="4")]
+    pub approval_policies: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Empty or "shadow": the decision is recorded and the stage parks or
+    /// auto-approves as it would without it. "enforce" is refused for now.
+    #[prost(string, tag="5")]
+    pub approval_policy_mode: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SignalRequirement {

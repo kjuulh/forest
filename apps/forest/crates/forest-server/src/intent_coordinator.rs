@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::State;
+use crate::services::policy_decisions::{Decided, PolicyDecisionsState, StageToDecide};
 use crate::services::release_event_store::{
     check_approval_policies, check_branch_policies, check_soak_time_policies,
 };
@@ -792,6 +793,8 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         }
     }
 
+    let to_decide = stages_to_decide(intent_id, &stages, &stage_states, &releases_by_stage);
+
     let pipeline_complete = is_pipeline_complete(&stage_states);
     let intent_status = if pipeline_complete {
         if stage_states
@@ -926,6 +929,10 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         let _ = state.nats.publish(org_subject, "".into()).await;
     }
 
+    for stage in &to_decide {
+        record_shadow_decision(state, stage).await;
+    }
+
     if pipeline_complete {
         tracing::info!(%intent_id, status = intent_status, "coordinator: pipeline complete");
     } else if changed {
@@ -948,6 +955,72 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Plan stages with approval policies whose plans all succeeded, parked or
+/// already approved, until a decision exists. Every pass of an active intent
+/// offers them again, so a stage that moved on, or a decision that failed on
+/// an infrastructure error, is decided on a later sweep; once the intent is
+/// finished nothing sweeps it, so a decision still missing then stays missing.
+fn stages_to_decide(
+    intent_id: Uuid,
+    stages: &PipelineStages,
+    stage_states: &StageStates,
+    releases_by_stage: &HashMap<String, Vec<ReleaseRow>>,
+) -> Vec<StageToDecide> {
+    stages
+        .iter()
+        .filter_map(|(stage_id, def)| {
+            let StageConfig::Plan {
+                environment,
+                destroy,
+                approval_policies,
+                ..
+            } = &def.config
+            else {
+                return None;
+            };
+            let state = stage_states.get(stage_id)?;
+            let releases = releases_by_stage.get(stage_id)?;
+            let planned = !releases.is_empty() && outcome_of(releases) == StageOutcome::Succeeded;
+            let live = matches!(state.status, StageStatus::Active | StageStatus::Succeeded)
+                && state.stale_by.is_none();
+            (!approval_policies.is_empty() && planned && live).then(|| StageToDecide {
+                intent_id,
+                stage_id: stage_id.clone(),
+                environment: environment.clone(),
+                destroy: *destroy,
+                policies: approval_policies.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Runs after the intent's transaction commits. Shadow: the result is only
+/// recorded, and a failure is logged, never returned, so it cannot hold up
+/// the pipeline.
+async fn record_shadow_decision(state: &State, stage: &StageToDecide) {
+    match state.policy_decisions().decide_once(stage).await {
+        Ok(Decided::Recorded(decision)) => tracing::info!(
+            intent_id = %stage.intent_id,
+            stage_id = stage.stage_id,
+            outcome = ?decision.outcome,
+            "coordinator: approval policies (shadow) would decide: {}",
+            decision.reason
+        ),
+        Ok(Decided::Already) => {}
+        Ok(Decided::NothingToJudge) => tracing::debug!(
+            intent_id = %stage.intent_id,
+            stage_id = stage.stage_id,
+            "coordinator: approval policies skipped, the stage's saved plans are gone"
+        ),
+        Err(e) => tracing::warn!(
+            intent_id = %stage.intent_id,
+            stage_id = stage.stage_id,
+            kind = "policy_decision_failed",
+            "coordinator: approval policies (shadow) not recorded: {e:#}"
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

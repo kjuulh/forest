@@ -65,6 +65,7 @@ async fn a_release_parked_on_plan_approval() -> anyhow::Result<(
                             environment: "prod".into(),
                             auto_approve: false,
                             destroy: false,
+                            ..Default::default()
                         })),
                     },
                     PipelineStage {

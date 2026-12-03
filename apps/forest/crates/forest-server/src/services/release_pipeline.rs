@@ -33,6 +33,10 @@ pub enum StageConfig {
         auto_approve: bool,
         #[serde(default)]
         destroy: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        approval_policies: Vec<String>,
+        #[serde(default, skip_serializing_if = "ApprovalPolicyMode::is_shadow")]
+        approval_policy_mode: ApprovalPolicyMode,
     },
     Gate {
         requires: Vec<SignalRequirement>,
@@ -41,6 +45,48 @@ pub enum StageConfig {
         on_timeout: GateTimeout,
     },
 }
+
+/// How a plan stage's approval policies act. Only shadow exists: they are
+/// evaluated and recorded, and the stage parks or auto-approves as it would
+/// without them. A mode this server does not know reads as shadow, the side
+/// that never approves anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicyMode {
+    #[default]
+    #[serde(other)]
+    Shadow,
+}
+
+impl ApprovalPolicyMode {
+    pub fn is_shadow(&self) -> bool {
+        *self == Self::Shadow
+    }
+
+    /// The pipeline API's form: empty means shadow. `enforce` is refused until
+    /// enforcement is signed off.
+    pub fn parse(stage_id: &str, mode: &str) -> anyhow::Result<Self> {
+        match mode {
+            "" | "shadow" => Ok(Self::Shadow),
+            "enforce" => anyhow::bail!(
+                "stage '{stage_id}': approval_policy_mode 'enforce' is not available yet; \
+                 approval policies run in shadow mode (recorded, never acted on) until \
+                 enforcement is signed off"
+            ),
+            other => anyhow::bail!(
+                "stage '{stage_id}': approval_policy_mode '{other}' is not a mode; use 'shadow'"
+            ),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+        }
+    }
+}
+
+pub const MAX_APPROVAL_POLICIES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalRequirement {
@@ -96,6 +142,8 @@ impl StageDefinition {
                 environment: environment.into(),
                 auto_approve,
                 destroy: false,
+                approval_policies: Vec::new(),
+                approval_policy_mode: ApprovalPolicyMode::Shadow,
             },
         }
     }
@@ -107,6 +155,8 @@ impl StageDefinition {
                 environment: environment.into(),
                 auto_approve: false,
                 destroy: true,
+                approval_policies: Vec::new(),
+                approval_policy_mode: ApprovalPolicyMode::Shadow,
             },
         }
     }
@@ -257,6 +307,28 @@ impl StageConfig {
     }
 }
 
+fn validate_approval_policies(id: &str, names: &[String]) -> anyhow::Result<()> {
+    if names.len() > MAX_APPROVAL_POLICIES {
+        anyhow::bail!(
+            "stage '{id}' names {} approval policies; the limit is {MAX_APPROVAL_POLICIES}",
+            names.len()
+        );
+    }
+    let mut seen = HashSet::new();
+    for name in names {
+        if !crate::domains::policy_script::is_valid_name(name) {
+            anyhow::bail!(
+                "stage '{id}' names approval policy '{name}', which is not a policy name: \
+                 1-63 characters of a-z, 0-9 and '-', starting with a letter or digit"
+            );
+        }
+        if !seen.insert(name.as_str()) {
+            anyhow::bail!("stage '{id}' names approval policy '{name}' twice");
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_pipeline(stages: &PipelineStages) -> anyhow::Result<()> {
     if stages.is_empty() {
         anyhow::bail!("pipeline must have at least one stage");
@@ -274,6 +346,12 @@ pub fn validate_pipeline(stages: &PipelineStages) -> anyhow::Result<()> {
             anyhow::bail!(
                 "stage '{id}' is a destroy plan with auto_approve — a destroy must be approved by a person"
             );
+        }
+        if let StageConfig::Plan {
+            approval_policies, ..
+        } = &def.config
+        {
+            validate_approval_policies(id, approval_policies)?;
         }
     }
 
@@ -802,11 +880,88 @@ mod tests {
                     environment: "dev".into(),
                     auto_approve: true,
                     destroy: true,
+                    approval_policies: Vec::new(),
+                    approval_policy_mode: ApprovalPolicyMode::Shadow,
                 },
             },
         );
         let err = validate_pipeline(&stages).expect_err("auto-approved destroy");
         assert!(err.to_string().contains("approved by a person"), "{err}");
+    }
+
+    fn with_policies(auto_approve: bool, names: &[&str]) -> PipelineStages {
+        let mut stages = PipelineStages::new();
+        stages.insert(
+            "plan-prod".into(),
+            StageDefinition {
+                depends_on: vec![],
+                config: StageConfig::Plan {
+                    environment: "prod".into(),
+                    auto_approve,
+                    destroy: false,
+                    approval_policies: names.iter().map(|n| n.to_string()).collect(),
+                    approval_policy_mode: ApprovalPolicyMode::Shadow,
+                },
+            },
+        );
+        stages
+    }
+
+    #[test]
+    fn shadow_approval_policies_may_sit_beside_auto_approve() {
+        validate_pipeline(&with_policies(true, &["image-only"])).expect("valid");
+        validate_pipeline(&with_policies(false, &["image-only", "no-iam"])).expect("valid");
+    }
+
+    #[test]
+    fn an_approval_policy_name_must_be_a_policy_name() {
+        let err = validate_pipeline(&with_policies(false, &["Image Only"])).expect_err("invalid");
+        assert!(err.to_string().contains("not a policy name"), "{err}");
+        let err = validate_pipeline(&with_policies(false, &["a", "a"])).expect_err("twice");
+        assert!(err.to_string().contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn enforce_mode_is_refused_until_it_is_signed_off() {
+        let err = ApprovalPolicyMode::parse("plan-prod", "enforce").expect_err("enforce");
+        assert!(err.to_string().contains("not available yet"), "{err}");
+        assert_eq!(
+            ApprovalPolicyMode::parse("plan-prod", "").unwrap(),
+            ApprovalPolicyMode::Shadow
+        );
+        assert!(ApprovalPolicyMode::parse("plan-prod", "loud").is_err());
+    }
+
+    #[test]
+    fn a_plan_stage_without_policies_serializes_as_before() {
+        let stages = with_policies(false, &[]);
+        let json = serde_json::to_value(&stages).unwrap();
+        assert!(json["plan-prod"].get("approval_policies").is_none());
+        assert!(json["plan-prod"].get("approval_policy_mode").is_none());
+    }
+
+    #[test]
+    fn a_mode_this_server_does_not_know_reads_as_shadow() {
+        let stages: PipelineStages = serde_json::from_value(serde_json::json!({
+            "plan-prod": {
+                "type": "plan",
+                "environment": "prod",
+                "approval_policies": ["image-only"],
+                "approval_policy_mode": "enforce"
+            }
+        }))
+        .unwrap();
+        match &stages["plan-prod"].config {
+            StageConfig::Plan {
+                approval_policies,
+                approval_policy_mode,
+                ..
+            } => {
+                assert_eq!(approval_policies, &["image-only".to_string()]);
+                assert_eq!(*approval_policy_mode, ApprovalPolicyMode::Shadow);
+            }
+            _ => panic!("expected plan stage"),
+        }
     }
 
     #[test]

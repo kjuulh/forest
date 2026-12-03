@@ -85,6 +85,7 @@ impl ShowCommand {
         };
 
         let mut output = ShowOutput::new(&annotation, &project, &intent_id, &intent_state);
+        output.verbose = state.config.verbose > 0;
 
         let format = state.config.format;
         let json_mode = matches!(format, OutputFormat::Json);
@@ -492,6 +493,8 @@ struct ShowOutput {
     logs: Vec<DestLogView>,
     awaiting_approval: Vec<String>,
     in_progress: bool,
+    #[serde(skip)]
+    verbose: bool,
 }
 
 #[derive(Serialize)]
@@ -519,6 +522,56 @@ struct StageView {
     completed_at: Option<String>,
     error_message: Option<String>,
     approval_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<PolicyDecisionView>,
+}
+
+#[derive(Serialize, Clone)]
+struct PolicyDecisionView {
+    outcome: String,
+    route: Option<String>,
+    reason: String,
+    mode: String,
+    enforced: bool,
+    evaluations: Vec<PolicyEvaluationView>,
+}
+
+#[derive(Serialize, Clone)]
+struct PolicyEvaluationView {
+    destination: String,
+    policy: String,
+    version: Option<u32>,
+    hash: Option<String>,
+    outcome: String,
+    reason: String,
+    error: Option<String>,
+    duration_ms: u64,
+}
+
+impl From<&forest_grpc_interface::ApprovalPolicyDecision> for PolicyDecisionView {
+    fn from(d: &forest_grpc_interface::ApprovalPolicyDecision) -> Self {
+        Self {
+            outcome: d.outcome.clone(),
+            route: d.route.clone(),
+            reason: d.reason.clone(),
+            mode: d.mode.clone(),
+            enforced: d.enforced,
+            evaluations: d
+                .evaluations
+                .iter()
+                .map(|e| PolicyEvaluationView {
+                    destination: e.destination_name.clone(),
+                    policy: e.policy.clone(),
+                    version: e.version,
+                    hash: e.hash.clone(),
+                    outcome: e.outcome.clone(),
+                    reason: e.reason.clone(),
+                    error: e.error.clone(),
+                    duration_ms: e.duration_ms,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -615,6 +668,7 @@ impl ShowOutput {
             logs: Vec::new(),
             awaiting_approval: Vec::new(),
             in_progress: false,
+            verbose: false,
         }
     }
 
@@ -636,6 +690,10 @@ impl ShowOutput {
                 completed_at: s.completed_at.clone(),
                 error_message: s.error_message.clone(),
                 approval_status: s.approval_status.clone(),
+                policy: plan_outputs
+                    .get(&s.stage_id)
+                    .and_then(|p| p.policy_decision.as_ref())
+                    .map(PolicyDecisionView::from),
             })
             .collect();
 
@@ -757,6 +815,9 @@ impl ShowOutput {
             let _ = writeln!(out, "stages:");
             for s in &self.stages {
                 render_stage(&mut out, s);
+                if let Some(policy) = &s.policy {
+                    render_policy(&mut out, policy, self.verbose);
+                }
             }
             out.push('\n');
         }
@@ -928,6 +989,67 @@ fn render_stage(out: &mut String, s: &StageView) {
     }
 }
 
+fn render_policy(out: &mut String, p: &PolicyDecisionView, verbose: bool) {
+    use std::fmt::Write;
+    let verdict = match (p.outcome.as_str(), &p.route) {
+        ("approve", _) => "approve".to_string(),
+        ("require_human", _) => "require a person".to_string(),
+        ("deny", _) => "deny".to_string(),
+        ("route", Some(route)) => format!("route to {route}"),
+        (other, _) => other.to_string(),
+    };
+    let verdict = if p.enforced {
+        format!("decided: {verdict}")
+    } else {
+        format!("would {verdict}")
+    };
+    let mut used: Vec<String> = Vec::new();
+    for e in &p.evaluations {
+        let id = policy_id(e);
+        if !used.contains(&id) {
+            used.push(id);
+        }
+    }
+    let used = if used.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", used.join(", "))
+    };
+    let _ = writeln!(
+        out,
+        "    policy ({mode}): {verdict} — {reason}{used}",
+        mode = p.mode,
+        reason = p.reason,
+    );
+    if !verbose {
+        return;
+    }
+    for e in &p.evaluations {
+        let _ = writeln!(
+            out,
+            "      {id} on {dest}: {outcome} — {reason} ({ms} ms)",
+            id = policy_id(e),
+            dest = e.destination,
+            outcome = e.outcome,
+            reason = e.reason,
+            ms = e.duration_ms,
+        );
+        if let Some(err) = &e.error {
+            let _ = writeln!(out, "        error: {err}");
+        }
+    }
+}
+
+fn policy_id(e: &PolicyEvaluationView) -> String {
+    let version = e.version.map(|v| format!("@v{v}")).unwrap_or_default();
+    let hash = e
+        .hash
+        .as_deref()
+        .map(|h| format!(" sha256:{}", &h[..h.len().min(8)]))
+        .unwrap_or_default();
+    format!("{}{version}{hash}", e.policy)
+}
+
 fn stage_icon(status: &str) -> &'static str {
     match status {
         "SUCCEEDED" => "✓",
@@ -1053,7 +1175,73 @@ mod tests {
             completed_at: None,
             error_message: None,
             approval_status: approval_status.map(Into::into),
+            policy: None,
         }
+    }
+
+    fn shadow_decision() -> PolicyDecisionView {
+        PolicyDecisionView {
+            outcome: "approve".into(),
+            route: None,
+            reason: "only images move".into(),
+            mode: "shadow".into(),
+            enforced: false,
+            evaluations: vec![PolicyEvaluationView {
+                destination: "prod-eu".into(),
+                policy: "image-only".into(),
+                version: Some(3),
+                hash: Some("abcd1234ef".into()),
+                outcome: "approve".into(),
+                reason: "only images move".into(),
+                error: None,
+                duration_ms: 2,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_shadow_decision_says_what_the_policies_would_have_done() {
+        let mut out = String::new();
+        render_policy(&mut out, &shadow_decision(), false);
+        assert_eq!(
+            out,
+            "    policy (shadow): would approve — only images move \
+             [image-only@v3 sha256:abcd1234]\n"
+        );
+    }
+
+    #[test]
+    fn verbose_lists_each_policy_on_each_destination() {
+        let mut out = String::new();
+        let mut decision = shadow_decision();
+        decision.outcome = "require_human".into();
+        decision.reason = "policy `gone` does not exist".into();
+        decision.evaluations.push(PolicyEvaluationView {
+            destination: "prod-eu".into(),
+            policy: "gone".into(),
+            version: None,
+            hash: None,
+            outcome: "require_human".into(),
+            reason: "policy `gone` does not exist".into(),
+            error: Some("policy `gone` does not exist".into()),
+            duration_ms: 0,
+        });
+        render_policy(&mut out, &decision, true);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "    policy (shadow): would require a person — policy `gone` does not exist \
+             [image-only@v3 sha256:abcd1234, gone]"
+        );
+        assert_eq!(
+            lines[1],
+            "      image-only@v3 sha256:abcd1234 on prod-eu: approve — only images move (2 ms)"
+        );
+        assert_eq!(
+            lines[2],
+            "      gone on prod-eu: require_human — policy `gone` does not exist (0 ms)"
+        );
+        assert_eq!(lines[3], "        error: policy `gone` does not exist");
     }
 
     #[test]

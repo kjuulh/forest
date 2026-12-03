@@ -41,6 +41,7 @@ fn plan_stage(id: &str, environment: &str) -> PipelineStage {
             environment: environment.into(),
             auto_approve: true,
             destroy: false,
+            ..Default::default()
         })),
     }
 }

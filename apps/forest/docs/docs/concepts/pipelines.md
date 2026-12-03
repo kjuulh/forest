@@ -19,7 +19,7 @@ forest project pipeline create -o my-org -p my-service --name rollout --stages-j
 | Type | Fields |
 |---|---|
 | `deploy` | `environment` |
-| `plan` | `environment`, `auto_approve` (default `false`), `destroy` (default `false`) |
+| `plan` | `environment`, `auto_approve` (default `false`), `destroy` (default `false`), `approval_policies` (default none), `approval_policy_mode` (`shadow`, the default and only mode) |
 | `wait` | `duration_seconds` |
 | `gate` | `requires: [{signal, in: [...]}]`, `timeout_seconds`, `on_timeout: "fail" \| "proceed"` |
 
@@ -46,6 +46,25 @@ forest release reject  <slug> -o my-org -p my-service -r "<what to change>"
 ```
 
 For `forest/terraform@1` destinations, what you approve is what gets applied. The plan stage saves the binary plan with the provider lock file, and the deploy stage of the same release applies **that file** without planning again. If the state changed in between, terraform refuses the stale plan and the deploy fails; re-run the release and review the new plan. Saved plans are deleted once their apply is attempted, and pruned after 7 days if never applied.
+
+### Approval policies (shadow mode)
+
+After v0.3.21 a plan stage can name the organisation's [release decision policies](policies.md#release-decision-policies):
+
+```json
+"plan-prod": {"type": "plan", "environment": "prod", "approval_policies": ["image-only"]}
+```
+
+When every plan of the stage has succeeded, Forest runs each named policy once against each destination's release: its project, environment, destination, branch, commit, source type, annotator and the redacted plan recorded for the saved plan that would be applied. It combines the results, strictest first (deny, then require a person, then approve), and records the decision. A policy that does not exist or is retired, a script error, a timeout, or a plan that could not be read counts as "require a person". A `destroy` plan is never judged by a policy: its decision is always "require a person".
+
+The decision is **shadow only**. The stage parks as `AWAITING_APPROVAL`, or auto-approves with `auto_approve: true`, exactly as it would without the policies, so combining the two is allowed: it records what the policies would have done. `approval_policy_mode: "enforce"` is refused when the pipeline is created or updated. `forest release show` prints the decision under the plan stage:
+
+```text
+  ⏸ plan-prod: plan(...) [ACTIVE, AWAITING_APPROVAL]
+    policy (shadow): would approve — only container or function images change [image-only@v3 sha256:4f1c2a9b]
+```
+
+With `-v` it also lists each policy's result per destination. Container image moves are not part of the input yet (`images` is empty), so a policy judges images from the plan.
 
 So that one release's apply doesn't make another's saved plan stale, a plan stage for a `forest/terraform@1` destination waits while another release of the same project holds that destination:
 

@@ -311,6 +311,36 @@ message GetPlanOutputResponse {
   string plan_output = 1;
   string status = 2;
   repeated PlanDestinationOutput outputs = 3;
+  // Unset when the stage names no approval policies or they have not run.
+  optional ApprovalPolicyDecision policy_decision = 4;
+}
+
+message ApprovalPolicyDecision {
+  // approve, require_human, deny or route.
+  string outcome = 1;
+  optional string route = 2;
+  string reason = 3;
+  // shadow: recorded, never acted on.
+  string mode = 4;
+  bool enforced = 5;
+  string decided_at = 6;
+  repeated ApprovalPolicyEvaluation evaluations = 7;
+}
+
+message ApprovalPolicyEvaluation {
+  string release_id = 1;
+  string destination_name = 2;
+  string policy = 3;
+  // Unset when the policy could not be loaded.
+  optional uint32 version = 4;
+  optional string hash = 5;
+  string input_digest = 6;
+  string outcome = 7;
+  optional string route = 8;
+  string reason = 9;
+  optional string error = 10;
+  uint64 duration_ms = 11;
+  repeated string log = 12;
 }
 
 message PlanDestinationOutput {

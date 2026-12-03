@@ -774,6 +774,8 @@ mod tests {
                     environment: "prod".into(),
                     auto_approve: false,
                     destroy: false,
+                    approval_policies: Vec::new(),
+                    approval_policy_mode: Default::default(),
                 },
             },
         );
@@ -932,6 +934,8 @@ mod tests {
             environment: "prod".into(),
             auto_approve: true,
             destroy: false,
+            approval_policies: Vec::new(),
+            approval_policy_mode: Default::default(),
         };
         assert!(waits(&me(project), &[a]));
     }

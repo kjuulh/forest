@@ -50,7 +50,7 @@ forest project pipeline create -o <org> -p <project> --name rollout --stages-jso
 | Type | Fields |
 |---|---|
 | `deploy` | `environment` |
-| `plan` | `environment`, `auto_approve` (default false: parks for approval), `destroy` (default false; can't be combined with `auto_approve`) |
+| `plan` | `environment`, `auto_approve` (default false: parks for approval), `destroy` (default false; can't be combined with `auto_approve`), after v0.3.21 `approval_policies` (org policy names, shadow only; see below) |
 | `wait` | `duration_seconds` |
 | `gate` | `requires: [{signal, in: [...]}]`, `timeout_seconds`, `on_timeout: "fail" \| "proceed"` |
 
@@ -104,7 +104,9 @@ Missing same-artifact source deployment remains a `QUEUED` prerequisite, not app
 
 ## Release decision policies (after v0.3.21)
 
-Detect: `forest --help` lists `policy`. `forest policy` (alias `policies`) stores an organisation's **release decision policies**: Rhai scripts that return approve, require_human, deny or a route for a release and its redacted plan. They are not the guardrails of `forest project policy`, which work as above. **Nothing evaluates them against releases yet**: publishing one changes no release, approval or pipeline, and plan approval stays manual or `auto_approve`.
+Detect: `forest --help` lists `policy`. `forest policy` (alias `policies`) stores an organisation's **release decision policies**: Rhai scripts that return approve, require_human, deny or a route for a release and its redacted plan. They are not the guardrails of `forest project policy`, which work as above. **They never approve, park or deny anything yet**: plan approval stays manual or `auto_approve`.
+
+A plan stage may name them: `"plan-prod": {"type": "plan", "environment": "prod", "approval_policies": ["image-only"]}`. Shadow mode only (`approval_policy_mode: "enforce"` is refused): once the stage's plans succeed, the server evaluates them once per destination release, records the combined decision, and the stage parks or auto-approves exactly as without them. A missing or retired policy, an error or a destroy plan records `require_human`. `release show` prints `policy (shadow): would approve — <reason> [image-only@v3 sha256:…]` under the plan stage (`-v` adds per-policy lines). A "would approve" is not an approval: still show the user the plan before `release approve`. An older server drops the field silently, so check `release show` prints a policy line before relying on it. The Terraform provider refuses the field until its stubs are regenerated, and a provider apply drops policies set through the CLI.
 
 ```bash
 forest policy test <script.rhai> --fixtures <dir>          # local only, never contacts a server; exit 1 when a fixture fails

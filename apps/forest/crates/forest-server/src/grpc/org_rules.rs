@@ -196,11 +196,9 @@ fn stages_from_proto(proto_stages: Vec<PipelineStage>) -> anyhow::Result<Pipelin
             Some(pipeline_stage::Config::Wait(c)) => StageConfig::Wait {
                 duration_seconds: c.duration_seconds,
             },
-            Some(pipeline_stage::Config::Plan(c)) => StageConfig::Plan {
-                environment: c.environment,
-                auto_approve: c.auto_approve,
-                destroy: c.destroy,
-            },
+            Some(pipeline_stage::Config::Plan(c)) => {
+                crate::grpc::release_pipelines::plan_from_proto(&ps.id, c)?
+            }
             Some(pipeline_stage::Config::Gate(c)) => StageConfig::Gate {
                 requires: crate::grpc::release_pipelines::requirements_from_proto(c.requires),
                 timeout_seconds: c.timeout_seconds,
@@ -243,10 +241,18 @@ fn stages_to_proto(stages: PipelineStages) -> Vec<PipelineStage> {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
                 } => Some(pipeline_stage::Config::Plan(PlanStageConfig {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policy_mode:
+                        crate::grpc::release_pipelines::approval_policy_mode_to_proto(
+                            &approval_policies,
+                            approval_policy_mode,
+                        ),
+                    approval_policies,
                 })),
                 StageConfig::Gate {
                     requires,

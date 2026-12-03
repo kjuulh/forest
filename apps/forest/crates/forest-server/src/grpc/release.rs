@@ -1877,12 +1877,71 @@ impl ReleaseService for ReleaseServer {
             "PENDING".to_string()
         };
 
+        let policy_decision = if matches!(
+            &stage_def.config,
+            StageConfig::Plan { approval_policies, .. } if !approval_policies.is_empty()
+        ) {
+            use crate::services::policy_decisions::PolicyDecisionsState;
+            match self
+                .state
+                .policy_decisions()
+                .decision(intent_id, &req.stage_id)
+                .await
+            {
+                Ok(decision) => policy_decision_to_proto(decision),
+                Err(e) => {
+                    tracing::warn!(
+                        %intent_id,
+                        stage_id = req.stage_id,
+                        kind = "policy_decision_unreadable",
+                        "plan output without its approval policy decision: {e:#}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Response::new(GetPlanOutputResponse {
             plan_output,
             status,
             outputs,
+            policy_decision,
         }))
     }
+}
+
+fn policy_decision_to_proto(
+    decision: crate::domains::policy_decision::PolicyDecision,
+) -> Option<ApprovalPolicyDecision> {
+    let decided = decision.decided?;
+    Some(ApprovalPolicyDecision {
+        outcome: decided.outcome.as_str().into(),
+        route: decided.route,
+        reason: decided.reason,
+        mode: decided.mode.as_str().into(),
+        enforced: decided.enforced,
+        decided_at: decided.at.to_rfc3339(),
+        evaluations: decision
+            .evaluations
+            .into_iter()
+            .map(|e| ApprovalPolicyEvaluation {
+                release_id: e.release_id.to_string(),
+                destination_name: e.destination,
+                policy: e.policy,
+                version: e.version,
+                hash: e.hash,
+                input_digest: e.input_digest,
+                outcome: e.outcome.as_str().into(),
+                route: e.route,
+                reason: e.reason,
+                error: e.error,
+                duration_ms: e.duration_ms,
+                log: e.log,
+            })
+            .collect(),
+    })
 }
 
 fn project_record_to_proto(rec: crate::services::release_registry::ProjectRecord) -> Project {
