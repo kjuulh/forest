@@ -98,6 +98,9 @@ impl DestinationService {
                     state.db.clone(),
                     state.event_store.clone(),
                 ),
+                release_policies: crate::services::release_policy::ReleasePolicies::new(
+                    state.event_store.clone(),
+                ),
             },
             release_logs_registry,
         )

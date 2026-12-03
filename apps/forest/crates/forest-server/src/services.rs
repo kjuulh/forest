@@ -19,6 +19,7 @@ pub mod event_bus;
 pub mod event_subscription;
 pub mod integration_events;
 pub mod release_logs_registry;
+pub mod release_policy;
 pub mod release_registry;
 
 pub mod domain_policy;

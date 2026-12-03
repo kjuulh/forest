@@ -34,7 +34,8 @@ use crate::{
     },
     services::{
         artifact_staging_registry::ArtifactStagingRegistry, change_evidence,
-        integration_events::IntegrationEvents, release_registry::ReleaseItem,
+        integration_events::IntegrationEvents, release_policy::ReleasePolicies,
+        release_registry::ReleaseItem,
     },
     temp_dir::TempDirectories,
 };
@@ -1018,6 +1019,7 @@ pub struct TerraformV1Destination {
     pub tf_state: TerraformStateStore,
     pub plans: TerraformPlanStore,
     pub integration_events: IntegrationEvents,
+    pub release_policies: ReleasePolicies,
 }
 
 async fn work_dirs(
@@ -1287,6 +1289,16 @@ impl TerraformV1Destination {
             .save(release.release_intent_id, release.destination_id, &saved)
             .await
             .context("save plans")?;
+        self.record_policy_plan(
+            logger,
+            release,
+            destination,
+            &env,
+            &staged.dirs,
+            &saved,
+            destroy,
+        )
+        .await;
 
         let output = join_plan_outputs(outputs);
         if destroy {
@@ -1320,6 +1332,63 @@ impl TerraformV1Destination {
         .await?;
         self.record_evidence(logger, release, &plans).await;
         apply_staged_roots(logger, destination, &env, &staged.root, &staged.dirs).await
+    }
+
+    /// Best effort: without a recorded plan for the saved one, a policy
+    /// requires a human. Errors are logged by kind only: `terraform show`
+    /// stderr can quote configuration.
+    async fn record_policy_plan(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+        env: &[(&str, String)],
+        dirs: &[std::path::PathBuf],
+        saved: &[SavedPlan],
+        destroy: bool,
+    ) {
+        let saved_digest = saved_plans_digest(saved);
+        let reduced = if destroy {
+            Err("destroy plan")
+        } else {
+            match tokio::time::timeout(
+                POLICY_SHOW_TIMEOUT,
+                reduce_saved_roots(destination, env, dirs, saved),
+            )
+            .await
+            {
+                Ok(Ok(plan)) => Ok(plan),
+                Ok(Err(_))
+                    if crate::release_drain::interrupt_signal()
+                        .is_some_and(|interrupt| interrupt.is_cancelled()) =>
+                {
+                    Err("the server is draining")
+                }
+                Ok(Err(_)) => Err("the plan could not be read as JSON"),
+                Err(_) => Err("reading the plan timed out"),
+            }
+        };
+        let recorded = match reduced {
+            Ok(plan) => {
+                logger.log_stdout(&format!(
+                    "forest: policy input recorded ({} changed resources, image-only: {})",
+                    plan.changes.len(),
+                    plan.image_only
+                ));
+                self.release_policies
+                    .record_plan(release.id, plan, dirs.len() as u32, saved_digest)
+                    .await
+            }
+            Err(reason) => {
+                logger.log_stdout(&format!("forest: no policy input for this plan: {reason}"));
+                self.release_policies
+                    .record_unavailable(release.id, saved_digest, reason)
+                    .await
+            }
+        };
+        if recorded.is_err() {
+            tracing::warn!(release_id = %release.id, "could not record the policy input for this plan");
+        }
     }
 
     async fn record_evidence(
@@ -1540,6 +1609,40 @@ async fn apply_staged_roots(
     }
 
     Ok(())
+}
+
+const POLICY_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Identifies the saved plans a reduced plan describes.
+pub(crate) fn saved_plans_digest(saved: &[SavedPlan]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for plan in saved {
+        hash.update(plan.work_dir.as_bytes());
+        hash.update([0]);
+        hash.update(&plan.plan);
+        hash.update([0]);
+        hash.update(plan.lock_file.as_deref().unwrap_or_default().as_bytes());
+        hash.update([0]);
+    }
+    hex::encode(hash.finalize())
+}
+
+async fn reduce_saved_roots(
+    destination: &Destination,
+    env: &[(&str, String)],
+    dirs: &[std::path::PathBuf],
+    saved: &[SavedPlan],
+) -> anyhow::Result<forest_policy::Plan> {
+    let mut plans = Vec::new();
+    for (dir, saved) in dirs.iter().zip(saved) {
+        if !saved.has_changes {
+            continue;
+        }
+        let raw = show_plan(destination, dir, env).await?;
+        plans.push(forest_policy::reduce(&raw)?);
+    }
+    Ok(forest_policy::Plan::merge(plans))
 }
 
 /// The saved plan in `dir` as JSON. Read without logging: plans carry secrets.
@@ -2625,6 +2728,49 @@ output "o" {{
             .expect("apply the saved plan");
 
         assert_eq!(state_output(state.path()).as_deref(), Some("approved"));
+    }
+
+    #[tokio::test]
+    async fn a_sensitive_value_in_the_plan_never_reaches_the_policy_plan() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dev/^dev/x$/forest/terraform@1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.tf"),
+            format!(
+                r#"
+terraform {{
+  backend "local" {{
+    path = "{}/terraform.tfstate"
+  }}
+}}
+
+resource "terraform_data" "x" {{
+  input = {{ password = sensitive("hunter2-policy-leak"), plain = "visible" }}
+}}
+"#,
+                state.path().display()
+            ),
+        )
+        .unwrap();
+        let dirs = vec![dir];
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .expect("plan");
+
+        let plan = reduce_saved_roots(&dest, &[], &dirs, &saved)
+            .await
+            .expect("reduce");
+
+        let stored = serde_json::to_string(&plan).unwrap();
+        assert!(!stored.contains("hunter2-policy-leak"), "{stored}");
+        assert_eq!(plan.summary.create, 1);
+        assert!(!plan.image_only);
     }
 
     fn server_env() -> Vec<(String, String)> {

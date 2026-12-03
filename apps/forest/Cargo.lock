@@ -1861,6 +1861,7 @@ dependencies = [
  "forest-grpc-interface",
  "forest-manifest",
  "forest-models",
+ "forest-policy",
  "forest-runner",
  "futures",
  "hex",

@@ -126,6 +126,8 @@ Releases are stored as an append-only event log (`release_events` table) with a 
 
 Since v0.3.20, a Terraform deploy classifies the plan it is about to apply. The release log shows `forest: this apply is classified as <none|infrastructure|rollout> (<n> changed resources)`. A deploy without a plan stage runs `plan -out` and applies that plan instead of `apply -auto-approve`. A `rollout` writes an integration event when the release finishes. See [Integration Events](integration-events.md).
 
+After v0.3.21, a Terraform plan stage also records a redacted copy of its plan for release policies and logs `forest: policy input recorded (<n> changed resources, image-only: <true|false>)`. The copy holds resource addresses, actions and the names of changed attributes, not their values, apart from a few image references; anything Terraform marks sensitive stays out. Destroy plans are not recorded, and reading the plan is given 120 s; when it is not recorded the log says `forest: no policy input for this plan: <reason>` and a policy will ask for a human. Nothing acts on it yet.
+
 ## Release Reaper
 
 A background process monitors stuck releases:
