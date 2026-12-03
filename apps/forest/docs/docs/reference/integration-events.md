@@ -50,7 +50,7 @@ Limits:
 - no `import` or modules;
 - `print`/`debug` show only in Preview.
 
-The default Dash0 template is [`dash0_template.rhai`](https://github.com/understory-io/forest/blob/main/apps/forage/crates/forage-core/src/integrations/event_sink/dash0_template.rhai).
+The default Dash0 template is [`dash0_template.rhai`](https://github.com/understory-io/forest/blob/main/apps/forage/crates/forage-core/src/integrations/event_sink/dash0_template.rhai). After v0.3.21 it starts with an environment-name table (`switch event.environment { _ => event.environment }`, identity by default) whose result becomes `deployment.environment.name`, and adds the attribute `forest.environment` with Forest's own name.
 
 ### `otlp_logs` record
 
@@ -80,7 +80,7 @@ Values may be strings, integers, floats or booleans. `()` values are dropped.
 | `pending` | Recorded, not yet attempted, or resent |
 | `retrying` | 408, 429, 5xx, a network error, or Forest's secret store or integration store temporarily unavailable. Backoff starts at 30 s, doubles to at most 30 min with jitter, and honours `Retry-After`; retries stop 24 h after the first attempt |
 | `delivered` | Any 2xx |
-| `failed` | Another 4xx, a mapping error, a missing or refused credential (below), an integration that was deleted, 100 attempts without a recorded outcome, or retries exhausted |
+| `failed` | Another 4xx, a mapping error, a missing or refused credential (below), a sink that was deleted, 100 attempts without a recorded outcome, or retries exhausted |
 | `skipped` | The mapping returned `()` |
 
 **Resend** puts a `failed` or `skipped` delivery back to `pending` with a fresh 24 h retry window.
@@ -89,6 +89,30 @@ Values may be strings, integers, floats or booleans. `()` values are dropped.
 - Delivery is at least once. A worker leases a delivery while it sends, and its outcome is recorded only while it still holds the lease, so a slow worker cannot overwrite a newer attempt.
 - Every resource in an `otlp_logs` request carries `forest.organisation` = the integration's organisation, overwriting whatever the mapping set.
 - Each delivery is recorded as an event stream (`forage-event-delivery`). The deliveries table shown on the integration's page is built from it, and terminal deliveries leave that table after `FORAGE_EVENT_DELIVERY_RETENTION_DAYS` (default 30). The streams themselves are kept.
+
+## Event sink definitions
+
+After v0.3.21 forest-server stores each organisation's event sinks; detect it by `EventSinkService` in `apps/forest/interface/proto/forest/v1/event_sinks.proto`. Forage's pages and the `forest_event_sink` Terraform resource both use it.
+
+| Field | Rule |
+|---|---|
+| `name` | 1-64 characters of `A-Z a-z 0-9 - _ .`; identifies the sink in its organisation and cannot change |
+| `sink` | A sink kind from the operator's list (below). Forest checks only the same grammar as `name`; Forage reports a kind the organisation is not offered |
+| `credential` | Optional name of an organisation secret; Forest refuses a name that is not one |
+| `projects`, `environments`, `event_types` | Lists; empty matches all. Entries are trimmed, de-duplicated, at most 128 characters without commas, at most 100 per list. `*` is allowed only as a trailing `.*` on event types |
+| `mapping` | Rhai, compiled by Forest on every write with the limits above |
+| `enabled` | A paused sink receives nothing |
+
+| RPC | Who |
+|---|---|
+| `CreateEventSink`, `UpdateEventSink`, `DeleteEventSink` | Organisation admins (and organisation app tokens) |
+| `GetEventSink` (by name or id), `ListEventSinks` | Organisation members; `ListEventSinks` with no organisation is service-account only |
+| `ImportEventSink` | Service account only; creates a sink with a given id |
+
+- Creating a sink that exists with the same definition returns it; another definition is `ALREADY_EXISTS`.
+- `UpdateEventSink` changes only the fields it sends. With `expected_revision`, a sink changed since is `ABORTED`.
+- A deleted sink's deliveries fail with "the event sink no longer exists". Creating it again gives a new id and a new delivery history.
+- On upgrade, Forage copies the event sinks it stored before into Forest once, keeping their ids, before it reads any more events.
 
 ## Operator configuration
 

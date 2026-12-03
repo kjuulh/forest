@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/go-version"
@@ -359,5 +360,113 @@ func TestAccOrganisationDataSource(t *testing.T) {
 			Config: fmt.Sprintf(`data "forest_organisation" "o" { name = %q }`, f.Organisation),
 			Check:  resource.TestCheckResourceAttrSet("data.forest_organisation.o", "id"),
 		}},
+	})
+}
+
+func TestAccEventSink(t *testing.T) {
+	f := accPreCheck(t)
+	secret := accName("dash0-ingest")
+	name := accName("dash0")
+	cfg := func(environments, enabled, mapping string) string {
+		return fmt.Sprintf(`
+resource "forest_organisation_secret" "ingest" {
+  name             = %q
+  value_wo         = "event-sink-secret-value"
+  value_wo_version = "1"
+}
+
+resource "forest_event_sink" "s" {
+  name         = %q
+  sink         = "dash0"
+  credential   = forest_organisation_secret.ingest.name
+  environments = %s
+  event_types  = ["deployment.*"]
+  enabled      = %s
+  mapping      = <<-EOT
+    %s
+  EOT
+}`, secret, name, environments, enabled, mapping)
+	}
+	const sk = "forest_event_sink.s"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: accProviders,
+		TerraformVersionChecks:   writeOnly,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(`[]`, "true", `#{ event_name: "dash0.deployment", body: event.project }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrSet(sk, "id"),
+					resource.TestCheckResourceAttr(sk, "organisation", f.Organisation),
+					resource.TestCheckResourceAttr(sk, "credential", secret),
+					resource.TestCheckResourceAttr(sk, "projects.#", "0"),
+					resource.TestCheckResourceAttr(sk, "event_types.#", "1"),
+					resource.TestCheckResourceAttr(sk, "enabled", "true"),
+					resource.TestCheckResourceAttr(sk, "revision", "1"),
+					stateNeverContains("event-sink-secret-value"),
+				),
+			},
+			{
+				Config: cfg(`["prod", "dev"]`, "false", `#{ event_name: "dash0.deployment", body: event.project }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sk, "environments.#", "2"),
+					resource.TestCheckTypeSetElemAttr(sk, "environments.*", "prod"),
+					resource.TestCheckResourceAttr(sk, "enabled", "false"),
+					resource.TestCheckResourceAttr(sk, "revision", "2"),
+				),
+			},
+			{
+				PreConfig: func() {
+					c := adminClient(t)
+					cctx, cancel := c.call(context.Background())
+					defer cancel()
+					drifted := "#{ body: \"changed outside terraform\" }"
+					if _, err := c.EventSinks.UpdateEventSink(cctx, &forestv1.UpdateEventSinkRequest{
+						Organisation: f.Organisation, Name: name, Mapping: &drifted,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:             cfg(`["prod", "dev"]`, "false", `#{ event_name: "dash0.deployment", body: event.project }`),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg(`["prod", "dev"]`, "false", `#{ event_name: "dash0.deployment", body: event.project }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sk, "mapping", "#{ event_name: \"dash0.deployment\", body: event.project }\n"),
+					resource.TestCheckResourceAttr(sk, "revision", "4"),
+				),
+			},
+			{
+				Config:      cfg(`["prod", "dev"]`, "false", `#{ body: `),
+				ExpectError: regexp.MustCompile(`mapping does not compile`),
+			},
+			{
+				ResourceName:                         sk,
+				ImportState:                          true,
+				ImportStateId:                        f.Organisation + "/" + name,
+				ImportStateVerify:                    true,
+				ImportStateVerifyIdentifierAttribute: "name",
+			},
+		},
+	})
+}
+
+func TestAccEventSinkRefusesACredentialThatIsNotASecret(t *testing.T) {
+	accPreCheck(t)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: accProviders,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+resource "forest_event_sink" "s" {
+  name       = %q
+  sink       = "dash0"
+  credential = "no-such-secret"
+  mapping    = "#{}"
+}`, accName("dash0")),
+				ExpectError: regexp.MustCompile(`not a secret of organisation`),
+			},
+		},
 	})
 }

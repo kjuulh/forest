@@ -147,4 +147,4 @@ Create that destination by hand rather than in the same configuration, so an app
 - **Replacing a trigger or policy under the same name** needs forest-server v0.3.20 or later. Older servers keep a deleted trigger's or policy's name reserved, so the re-create fails.
 - **Removing plain metadata from a destination that has sensitive metadata** needs `sensitive_metadata` declared, so the provider can send the full set. Otherwise the plan errors rather than silently dropping the sensitive values.
 - **Triggers can't drop all their targets.** Forest keeps the previous targets when an update sends none; delete the trigger instead.
-- Integrations and event sinks are configured in the Forest UI. The provider doesn't manage them yet.
+- **Event sinks** are managed with `forest_event_sink` after v0.3.21 ([Send deployment events to Dash0](integration-event-sinks.md#or-manage-the-sink-with-terraform)). `sink` must be a kind the operator offers your organisation; Forest can only check its form, so a wrong kind shows up as unavailable on the sink's page rather than failing the plan. Other integrations (Slack, webhooks) are configured in the Forest UI.

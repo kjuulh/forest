@@ -88,6 +88,7 @@ func (p *forestProvider) Resources(_ context.Context) []func() resource.Resource
 		newOrgRuleSetResource,
 		newOrganisationMemberResource,
 		newOrganisationSecretResource,
+		newEventSinkResource,
 	}
 }
 

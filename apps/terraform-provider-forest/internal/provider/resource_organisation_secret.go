@@ -105,7 +105,7 @@ func (r *organisationSecretResource) Schema(_ context.Context, _ resource.Schema
 			"used_by": schema.ListAttribute{
 				ElementType: secretUsageType,
 				Computed:    true,
-				Description: "Destinations whose metadata refers to the secret (`kind`, `name`, metadata `key`). Forage integrations are not listed.",
+				Description: "What refers to the secret: destinations by metadata key (`kind = \"destination\"`, `name`, `key`) and event sinks that send it as their credential (`kind = \"event_sink\"`, `key = \"credential\"`).",
 			},
 		},
 	}

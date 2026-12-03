@@ -17,13 +17,30 @@ Forest encrypts the value, and nobody can read it back. [Manage organisation sec
 
 1. In Forest, open **Organisation settings → Integrations** and choose **Event sink**.
 2. Fill in the form:
-   - **Name**, for example `Dash0 deployments`.
+   - **Name**, for example `dash0`: up to 64 letters, digits, `-`, `_` and `.`. After v0.3.21 the name identifies the sink and cannot be changed later.
    - **Sink**: `dash0`.
    - **Credential**: `dash0-ingest`, the secret from the previous step. A sink that sends a credential requires one.
    - **Projects** and **Environments**: comma-separated, empty for all. For example `understory-agent` and `dev`.
    - **Event types**: `deployment.*` (both succeeded and failed).
    - **Mapping (Rhai)**: prefilled with the Dash0 template. Keep it unless your service's telemetry uses a different `service.name` than the Forest project name (see below).
 3. Choose **Install event sink**. A syntax error in the mapping, a missing credential or a secret that doesn't exist is shown on the form, and nothing is saved.
+
+## Or manage the sink with Terraform
+
+After v0.3.21, Forest stores event sinks, so the in-repo provider manages them as `forest_event_sink` (detect: the provider's docs list `forest_event_sink`, and the sink's Forage page says it can be managed with Terraform). Instead of the form above:
+
+```hcl
+resource "forest_event_sink" "dash0" {
+  name         = "dash0"
+  sink         = "dash0"
+  credential   = "dash0-ingest"     # the secret's name, never its value
+  environments = []                 # empty = all
+  event_types  = ["deployment.*"]
+  mapping      = file("${path.module}/dash0.rhai")
+}
+```
+
+Copy the default mapping from the install form (or [`dash0_template.rhai`](https://github.com/understory-io/forest/blob/main/apps/forage/crates/forage-core/src/integrations/event_sink/dash0_template.rhai)) into `dash0.rhai`. Forest compiles the mapping and checks that the credential is one of the organisation's secrets on every apply. Preview, Send test and Deliveries stay on the sink's page in Forest. To adopt a sink created in the UI, run `terraform import forest_event_sink.dash0 <organisation>/<name>`.
 
 ## Check the mapping before anything is sent
 
@@ -43,6 +60,17 @@ resource: #{
 ```
 
 If your service reports a different name, change that line, for example `"service.name": "agent"`, then **Preview** and **Save**.
+
+Dash0 also matches markers by `deployment.environment.name`. When your services report another environment name than Forest's, edit the table at the top of the template (after v0.3.21, new sinks get it; older sinks can paste it in):
+
+```rhai
+let environment = switch event.environment {
+    "prod" => "production",
+    _ => event.environment,
+};
+```
+
+Forest's own name stays available as the attribute `forest.environment`.
 
 ## See the marker
 

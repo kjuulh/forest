@@ -6,7 +6,7 @@ description: |-
 
 # Forest Provider
 
-Manages a Forest organisation's configuration as code: environments, destinations, release triggers, pipelines, policies, organisation rule sets, members and secrets. It talks to forest-server's gRPC API, the same API the `forest` CLI and the Forest UI use.
+Manages a Forest organisation's configuration as code: environments, destinations, release triggers, pipelines, policies, organisation rule sets, members, secrets and event sinks. It talks to forest-server's gRPC API, the same API the `forest` CLI and the Forest UI use.
 
 ## Authentication
 

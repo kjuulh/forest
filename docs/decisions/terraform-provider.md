@@ -54,6 +54,6 @@ sources:
 
 - Changes to Forest's configuration get reviewed plans, history and drift detection, like other Understory infrastructure.
 - The provider becomes a client to keep in step with the protos. Its acceptance tests run against a real forest-server.
-- Forage-owned configuration (integrations, event sinks) has no API yet, so it isn't covered. That comes when Forage exposes one.
+- Event sinks are covered by `forest_event_sink` since Forest owns their definitions ([Event sinks are owned by Forest](/decisions/event-sinks-in-forest.md)). Other Forage-owned integrations (Slack, webhooks) have no API yet, so they aren't covered.
 - Forest manages its own configuration, so a bad apply can break the deploy path it runs on. The destination that runs it is created by hand and left out of the configuration, and the pipeline waits for a reviewed plan.
 - A trigger or policy can be re-created under a deleted one's name: the aggregate starts a new one with a new id. Earlier, the name stayed reserved and a Terraform replace failed.

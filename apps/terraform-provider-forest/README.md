@@ -1,6 +1,6 @@
 # terraform-provider-forest
 
-Lets a team manage its Forest organisation as reviewed code instead of CLI commands and UI clicks. Environments, destinations, release triggers, pipelines, policies, rule sets, members and secrets get plans, history and drift detection like the rest of your infrastructure. **Secret values are write-only: they are sent to Forest and never stored in Terraform state.**
+Lets a team manage its Forest organisation as reviewed code instead of CLI commands and UI clicks. Environments, destinations, release triggers, pipelines, policies, rule sets, members, secrets and event sinks get plans, history and drift detection like the rest of your infrastructure. **Secret values are write-only: they are sent to Forest and never stored in Terraform state.**
 
 ## Try it against your own build
 

@@ -73,7 +73,7 @@ Every new value is a new version. Only the latest version holds a value; older o
 
 ## Limits today
 
-- "Used by" in Forest lists destinations. Forage's Secrets page adds the event-sink integrations; the CLI and API don't see those.
+- "Used by" lists destinations and, after v0.3.21, the event sinks that send the secret as their credential (`kind = "event_sink"`).
 - A `#key` selector reads one top-level string field of a JSON object.
 - Old versions can't be resolved by number; only the latest version is used.
 - Runners older than v0.3.20 do not mask resolved values in their logs.

@@ -40,8 +40,8 @@ type OrgSecret struct {
 	// project:<name> or integration:<id>, with '*' matching any characters.
 	// Empty allows any use within the organisation.
 	UsePolicy []string `protobuf:"bytes,10,rep,name=use_policy,json=usePolicy,proto3" json:"use_policy,omitempty"`
-	// Destinations whose metadata refers to the secret. Forage's event-sink
-	// integrations are not listed: forest-server cannot see them.
+	// Destinations whose metadata refers to the secret, and event sinks that
+	// send it as their credential.
 	UsedBy []*SecretUsage `protobuf:"bytes,11,rep,name=used_by,json=usedBy,proto3" json:"used_by,omitempty"`
 	// The latest version is disabled, so every use fails until a new value is
 	// set.
@@ -166,10 +166,10 @@ func (x *OrgSecret) GetLatestVersionDisabled() bool {
 
 type SecretUsage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// "destination".
+	// "destination" or "event_sink".
 	Kind string `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// The metadata key holding the reference.
+	// The metadata key holding the reference; "credential" for an event sink.
 	Key           string `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

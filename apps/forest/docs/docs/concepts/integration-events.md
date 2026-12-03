@@ -19,7 +19,7 @@ release rolls out ──► integration event ──► per-org event sink integ
 
 - **Event.** The JSON document described in [Integration events reference](../reference/integration-events.md#event-schema). It carries the project, environment, destination, release, version, commit and what changed.
 - **Sink.** An endpoint and how to send a credential, defined by the Forest operator and offered to specific organisations. Organisations cannot point Forest at arbitrary URLs.
-- **Integration.** An organisation's choice of sink, with a **credential** (one of the organisation's own secrets), filters (projects, environments, event types) and a **mapping**: a Rhai script that turns the event into the sink's payload. Scripts run sandboxed, with no network, files or credentials, and must finish within 50 ms.
+- **Integration.** An organisation's choice of sink, with a **credential** (one of the organisation's own secrets), filters (projects, environments, event types) and a **mapping**: a Rhai script that turns the event into the sink's payload. Scripts run sandboxed, with no network, files or credentials, and must finish within 50 ms. After v0.3.21 forest-server stores these definitions, so they can be managed with Terraform; Forage delivers them and shows their deliveries ([decision](https://github.com/understory-io/forest/blob/main/docs/decisions/event-sinks-in-forest.md)).
 
 ## Delivery
 

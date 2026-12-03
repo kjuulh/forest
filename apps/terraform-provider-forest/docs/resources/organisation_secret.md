@@ -53,7 +53,7 @@ resource "forest_organisation_secret" "dash0" {
 - `rotation_due` (Boolean) `rotate_after_days` is set and the value is older than that.
 - `updated_at` (String) When the value was last set.
 - `updated_by` (String)
-- `used_by` (List of Object) Destinations whose metadata refers to the secret (`kind`, `name`, metadata `key`). Forage integrations are not listed. (see [below for nested schema](#nestedatt--used_by))
+- `used_by` (List of Object) What refers to the secret: destinations by metadata key (`kind = "destination"`, `name`, `key`) and event sinks that send it as their credential (`kind = "event_sink"`, `key = "credential"`). (see [below for nested schema](#nestedatt--used_by))
 - `version` (Number) Forest's version of the value; increments on every change.
 
 <a id="nestedatt--used_by"></a>
