@@ -62,6 +62,7 @@ aes-gcm = "0.10.3"
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 zeroize = "1.8"
+rhai = { version = "1.27", features = ["sync", "no_module"] }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 serde_yaml = "0.9"
 hex = "0.4"

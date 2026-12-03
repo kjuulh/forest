@@ -42,7 +42,7 @@ Kasper set the direction: "our own integration-events based design, independent,
    - Plan stages, no-op, tag-only and infrastructure-only applies write nothing.
    - A failed apply of a rollout writes `deployment.failed`.
    - Unplanned deploys run `plan -out` → `apply <plan>` so the evidence exists.
-3. **Integrations live in Forage, per organisation.** An `event_sink` integration combines:
+3. **Event sinks are per organisation, defined in Forest and delivered by Forage** ([Event sinks are owned by Forest](/decisions/event-sinks-in-forest.md)). A sink combines:
    - an operator-defined sink: endpoint, fixed headers and auth scheme, offered only to the listed organisations;
    - a credential, the name of one of the organisation's own secrets;
    - a Rhai mapping;

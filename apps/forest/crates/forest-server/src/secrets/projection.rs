@@ -336,5 +336,12 @@ pub async fn used_by(
             });
         }
     }
+    for (secret, sink) in crate::event_sinks::projection::credential_uses(db, organisation).await? {
+        uses.entry(secret).or_default().push(SecretUsage {
+            kind: "event_sink",
+            name: sink,
+            key: "credential".into(),
+        });
+    }
     Ok(uses)
 }

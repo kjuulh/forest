@@ -133,6 +133,14 @@ async fn connect_pool() -> anyhow::Result<sqlx::PgPool> {
 }
 
 impl State {
+    pub fn event_sinks(&self) -> crate::event_sinks::EventSinkStore {
+        crate::event_sinks::EventSinkStore::new(
+            self.db.clone(),
+            self.event_store.clone(),
+            self.secret_store.clone(),
+        )
+    }
+
     pub async fn new(config: Config) -> anyhow::Result<Self> {
         let pool = connect_pool().await?;
 
