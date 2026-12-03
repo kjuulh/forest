@@ -1,6 +1,6 @@
 # Organisation Secrets Reference
 
-forest-server since v0.3.20. Descriptions, rotation intervals, use policies, versions, `#key` selectors, "used by" and raw-credential warnings are after v0.3.20 (detect: `forest secret --help` lists `policy`). Background: [Organisation Secrets](../concepts/organisation-secrets.md).
+forest-server since v0.3.20. Descriptions, rotation intervals, use policies, versions, `#key` selectors, "used by" and raw-credential warnings are since v0.3.21 (detect: `forest secret --help` lists `policy`). Background: [Organisation Secrets](../concepts/organisation-secrets.md).
 
 ## Names and values
 
@@ -9,8 +9,8 @@ forest-server since v0.3.20. Descriptions, rotation intervals, use policies, ver
 | Name | 1–128 characters of `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`; unique per organisation |
 | Value | UTF-8, 1 byte to 64 KiB |
 | Version | Starts at 1, increments on every replace |
-| Description | Up to 1024 characters on one line; shown to members (after v0.3.20) |
-| Rotation interval | 1 to 3650 days. The secret is **rotation due** when its value was last set longer ago than that (after v0.3.20) |
+| Description | Up to 1024 characters on one line; shown to members (since v0.3.21) |
+| Rotation interval | 1 to 3650 days. The secret is **rotation due** when its value was last set longer ago than that (since v0.3.21) |
 
 ## CLI
 
@@ -19,15 +19,15 @@ All commands take `-o/--organisation` (prompted for when omitted, except `move-t
 | Command | Caller | Does |
 |---|---|---|
 | `forest secret set <name> [--from-file <path>]` | admin | Creates or replaces the secret. The value is read from stdin, or from the file; never from an argument. A terminal on stdin is refused. One trailing newline (`\n` or `\r\n`) is dropped. Prints the version and the reference on stderr |
-| `forest secret list` | member | One row per secret: `Name`, `Version`, `Updated`, `Updated by`, `Reference`; after v0.3.20 also `Description`, `Rotation` (`every 90d`, or `due (every 90d)`), `Latest disabled`, `Use policy` and `Used by` (`destination:<name> (<key>)`). JSON adds `description`, `rotate_after_days` (null when unset), `rotation_due`, `latest_version_disabled`, `use_policy` and `used_by` (`kind`, `name`, `key`). Honours `--format pretty\|text\|name\|json` |
-| `forest secret set <name> [--description <text>] [--rotate-after-days <n>] [--allow <selector>]...` | admin | After v0.3.20: sets the value and these settings in one change, so a new secret is never usable before its policy applies |
-| `forest secret show <name>` | member | One secret, as `list` shows it (after v0.3.20) |
-| `forest secret update <name> [--description <text>] [--rotate-after-days <n>]` | admin | Changes settings without touching the value. An empty description and `0` days clear them (after v0.3.20) |
-| `forest secret policy <name>` | member | Prints the use policy, one selector per line, or `any use in <org>` (after v0.3.20) |
-| `forest secret policy <name> --allow <selector> [--allow ...]` | admin | Replaces the use policy (after v0.3.20) |
-| `forest secret policy <name> --allow-any` | admin | Clears the use policy (after v0.3.20) |
-| `forest secret versions <name>` | member | `Version`, `Set`, `Set by`, `Disabled`, `Disabled at`, `Disabled by`, newest first (after v0.3.20) |
-| `forest secret disable-version <name> <version>` | admin | Disables that version for good. Says so when it was the latest (after v0.3.20) |
+| `forest secret list` | member | One row per secret: `Name`, `Version`, `Updated`, `Updated by`, `Reference`; since v0.3.21 also `Description`, `Rotation` (`every 90d`, or `due (every 90d)`), `Latest disabled`, `Use policy` and `Used by` (`destination:<name> (<key>)`). JSON adds `description`, `rotate_after_days` (null when unset), `rotation_due`, `latest_version_disabled`, `use_policy` and `used_by` (`kind`, `name`, `key`). Honours `--format pretty\|text\|name\|json` |
+| `forest secret set <name> [--description <text>] [--rotate-after-days <n>] [--allow <selector>]...` | admin | Since v0.3.21: sets the value and these settings in one change, so a new secret is never usable before its policy applies |
+| `forest secret show <name>` | member | One secret, as `list` shows it (since v0.3.21) |
+| `forest secret update <name> [--description <text>] [--rotate-after-days <n>]` | admin | Changes settings without touching the value. An empty description and `0` days clear them (since v0.3.21) |
+| `forest secret policy <name>` | member | Prints the use policy, one selector per line, or `any use in <org>` (since v0.3.21) |
+| `forest secret policy <name> --allow <selector> [--allow ...]` | admin | Replaces the use policy (since v0.3.21) |
+| `forest secret policy <name> --allow-any` | admin | Clears the use policy (since v0.3.21) |
+| `forest secret versions <name>` | member | `Version`, `Set`, `Set by`, `Disabled`, `Disabled at`, `Disabled by`, newest first (since v0.3.21) |
+| `forest secret disable-version <name> <version>` | admin | Disables that version for good. Says so when it was the latest (since v0.3.21) |
 | `forest secret delete <name>` | admin | Deletes the secret |
 | `forest destination metadata move-to-secret -o <org> --name <destination> --key <key> --secret <name> [--overwrite]` | admin | Calls `MoveDestinationMetadataToSecret`. Refused if the secret already exists, unless `--overwrite`. Prints the reference on stdout and a reminder to rotate on stderr. `--destination` is an alias of `--name` |
 
@@ -37,16 +37,16 @@ All commands take `-o/--organisation` (prompted for when omitted, except `move-t
 
 | | Rule |
 |---|---|
-| Syntax | A destination metadata **value** `secret://<organisation>/<name>`; the key is unchanged. After v0.3.20, `secret://<organisation>/<name>#<key>` selects one top-level string field of a secret whose value is a JSON object; `<key>` follows the naming rules |
+| Syntax | A destination metadata **value** `secret://<organisation>/<name>`; the key is unchanged. Since v0.3.21, `secret://<organisation>/<name>#<key>` selects one top-level string field of a secret whose value is a JSON object; `<key>` follows the naming rules |
 | Organisation | Must be the destination's own organisation. Create and update refuse another with `InvalidArgument` |
 | Name | The secret naming rules above. A value that starts with `secret://` and does not match is refused, never passed on as a literal |
 | Visibility | A reference is not sensitive: `GetDestinations`, `forest destination list` and Forage show it even under a sensitive key |
 | Resolution | For each release, in-process before the destination runs and for runners at dispatch; for drift checks before the plan. Purpose `release:<release id>/destination:<name>` or `drift:<organisation>/<project>/destination:<name>` |
 | Terraform | The resolved value is the `TF_VAR_<key>` variable and is what every metadata reader sees (AWS keys, the AWS profile, flux tokens) |
 | Runners | `WorkAssignment.destination.metadata` carries the resolved value; `masked_keys` lists the keys that were references |
-| Failure | Missing secret, no key provider, another organisation, malformed; after v0.3.20 also a use outside the secret's policy, a disabled latest version, and a `#key` the value does not have (or a value that is not a JSON object, or a field that is not a string): the release fails before the destination starts. The error names the key and secret, never a value |
+| Failure | Missing secret, no key provider, another organisation, malformed; since v0.3.21 also a use outside the secret's policy, a disabled latest version, and a `#key` the value does not have (or a value that is not a JSON object, or a field that is not a string): the release fails before the destination starts. The error names the key and secret, never a value |
 | Masking | Each resolved value (with `#key`, the selected field), and each line of a multi-line value of 4+ characters, is replaced with `***` in release logs, plan output, release errors and drift output |
-| Raw-value warning | After v0.3.20, creating or updating a destination with a raw value under a key whose name looks like a credential (last word `secret`, `token`, `password`, `passwd`, `passphrase`, `key`, `apikey`, `credential(s)`, `pat`; or any word `secret`, `password`, `credential(s)` unless the last word is `name`, `id`, `path`, `file`, `arn`, `url`, `ref`, `type`, `version` or `length`) returns a warning suggesting `move-to-secret`. The change still goes through. `forest destination create/update` print it as `warning: …` on stderr; the Terraform provider shows it as a warning diagnostic |
+| Raw-value warning | Since v0.3.21, creating or updating a destination with a raw value under a key whose name looks like a credential (last word `secret`, `token`, `password`, `passwd`, `passphrase`, `key`, `apikey`, `credential(s)`, `pat`; or any word `secret`, `password`, `credential(s)` unless the last word is `name`, `id`, `path`, `file`, `arn`, `url`, `ref`, `type`, `version` or `length`) returns a warning suggesting `move-to-secret`. The change still goes through. `forest destination create/update` print it as `warning: …` on stderr; the Terraform provider shows it as a warning diagnostic |
 
 Example errors:
 
@@ -59,7 +59,7 @@ metadata key 'aws_secret_access_key' refers to secret://acme/deployer#secret_key
 
 ## Use policy
 
-After v0.3.20. A secret's use policy lists who may use it; an empty policy (the default, and every secret set before) allows any destination or integration in the organisation.
+Since v0.3.21. A secret's use policy lists who may use it; an empty policy (the default, and every secret set before) allows any destination or integration in the organisation.
 
 | Selector | Matches |
 |---|---|
@@ -77,7 +77,7 @@ After v0.3.20. A secret's use policy lists who may use it; an empty policy (the 
 
 ## Versions
 
-After v0.3.20. Only the latest version holds a value; older versions are metadata (who set them, when, and whether they were disabled). A delete forgets the versions; a recreated secret lists only its new ones.
+Since v0.3.21. Only the latest version holds a value; older versions are metadata (who set them, when, and whether they were disabled). A delete forgets the versions; a recreated secret lists only its new ones.
 
 - `DisableSecretVersion` is the emergency revoke and cannot be undone. A disabled version never resolves.
 - When the **latest** version is disabled, every resolve fails with `FailedPrecondition` until a new value is set. Forest never falls back to an older version.
@@ -87,14 +87,14 @@ After v0.3.20. Only the latest version holds a value; older versions are metadat
 
 | RPC | Caller | Returns |
 |---|---|---|
-| `SetSecret(organisation, name, value, [description], [rotate_after_days], [use_policy])` | Organisation **admin** | Metadata. Creates or replaces the secret; the optional settings (after v0.3.20) are applied in the same change |
-| `ListSecrets(organisation)` | Organisation member | Names, versions, `created_at`, `updated_at` (when the value was last set), `updated_by`; after v0.3.20 also `description`, `rotate_after_days` (0 when unset), `rotation_due`, `use_policy`, `used_by` and `latest_version_disabled`. Never values |
-| `GetSecret(organisation, name)` | Organisation member | One secret, as `ListSecrets` (after v0.3.20) |
-| `UpdateSecret(organisation, name, [description], [rotate_after_days], [use_policy])` | Organisation **admin** | Changes the settings that are present; `rotate_after_days = 0` and an empty `description` clear them, a present empty `use_policy` allows any use. Changing nothing records nothing (after v0.3.20) |
-| `ListSecretVersions(organisation, name)` | Organisation member | `version`, `set_at`, `set_by`, `disabled`, `disabled_at`, `disabled_by`, newest first (after v0.3.20) |
-| `DisableSecretVersion(organisation, name, version)` | Organisation **admin** | Nothing (after v0.3.20) |
+| `SetSecret(organisation, name, value, [description], [rotate_after_days], [use_policy])` | Organisation **admin** | Metadata. Creates or replaces the secret; the optional settings (since v0.3.21) are applied in the same change |
+| `ListSecrets(organisation)` | Organisation member | Names, versions, `created_at`, `updated_at` (when the value was last set), `updated_by`; since v0.3.21 also `description`, `rotate_after_days` (0 when unset), `rotation_due`, `use_policy`, `used_by` and `latest_version_disabled`. Never values |
+| `GetSecret(organisation, name)` | Organisation member | One secret, as `ListSecrets` (since v0.3.21) |
+| `UpdateSecret(organisation, name, [description], [rotate_after_days], [use_policy])` | Organisation **admin** | Changes the settings that are present; `rotate_after_days = 0` and an empty `description` clear them, a present empty `use_policy` allows any use. Changing nothing records nothing (since v0.3.21) |
+| `ListSecretVersions(organisation, name)` | Organisation member | `version`, `set_at`, `set_by`, `disabled`, `disabled_at`, `disabled_by`, newest first (since v0.3.21) |
+| `DisableSecretVersion(organisation, name, version)` | Organisation **admin** | Nothing (since v0.3.21) |
 | `DeleteSecret(organisation, name)` | Organisation **admin** | Nothing |
-| `ResolveSecret(organisation, name, purpose, [integration_id])` | Forest's **service account** only | The value and its version; `purpose` is required. `integration_id` (after v0.3.20) is checked against `integration:` selectors |
+| `ResolveSecret(organisation, name, purpose, [integration_id])` | Forest's **service account** only | The value and its version; `purpose` is required. `integration_id` (since v0.3.21) is checked against `integration:` selectors |
 
 `used_by` lists destinations whose metadata refers to the secret (`kind = "destination"`, `name`, metadata `key`). forest-server cannot see Forage's integrations; the Forage Secrets page adds the event-sink integrations that send each secret.
 
@@ -136,12 +136,12 @@ Org events with `resource_type = secret` and `resource_id = <name>`:
 |---|---|
 | `set` | `name`, `version`, `by` |
 | `deleted` | `name`, `version`, `by` |
-| `resolved` | `name`, `version`, `purpose`; after v0.3.20 `used_by` (for example `destination:prod, environment:production, project:api`) |
-| `denied` | `name`, `version`, `purpose`, `used_by`, `reason` (after v0.3.20) |
+| `resolved` | `name`, `version`, `purpose`; since v0.3.21 `used_by` (for example `destination:prod, environment:production, project:api`) |
+| `denied` | `name`, `version`, `purpose`, `used_by`, `reason` (since v0.3.21) |
 | `resealed` | `name`, `version`, `key_provider`, `key_ref` |
-| `metadata_updated` | `name`, `description`, `rotate_after_days`, `by` (after v0.3.20) |
-| `policy_set` | `name`, `policy` (comma-separated), `by` (after v0.3.20) |
-| `version_disabled` | `name`, `version`, `by` (after v0.3.20) |
+| `metadata_updated` | `name`, `description`, `rotate_after_days`, `by` (since v0.3.21) |
+| `policy_set` | `name`, `policy` (comma-separated), `by` (since v0.3.21) |
+| `version_disabled` | `name`, `version`, `by` (since v0.3.21) |
 
 A release's resolves have purpose `release:<release id>/destination:<name>`.
 
@@ -169,12 +169,12 @@ Re-sealing keeps each secret's value and version. A secret whose data key cannot
 
 ## Storage
 
-The lifecycle is a mire event stream (category `forest-org-secret`, id `<organisation>/<name>`) with `set`, `resealed` and `deleted` events, and after v0.3.20 `metadata_updated`, `policy_set` and `version_disabled`. Events carry the version, actor, time, key reference and settings, and never the value or key material.
+The lifecycle is a mire event stream (category `forest-org-secret`, id `<organisation>/<name>`) with `set`, `resealed` and `deleted` events, and since v0.3.21 `metadata_updated`, `policy_set` and `version_disabled`. Events carry the version, actor, time, key reference and settings, and never the value or key material.
 
 | Table | Holds |
 |---|---|
-| `org_secrets` | The read model: name, version, status, created and updated time, `updated_by`; after v0.3.20 `description`, `rotate_after_days` and `policy` |
-| `org_secret_versions` | After v0.3.20: one row per version of the current secret, with `set_at`, `set_by`, `disabled_at`, `disabled_by` |
+| `org_secrets` | The read model: name, version, status, created and updated time, `updated_by`; since v0.3.21 `description`, `rotate_after_days` and `policy` |
+| `org_secret_versions` | Since v0.3.21: one row per version of the current secret, with `set_at`, `set_by`, `disabled_at`, `disabled_by` |
 | `org_secret_values` | The sealed value: version, key provider (`kms` or `local`), key reference (the KMS key ARN, or a fingerprint of the local master key), wrapped data key, nonce, AES-256-GCM ciphertext, `sealed_at` and `reseal_retry_at`. A re-seal overwrites the row; a delete removes it |
 
 The value's additional authenticated data is a length-prefixed encoding of organisation, name and version. The data key's binding, and the KMS encryption context, are organisation and name. Versions keep counting after a delete, so a binding is never reused.

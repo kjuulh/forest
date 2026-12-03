@@ -94,7 +94,7 @@ Values may be strings, integers, floats or booleans. `()` values are dropped.
 
 Forage environment variables. Without `FORAGE_EVENT_SINKS`, event sinks are off and nothing is ingested or sent. Delivery also needs `FOREST_SERVICE_ACCOUNT_API_KEY`, the service account that resolves credentials.
 
-Integration configs (Slack tokens and webhook signing secrets included) are sealed with AES-256-GCM, bound to the integration and organisation. After v0.3.20 Forage needs one of these with a database, or refuses to start:
+Integration configs (Slack tokens and webhook signing secrets included) are sealed with AES-256-GCM, bound to the integration and organisation. Since v0.3.21 Forage needs one of these with a database, or refuses to start:
 
 | Variable | Use |
 |---|---|

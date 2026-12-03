@@ -54,7 +54,7 @@ forest destination update --name "flux-dev/home/001" \
 
 | Key | Description |
 |-----|-------------|
-| `git_username` + `git_token` | HTTPS authentication. Since v0.3.20 `git_token` can be a reference, `secret://<org>/<name>` ([organisation secrets](organisation-secrets.md)). After v0.3.20 the runner sends it to git as an `Authorization` header through `GIT_CONFIG_*` environment variables, with `http.followRedirects=initial`. It is no longer put into the clone URL, so it stays out of `.git/config`, process arguments and git's error output. Runners need git 2.31 or newer |
+| `git_username` + `git_token` | HTTPS authentication. Since v0.3.20 `git_token` can be a reference, `secret://<org>/<name>` ([organisation secrets](organisation-secrets.md)). Since v0.3.21 the runner sends it to git as an `Authorization` header through `GIT_CONFIG_*` environment variables, with `http.followRedirects=initial`. It is no longer put into the clone URL, so it stays out of `.git/config`, process arguments and git's error output. Runners need git 2.31 or newer |
 | `git_ssh_key_path` | Path to SSH private key |
 
 ### Optional Metadata

@@ -8,8 +8,8 @@ Background: [Organisation Secrets](../concepts/organisation-secrets.md). Server 
 
 | You are | You can |
 |---|---|
-| Organisation member | See the list: each secret's name, version, and when and by whom it was last updated; after v0.3.20 also its description, rotation, who may use it, what uses it, and its versions |
-| Organisation admin | Add, replace and delete secrets, and pick one as an integration's credential; after v0.3.20 also change settings and disable versions |
+| Organisation member | See the list: each secret's name, version, and when and by whom it was last updated; since v0.3.21 also its description, rotation, who may use it, what uses it, and its versions |
+| Organisation admin | Add, replace and delete secrets, and pick one as an integration's credential; since v0.3.21 also change settings and disable versions |
 
 ## Add a secret
 
@@ -38,7 +38,7 @@ Destinations that refer to it fail their next release with an error naming the s
 
 ## Restrict who may use a secret
 
-After v0.3.20. By default any destination or integration in the organisation may use any of its secrets. To narrow that:
+Since v0.3.21. By default any destination or integration in the organisation may use any of its secrets. To narrow that:
 
 1. On **Secrets**, choose the secret's name.
 2. Check **Used by**, so you don't cut off a destination or integration that needs it.
@@ -60,11 +60,11 @@ From the CLI: `forest secret policy prod-deployer --allow 'destination:prod-*' -
 
 ## Flag a secret for rotation
 
-After v0.3.20. Set **Rotate after (days)** on the secret's page (or `forest secret update <name> --rotate-after-days 90`). Once its value is older than that, the list shows **Rotation due** until you replace the value.
+Since v0.3.21. Set **Rotate after (days)** on the secret's page (or `forest secret update <name> --rotate-after-days 90`). Once its value is older than that, the list shows **Rotation due** until you replace the value.
 
 ## Revoke a leaked value
 
-After v0.3.20. If a value leaks, revoke it at the provider first, then:
+Since v0.3.21. If a value leaks, revoke it at the provider first, then:
 
 1. On the secret's page, under **Versions**, choose **Disable** next to the leaked version and confirm (CLI: `forest secret disable-version <name> <version>`).
 2. If that was the latest version, every use of the secret now fails with an error saying so; Forest never falls back to an older value. Set a new value to recover.
@@ -79,7 +79,7 @@ forest secret set gcp-key -o acme --from-file key.json
 forest secret list -o acme
 forest secret delete dash0-ingest -o acme
 
-# after v0.3.20
+# since v0.3.21
 forest secret show dash0-ingest -o acme
 forest secret update dash0-ingest --description "Dash0 ingest token" --rotate-after-days 90 -o acme
 forest secret versions dash0-ingest -o acme
@@ -95,7 +95,7 @@ Set a metadata value to `secret://<organisation>/<name>`, on the destination's p
 forest destination update -o acme --name prod-infra --metadata forest_token=secret://acme/forest-runs-token
 ```
 
-After v0.3.20, store several related values as one JSON secret and pick a field with `#<key>`:
+Since v0.3.21, store several related values as one JSON secret and pick a field with `#<key>`:
 
 ```bash
 printf '%s' '{"access_key":"…","secret_key":"…"}' | forest secret set prod-deployer -o acme
@@ -104,7 +104,7 @@ forest destination update -o acme --name prod-infra \
   --metadata aws_secret_access_key=secret://acme/prod-deployer#secret_key
 ```
 
-To move a credential a destination already holds, see [Move destination credentials into secrets](move-destination-secrets.md). After v0.3.20, `forest destination create` and `update` warn when you store a raw value under a key named like a credential.
+To move a credential a destination already holds, see [Move destination credentials into secrets](move-destination-secrets.md). Since v0.3.21, `forest destination create` and `update` warn when you store a raw value under a key named like a credential.
 
 ## Use a secret in an integration
 

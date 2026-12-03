@@ -63,7 +63,7 @@ Adding, replacing, deleting and using a secret each produce an organisation even
 
 ## Who may use a secret
 
-After v0.3.20, a secret can carry a **use policy**: a list of destinations, environments, projects or integrations allowed to use it. Forest checks it every time it resolves the value, before decrypting it, and refuses anything else. So a reference copied into an unrelated destination, or a dev integration pointed at a prod token, fails closed instead of working. A secret with no policy, like every secret made before, may be used anywhere in its organisation.
+Since v0.3.21, a secret can carry a **use policy**: a list of destinations, environments, projects or integrations allowed to use it. Forest checks it every time it resolves the value, before decrypting it, and refuses anything else. So a reference copied into an unrelated destination, or a dev integration pointed at a prod token, fails closed instead of working. A secret with no policy, like every secret made before, may be used anywhere in its organisation.
 
 The policy limits *use*. It doesn't change who may *manage* the secret (organisation admins) or see its metadata (members).
 

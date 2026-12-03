@@ -19,7 +19,7 @@ All take `-o/--organisation` (prompted for when omitted).
 - A name is 1-128 characters of `A-Z a-z 0-9 - _ .`.
 - `set`, `delete` and `move-to-secret` change shared state immediately; confirm with the user first. Never paste a value into chat, logs, `forest.cue` or metadata.
 
-### After v0.3.20: settings, policies and versions
+### Since v0.3.21: settings, policies and versions
 
 Detect: `forest secret --help` lists `policy`, `versions` and `disable-version`.
 
@@ -47,9 +47,9 @@ forest destination update -o acme --name prod-infra --metadata forest_token=secr
 
 - Only the destination's own organisation: a reference to another organisation is refused on create/update and at release.
 - Resolved on the server for each release (purpose `release:<id>/destination:<name>`, visible in the secret's audit log): before the destination runs in-process, and at dispatch for runners, which get the value in the job payload and never call the store. Terraform sees it as `TF_VAR_<key>`; AWS key metadata (`aws_access_key_id`, `aws_secret_access_key`) may be references too.
-- A missing secret, a server without a secret store, or a malformed reference fails the release **before Terraform starts**; the error names the key and the secret. After v0.3.20 so do a use outside the secret's policy (the error names the policy and the use: destination, environment, project), a disabled latest version, and a missing `#key`.
-- After v0.3.20, `secret://<org>/<name>#<key>` hands the destination one top-level string field of a JSON-object secret (for example one secret `{"access_key": …, "secret_key": …}` feeding `aws_access_key_id` and `aws_secret_access_key`). Only the selected field is masked and used.
-- After v0.3.20, `forest destination create/update` print `warning: metadata key '<key>' looks like a credential and holds a raw value…` when a raw value sits under a key named like a credential (`*_token`, `*_secret`, `*_password`, `*_key`, …). It is advice, the change is saved; suggest `move-to-secret`.
+- A missing secret, a server without a secret store, or a malformed reference fails the release **before Terraform starts**; the error names the key and the secret. Since v0.3.21 so do a use outside the secret's policy (the error names the policy and the use: destination, environment, project), a disabled latest version, and a missing `#key`.
+- Since v0.3.21, `secret://<org>/<name>#<key>` hands the destination one top-level string field of a JSON-object secret (for example one secret `{"access_key": …, "secret_key": …}` feeding `aws_access_key_id` and `aws_secret_access_key`). Only the selected field is masked and used.
+- Since v0.3.21, `forest destination create/update` print `warning: metadata key '<key>' looks like a credential and holds a raw value…` when a raw value sits under a key named like a credential (`*_token`, `*_secret`, `*_password`, `*_key`, …). It is advice, the change is saved; suggest `move-to-secret`.
 - Resolved values are shown as `***` in release logs, plan output and errors.
 - A reference is only a name: `destination list` shows it even under a sensitive key, and it belongs in Terraform's `metadata`, not `sensitive_metadata`.
 - Rotation: `forest secret set` the new value; the next release uses it. No destination change.

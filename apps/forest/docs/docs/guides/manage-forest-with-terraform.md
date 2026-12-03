@@ -54,7 +54,7 @@ resource "forest_organisation_secret" "dash0" {
 }
 ```
 
-- After v0.3.20, `description`, `rotate_after_days` and `use_policy` (a set of selectors such as `destination:prod-*`) are managed like any other attribute, and `used_by`, `rotation_due` and `latest_version_disabled` are read back. `use_policy = []` allows any use in the organisation. Leaving `use_policy` out means Terraform doesn't manage it: it keeps whatever Forest has and never resets it.
+- Since v0.3.21, `description`, `rotate_after_days` and `use_policy` (a set of selectors such as `destination:prod-*`) are managed like any other attribute, and `used_by`, `rotation_due` and `latest_version_disabled` are read back. `use_policy = []` allows any use in the organisation. Leaving `use_policy` out means Terraform doesn't manage it: it keeps whatever Forest has and never resets it.
 - `value_wo` is sent to Forest and never stored in state. Terraform can't tell whether a write-only value changed, so **bump `value_wo_version` to send a new value**.
 - An imported secret keeps the value it has in Forest until you bump the version.
 - `forest_destination.sensitive_metadata` works the same way, with `sensitive_metadata_version`.
