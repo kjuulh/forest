@@ -1,0 +1,122 @@
+{
+  "release": {
+    "organisation": "understory",
+    "project": "shiitake",
+    "environment": "prod",
+    "destinations": [
+      "prod/eu-west-1/ecs"
+    ],
+    "branch": "main",
+    "commit": "abc1234",
+    "source_type": "ci",
+    "annotator": "ci",
+    "images": [],
+    "plan": null,
+    "stage": {
+      "id": "plan-prod",
+      "kind": "approval"
+    },
+    "routes": []
+  },
+  "terraform_plan": {
+    "format_version": "1.2",
+    "resource_changes": [
+      {
+        "address": "module.svc.aws_ecs_task_definition.this",
+        "type": "aws_ecs_task_definition",
+        "change": {
+          "actions": [
+            "delete",
+            "create"
+          ],
+          "before": {
+            "container_definitions": "[{\"name\": \"app\", \"image\": \"img:1\", \"memory\": 512, \"environment\": [{\"name\": \"RUST_LOG\", \"value\": \"info\"}]}]",
+            "family": "shiitake",
+            "arn": "arn:td:1",
+            "revision": 1,
+            "task_role_arn": "arn:role:a"
+          },
+          "after": {
+            "container_definitions": "[{\"name\": \"app\", \"image\": \"img:2\", \"memory\": 512, \"environment\": [{\"name\": \"RUST_LOG\", \"value\": \"info\"}]}]",
+            "family": "shiitake",
+            "task_role_arn": "arn:role:a"
+          },
+          "after_unknown": {
+            "arn": true,
+            "revision": true,
+            "arn_without_revision": true,
+            "id": true
+          },
+          "before_sensitive": {},
+          "after_sensitive": {}
+        }
+      },
+      {
+        "address": "module.svc.aws_ecs_service.this",
+        "type": "aws_ecs_service",
+        "change": {
+          "actions": [
+            "update"
+          ],
+          "before": {
+            "task_definition": "arn:aws:ecs:eu-west-1:1:task-definition/shiitake:1",
+            "desired_count": 1
+          },
+          "after": {
+            "desired_count": 1
+          },
+          "after_unknown": {
+            "task_definition": true
+          },
+          "before_sensitive": {},
+          "after_sensitive": {}
+        }
+      },
+      {
+        "address": "aws_iam_role_policy.p",
+        "type": "aws_iam_role_policy",
+        "change": {
+          "actions": [
+            "create"
+          ],
+          "before": null,
+          "after": {
+            "policy": "{}"
+          },
+          "after_unknown": {
+            "id": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      }
+    ],
+    "configuration": {
+      "root_module": {
+        "module_calls": {
+          "svc": {
+            "module": {
+              "resources": [
+                {
+                  "address": "aws_ecs_service.this",
+                  "type": "aws_ecs_service",
+                  "expressions": {
+                    "task_definition": {
+                      "references": [
+                        "aws_ecs_task_definition.this.arn",
+                        "aws_ecs_task_definition.this"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "outcome": "require_human"
+  }
+}
