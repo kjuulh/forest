@@ -94,6 +94,17 @@ Values may be strings, integers, floats or booleans. `()` values are dropped.
 
 Forage environment variables. Without `FORAGE_EVENT_SINKS`, event sinks are off and nothing is ingested or sent. Delivery also needs `FOREST_SERVICE_ACCOUNT_API_KEY`, the service account that resolves credentials.
 
+Integration configs (Slack tokens and webhook signing secrets included) are sealed with AES-256-GCM, bound to the integration and organisation. After v0.3.20 Forage needs one of these with a database, or refuses to start:
+
+| Variable | Use |
+|---|---|
+| `FORAGE_INTEGRATIONS_KMS_KEY_ID` | AWS KMS key ARN. Each config gets a fresh data key wrapped with `kms:Encrypt`, encryption context `forage:organisation` and `forage:integration`. Deployed Forage uses this |
+| `INTEGRATION_CONFIG_KEY` | Without KMS: at least 32 random bytes, base64 or raw (`openssl rand -base64 48`). Must differ from `INTEGRATION_ENCRYPTION_KEY`. With KMS also set, it only reads rows it sealed earlier |
+| `INTEGRATION_ENCRYPTION_KEY` | Legacy, read-only: opens configs written by the retired XOR encoding so they can be re-sealed. Unset it once the startup log reports `legacy_remaining = 0`, then rotate the Slack tokens and webhook secrets it protected |
+| `FORAGE_INSECURE_DEV_INTEGRATION_KEY=true` | Local development only: a public key stands in when neither key is set |
+
+On start, Forage re-seals every config not in the current format and logs `resealed`, `failed` and `legacy_remaining`, never a config.
+
 `FORAGE_EVENT_SINKS` is a JSON list:
 
 ```json

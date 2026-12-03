@@ -12,6 +12,7 @@ name = "forest-runner"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 forest-grpc-interface.workspace = true
 
 anyhow.workspace = true

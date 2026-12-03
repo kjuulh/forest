@@ -256,16 +256,46 @@ async fn main() -> anyhow::Result<()> {
 
         let pg_store = Arc::new(PgSessionStore::new(pool.clone()));
 
-        let encryption_key = std::env::var("INTEGRATION_ENCRYPTION_KEY").unwrap_or_else(|_| {
+        let (integration_keys, provider) = cli::integration_keys(
+            cli::IntegrationKeyEnv::from_env(config.insecure_dev_integration_key),
+        )?;
+        if provider == "insecure-dev" {
             tracing::warn!(
-                "INTEGRATION_ENCRYPTION_KEY not set — using default key (not safe for production)"
+                "FORAGE_INSECURE_DEV_INTEGRATION_KEY is set: integration credentials are sealed with a public development key"
             );
-            "forage-dev-key-not-for-production!!".to_string()
-        });
+        } else {
+            tracing::info!(provider, "sealing integration configs");
+        }
         let pg_integrations = Arc::new(forage_db::PgIntegrationStore::new(
             pool.clone(),
-            encryption_key.into_bytes(),
+            integration_keys,
         ));
+        match pg_integrations.reseal_configs().await {
+            Ok(report) => {
+                if report.resealed > 0 || report.failed > 0 {
+                    tracing::info!(
+                        resealed = report.resealed,
+                        failed = report.failed,
+                        "re-sealed integration configs"
+                    );
+                }
+                if report.legacy_remaining > 0 {
+                    tracing::warn!(
+                        legacy_remaining = report.legacy_remaining,
+                        "integration configs still in the retired XOR encoding; keep INTEGRATION_ENCRYPTION_KEY set until this reaches 0"
+                    );
+                } else {
+                    tracing::info!(
+                        legacy_remaining = 0,
+                        "no XOR-encoded integration configs remain; INTEGRATION_ENCRYPTION_KEY can be unset"
+                    );
+                }
+            }
+            Err(e) => tracing::error!(
+                error = %e,
+                "re-sealing integration configs failed; they stay readable and are retried next start"
+            ),
+        }
         let pg_magic_link =
             Arc::new(forage_db::PgMagicLinkStore::new(pool.clone()));
         let pg_oauth_state =

@@ -1,3 +1,4 @@
+pub mod config_crypto;
 mod event_deliveries;
 mod integrations;
 mod magic_link;
@@ -6,7 +7,8 @@ mod profile_pictures;
 mod sessions;
 
 pub use event_deliveries::{PgEventDeliveryStore, project as project_event_delivery};
-pub use integrations::PgIntegrationStore;
+pub use config_crypto::{ConfigCryptoError, IntegrationKeys, KmsWrapper, LocalKey, Sealer};
+pub use integrations::{PgIntegrationStore, ResealReport};
 pub use magic_link::PgMagicLinkStore;
 pub use oauth_state::PgOAuthStateStore;
 pub use profile_pictures::{PgProfilePictureStore, ProfilePicture};

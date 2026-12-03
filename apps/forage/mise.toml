@@ -11,6 +11,7 @@ alias = ["d", "dev"]
 description = "Start the forage development server with postgres"
 depends = ["frontend:build", "tailwind:build", "local:up"]
 run = "cargo run -p forage-server"
+env = { FORAGE_INSECURE_DEV_INTEGRATION_KEY = "true" }
 
 [tasks.build]
 description = "Build release binary"

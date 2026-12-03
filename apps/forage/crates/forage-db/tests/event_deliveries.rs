@@ -38,7 +38,16 @@ async fn fixture() -> Option<Fixture> {
     let pool = sqlx::PgPool::connect(&url).await.expect("connect");
     let events = mire::EventStore::new(pool.clone());
     let org = format!("org-{}", uuid::Uuid::new_v4());
-    let integration = PgIntegrationStore::new(pool.clone(), b"test-key".to_vec())
+    let integration = PgIntegrationStore::new(
+        pool.clone(),
+        forage_db::IntegrationKeys::new(
+            forage_db::Sealer::Local(
+                forage_db::LocalKey::from_config(b"test-integration-key-0123456789abcdef").unwrap(),
+            ),
+            None,
+            None,
+        ),
+    )
         .create_integration(&CreateIntegrationInput {
             organisation: org.clone(),
             integration_type: IntegrationType::EventSink,
