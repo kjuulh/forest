@@ -1,105 +1,138 @@
 ---
 type: Decision
 title: Approvals reach the approver, and pull requests show their pipeline
-description: A stage parking for approval becomes a Forest notification that Forage turns into a Slack DM to its approvers and an opt-in daily digest, and a GitHub pull request carries one sticky comment showing the pipeline merging it would take and any approval its branch is waiting for.
+description: A plan stage or approval policy waiting for a human is recorded as an approval on a mire stream with named approvers, which Forage delivers as a Slack DM and an opt-in daily digest, and a GitHub pull request carries one sticky comment showing what merging it would release and any approval its own releases are waiting for.
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/intent_coordinator.rs
 tags: [approvals, notifications, slack, github, pipelines]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-04T12:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-04T14:45:00Z }
 ---
 
-**Today a plan that parks for approval is silent: it raises no notification and no org event, and nobody is named as its approver. This decision makes "waiting for approval" an event that Forest records, names who can act on it, and lets Forage deliver it in two places. It goes to approvers as a Slack DM, plus an opt-in daily digest. It goes to the pull request as one comment that shows the pipeline merging it would take, and any approval its branch is waiting for.** Requested by Kasper on 4 December 2026.
+**Today Forest records nothing when a release starts waiting for a human, and names nobody to ask. This decision records each wait as an approval on a mire stream, with the people to tell. Forage delivers it in two places. Approvers get a Slack DM, plus an opt-in daily digest. The pull request gets one comment that shows what merging it would release, and any approval its own releases are waiting for.** Requested by Kasper on 4 December 2026.
 
 ## Context
 
-**Approval today:**
-- A parked plan stage is `stage_states.approval_status = AWAITING_APPROVAL` on the release intent.
-- Nothing is written when a stage enters that state. The coordinator's `pipeline/stage_changed` org event only covers completed stages, and Forest's notification types are only annotated, started, succeeded and failed.
-- Any org member can approve, and `approved_by` is never written.
-- The policy stack (#399, #402) records `require_human` decisions in shadow mode, with no approver.
+**Forest has two ways a release waits for a human:**
+- **Plan approval.** A finished plan stage parks with `stage_states.approval_status = AWAITING_APPROVAL` on the release intent (`intent_coordinator.rs`). Any org member can approve or reject it. `approved_by` exists on the stage but is never written.
+- **Approval policies.** A deploy stage waits on `policy_type = 'approval'` policies until `required_approvals` decisions exist (`check_approval_policies`). Those decisions do record who made them (`approval_decisions`).
 
-**Slack and GitHub today:**
-- Forage already DMs a release's author on Slack. It resolves the author through `slack_user_links` or a verified-email directory match, and edits one message per release in place.
-- Forage's GitHub App requests only `members: read`.
-- Nothing posts to GitHub.
-- The shared release action does not pass the PR number.
-- Nothing resolves which pipeline a branch would get before it is annotated.
+Neither raises a notification or an org event when it starts waiting. `pipeline/stage_changed` only covers completed stages, and the notification types are annotated, started, succeeded and failed. The policy stack (#399, #402) records `require_human` decisions in shadow mode, after the coordinator pass and off its path.
+
+**Slack today.** Forage DMs a release's author and posts to the project channel, through a `slack_user_links` link or, where the workspace enables it, a verified-email directory match.
+- When the plan release succeeds, Forage re-renders those messages as "Plan for {env} needs approval" with a **Review plan** button.
+- It also posts a thread reply: "Approval needed to deploy to {env} … Any member of {org} can approve."
+- Both depend on the coordinator having parked the stage by the time Forage reads the release, so they race. There is nothing for approvers who aren't the author.
+
+**GitHub today.**
+- Forage's GitHub App mints tokens with `members: read` only, and nothing posts to GitHub.
+- Forage has a signed webhook receiver that handles only `installation`.
+- On `pull_request` runs, the shared release action passes `GITHUB_REF_NAME` and `GITHUB_SHA`, which are `N/merge` and the merge commit, and it passes no `--context-pr`.
+- Nothing predicts which releases a branch would get before it is annotated.
 
 ## Decision
 
-### Shared: approval is an event with named approvers (Forest)
+### Approvals are a Forest aggregate with named approvers
 
-- **Notifications.** When the coordinator moves a stage to `AWAITING_APPROVAL`, it raises a new notification, `RELEASE_AWAITING_APPROVAL`. It is keyed by intent, stage and plan generation, so a re-plan is a new key and a repeat pass is a no-op. When that approval ends (approved, rejected, superseded, stale or cancelled), Forest raises `RELEASE_APPROVAL_RESOLVED` with the outcome and who acted.
-- **Approval records.** Approve and reject now write `approved_by`/`rejected_by` on the stage.
-- **Approvers.** A plan stage gets an optional `approvers` list of Forest usernames, plus the keyword `admins`. The notification carries the resolved list.
-  - With no list, nothing is sent: no DM and no digest entry. That matches today, where a parked plan notifies nobody. Presets turn notification on by naming approvers.
-  - Anyone who could approve before still can; `approvers` decides who is *told*, not who *may* approve.
-  - Restricting who may approve, including stopping authors approving their own plans, is a separate decision for when policies are enforced.
-- **Policy routes.** When the policy stack enforces `require_human`, its route may name approvers the same way. Until then, a shadow decision adds only a line to the message: "policy would require a human: <reason>".
+- **Stream.** A new aggregate, category `forest-approval`, one stream per wait:
+  - `{intent}/plan/{stage}` for a plan stage;
+  - `{intent}/policy/{environment}/{policy}` for an approval policy.
+
+  Within one intent a plan stage parks at most once, and a re-plan is a new release with a new intent, so the stream id is the whole idempotency key. A stream holds a handful of events, so no snapshot is needed.
+- **Events.**
+  - `Requested { org, project, release, environment, kind, approvers, requested_at }`, where `approvers` holds resolved user ids.
+  - `Approved { by, at }`, `Rejected { by, at }`, and `Closed { reason: superseded | stale | cancelled | finished, at }`.
+  - An approval policy that needs several decisions also gets `DecisionCounted { by, count, required, at }`; it is approved when the count is reached.
+- **Write sites.** Each event is saved in the same transaction as the state change it describes:
+  - park: the coordinator, where it sets `AwaitingApproval`;
+  - approve and reject: `grpc/release.rs`;
+  - superseded and stale: `plan_guard.rs` (stale keeps `AwaitingApproval` and only sets `stale_by`, so it is closed explicitly);
+  - the intent's cancel and finish paths, which close any approval still open;
+  - an approval-policy wait: the coordinator, the first time `check_approval_policies` reports it, and resolved from the `approval_decisions` write.
+
+  Saving in the same transaction, on a deterministic stream id, is what makes a repeat coordinator pass a no-op.
+- **Announcement.** Each event is announced to durable subscribers as an org event with `resource_type = approval`, as integration events are. Forage reads the approval through a `GetApproval` RPC. The old `notifications` table isn't used: it has no recipient or idempotency key, and its feed shows a row to the author or to the whole org.
+- **The record.** The stream is the audit trail of who approved what. The existing `approved_by` field on the stage is also filled, because readers already show it, and `rejected_by` is not added to the pre-mire intent JSON.
+- **Approvers.** Plan stages and approval-policy configs get an optional `approvers` list of Forest usernames, plus the keyword `admins`.
+  - Names are checked when the pipeline or policy is saved; an unknown name is rejected.
+  - They resolve to user ids at park time, and `admins` means the org admins at that moment.
+  - A listed user who is no longer a member is skipped.
+  - **With no list, nothing is sent**, as today.
+  - `approvers` decides who is *told*, not who *may* approve; any member still can. Restricting who may approve, including authors approving their own plans, is a separate decision for when policies are enforced.
+- **Carrying the field.** `approvers` is part of the pipeline and policy definitions, which are still pre-mire. It is a deliberate exception: configuration that moves with them, not new runtime state. Step 1 carries it through the proto, CLI, org presets, Forage's pipeline editor and the Terraform provider. Clients that drop unknown stage fields would otherwise silently stop notifications, as already happened with `approval_policies`. The forest skill and docs are updated in the same change.
+- **Policy shadow decisions** run after the pass that parks the stage, so v1 doesn't mention them in DMs. Once enforcement routes to humans, a route can name approvers the same way.
 
 ### Slack DM to approvers (Forage)
 
-- **Recipients.** Each resolved approver with a Slack identity gets one DM per parked stage.
-  - The Slack identity comes from a `slack_user_links` link, or a verified-email directory match.
-  - An approver with no Slack identity is skipped, and that is logged.
-  - The DM says project, environment, plan summary (adds, changes and destroys, plus the policy's shadow decision) and who released it, with a **Review plan** link to Forage.
-- **Resolution.** The DM is edited in place on `RESOLVED`: "Approved by kjuulh", "Superseded by a newer plan" or "Rejected". A re-plan therefore edits the old DM and sends one new DM; it never piles up.
-- **De-duplication and rate.**
-  - The delivery key is `approval:{intent}:{stage}:{generation}:{slack_user}`.
-  - Notifications older than 24 hours are dropped, as for today's DMs.
-  - A user gets at most 10 approval DMs an hour. Beyond that, the rest are folded into one "and N more waiting" message.
-- **Preference.** A new `release_awaiting_approval` notification type in the existing per-user preferences: on by default for named approvers, and a user can turn it off.
-- **Buttons.** v1 has no Approve or Reject buttons, only the link (agreed with Kasper on 4 December 2026). Approving from Slack would mean Forage approving *as* a user from a Slack click. That needs a Slack interactivity endpoint with signed requests, a strong `slack_user_links` link (not a directory match), and a Forest RPC that only Forage's service account may call "on behalf of" a user, audited. That is worth doing once approver restrictions exist, not before.
+- **Recipients.** Each resolved approver with a Slack identity in that org's workspace gets one DM per approval: project, environment, kind (plan or policy), plan summary for plans, and who released it, with a **Review** link to Forage (link only, agreed with Kasper on 4 December 2026).
+  - Identity comes from a `slack_user_links` link, or a directory match where the workspace enables it.
+  - An approver with no identity is skipped, and that is logged.
+  - The author already gets the release DM with **Review plan**, so an author who is also an approver gets no second DM.
+- **Resolution.** On `Approved`, `Rejected` or `Closed`, the DM is edited in place: "Approved by kjuulh", "Rejected by …", "Superseded by a newer plan", "Cancelled".
+- **The channel thread.** The "Approval needed" thread reply moves to `Requested`, so it no longer races the coordinator. The release DM and channel message keep their "needs approval" rendering.
+- **Delivery state.** Delivery is recorded on Forage's existing `forage-event-delivery` aggregate, keyed `approval/{approval}/{slack_user}`, with the message reference, so the edit finds it.
+- **Age and rate.**
+  - Events older than 24 hours are dropped, as for today's DMs. An approval that is still pending after that reaches people only through the digest and the PR comment.
+  - A user gets at most 10 approval DMs an hour, counted from their deliveries. Beyond that, one "and N more waiting" message is sent, and edited as N grows.
+- **Preference.** A new `release_awaiting_approval` type in the existing per-user preferences, on by default.
+- **Buttons.** No Approve or Reject buttons in v1. They need a Slack interactivity endpoint with signed requests, a strong `slack_user_links` link (not a directory match), and an audited Forest RPC that only Forage's service account may call on a user's behalf. They come after approver restrictions.
 
 ### Daily digest (Forest decides, Forage delivers)
 
-- **Settings.** A per-user Forest setting: `approval_digest: off | daily`, a local hour (default 09) and an IANA timezone (default `Europe/Copenhagen`).
-  - The default is off.
-  - It is set in Forage's notification settings and through the API.
-  - It is stored in Forest as a per-user `forest-approval-digest` mire stream (`DigestConfigured`), as Forage's state moves there.
-- **Scheduler.** A Forest component wakes every minute. It takes one Postgres advisory lock, so a single replica works. It finds users whose local hour has started and who haven't had a digest today (a `DigestSent { local_date }` event on that stream; recording the same date twice is a no-op), lists their open approvals, and raises one `APPROVAL_DIGEST` notification if there are any.
-- **Quiet when empty.** A day with nothing pending sends nothing, but still records `DigestSent`, so the user isn't checked again that day.
-- **Delivery.** Forage renders the digest as one DM: each waiting approval with how long it has waited and a link, oldest first, at most 20, then "and N more".
-- **What counts as waiting.** Only active, current approvals. Superseded and stale plans and finished intents are excluded.
+- **Scope.** One digest per user per org, sent through that org's Slack workspace. A user in two orgs gets two digests.
+- **Settings.** Per user and org: `approval_digest: off | daily`, a local hour (default 09) and an IANA timezone (default `Europe/Copenhagen`). The default is off. It is set in Forage's notification settings and through the API, and stored in Forest on a `forest-approval-digest` stream `{org}/{user}` as `DigestConfigured`.
+- **Scheduler.** A Forest component wakes every minute. For each enabled user whose local time is within their configured hour and who has no `DigestSent` for today's local date:
+  - it lists their open approvals from the approval projection: `Requested` and not yet resolved, where they are a resolved approver;
+  - it saves `DigestSent { local_date, approvals }` with optimistic concurrency, and the org event announcing it, in one unit of work.
+
+  The stream version is what prevents a second send, even with two replicas or a crash; a `pg_try_advisory_xact_lock` only saves duplicate work. Enabling it after that hour starts the digest the next day.
+- **Quiet when empty.** With nothing pending, `DigestSent` is still recorded with no approvals, and Forage sends nothing.
+- **Delivery.** Forage renders one DM: each approval with how long it has waited and a link, oldest first, at most 20, then "and N more".
+- **No Slack, no digest.** A user without a Slack identity in that workspace gets no digest; the scheduler skips them.
 
 ### Pull request shows its pipeline (Forage, GitHub App)
 
-- **Surface: one sticky PR comment, edited in place.** It answers two questions on the PR page: what will happen when this merges, and is anything from this branch waiting for approval. It does not track the rollout after merge; Forage and Slack do that.
-- **Expected pipeline.** When a PR is opened, retargeted or updated in a repository mapped to a Forest project, the comment shows what merging into its base branch would release: "When merged to `main`, this releases through: plan dev → deploy dev → plan prod (approval: @kjuulh) → deploy prod".
-  - Repositories map to projects by the project's `git_url` metadata.
-  - The expected pipeline comes from a new Forest RPC, `PreviewRelease(project, branch, title?, author?)`. It runs the same trigger matching and branch restrictions as annotate against the PR's *base* branch, then returns the pipeline the matching trigger would use (or the trigger's environments) with approvers resolved. Nothing is recorded.
-  - If nothing would fire on merge, the comment says so.
-- **Pending approval for the current branch.** When a release of the PR's *head* branch parks for approval (a branch trigger, such as a preview environment), the comment adds "waiting for approval: plan dev (approvers: @kjuulh)" with a link to the plan, and removes the line when the approval is resolved.
-  - Releases are matched to the PR by project and head branch, and by `--context-pr` when CI passes it.
-  - The shared release action starts passing `--context-pr`. On `pull_request` runs it also passes the head branch and head SHA, not `N/merge` and the merge commit, which fixes branch triggers on PR runs.
-- **After merge.** The comment is left as it was. A check run or a post-merge progress view can come later if wanted.
-- **Permissions.** The GitHub App adds `pull_requests: write`, `metadata: read` and the `pull_request` webhook event.
-  - The org owner must accept the new permissions.
-  - Installation tokens are minted per call, with only the permissions that call needs.
-  - The comment is found again by a hidden marker plus the stored comment id.
-- **Opt-in.** Opt-in per project, set in Forest as a project setting, so Terraform can manage it. It is off until enabled, and first enabled on a test repository Kasper chooses.
-- **Where state lives.** Forest holds the preview logic and which releases belong to a PR's branch. Forage holds GitHub credentials and the comment-id delivery state, as it does for Slack message references.
+- **Surface: one sticky PR comment, edited in place.** It answers two questions on the PR: what happens when this merges, and is anything released from this PR waiting for approval. It does not follow the rollout after merge; Forage and Slack do that. **After merge, the comment is left as it was.**
+- **Which project.** Repositories map to projects by the project's `git_url` metadata, looked up **only inside the Forest org that the GitHub App installation is bound to**. `git_url` is free-form and any project writer sets it, so a lookup across orgs would let one org's project comment on another org's repository. URLs are normalised before matching: ssh and https forms become `host/owner/repo`, lower-case, without `.git`.
+- **Expected releases on merge.** A new Forest RPC, `PreviewRelease(project, branch, source_type, title?, author?, commit_message?)`, runs annotate's trigger matching and branch restriction against the PR's *base* branch, and returns a **list** of predicted releases: each trigger that would fire, with its pipeline (a `use_pipeline` trigger uses the project's single enabled pipeline) or its environments and destinations, and approvers resolved. Nothing is recorded.
+  - The title and commit message on merge are the merge or squash commit's, not the PR's, and the annotating author isn't the PR's GitHub login. So Forage passes the base branch and `source_type` only, and a trigger with a title, author or commit-message pattern is listed as "depends on the merge commit", not as a non-match.
+  - With nothing predicted, the comment says so: "When merged to `main`, nothing is released."
+  - Example line: "When merged to `main`: plan dev → deploy dev → plan prod (approvers: @kjuulh) → deploy prod".
+- **Pending approvals from this PR.** When an approval is `Requested` for a release annotated from this PR, the comment adds "waiting for approval: plan dev (approvers: @kjuulh)" with a link, and removes the line when it resolves.
+  - A release belongs to a PR by `context_pr` together with its commit SHA being the PR's head SHA. There is no match on branch name alone, because a fork or a `main`→`prod` PR shares its branch name with unrelated releases.
+  - `context_pr` is `owner/repo#N`. The shared release action starts passing it on `pull_request` runs, together with the head branch and head SHA rather than `N/merge` and the merge commit. That also fixes branch triggers on PR runs.
+- **GitHub App.**
+  - It adds `pull_requests: write`, `metadata: read` and the `pull_request` webhook event, which goes through Forage's existing signed receiver. The org owner must accept the new permissions.
+  - Tokens are minted per call, scoped to the one repository and only the permissions that call needs.
+  - The comment is found again by a hidden marker plus its stored id. The id is recorded on a Forage `forage-pr-comment` stream per `{installation}/{repo}#{n}`.
+- **Opt-in.** Per project, as a Forest project setting, so Terraform can manage it. It is off until enabled, and first enabled on a test repository Kasper chooses.
+
+### Who may call the new RPCs
+
+All are authorised before the query (`grpc/authorize.rs`) and scoped to one org:
+- `GetApproval` and the approvals list behind the digest and the PR comment: org members (reading only their own pending approvals), and Forage's service account.
+- `PreviewRelease`: org members and Forage's service account, for projects in that org only. It shows pipeline and approver names only to callers who can already see the project.
 
 ## Status
 
 Proposed; nothing is built.
 
 **Planned order**, each a small PR that Kasper merges:
-1. Forest: the two approval notifications, `approved_by`, stage `approvers`, `PreviewRelease`.
-2. Forage: approval DMs and their preference.
+1. Forest: the `forest-approval` aggregate with its write sites and org events, `approvers` on plan stages and approval policies (carried through every client), and `GetApproval`.
+2. Forage: approval DMs, the channel thread move, and the preference.
 3. The digest: the Forest setting and scheduler, then Forage delivery.
-4. The GitHub App permission (Kasper accepts it), then the sticky comment and the shared-action `--context-pr` fix.
+4. Forest `PreviewRelease`, the GitHub App permission (Kasper accepts it), the sticky comment, and the shared action's `--context-pr` and head-SHA fix.
 
 **Later:**
 - Slack Approve and Reject buttons, after approver restrictions.
+- The policy's shadow or enforced decision in the DM.
 - A check run on the head commit.
 
 No Slack message or GitHub comment goes to real users or repositories without Kasper's OK. Tests use a channel and repository he approves.
 
 ## Consequences
 
-- **Named approvers.** Nobody is told about a parked plan unless its stage names approvers. Presets should set `approvers` on prod plan stages.
-- **Delivery gaps.** An approver without a Slack link or a verified email gets no DM; they still get the digest in Forage and the PR comment.
-- **Notifying is not authorising.** `approvers` lists who gets notified, not who may approve. Until approver restrictions exist, any member can still approve, and the DM wording says "you're listed as an approver", not "only you can approve".
-- **Preview is only a prediction.** `PreviewRelease` predicts from today's triggers. A trigger or preset changed between the PR's last update and its merge makes the comment out of date; it is recomputed on each PR update, not after merge.
-- **Digest timing.** The digest runs on server time with per-user timezones. Daylight-saving shifts can move it by an hour on the switch day, and that's accepted.
+- **Named approvers.** Nobody new is told about a wait unless its stage or policy names approvers. Presets should set `approvers` on prod plan stages and approval policies.
+- **Delivery gaps.** An approver without a Slack identity gets neither DM nor digest; they see the wait on the PR comment and in Forage.
+- **Notifying is not authorising.** Until approver restrictions exist, any member can approve, and the DM says "you're listed as an approver", not "only you can approve".
+- **Preview is only a prediction.** `PreviewRelease` predicts from today's triggers and can't evaluate patterns on the merge commit. A trigger or preset changed after the PR's last update makes the comment out of date; it is recomputed on each PR update, not after merge.
+- **Digest timing.** The hour is evaluated in the user's timezone on every tick, so daylight saving is handled, except that an hour the switch skips sends nothing that day.
