@@ -46,6 +46,19 @@ jobs:
       ECS_CLUSTER: infrastructure-platform
 
     steps:
+      # The repo's plan offers no required reviewers on environments, so this
+      # hold is the only gate that lets a forest-server change be checked on
+      # dev before prod gets it. Its value is shown as the reason, so it should
+      # say who set it and why. Only the newest held run can release prod: the
+      # guard below turns a re-run of an older one into a green no-op.
+      - name: Refuse a prod forest deploy while prod is on hold
+        if: inputs.environment == 'prod' && inputs.service == 'forest' && inputs.image != '' && vars.FOREST_PROD_HOLD != ''
+        env:
+          HOLD: ${{ vars.FOREST_PROD_HOLD }}
+        run: |
+          echo "::error::prod forest deploys are on hold: $HOLD. To deploy, from the newest held run on main: gh variable delete FOREST_PROD_HOLD -R ${{ github.repository }} && gh run rerun <newest held run> --failed -R ${{ github.repository }} (this run is ${{ github.run_id }}; an older run re-runs as a no-op)"
+          exit 1
+
       - name: Checkout code
         if: inputs.image != ''
         uses: actions/checkout@v6
