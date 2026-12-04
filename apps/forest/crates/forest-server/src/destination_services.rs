@@ -12,6 +12,15 @@ pub struct DestinationServices {
 }
 
 impl DestinationServices {
+    /// `service` is found before any built-in destination of the same type.
+    pub fn with_destination(self, service: DestinationService) -> Self {
+        let mut services = vec![service];
+        services.extend(self.services.iter().cloned());
+        Self {
+            services: Arc::new(services),
+        }
+    }
+
     pub fn list_indexes(&self) -> Vec<DestinationIndex> {
         self.services.iter().map(|s| s.name()).collect()
     }

@@ -37,6 +37,7 @@ mod release_flow;
 mod release_intent_history;
 mod release_jobs;
 mod release_pipeline_destination_scoping;
+mod release_retries;
 mod release_soak_status;
 mod release_wait_parked;
 mod runner_access;

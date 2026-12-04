@@ -2856,6 +2856,13 @@ pub struct ReleaseStepState {
     pub completed_at: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="10")]
     pub error_message: ::core::option::Option<::prost::alloc::string::String>,
+    /// The step's current or last attempt. Absent until an interrupted step is
+    /// retried; then 2 or 3.
+    #[prost(int32, optional, tag="11")]
+    pub attempt: ::core::option::Option<i32>,
+    /// Why each earlier attempt was interrupted, oldest first.
+    #[prost(string, repeated, tag="12")]
+    pub interruptions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DestinationState {

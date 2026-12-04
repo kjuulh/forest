@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM release_states rs\n               JOIN release_states retry\n                 ON retry.project_id = rs.project_id\n                AND retry.destination_id = rs.destination_id\n                AND retry.release_id <> rs.release_id\n                AND retry.status = 'QUEUED'\n               JOIN release_jobs j ON j.release_state_id = retry.release_id\n               WHERE rs.release_id = $1 AND j.state = 'offered' AND j.attempt > 1\n           ) AS \"held!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a9c07af5d97f45ecf37fb98f93172d4281b9e58279a361fd8c8d502b996bf8dc"
+}

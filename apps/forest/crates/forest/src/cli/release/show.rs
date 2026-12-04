@@ -584,6 +584,10 @@ struct DestView {
     status: String,
     error_message: Option<String>,
     stage_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    interruptions: Vec<String>,
     signals: Vec<SignalView>,
 }
 
@@ -714,6 +718,8 @@ impl ShowOutput {
                 status: s.status.clone(),
                 error_message: s.error_message.clone(),
                 stage_id: s.stage_id.clone(),
+                attempt: s.attempt,
+                interruptions: s.interruptions.clone(),
                 signals: Vec::new(),
             })
             .collect();
@@ -917,6 +923,12 @@ fn render_destination(out: &mut String, d: &DestView) {
         dest = d.destination,
         status = d.status,
     );
+    if let Some(attempt) = d.attempt {
+        let _ = writeln!(out, "    attempt {attempt}");
+    }
+    for reason in &d.interruptions {
+        let _ = writeln!(out, "    ↻ {reason}");
+    }
     if let Some(err) = &d.error_message {
         let label = if d.status == "QUEUED" {
             "blocked"
@@ -1200,8 +1212,37 @@ mod tests {
             status: "SUCCEEDED".into(),
             error_message: None,
             stage_id: None,
+            attempt: None,
+            interruptions: Vec::new(),
             signals,
         }
+    }
+
+    #[test]
+    fn a_retried_destination_shows_its_attempt_and_each_interruption() {
+        let mut out = String::new();
+        render_destination(
+            &mut out,
+            &DestView {
+                status: "RUNNING".into(),
+                attempt: Some(2),
+                interruptions: vec![
+                    "attempt 1 interrupted: apply step: its forest-server replica stopped renewing \
+                     its lease (terraform exit: unknown); attempt 2 re-plans to check what the \
+                     interrupted apply left"
+                        .into(),
+                ],
+                ..succeeded_destination(Vec::new())
+            },
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "  ▶ [prod] flux-prod [RUNNING]");
+        assert_eq!(lines[1], "    attempt 2");
+        assert!(
+            lines[2].starts_with("    ↻ attempt 1 interrupted: apply"),
+            "{}",
+            lines[2]
+        );
     }
 
     #[test]

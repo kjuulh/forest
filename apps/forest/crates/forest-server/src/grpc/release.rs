@@ -1427,8 +1427,16 @@ impl ReleaseService for ReleaseServer {
         for (intent, steps) in results {
             let mut stages =
                 intent_to_stage_states(&self.state, &intent, &mut policy_blockers).await;
+            let release_ids: Vec<Uuid> = steps.iter().map(|s| s.release_id).collect();
+            let mut requeues = self
+                .state
+                .release_event_store()
+                .requeues(&release_ids)
+                .await
+                .to_internal_error()?;
             let mut proto_steps = Vec::with_capacity(steps.len());
             for s in steps {
+                let interruptions = requeues.remove(&s.release_id).unwrap_or_default();
                 let error_message = if s.status == "QUEUED" {
                     match release_policy_blocker(
                         &self.state,
@@ -1461,6 +1469,8 @@ impl ReleaseService for ReleaseServer {
                     started_at: s.started_at.map(|t| t.to_rfc3339()),
                     completed_at: s.completed_at.map(|t| t.to_rfc3339()),
                     error_message,
+                    attempt: (!interruptions.is_empty()).then(|| interruptions.len() as i32 + 1),
+                    interruptions,
                 });
             }
 

@@ -166,7 +166,7 @@ Some platforms cannot wait that long. After v0.3.21, `FOREST_LIFECYCLE` (flag `-
 
 Protection does not hold off `StopTask`, a failed health check, Fargate task retirement, a lost host or an out-of-memory kill. Those take the SIGTERM path, and on ECS that drain is the short one.
 
-Interrupted releases are failed, not re-queued: a half-applied Terraform run, a saved plan that no longer matches state, or a provider call already in flight is not safe to start again without someone looking at it. Re-run the release once you have checked the destination. If Terraform had to be killed rather than stopping on SIGINT, its state lock stayed held on forest-server v0.3.18 and earlier and needed `forest state unlock`; after v0.3.18 the replica releases the lock itself once Terraform has exited or been killed, and a lock left by a replica that disappeared is cleared by the next release once that replica has marked itself stopped or been silent for `FOREST_REPLICA_GONE_SECS` (default 20 minutes) (see [State locks](destinations.md#state-locks)). The reaper never removes locks.
+Without `FOREST_RELEASE_JOBS=on`, interrupted releases are failed, not re-queued (with it, see [Interrupted steps are retried](#interrupted-steps-are-retried)): a half-applied Terraform run, a saved plan that no longer matches state, or a provider call already in flight is not safe to start again without someone looking at it. Re-run the release once you have checked the destination. If Terraform had to be killed rather than stopping on SIGINT, its state lock stayed held on forest-server v0.3.18 and earlier and needed `forest state unlock`; after v0.3.18 the replica releases the lock itself once Terraform has exited or been killed, and a lock left by a replica that disappeared is cleared by the next release once that replica has marked itself stopped or been silent for `FOREST_REPLICA_GONE_SECS` (default 20 minutes) (see [State locks](destinations.md#state-locks)). The reaper never removes locks.
 
 Remote runners are not failed when the server they are connected to shuts down: the server closes their stream after the drain and they reconnect to another replica. A runner reconnects only after the release it is running ends, so a remote release that outlives the drain by more than the 90-second heartbeat window is still reaped.
 
@@ -178,14 +178,61 @@ After forest-server v0.3.21, a server started with `FOREST_RELEASE_JOBS=on` (fla
 
 - **One owner, recorded.** The replica that starts a release claims its job, `embedded:<replica>`, in the same transaction that moves the release to running. The job's history records who held it and when.
 - **A lease, renewed every 10 seconds.** The owner holds the release for 60 seconds at a time. A replica that has not managed to renew for 30 seconds stops its own Terraform (SIGINT, then a kill after 15 seconds) and reports nothing more. That covers a replica cut off from the database as well as one that is frozen.
-- **Expiry fails the release.** When a lease has been over for 30 seconds more, any replica marks the job interrupted and fails the release with "release interrupted: its forest-server replica stopped renewing the release's lease". It also removes the Terraform state lock that job held. The owner has stopped by then, so nothing can still be applying. The release reaper's 90-second heartbeat and one-hour timeouts do not apply to these releases.
+- **Expiry interrupts the job.** When a lease has been over for 30 seconds more, any replica marks the job interrupted and removes the Terraform state lock that job held. The owner has stopped by then, so nothing can still be applying. The release goes back to the queue for its next attempt (see [Interrupted steps are retried](#interrupted-steps-are-retried)). The release reaper's 90-second heartbeat and one-hour timeouts do not apply to these releases.
 - **A fenced owner cannot write.** Each claim carries a fence number, and the Terraform state backend accepts a state write, lock or unlock only from the current fence (an old one gets HTTP 409, or 423 for a lock). The saved plan and plan output are fenced the same way.
 - **A run cap instead of the one-hour timeout.** The owner interrupts and fails its own release after `FOREST_RELEASE_JOB_RUN_CAP_MINUTES` (default 180, at most 330): "the release ran longer than the run cap". A live lease proves the server is alive, not that Terraform is making progress.
 
-Releases run by remote runners are not jobs yet, and keep the reaper's rules. An interrupted job is not retried: re-run the release once you have checked the destination, as for a server restart.
+Releases run by remote runners are not jobs yet, and keep the reaper's rules.
 
 Things to know when operating it:
 
 - **Losing the database stops every job.** Every owner stops its Terraform once it has failed to renew for 30 seconds, even though no replica can expire anything while the database is down. A database failover that takes longer than that fails every running release.
-- **An owner that loses its lease after Terraform finished still reports nothing**, so the release fails although the change was applied. Check the destination before re-running.
+- **An owner that loses its lease after Terraform finished still reports nothing.** The retry re-plans, finds nothing left to apply and succeeds.
 - **Rolling back to a server without jobs.** Older servers accept a job's state credential, but read its lock as an operator's: they never clear it, so a lock a dead job left needs `forest state unlock`. They also apply the reaper's one-hour timeout to releases that are still running as jobs.
+
+## Interrupted steps are retried
+
+After forest-server v0.3.21, with `FOREST_RELEASE_JOBS=on`, a release step that is interrupted rather than failed is retried, so a server deploy or a lost replica no longer fails the release and cancels the stages after it. A step is interrupted when:
+
+- its lease expired, because its replica stopped, was lost or was cut off from the database;
+- its replica shut down and the step outlived the drain window.
+
+A step that fails on its own (Terraform reports an error, the run cap is reached, a policy refuses it) still fails the release, whatever its message says.
+
+In the same transaction that records the interruption, Forest removes the interrupted attempt's Terraform state lock and puts the release back in the queue with its next attempt. Another replica then takes it, and what that attempt does depends on how far the last one got:
+
+| Interrupted step | Next attempt |
+|---|---|
+| A plan | Plans again. Plans change nothing. |
+| An apply that had not started applying | Runs the step again. A deploy with an approved plan applies the same saved plan, which nothing has touched. |
+| An apply that had started applying | Plans again without applying. An empty plan means the change landed: the step succeeds. A plan with changes fails the release with "apply was interrupted after it started; the re-plan has N changes left; review it and release again", and the deploy log shows that plan. The saved plan from the plan stage is deleted when the apply is interrupted, so nothing can apply it a second time. |
+
+Forest knows an apply started because it records that, and commits it, before Terraform starts applying. It records that once per step, so a destination with several Terraform roots counts as started as soon as the first root applies; the retry then re-plans every root, and roots that never applied show their changes and fail the release for review.
+
+**Limits.** A release step gets at most 3 attempts in all, and at most 1 more after any attempt that had started applying. Past that the release fails with "interrupted N times; last: <why>", and the stages after it are cancelled as before. Until then the release only shows as queued or running again. Three server deploys during one long apply use up all three attempts.
+
+**A retry was admitted already.** It skips the soak time, `supersede_pending` and the plan guard, and newer releases for the same destination wait for it. A policy that refuses the release, such as a branch restriction added meanwhile, still fails it. A retry that stays queued, for example because no replica runs releases in-process, holds the destination until it runs; cancelling it frees the destination.
+
+**Following a retry.** `forest release show` prints the step's attempt and one line per interruption under the destination, for example:
+
+```text
+  ▶ [prod] infra [RUNNING]
+    attempt 2
+    ↻ attempt 1 interrupted: apply step: its forest-server replica stopped renewing its lease (terraform exit: unknown); attempt 2 re-plans to check what the interrupted apply left
+```
+
+`terraform exit` says whether Terraform stopped on SIGINT (`graceful`), was killed (`killed`), or nobody saw it end (`unknown`, after a lost lease).
+
+**Turning retries off or rolling back.** A server without retries (an older version, or this one with `FOREST_RELEASE_JOBS` off) runs a queued retry as a new run, without these rules. Where the interrupted attempt had started applying, the saved plan is already gone, so a gated deploy fails with "Refusing to re-plan and apply something nobody approved — re-run the release" and needs a manual re-run; a deploy without a plan stage plans and applies afresh, as a manual re-run would. No saved plan is applied twice. To see which queued releases that will affect:
+
+```sql
+SELECT rs.release_id, j.attempt
+FROM release_jobs j JOIN release_states rs ON rs.release_id = j.release_state_id
+WHERE j.state = 'offered' AND j.attempt > 1 AND rs.status = 'QUEUED'
+  AND EXISTS (
+      SELECT 1 FROM release_jobs prior
+      WHERE prior.release_state_id = j.release_state_id
+        AND prior.attempt < j.attempt
+        AND prior.apply_started_at IS NOT NULL
+  );
+```

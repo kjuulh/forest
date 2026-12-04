@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::domains::release_job::MAX_ATTEMPTS;
 use crate::release_drain::INTERRUPT_GRACE;
 
 #[test]
@@ -211,7 +212,10 @@ async fn a_heartbeat_after_expiry_finds_the_lease_gone() {
     let jobs = jobs().await;
     let (release, job) = claimed(&jobs).await;
     lease_ends_in(&jobs, &job, -(EXPIRY_GRACE.as_secs_f64() + 1.0)).await;
-    assert_eq!(jobs.expire(&job).await.unwrap(), Some(release));
+    assert_eq!(
+        jobs.expire(&job).await.unwrap().map(|e| e.release_id),
+        Some(release)
+    );
     assert!(!jobs.heartbeat(&job).await.unwrap());
     assert_eq!(job_state(&jobs, &job).await, "interrupted");
     assert_eq!(status(&jobs, release).await, "FAILED");
@@ -552,6 +556,343 @@ async fn a_holder_told_its_lease_is_gone_stops_at_once() {
     assert!(keeper.lost.is_cancelled());
 }
 
+/// A queued release left behind would be swept by every later test's
+/// scheduler and crowd `pick_queued_releases`.
+async fn retire(jobs: &ReleaseJobs, release: Uuid) {
+    sqlx::query(
+        "UPDATE release_states SET status = 'CANCELLED', completed_at = now(), updated_at = now()
+         WHERE release_id = $1 AND status = 'QUEUED'",
+    )
+    .bind(release)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+}
+
+async fn retrying() -> ReleaseJobs {
+    jobs().await.with_retries(true)
+}
+
+async fn expire_now(jobs: &ReleaseJobs, job: &JobScope) -> AfterInterrupt {
+    lease_ends_in(jobs, job, -(EXPIRY_GRACE.as_secs_f64() + 1.0)).await;
+    jobs.expire(job).await.unwrap().expect("expired").after
+}
+
+async fn jobs_of(jobs: &ReleaseJobs, release: Uuid) -> Vec<(i32, String)> {
+    sqlx::query_as(
+        "SELECT attempt, state FROM release_jobs WHERE release_state_id = $1 ORDER BY attempt",
+    )
+    .bind(release)
+    .fetch_all(&jobs.db)
+    .await
+    .unwrap()
+}
+
+async fn error_of(jobs: &ReleaseJobs, release: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT error_message FROM release_states WHERE release_id = $1")
+        .bind(release)
+        .fetch_one(&jobs.db)
+        .await
+        .unwrap()
+}
+
+async fn claim_again(jobs: &ReleaseJobs, release: Uuid) -> JobScope {
+    jobs.offer_and_claim(release, JobKind::Apply, "embedded:test", "in-process")
+        .await
+        .unwrap()
+        .expect("claimed")
+}
+
+async fn lock_for(jobs: &ReleaseJobs, release: Uuid, principal: &str) -> String {
+    let state_id = format!("test.retry.{}", Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO terraform_state_locks (state_id, lock_id, operation, principal, release_id)
+         VALUES ($1, 'l', 'OperationTypeApply', $2, $3)",
+    )
+    .bind(&state_id)
+    .bind(principal)
+    .bind(release)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+    state_id
+}
+
+async fn lock_exists(jobs: &ReleaseJobs, state_id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM terraform_state_locks WHERE state_id = $1)")
+        .bind(state_id)
+        .fetch_one(&jobs.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_expired_job_requeues_its_release_with_the_next_attempt_offered() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+
+    assert_eq!(
+        expire_now(&jobs, &job).await,
+        AfterInterrupt::Requeued { attempt: 2 }
+    );
+    assert_eq!(status(&jobs, release).await, "QUEUED");
+    assert_eq!(
+        jobs_of(&jobs, release).await,
+        vec![(1, "interrupted".into()), (2, "offered".into())]
+    );
+    let requeues = jobs.releases.requeues(&[release]).await.unwrap();
+    assert_eq!(requeues[&release].len(), 1);
+    assert!(
+        requeues[&release][0].starts_with("attempt 1 interrupted: apply"),
+        "{:?}",
+        requeues[&release]
+    );
+    assert_eq!(jobs.retry_attempt(release).await.unwrap(), Some(2));
+
+    let next = claim_again(&jobs, release).await;
+    assert_eq!(next.job_id, job_id(release, 2));
+    assert_eq!(status(&jobs, release).await, "RUNNING");
+    assert_eq!(jobs.retry_attempt(release).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn without_retries_an_expired_job_fails_its_release_as_before() {
+    let jobs = jobs().await;
+    let (release, job) = claimed(&jobs).await;
+    assert_eq!(
+        expire_now(&jobs, &job).await,
+        AfterInterrupt::Failed {
+            error: LEASE_EXPIRED.into()
+        }
+    );
+    assert_eq!(status(&jobs, release).await, "FAILED");
+    assert_eq!(jobs_of(&jobs, release).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_holder_stopped_by_its_drain_requeues_its_release() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    let after = jobs
+        .interrupt(&job, InterruptReason::Drained, TofuExit::Graceful)
+        .await
+        .unwrap();
+    assert_eq!(after, Some(AfterInterrupt::Requeued { attempt: 2 }));
+    assert_eq!(status(&jobs, release).await, "QUEUED");
+    let reason = &jobs.releases.requeues(&[release]).await.unwrap()[&release][0];
+    assert!(
+        reason.contains("shut down") && reason.contains("graceful"),
+        "{reason}"
+    );
+
+    assert_eq!(
+        jobs.interrupt(&job, InterruptReason::Drained, TofuExit::Graceful)
+            .await
+            .unwrap(),
+        None,
+        "a second report from the old fence is refused"
+    );
+    retire(&jobs, release).await;
+}
+
+#[tokio::test]
+async fn the_attempt_cap_fails_the_release_and_names_the_attempts() {
+    let jobs = retrying().await;
+    let (release, mut job) = claimed(&jobs).await;
+    for attempt in 2..=MAX_ATTEMPTS {
+        assert_eq!(
+            expire_now(&jobs, &job).await,
+            AfterInterrupt::Requeued { attempt }
+        );
+        job = claim_again(&jobs, release).await;
+    }
+    let after = expire_now(&jobs, &job).await;
+    let AfterInterrupt::Failed { error } = after else {
+        panic!("the third interruption fails the release, got {after:?}");
+    };
+    assert!(
+        error.starts_with(&format!("interrupted {MAX_ATTEMPTS} times; last: ")),
+        "{error}"
+    );
+    assert_eq!(status(&jobs, release).await, "FAILED");
+    assert_eq!(error_of(&jobs, release).await, Some(error));
+    assert_eq!(jobs_of(&jobs, release).await.len(), MAX_ATTEMPTS as usize);
+}
+
+#[tokio::test]
+async fn after_an_attempt_that_started_applying_only_one_more_follows() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    jobs.record_apply_started(&job).await.unwrap();
+    assert_eq!(
+        expire_now(&jobs, &job).await,
+        AfterInterrupt::Requeued { attempt: 2 }
+    );
+
+    let verify = claim_again(&jobs, release).await;
+    assert!(jobs.prior_apply_started(&verify).await.unwrap());
+    let after = expire_now(&jobs, &verify).await;
+    assert!(
+        matches!(&after, AfterInterrupt::Failed { error } if error.starts_with("interrupted 2 times")),
+        "{after:?}"
+    );
+    assert_eq!(status(&jobs, release).await, "FAILED");
+}
+
+#[tokio::test]
+async fn the_dead_fences_lock_is_deleted_before_the_requeue_commits() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    let dead = lock_for(&jobs, release, &job.principal()).await;
+    let other = lock_for(&jobs, release, "operator:someone").await;
+    lease_ends_in(&jobs, &job, -(EXPIRY_GRACE.as_secs_f64() + 1.0)).await;
+
+    let mut held = jobs.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM terraform_state_locks WHERE state_id = $1 FOR UPDATE")
+        .bind(&dead)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let expiring = tokio::spawn({
+        let (jobs, job) = (jobs.clone(), job.clone());
+        async move { jobs.expire(&job).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !expiring.is_finished(),
+        "the requeue waits for the lock row"
+    );
+    assert_eq!(
+        status(&jobs, release).await,
+        "RUNNING",
+        "nothing of the requeue is visible before the lock is gone"
+    );
+    assert_eq!(jobs_of(&jobs, release).await.len(), 1);
+    held.rollback().await.unwrap();
+
+    let after = expiring.await.unwrap().unwrap().expect("expired").after;
+    assert_eq!(after, AfterInterrupt::Requeued { attempt: 2 });
+    assert!(!lock_exists(&jobs, &dead).await);
+    assert!(
+        lock_exists(&jobs, &other).await,
+        "only the dead fence's lock goes"
+    );
+    retire(&jobs, release).await;
+}
+
+#[tokio::test]
+async fn a_requeue_racing_a_user_cancel_never_deadlocks_and_a_cancel_first_wins() {
+    let jobs = retrying().await;
+    for _ in 0..30 {
+        let (release, job) = claimed(&jobs).await;
+        lease_ends_in(&jobs, &job, -(EXPIRY_GRACE.as_secs_f64() + 1.0)).await;
+        let (expired, cancelled) = tokio::join!(
+            jobs.expire(&job),
+            jobs.releases.emit_event(
+                release,
+                ReleaseEventType::Cancelled,
+                EventPayload::default(),
+                None
+            ),
+        );
+        let after = expired
+            .unwrap()
+            .expect("the job is interrupted either way")
+            .after;
+        cancelled.unwrap();
+        assert_eq!(status(&jobs, release).await, "CANCELLED");
+        let requeued = jobs.releases.requeues(&[release]).await.unwrap();
+        match after {
+            AfterInterrupt::JobOnly => {
+                assert!(requeued.is_empty(), "the cancel won: no requeue");
+                assert_eq!(jobs_of(&jobs, release).await.len(), 1);
+            }
+            AfterInterrupt::Requeued { attempt: 2 } => assert_eq!(requeued[&release].len(), 1),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_complete_from_the_requeued_attempt_is_refused() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    expire_now(&jobs, &job).await;
+    assert_eq!(
+        jobs.complete(&job, Outcome::Succeeded, None).await.unwrap(),
+        Completion::Refused
+    );
+    assert_eq!(status(&jobs, release).await, "QUEUED");
+    retire(&jobs, release).await;
+}
+
+#[tokio::test]
+async fn complete_and_a_requeuing_expire_have_exactly_one_winner() {
+    let jobs = retrying().await;
+    for _ in 0..20 {
+        let (release, job) = claimed(&jobs).await;
+        lease_ends_in(&jobs, &job, -(EXPIRY_GRACE.as_secs_f64() + 1.0)).await;
+        let (completed, expired) = tokio::join!(
+            jobs.complete(&job, Outcome::Succeeded, None),
+            jobs.expire(&job)
+        );
+        let completed = completed.unwrap() == Completion::Released;
+        let expired = expired.unwrap();
+        assert!(completed ^ expired.is_some(), "both or neither won");
+        let expected = if completed { "SUCCEEDED" } else { "QUEUED" };
+        assert_eq!(status(&jobs, release).await, expected);
+        retire(&jobs, release).await;
+    }
+}
+
+#[tokio::test]
+async fn a_queued_retry_holds_its_target_from_other_releases() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO release_states
+             (release_id, release_intent_id, project_id, destination_id, artifact_id, status)
+         SELECT $2, release_intent_id, project_id, destination_id, artifact_id, 'QUEUED'
+         FROM release_states WHERE release_id = $1",
+    )
+    .bind(release)
+    .bind(other)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+
+    assert!(!jobs.retry_holds_target(other).await.unwrap());
+    expire_now(&jobs, &job).await;
+    assert!(jobs.retry_holds_target(other).await.unwrap());
+    assert!(
+        !jobs.retry_holds_target(release).await.unwrap(),
+        "the retry itself is not held"
+    );
+
+    claim_again(&jobs, release).await;
+    assert!(!jobs.retry_holds_target(other).await.unwrap());
+    retire(&jobs, other).await;
+}
+
+#[tokio::test]
+async fn requeue_reasons_are_read_past_event_types_this_code_does_not_know() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    sqlx::query(
+        "INSERT INTO release_events (release_id, event_type, payload)
+         VALUES ($1, 'release.from_the_future', '{\"reason\": \"x\"}')",
+    )
+    .bind(release)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+    expire_now(&jobs, &job).await;
+    let requeues = jobs.releases.requeues(&[release]).await.unwrap();
+    assert_eq!(requeues[&release].len(), 1);
+    retire(&jobs, release).await;
+}
+
 async fn offer_attempt(jobs: &ReleaseJobs, release: Uuid, attempt: i32) {
     let id = job_id(release, attempt);
     let mut scope = jobs.events.begin_transaction().await.unwrap();
@@ -656,4 +997,171 @@ async fn a_legacy_run_with_a_leftover_offered_job_is_still_reaped() {
         !stuck.iter().any(|r| r.release_id == claimed_release),
         "a claimed job still owns its release"
     );
+}
+
+async fn sibling(jobs: &ReleaseJobs, release: Uuid, mode: &str) -> Uuid {
+    let sibling = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO release_states
+             (release_id, release_intent_id, project_id, destination_id, artifact_id, status, mode)
+         SELECT $2, release_intent_id, project_id, destination_id, artifact_id, 'QUEUED', $3
+         FROM release_states WHERE release_id = $1",
+    )
+    .bind(release)
+    .bind(sibling)
+    .bind(mode)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+    sibling
+}
+
+#[tokio::test]
+async fn a_newer_release_cannot_claim_a_target_a_queued_retry_holds() {
+    let jobs = retrying().await;
+    let (retry, job) = claimed(&jobs).await;
+    let newer = sibling(&jobs, retry, "deploy").await;
+    expire_now(&jobs, &job).await;
+
+    let claim = jobs
+        .offer_and_claim(newer, JobKind::Apply, "embedded:test", "in-process")
+        .await
+        .unwrap();
+    assert_eq!(
+        claim, None,
+        "the claim itself re-checks, not only the scheduler"
+    );
+    assert_eq!(status(&jobs, newer).await, "QUEUED");
+
+    let job = claim_again(&jobs, retry).await;
+    jobs.complete(&job, Outcome::Succeeded, None).await.unwrap();
+    let claim = jobs
+        .offer_and_claim(newer, JobKind::Apply, "embedded:test", "in-process")
+        .await
+        .unwrap();
+    assert!(
+        claim.is_some(),
+        "once the retry ran, the newer release goes"
+    );
+}
+
+#[tokio::test]
+async fn two_queued_retries_for_one_target_are_both_swept() {
+    let jobs = retrying().await;
+    let (deploy, deploy_job) = claimed(&jobs).await;
+    let plan = sibling(&jobs, deploy, "plan").await;
+    let plan_job = jobs
+        .offer_and_claim(plan, JobKind::Plan, "embedded:test", "in-process")
+        .await
+        .unwrap()
+        .expect("a plan and a deploy for one target run side by side");
+    expire_now(&jobs, &deploy_job).await;
+    expire_now(&jobs, &plan_job).await;
+
+    let picked: Vec<Uuid> = jobs
+        .releases
+        .pick_queued_releases(1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.release_id)
+        .collect();
+    assert!(
+        picked.contains(&deploy) && picked.contains(&plan),
+        "neither retry holds the other"
+    );
+    retire(&jobs, deploy).await;
+    retire(&jobs, plan).await;
+}
+
+async fn save_plan_for(jobs: &ReleaseJobs, release: Uuid) {
+    sqlx::query(
+        "INSERT INTO terraform_plans (release_intent_id, destination_id, work_dir, plan, has_changes)
+         SELECT release_intent_id, destination_id, '.', '\\x00', true
+         FROM release_states WHERE release_id = $1",
+    )
+    .bind(release)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+}
+
+async fn has_saved_plan(jobs: &ReleaseJobs, release: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM terraform_plans tp JOIN release_states rs
+                          ON tp.release_intent_id = rs.release_intent_id
+                         AND tp.destination_id = rs.destination_id
+                        WHERE rs.release_id = $1)",
+    )
+    .bind(release)
+    .fetch_one(&jobs.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_attempt_killed_after_it_started_applying_takes_its_saved_plan_with_it() {
+    for jobs in [retrying().await, jobs().await] {
+        let (release, job) = claimed(&jobs).await;
+        save_plan_for(&jobs, release).await;
+        jobs.record_apply_started(&job).await.unwrap();
+        expire_now(&jobs, &job).await;
+        assert!(
+            !has_saved_plan(&jobs, release).await,
+            "retries {}: nothing may apply that plan again",
+            jobs.retries()
+        );
+        retire(&jobs, release).await;
+    }
+}
+
+#[tokio::test]
+async fn a_holder_interrupted_after_it_started_applying_discards_the_saved_plan() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    save_plan_for(&jobs, release).await;
+    jobs.record_apply_started(&job).await.unwrap();
+    jobs.interrupt(&job, InterruptReason::Drained, TofuExit::Killed)
+        .await
+        .unwrap();
+    assert!(!has_saved_plan(&jobs, release).await);
+    retire(&jobs, release).await;
+}
+
+#[tokio::test]
+async fn an_attempt_interrupted_before_it_started_applying_keeps_its_saved_plan() {
+    let jobs = retrying().await;
+    let (release, job) = claimed(&jobs).await;
+    save_plan_for(&jobs, release).await;
+    assert!(!jobs.apply_started(&job).await.unwrap());
+    expire_now(&jobs, &job).await;
+    assert!(has_saved_plan(&jobs, release).await, "the retry applies it");
+    retire(&jobs, release).await;
+}
+
+#[tokio::test]
+async fn a_release_that_ends_failed_drops_its_saved_plan_even_before_apply_started() {
+    let jobs = retrying().await;
+    let (release, mut job) = claimed(&jobs).await;
+    save_plan_for(&jobs, release).await;
+    for _ in 1..MAX_ATTEMPTS {
+        expire_now(&jobs, &job).await;
+        assert!(
+            has_saved_plan(&jobs, release).await,
+            "a retry still applies it"
+        );
+        job = claim_again(&jobs, release).await;
+    }
+    assert!(matches!(
+        expire_now(&jobs, &job).await,
+        AfterInterrupt::Failed { .. }
+    ));
+    assert!(!has_saved_plan(&jobs, release).await);
+
+    let (capped, job) = claimed(&jobs).await;
+    save_plan_for(&jobs, capped).await;
+    jobs.complete(&job, Outcome::Failed, Some("run cap".into()))
+        .await
+        .unwrap();
+    assert!(!has_saved_plan(&jobs, capped).await);
 }

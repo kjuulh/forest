@@ -1367,6 +1367,39 @@ impl TerraformV1Destination {
         })
     }
 
+    async fn refuse_without_approved_plan(&self, release: &ReleaseItem) -> anyhow::Result<()> {
+        if self
+            .plans
+            .plan_stage_ran(release.release_intent_id, release.destination_id)
+            .await?
+        {
+            anyhow::bail!(
+                "this release's plan stage ran against this destination, but there is no saved \
+                 plan to apply (already applied, pruned, discarded after an apply that was \
+                 interrupted once it had started, or made before forest#284). Refusing to re-plan \
+                 and apply something nobody approved — re-run the release"
+            );
+        }
+        Ok(())
+    }
+
+    /// Only a job interrupted before `ApplyStarted` may apply the plan again;
+    /// once apply started, the interruption's transaction discards it.
+    async fn keeps_plan_for_retry(&self, result: &anyhow::Result<()>) -> bool {
+        if result
+            .as_ref()
+            .err()
+            .and_then(crate::release_drain::interruption)
+            .is_none()
+        {
+            return false;
+        }
+        match release_jobs::current() {
+            Some(current) => matches!(current.jobs.apply_started(&current.job).await, Ok(false)),
+            None => false,
+        }
+    }
+
     async fn plan_and_save(
         &self,
         logger: &DestinationLogger,
@@ -1575,6 +1608,73 @@ impl TerraformV1Destination {
 
         Ok(())
     }
+}
+
+async fn replan_roots(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    env: &[(&str, String)],
+    dirs: &[std::path::PathBuf],
+    destroy: bool,
+) -> anyhow::Result<usize> {
+    let mut plan_args = vec![
+        "plan",
+        "-input=false",
+        "-detailed-exitcode",
+        "-out",
+        PLAN_FILE,
+    ];
+    if destroy {
+        plan_args.push("-destroy");
+    }
+
+    let mut remaining = 0;
+    for dir in dirs {
+        run_command(logger, destination, dir, env, &["init", "-input=false"])
+            .await
+            .context("terraform init")?;
+        let (code, _) = run_command_status(logger, destination, dir, env, &plan_args)
+            .await
+            .context("terraform plan")?;
+        match code {
+            0 => {}
+            2 => {
+                let plan = show_plan(destination, dir, env).await?;
+                remaining += pending_changes(&plan).max(1);
+            }
+            other => anyhow::bail!("terraform plan failed: {other}"),
+        }
+    }
+    Ok(remaining)
+}
+
+/// Resource and output changes in a `terraform show -json` plan, leaving out
+/// no-ops and reads.
+fn pending_changes(plan: &serde_json::Value) -> usize {
+    let acts = |change: &serde_json::Value| {
+        change
+            .get("actions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|actions| {
+                actions
+                    .iter()
+                    .any(|a| !matches!(a.as_str(), Some("no-op" | "read")))
+            })
+    };
+    let resources = plan
+        .get("resource_changes")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |changes| {
+            changes
+                .iter()
+                .filter(|c| c.get("change").is_some_and(acts))
+                .count()
+        });
+    let outputs = plan
+        .get("output_changes")
+        .and_then(serde_json::Value::as_object)
+        .map_or(0, |changes| changes.values().filter(|c| acts(c)).count());
+    resources + outputs
 }
 
 async fn plan_roots(
@@ -2223,6 +2323,7 @@ impl DestinationEdge for TerraformV1Destination {
             logger.log_stdout("forest: applying the plan approved in this release's plan stage");
             return Ok(());
         }
+        self.refuse_without_approved_plan(release).await?;
 
         self.run_unplanned(logger, release, destination, Mode::Prepare)
             .await
@@ -2241,13 +2342,7 @@ impl DestinationEdge for TerraformV1Destination {
         let saved = self.plans.load(intent, dest).await?;
 
         if saved.is_empty() {
-            if self.plans.plan_stage_ran(intent, dest).await? {
-                anyhow::bail!(
-                    "this release's plan stage ran against this destination, but there is no saved \
-                     plan to apply (already applied, pruned, or made before forest#284). Refusing to \
-                     re-plan and apply something nobody approved — re-run the release"
-                );
-            }
+            self.refuse_without_approved_plan(release).await?;
 
             return self
                 .run_unplanned(logger, release, destination, Mode::Apply)
@@ -2257,11 +2352,54 @@ impl DestinationEdge for TerraformV1Destination {
 
         let result = self.apply_saved(logger, release, destination, saved).await;
 
-        if let Err(e) = self.plans.discard(intent, dest).await {
+        if self.keeps_plan_for_retry(&result).await {
+            logger.log_stdout(
+                "forest: keeping the saved plan: the apply was interrupted before it started \
+                 applying, and the retry applies it",
+            );
+        } else if let Err(e) = self
+            .plans
+            .discard_fenced(
+                intent,
+                dest,
+                release_jobs::current().map(|c| c.job).as_ref(),
+            )
+            .await
+        {
             tracing::warn!("could not discard applied plans: {e:#}");
         }
 
         result.context("terraform apply failed")
+    }
+
+    async fn remaining_changes(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Option<usize>> {
+        let (intent, dest) = (release.release_intent_id, release.destination_id);
+        let destroy = self.plans.intent_destroys(intent, dest).await?;
+        let env = self
+            .backend_env_clearing_stale_lock(logger, release, destination)
+            .await?;
+        let staged = self.stage(release, destination).await?;
+        let remaining = replan_roots(logger, destination, &env, &staged.dirs, destroy)
+            .await
+            .context("terraform plan after an interrupted apply failed")?;
+
+        if let Err(e) = self
+            .plans
+            .discard_fenced(
+                intent,
+                dest,
+                release_jobs::current().map(|c| c.job).as_ref(),
+            )
+            .await
+        {
+            tracing::warn!("could not discard the interrupted apply's plans: {e:#}");
+        }
+        Ok(Some(remaining))
     }
 
     async fn plan(
@@ -2393,6 +2531,24 @@ async fn write_aws_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_re_plan_counts_resource_and_output_changes_but_not_no_ops_or_reads() {
+        let plan = serde_json::json!({
+            "resource_changes": [
+                {"address": "aws_ecs_service.app", "change": {"actions": ["update"]}},
+                {"address": "aws_s3_bucket.logs", "change": {"actions": ["no-op"]}},
+                {"address": "data.aws_caller_identity.me", "change": {"actions": ["read"]}},
+                {"address": "aws_iam_role.task", "change": {"actions": ["delete", "create"]}}
+            ],
+            "output_changes": {
+                "url": {"actions": ["update"]},
+                "arn": {"actions": ["no-op"]}
+            }
+        });
+        assert_eq!(pending_changes(&plan), 3);
+        assert_eq!(pending_changes(&serde_json::json!({})), 0);
+    }
 
     #[test]
     fn provider_installation_is_left_to_terraform_without_a_mirror_or_bundle() {

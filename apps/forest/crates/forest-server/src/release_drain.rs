@@ -11,6 +11,8 @@ use std::{
 };
 
 use forest_lifecycle::{Admission, Lifecycle, NoLifecycle};
+
+use crate::domains::release_job::TofuExit;
 use futures::FutureExt;
 
 use notmad::{Component, ComponentInfo, Mad, MadError, PreStop, Stage};
@@ -25,6 +27,41 @@ pub const EXIT_MARGIN: Duration = Duration::from_secs(5);
 pub const STOP_BUDGET_SLACK: Duration = Duration::from_secs(10);
 
 pub const INTERRUPTED: &str = "interrupted by forest-server shutdown";
+
+/// A release step stopped by its replica rather than by its own failure.
+/// Classified by type, never by message: a terraform error that happens to
+/// say "interrupted" is an ordinary failure.
+#[derive(Debug)]
+pub struct Interrupted {
+    pub tofu_exit: TofuExit,
+    detail: Option<String>,
+}
+
+impl Interrupted {
+    fn new(tofu_exit: TofuExit, detail: impl Into<String>) -> Self {
+        Self {
+            tofu_exit,
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+impl fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "{INTERRUPTED}: {detail}"),
+            None => f.write_str(INTERRUPTED),
+        }
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+pub fn interruption(e: &anyhow::Error) -> Option<TofuExit> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<Interrupted>())
+        .map(|interrupted| interrupted.tofu_exit)
+}
 
 tokio::task_local! {
     static INTERRUPT: CancellationToken;
@@ -316,9 +353,11 @@ impl ReleaseDrain {
         tokio::select! {
             biased;
             result = work => result,
-            _ = self.inner.abandon.cancelled() => Err(anyhow::anyhow!(
-                "{INTERRUPTED}: the release did not finish within the drain window"
-            )),
+            _ = self.inner.abandon.cancelled() => Err(Interrupted::new(
+                TofuExit::Killed,
+                "the release did not finish within the drain window",
+            )
+            .into()),
         }
     }
 
@@ -349,14 +388,20 @@ impl ReleaseDrain {
         tokio::select! {
             biased;
             result = work => result,
-            _ = self.inner.abandon.cancelled() => Err(anyhow::anyhow!(
-                "{INTERRUPTED}: the release did not finish within the drain window"
-            )),
+            _ = self.inner.abandon.cancelled() => Err(Interrupted::new(
+                TofuExit::Killed,
+                "the release did not finish within the drain window",
+            )
+            .into()),
             _ = async {
                 stop.cancelled().await;
                 interrupt.cancel();
                 tokio::time::sleep(interrupt_grace).await;
-            } => Err(anyhow::anyhow!("the release was stopped and did not exit on interrupt")),
+            } => Err(Interrupted::new(
+                TofuExit::Killed,
+                "the release was stopped and did not exit on interrupt",
+            )
+            .into()),
         }
     }
 
@@ -438,7 +483,11 @@ pub fn interrupt_signal() -> Option<CancellationToken> {
 
 pub fn ensure_not_interrupted() -> anyhow::Result<()> {
     match interrupt_signal() {
-        Some(interrupt) if interrupt.is_cancelled() => anyhow::bail!(INTERRUPTED),
+        Some(interrupt) if interrupt.is_cancelled() => Err(Interrupted {
+            tofu_exit: TofuExit::Graceful,
+            detail: None,
+        }
+        .into()),
         _ => Ok(()),
     }
 }
@@ -463,7 +512,11 @@ pub async fn wait_interruptible(
             if exit.success() {
                 Ok(exit)
             } else {
-                anyhow::bail!("{INTERRUPTED}: the process stopped on interrupt ({exit})")
+                Err(Interrupted::new(
+                    TofuExit::Graceful,
+                    format!("the process stopped on interrupt ({exit})"),
+                )
+                .into())
             }
         }
     }
@@ -539,6 +592,8 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    use anyhow::Context as _;
+
     use super::*;
 
     fn short_drain() -> ReleaseDrain {
@@ -607,6 +662,37 @@ mod tests {
             error.contains(INTERRUPTED),
             "the release fails as interrupted rather than waiting for the reaper, got {error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_release_is_an_interruption_whose_process_was_killed() {
+        let drain = short_drain();
+        let outcome = release_task(&drain, std::future::pending());
+
+        drain.drain().await;
+        let error = outcome.await.unwrap().unwrap_err();
+        assert_eq!(interruption(&error), Some(TofuExit::Killed));
+    }
+
+    #[tokio::test]
+    async fn a_step_refused_after_the_interrupt_is_a_graceful_interruption_through_context() {
+        let drain = short_drain();
+        let outcome = release_task(&drain, async {
+            interrupt_signal().unwrap().cancelled().await;
+            ensure_not_interrupted().context("terraform plan")?;
+            Ok(())
+        });
+
+        drain.drain().await;
+        let error = outcome.await.unwrap().unwrap_err();
+        assert_eq!(interruption(&error), Some(TofuExit::Graceful));
+    }
+
+    #[test]
+    fn a_failure_that_only_says_interrupted_is_not_an_interruption() {
+        let error = anyhow::anyhow!("{INTERRUPTED}: the process stopped on interrupt (exit 1)")
+            .context("terraform apply failed");
+        assert_eq!(interruption(&error), None);
     }
 
     #[tokio::test]

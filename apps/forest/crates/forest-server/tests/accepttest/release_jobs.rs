@@ -158,12 +158,21 @@ async fn a_holder_cut_off_from_its_lease_fences_itself_and_the_watchdog_fails_th
     );
     let jobs = f.state.release_jobs();
     assert!(
-        !jobs.expire_overdue().await?.contains(&queued.release_id),
+        !jobs
+            .expire_overdue()
+            .await?
+            .iter()
+            .any(|e| e.release_id == queued.release_id),
         "the lease is not expired before its grace has passed"
     );
 
     end_lease(&f, &job, EXPIRY_GRACE + Duration::from_secs(1)).await;
-    assert!(jobs.expire_overdue().await?.contains(&queued.release_id));
+    assert!(
+        jobs.expire_overdue()
+            .await?
+            .iter()
+            .any(|e| e.release_id == queued.release_id)
+    );
 
     assert_eq!(
         queued.status().await,

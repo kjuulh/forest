@@ -147,6 +147,10 @@ pub(super) struct Queued {
 
 impl Queued {
     pub(super) async fn new(behaviour: &str) -> anyhow::Result<Self> {
+        Self::with_mode(behaviour, "deploy").await
+    }
+
+    pub(super) async fn with_mode(behaviour: &str, mode: &str) -> anyhow::Result<Self> {
         let provider_url = start_stub_provider().await;
         let (given, _, _) = testcase::<ReleaseFlowData>().await?;
         let suffix = Uuid::now_v7();
@@ -213,6 +217,7 @@ impl Queued {
             destination_id,
             annotation_id,
             artifact_id,
+            mode,
         )
         .await?;
         let hold = Hold::take(&fixture, release_id).await?;
@@ -345,6 +350,7 @@ async fn insert_queued_release(
     destination_id: Uuid,
     annotation_id: Uuid,
     artifact_id: Uuid,
+    mode: &str,
 ) -> anyhow::Result<Uuid> {
     let intent_id = Uuid::now_v7();
     sqlx::query(
@@ -361,14 +367,15 @@ async fn insert_queued_release(
     let release_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO release_states (
-             release_id, release_intent_id, project_id, destination_id, artifact_id, status
-         ) VALUES ($1, $2, $3, $4, $5, 'QUEUED')",
+             release_id, release_intent_id, project_id, destination_id, artifact_id, status, mode
+         ) VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6)",
     )
     .bind(release_id)
     .bind(intent_id)
     .bind(project_id)
     .bind(destination_id)
     .bind(artifact_id)
+    .bind(mode)
     .execute(&fixture.db)
     .await?;
 

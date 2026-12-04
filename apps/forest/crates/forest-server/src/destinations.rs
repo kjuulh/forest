@@ -34,6 +34,7 @@ pub mod terraformv1;
 
 pub mod logger;
 
+#[derive(Clone)]
 pub struct DestinationService {
     inner: Arc<dyn DestinationEdge + Send + Sync + 'static>,
     release_logs_registry: ReleaseLogsRegistry,
@@ -178,6 +179,19 @@ impl DestinationService {
         self.inner.drift(logger, deployed, destination).await
     }
 
+    pub(crate) async fn remaining_changes(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Option<usize>> {
+        tracing::debug!(id =% release.id, destination =% self.name(), "re-planning after an interrupted apply");
+
+        self.inner
+            .remaining_changes(logger, release, destination)
+            .await
+    }
+
     fn create_logger(&self, staged_release: &ReleaseItem) -> DestinationLogger {
         DestinationLogger::new(staged_release.clone(), self.release_logs_registry.clone())
     }
@@ -237,6 +251,20 @@ pub trait DestinationEdge {
         deployed: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Option<Vec<DriftReport>>> {
+        Ok(None)
+    }
+
+    /// Plans the release again after an apply that was interrupted once it
+    /// had started, and counts the changes still to make, without applying
+    /// anything. `None` when this destination cannot plan. Only a destination
+    /// that records `ApplyStarted` is asked.
+    #[allow(unused_variables)]
+    async fn remaining_changes(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Option<usize>> {
         Ok(None)
     }
 }

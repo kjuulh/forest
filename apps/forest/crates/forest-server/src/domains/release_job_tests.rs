@@ -178,3 +178,145 @@ fn a_job_id_round_trips_and_rejects_anything_else() {
     assert_eq!(parse_job_id("not-a-job"), None);
     assert_eq!(parse_job_id(&format!("{id}/x")), None);
 }
+
+fn interrupt(fence: i64, tofu_exit: TofuExit) -> ReleaseJobCommand {
+    ReleaseJobCommand::Interrupt {
+        fence,
+        reason: InterruptReason::Drained,
+        tofu_exit,
+        at: at(),
+    }
+}
+
+#[test]
+fn a_holder_interrupt_records_how_terraform_exited_once() {
+    let mut job = claimed("embedded:r1");
+    assert_eq!(
+        run(&mut job, interrupt(1, TofuExit::Graceful)),
+        Err(ReleaseJobError::StaleFence { presented: 1 })
+    );
+    let events = interrupt(2, TofuExit::Killed).handle(&job).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [ReleaseJobEvent::Interrupted {
+            reason: InterruptReason::Drained,
+            tofu_exit: TofuExit::Killed,
+            ..
+        }]
+    ));
+    job.apply(&events[0]);
+    assert_eq!(job.status, JobStatus::Interrupted);
+    assert_eq!(run(&mut job, interrupt(2, TofuExit::Killed)), Ok(0));
+    assert_eq!(
+        run(&mut job, complete(2, Outcome::Succeeded)),
+        Err(ReleaseJobError::Ended)
+    );
+}
+
+#[test]
+fn an_interrupted_event_from_before_tofu_exit_reads_as_unknown() {
+    let old = serde_json::json!({
+        "type": "interrupted", "fence": 2, "reason": "lease_expired",
+        "at": "2026-12-03T12:00:00Z"
+    });
+    let event: ReleaseJobEvent = serde_json::from_value(old).unwrap();
+    assert!(matches!(
+        event,
+        ReleaseJobEvent::Interrupted {
+            tofu_exit: TofuExit::Unknown,
+            ..
+        }
+    ));
+}
+
+fn interruption(kind: JobKind, attempt: i32, started: bool, prior: bool) -> Interruption {
+    Interruption {
+        kind,
+        attempt,
+        reason: InterruptReason::LeaseExpired,
+        tofu_exit: TofuExit::Unknown,
+        apply_started: started,
+        prior_apply_started: prior,
+    }
+}
+
+#[test]
+fn the_retry_table() {
+    use JobKind::{Apply, Plan};
+    use RetryMode::{Replan, Rerun, Verify};
+    let retry = |attempt, mode| RetryDecision::Retry { attempt, mode };
+    let cases = [
+        // (kind, attempt, apply started, an earlier attempt started applying) → decision
+        ((Plan, 1, false, false), Some(retry(2, Replan))),
+        ((Plan, 2, false, false), Some(retry(3, Replan))),
+        ((Plan, 3, false, false), None),
+        ((Apply, 1, false, false), Some(retry(2, Rerun))),
+        ((Apply, 2, false, false), Some(retry(3, Rerun))),
+        ((Apply, 3, false, false), None),
+        ((Apply, 1, true, false), Some(retry(2, Verify))),
+        ((Apply, 2, true, false), Some(retry(3, Verify))),
+        ((Apply, 3, true, false), None),
+        // at most one more attempt after any attempt that started applying
+        ((Apply, 2, false, true), None),
+        ((Apply, 2, true, true), None),
+        ((Plan, 2, false, true), None),
+    ];
+    for ((kind, attempt, started, prior), expected) in cases {
+        let decision = decide_retry(&interruption(kind, attempt, started, prior));
+        match expected {
+            Some(expected) => assert_eq!(
+                decision, expected,
+                "{kind:?} attempt {attempt}, started {started}, prior {prior}"
+            ),
+            None => assert!(
+                matches!(&decision, RetryDecision::GiveUp { message }
+                    if message.starts_with(&format!("interrupted {attempt} times; last: "))),
+                "{kind:?} attempt {attempt}, started {started}, prior {prior}: {decision:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn how_terraform_exited_does_not_change_the_decision_but_shows_in_the_message() {
+    for tofu_exit in [TofuExit::Graceful, TofuExit::Killed, TofuExit::Unknown] {
+        let mut last = interruption(JobKind::Apply, 1, true, false);
+        last.tofu_exit = tofu_exit;
+        assert_eq!(
+            decide_retry(&last),
+            RetryDecision::Retry {
+                attempt: 2,
+                mode: RetryMode::Verify
+            }
+        );
+        last.attempt = MAX_ATTEMPTS;
+        let RetryDecision::GiveUp { message } = decide_retry(&last) else {
+            panic!("the cap gives up");
+        };
+        assert!(message.contains(tofu_exit.as_str()), "{message}");
+    }
+}
+
+#[test]
+fn a_plan_interrupted_then_an_apply_interrupted_after_it_started_gets_one_more_attempt() {
+    let plan = decide_retry(&interruption(JobKind::Plan, 1, false, false));
+    assert_eq!(
+        plan,
+        RetryDecision::Retry {
+            attempt: 2,
+            mode: RetryMode::Replan
+        }
+    );
+    let apply = decide_retry(&interruption(JobKind::Apply, 2, true, false));
+    assert_eq!(
+        apply,
+        RetryDecision::Retry {
+            attempt: 3,
+            mode: RetryMode::Verify
+        }
+    );
+    assert!(matches!(
+        decide_retry(&interruption(JobKind::Apply, 3, false, true)),
+        RetryDecision::GiveUp { .. }
+    ));
+}

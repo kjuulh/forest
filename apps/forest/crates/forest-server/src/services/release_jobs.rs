@@ -1,7 +1,10 @@
 //! Releases run as leased, fenced jobs (`forest-release-job`).
 //!
 //! **Lock order**, everywhere a transaction touches more than one of these:
-//! `release_jobs` row → `release_states` row → `terraform_state_locks` row.
+//! `release_jobs` row → target advisory lock → `release_states` row →
+//! `terraform_state_locks` row → `terraform_plans` rows. A claim starts at
+//! the target lock: the job row it then writes is offered, so no requeue
+//! holds it.
 //!
 //! **Timing.** The holder renews its lease every [`HEARTBEAT_EVERY`]. If no
 //! renewal it *sent* has succeeded for [`SELF_FENCE_AFTER`], it interrupts its
@@ -30,7 +33,8 @@ use crate::{
     State,
     destinations::terraform_locks,
     domains::release_job::{
-        InterruptReason, JobKind, Outcome, ReleaseJob, ReleaseJobCommand, ReleaseJobEvent, job_id,
+        InterruptReason, Interruption, JobKind, Outcome, ReleaseJob, ReleaseJobCommand,
+        ReleaseJobEvent, RetryDecision, TofuExit, decide_retry, job_id, parse_job_id,
     },
     services::release_event_store::{
         EventPayload, InvalidTransition, PostCommit, ReleaseEventStore, ReleaseEventStoreState,
@@ -100,6 +104,31 @@ impl JobScope {
     }
 }
 
+impl JobScope {
+    /// [`Self::check`], and also refused once the lease ran out, before the
+    /// watchdog has expired it.
+    pub async fn check_leased(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
+        let held = sqlx::query_scalar!(
+            r#"SELECT 1 AS "held!" FROM release_jobs
+               WHERE id = $1 AND fence = $2 AND state = 'claimed' AND leased_until >= now()
+               FOR SHARE"#,
+            self.job_id,
+            self.fence,
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .context("check the release job's lease")?;
+        match held {
+            Some(_) => Ok(()),
+            None => Err(JobFenced {
+                job_id: self.job_id.clone(),
+                fence: self.fence,
+            }
+            .into()),
+        }
+    }
+}
+
 pub fn is_fenced(e: &anyhow::Error) -> bool {
     e.downcast_ref::<JobFenced>().is_some()
 }
@@ -114,11 +143,31 @@ pub enum Completion {
     Released,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterInterrupt {
+    /// The release had already ended another way (a cancel won); only the job
+    /// ended.
+    JobOnly,
+    Requeued {
+        attempt: i32,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expired {
+    pub release_id: Uuid,
+    pub after: AfterInterrupt,
+}
+
 #[derive(Clone)]
 pub struct ReleaseJobs {
     db: PgPool,
     events: EventStore,
     releases: ReleaseEventStore,
+    retries: bool,
 }
 
 impl ReleaseJobs {
@@ -127,7 +176,19 @@ impl ReleaseJobs {
             db,
             events,
             releases,
+            retries: false,
         }
+    }
+
+    /// With retries an interrupted job requeues its release for another
+    /// attempt (`FOREST_RELEASE_JOBS=on`); without, it fails the release.
+    pub fn with_retries(mut self, retries: bool) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    pub fn retries(&self) -> bool {
+        self.retries
     }
 
     /// Claims the release's open offered attempt, else the one after its
@@ -143,6 +204,13 @@ impl ReleaseJobs {
         runner_id: &str,
     ) -> anyhow::Result<Option<JobScope>> {
         let mut scope = self.events.begin_transaction().await?;
+        lock_target(&mut *scope.tx(), release_id).await?;
+        let retrying = open_retry_in(&mut *scope.tx(), release_id).await?.is_some();
+        if !retrying && retry_holds_target_in(&mut *scope.tx(), release_id).await? {
+            scope.rollback().await?;
+            tracing::debug!(%release_id, "skipping release (a retry for its target goes first)");
+            return Ok(None);
+        }
         let attempt = sqlx::query_scalar!(
             r#"SELECT COALESCE(
                    (SELECT max(attempt) FROM release_jobs
@@ -312,6 +380,7 @@ impl ReleaseJobs {
             .await?;
         if outcome == Outcome::Failed {
             release_locks_in(&mut *scope.tx(), job).await?;
+            discard_plan_in(&mut *scope.tx(), row.release_state_id).await?;
         }
         scope.commit().await?;
         Ok(match post {
@@ -363,8 +432,8 @@ impl ReleaseJobs {
         Ok(())
     }
 
-    /// Returns the releases failed. Safe to run on every replica at once.
-    pub async fn expire_overdue(&self) -> anyhow::Result<Vec<Uuid>> {
+    /// Safe to run on every replica at once.
+    pub async fn expire_overdue(&self) -> anyhow::Result<Vec<Expired>> {
         let overdue = sqlx::query!(
             r#"SELECT id, fence AS "fence!" FROM release_jobs
                WHERE state = 'claimed' AND fence IS NOT NULL
@@ -377,25 +446,25 @@ impl ReleaseJobs {
         .await
         .context("find release jobs whose lease ran out")?;
 
-        let mut failed = Vec::new();
+        let mut expired = Vec::new();
         for job in overdue {
             let job = JobScope {
                 job_id: job.id,
                 fence: job.fence,
             };
             match self.expire(&job).await {
-                Ok(Some(release_id)) => failed.push(release_id),
+                Ok(Some(e)) => expired.push(e),
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(job_id = %job.job_id, "could not expire release job: {e:#}")
                 }
             }
         }
-        Ok(failed)
+        Ok(expired)
     }
 
     /// `None` when the lease was renewed or the job ended meanwhile.
-    pub async fn expire(&self, job: &JobScope) -> anyhow::Result<Option<Uuid>> {
+    pub async fn expire(&self, job: &JobScope) -> anyhow::Result<Option<Expired>> {
         let mut scope = self.events.begin_transaction().await?;
         let row = sqlx::query!(
             r#"UPDATE release_jobs SET state = 'interrupted', updated_at = clock_timestamp()
@@ -414,43 +483,299 @@ impl ReleaseJobs {
             return Ok(None);
         };
 
-        let mut root = load(&mut scope, &job.job_id).await?;
-        let base = root.version;
-        root.execute(ReleaseJobCommand::Expire {
+        let command = ReleaseJobCommand::Expire {
             fence: job.fence,
             reason: InterruptReason::LeaseExpired,
             at: row.now,
-        })?;
-        let events = pending(&mut root);
-        scope.save(&mut root).await?;
-        project_all(&job.job_id, base, &events, &mut *scope.tx()).await?;
-
-        let post = self
-            .transition_in(
+        };
+        let (after, post) = self
+            .interrupted_in(
                 &mut scope,
+                job,
                 row.release_state_id,
-                ReleaseEventType::Failed,
-                EventPayload {
-                    error_message: Some(LEASE_EXPIRED.into()),
-                    ..Default::default()
-                },
+                command,
+                InterruptReason::LeaseExpired,
+                TofuExit::Unknown,
             )
             .await?;
-        let released = release_locks_in(&mut *scope.tx(), job).await?;
         scope.commit().await?;
 
         tracing::warn!(
             job_id = %job.job_id,
             fence = job.fence,
             release_id = %row.release_state_id,
-            released_locks = released,
-            "release job lease expired: interrupted the job and failed its release"
+            ?after,
+            "release job lease expired: interrupted the job"
         );
-        let failed = post.is_some();
         if let Some(post) = post {
             self.releases.publish(post).await;
         }
-        Ok(failed.then_some(row.release_state_id))
+        Ok(Some(Expired {
+            release_id: row.release_state_id,
+            after,
+        }))
+    }
+
+    /// The holder reports that its step was stopped before it ended (its
+    /// replica's drain ran out). Refused, like a completion, once the holder
+    /// no longer holds the lease.
+    pub async fn interrupt(
+        &self,
+        job: &JobScope,
+        reason: InterruptReason,
+        tofu_exit: TofuExit,
+    ) -> anyhow::Result<Option<AfterInterrupt>> {
+        let mut scope = self.events.begin_transaction().await?;
+        let row = sqlx::query!(
+            r#"SELECT release_state_id, state, fence, now() AS "now!"
+               FROM release_jobs WHERE id = $1 FOR UPDATE"#,
+            job.job_id,
+        )
+        .fetch_optional(&mut **scope.tx())
+        .await
+        .context("lock the release job")?;
+        let Some(row) = row.filter(|r| r.state == "claimed" && r.fence == Some(job.fence)) else {
+            scope.rollback().await?;
+            tracing::warn!(
+                job_id = %job.job_id,
+                fence = job.fence,
+                "refused a release job interruption from a holder that no longer holds the lease"
+            );
+            return Ok(None);
+        };
+
+        let command = ReleaseJobCommand::Interrupt {
+            fence: job.fence,
+            reason,
+            tofu_exit,
+            at: row.now,
+        };
+        let (after, post) = self
+            .interrupted_in(
+                &mut scope,
+                job,
+                row.release_state_id,
+                command,
+                reason,
+                tofu_exit,
+            )
+            .await?;
+        scope.commit().await?;
+        if let Some(post) = post {
+            self.releases.publish(post).await;
+        }
+        Ok(Some(after))
+    }
+
+    /// Records the job's `Interrupted` and, in the same transaction, either
+    /// requeues the release with the next attempt offered or fails it. The
+    /// caller holds the job row; this takes the release row, then compare-
+    /// deletes the dead fence's terraform locks, so the next attempt never
+    /// meets them.
+    async fn interrupted_in(
+        &self,
+        scope: &mut mire::TransactionScope<'_>,
+        job: &JobScope,
+        release_id: Uuid,
+        command: ReleaseJobCommand,
+        reason: InterruptReason,
+        tofu_exit: TofuExit,
+    ) -> anyhow::Result<(AfterInterrupt, Option<PostCommit>)> {
+        let mut root = load(scope, &job.job_id).await?;
+        let base = root.version;
+        root.execute(command)?;
+        let events = pending(&mut root);
+        scope.save(&mut root).await?;
+        project_all(&job.job_id, base, &events, &mut *scope.tx()).await?;
+        lock_target(&mut *scope.tx(), release_id).await?;
+
+        let decision = if self.retries {
+            let attempt = sqlx::query!(
+                r#"SELECT j.kind, j.attempt, j.organisation, j.destination_id,
+                          j.apply_started_at IS NOT NULL AS "apply_started!",
+                          EXISTS (
+                              SELECT 1 FROM release_jobs prior
+                              WHERE prior.release_state_id = j.release_state_id
+                                AND prior.attempt < j.attempt
+                                AND prior.apply_started_at IS NOT NULL
+                          ) AS "prior_apply_started!"
+                   FROM release_jobs j WHERE j.id = $1"#,
+                job.job_id,
+            )
+            .fetch_one(&mut **scope.tx())
+            .await
+            .context("read the interrupted attempt")?;
+            let kind = match attempt.kind.as_str() {
+                "plan" => JobKind::Plan,
+                _ => JobKind::Apply,
+            };
+            let interruption = Interruption {
+                kind,
+                attempt: attempt.attempt,
+                reason,
+                tofu_exit,
+                apply_started: attempt.apply_started,
+                prior_apply_started: attempt.prior_apply_started,
+            };
+            Some((
+                decide_retry(&interruption),
+                interruption,
+                attempt.organisation,
+                attempt.destination_id,
+            ))
+        } else {
+            None
+        };
+
+        let (after, post) = match decision {
+            Some((RetryDecision::Retry { attempt, mode }, interruption, organisation, dest)) => {
+                let payload = EventPayload {
+                    reason: Some(format!(
+                        "attempt {} interrupted: {}; attempt {attempt} {}",
+                        interruption.attempt,
+                        interruption.describe(),
+                        mode.describe()
+                    )),
+                    ..Default::default()
+                };
+                let post = self
+                    .transition_in(scope, release_id, ReleaseEventType::Requeued, payload)
+                    .await?;
+                end_dead_attempt_in(&mut *scope.tx(), job).await?;
+                match post {
+                    Some(post) => {
+                        self.offer_in(
+                            scope,
+                            release_id,
+                            attempt,
+                            organisation,
+                            dest,
+                            interruption.kind,
+                        )
+                        .await?;
+                        (AfterInterrupt::Requeued { attempt }, Some(post))
+                    }
+                    None => (AfterInterrupt::JobOnly, None),
+                }
+            }
+            Some((RetryDecision::GiveUp { message }, ..)) => {
+                self.fail_in(scope, job, release_id, message).await?
+            }
+            None => {
+                let message = match reason {
+                    InterruptReason::LeaseExpired => LEASE_EXPIRED.to_string(),
+                    InterruptReason::Drained => {
+                        format!(
+                            "{}: {}",
+                            crate::release_drain::INTERRUPTED,
+                            reason.describe()
+                        )
+                    }
+                };
+                self.fail_in(scope, job, release_id, message).await?
+            }
+        };
+        Ok((after, post))
+    }
+
+    async fn fail_in(
+        &self,
+        scope: &mut mire::TransactionScope<'_>,
+        job: &JobScope,
+        release_id: Uuid,
+        error: String,
+    ) -> anyhow::Result<(AfterInterrupt, Option<PostCommit>)> {
+        let post = self
+            .transition_in(
+                scope,
+                release_id,
+                ReleaseEventType::Failed,
+                EventPayload {
+                    error_message: Some(error.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        end_dead_attempt_in(&mut *scope.tx(), job).await?;
+        discard_plan_in(&mut *scope.tx(), release_id).await?;
+        Ok(match post {
+            Some(post) => (AfterInterrupt::Failed { error }, Some(post)),
+            None => (AfterInterrupt::JobOnly, None),
+        })
+    }
+
+    async fn offer_in(
+        &self,
+        scope: &mut mire::TransactionScope<'_>,
+        release_id: Uuid,
+        attempt: i32,
+        organisation: String,
+        destination_id: Uuid,
+        kind: JobKind,
+    ) -> anyhow::Result<()> {
+        let id = job_id(release_id, attempt);
+        let now: DateTime<Utc> = sqlx::query_scalar!(r#"SELECT now() AS "now!""#)
+            .fetch_one(&mut **scope.tx())
+            .await?;
+        let mut root = scope.load_or_default::<ReleaseJob>(&id).await?;
+        let base = root.version;
+        root.execute(ReleaseJobCommand::Offer {
+            organisation,
+            release_state_id: release_id,
+            attempt,
+            destination_id,
+            kind,
+            at: now,
+        })?;
+        let events = pending(&mut root);
+        scope.save(&mut root).await?;
+        project_all(&id, base, &events, &mut *scope.tx()).await?;
+        Ok(())
+    }
+
+    pub async fn apply_started(&self, job: &JobScope) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT apply_started_at IS NOT NULL AS "started!" FROM release_jobs WHERE id = $1"#,
+            job.job_id,
+        )
+        .fetch_one(&self.db)
+        .await
+        .context("check whether the release job started applying")?)
+    }
+
+    /// An earlier attempt of this job's release recorded `ApplyStarted`, so
+    /// this attempt must not apply again: it re-plans to see what landed.
+    pub async fn prior_apply_started(&self, job: &JobScope) -> anyhow::Result<bool> {
+        let (release_id, attempt) =
+            parse_job_id(&job.job_id).context("a release job id is {release}/{attempt}")?;
+        let started = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM release_jobs
+                   WHERE release_state_id = $1 AND attempt < $2
+                     AND apply_started_at IS NOT NULL
+               ) AS "started!""#,
+            release_id,
+            attempt,
+        )
+        .fetch_one(&self.db)
+        .await
+        .context("check earlier attempts for an apply start")?;
+        Ok(started)
+    }
+
+    /// The attempt the release's open job is offered at, if a requeue left
+    /// one: a retry, which was admitted already.
+    pub async fn retry_attempt(&self, release_id: Uuid) -> anyhow::Result<Option<i32>> {
+        let mut conn = self.db.acquire().await?;
+        open_retry_in(&mut conn, release_id).await
+    }
+
+    /// Another release for the same target is queued for a retry, and goes
+    /// first: it had already started there. The claim checks it again under
+    /// the target lock.
+    pub async fn retry_holds_target(&self, release_id: Uuid) -> anyhow::Result<bool> {
+        let mut conn = self.db.acquire().await?;
+        retry_holds_target_in(&mut conn, release_id).await
     }
 
     async fn transition_in(
@@ -475,6 +800,53 @@ impl ReleaseJobs {
     }
 }
 
+/// Serialises requeues and claims of one target (project and destination),
+/// so a newer release cannot claim it between a retry's requeue and the
+/// check that would have held it back.
+async fn lock_target(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query!(
+        r#"SELECT FROM release_states rs,
+               pg_advisory_xact_lock(hashtextextended(
+                   rs.project_id::text || '/' || rs.destination_id::text, 0))
+           WHERE rs.release_id = $1"#,
+        release_id,
+    )
+    .execute(&mut *conn)
+    .await
+    .context("lock the release's target")?;
+    Ok(())
+}
+
+async fn open_retry_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Result<Option<i32>> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT max(attempt) FROM release_jobs
+           WHERE release_state_id = $1 AND state = 'offered' AND attempt > 1"#,
+        release_id,
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("look up the release's retry")?)
+}
+
+async fn retry_holds_target_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM release_states rs
+               JOIN release_states retry
+                 ON retry.project_id = rs.project_id
+                AND retry.destination_id = rs.destination_id
+                AND retry.release_id <> rs.release_id
+                AND retry.status = 'QUEUED'
+               JOIN release_jobs j ON j.release_state_id = retry.release_id
+               WHERE rs.release_id = $1 AND j.state = 'offered' AND j.attempt > 1
+           ) AS "held!""#,
+        release_id,
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("look for a retry holding the release's target")?)
+}
+
 async fn load(
     scope: &mut mire::TransactionScope<'_>,
     id: &str,
@@ -489,6 +861,44 @@ fn pending(root: &mut AggregateRoot<ReleaseJob>) -> Vec<ReleaseJobEvent> {
     let events = root.take_pending();
     root.restore_pending(events.clone());
     events
+}
+
+/// The dead fence's terraform locks go, so the next attempt never meets
+/// them. So does the release's saved plan once this attempt started applying:
+/// whatever runs the release next without step 3's re-plan (the flag off, an
+/// older server) then refuses instead of applying it a second time.
+async fn end_dead_attempt_in(conn: &mut PgConnection, job: &JobScope) -> anyhow::Result<()> {
+    release_locks_in(&mut *conn, job).await?;
+    sqlx::query!(
+        "DELETE FROM terraform_plans tp
+         USING release_jobs j, release_states rs
+         WHERE j.id = $1 AND j.apply_started_at IS NOT NULL
+           AND rs.release_id = j.release_state_id
+           AND tp.release_intent_id = rs.release_intent_id
+           AND tp.destination_id = rs.destination_id",
+        job.job_id,
+    )
+    .execute(&mut *conn)
+    .await
+    .context("discard the saved plan of an apply that had started")?;
+    Ok(())
+}
+
+/// A release that ends failed never applies its saved plan, which can hold
+/// every secret its state does, so it goes now rather than at the prune.
+async fn discard_plan_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query!(
+        "DELETE FROM terraform_plans tp
+         USING release_states rs
+         WHERE rs.release_id = $1
+           AND tp.release_intent_id = rs.release_intent_id
+           AND tp.destination_id = rs.destination_id",
+        release_id,
+    )
+    .execute(&mut *conn)
+    .await
+    .context("discard the saved plan of a failed release")?;
+    Ok(())
 }
 
 async fn release_locks_in(conn: &mut PgConnection, job: &JobScope) -> anyhow::Result<u64> {
@@ -755,9 +1165,11 @@ pub struct ReleaseJobWatchdog {
 }
 
 impl ReleaseJobWatchdog {
-    pub fn new(state: &State) -> Self {
+    pub fn new(state: &State, mode: ReleaseJobsMode) -> Self {
         Self {
-            jobs: state.release_jobs(),
+            jobs: state
+                .release_jobs()
+                .with_retries(mode == ReleaseJobsMode::On),
             state: state.clone(),
         }
     }
@@ -777,14 +1189,12 @@ impl Component for ReleaseJobWatchdog {
                 _ = interval.tick() => {}
             }
             match self.jobs.expire_overdue().await {
-                Ok(failed) => {
-                    for release_id in failed {
-                        crate::release_reaper::notify_failed(
-                            &self.state,
-                            release_id,
-                            LEASE_EXPIRED,
-                        )
-                        .await;
+                Ok(expired) => {
+                    for e in expired {
+                        if let AfterInterrupt::Failed { error } = &e.after {
+                            crate::release_reaper::notify_failed(&self.state, e.release_id, error)
+                                .await;
+                        }
                     }
                 }
                 Err(e) => tracing::error!("release job watchdog error: {e:#}"),

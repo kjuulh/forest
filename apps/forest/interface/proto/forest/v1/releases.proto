@@ -224,6 +224,11 @@ message ReleaseStepState {
   optional string started_at = 8;
   optional string completed_at = 9;
   optional string error_message = 10;
+  // The step's current or last attempt. Absent until an interrupted step is
+  // retried; then 2 or 3.
+  optional int32 attempt = 11;
+  // Why each earlier attempt was interrupted, oldest first.
+  repeated string interruptions = 12;
 }
 
 message DestinationState {

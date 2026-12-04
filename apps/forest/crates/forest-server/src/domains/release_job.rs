@@ -22,12 +22,45 @@ impl JobKind {
 #[serde(rename_all = "snake_case")]
 pub enum InterruptReason {
     LeaseExpired,
+    /// The holder's replica shut down and stopped the step at the end of its
+    /// drain window.
+    Drained,
 }
 
 impl InterruptReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LeaseExpired => "lease_expired",
+            Self::Drained => "drained",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::LeaseExpired => "its forest-server replica stopped renewing its lease",
+            Self::Drained => "its forest-server replica shut down before the step finished",
+        }
+    }
+}
+
+/// How the step's process (terraform) ended. A process that exited on SIGINT
+/// wrote its state and released its lock; a killed one may have done neither.
+/// `Unknown` when nobody watched it end, as when a lease expires.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TofuExit {
+    Graceful,
+    Killed,
+    #[default]
+    Unknown,
+}
+
+impl TofuExit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Graceful => "graceful",
+            Self::Killed => "killed",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -74,6 +107,8 @@ pub enum ReleaseJobEvent {
     Interrupted {
         fence: i64,
         reason: InterruptReason,
+        #[serde(default)]
+        tofu_exit: TofuExit,
         at: DateTime<Utc>,
     },
 }
@@ -196,6 +231,12 @@ pub enum ReleaseJobCommand {
         reason: InterruptReason,
         at: DateTime<Utc>,
     },
+    Interrupt {
+        fence: i64,
+        reason: InterruptReason,
+        tofu_exit: TofuExit,
+        at: DateTime<Utc>,
+    },
 }
 
 impl ReleaseJob {
@@ -295,9 +336,116 @@ impl mire::Command for ReleaseJobCommand {
                     return Ok(vec![]);
                 }
                 job.holding(fence)?;
-                Ok(vec![ReleaseJobEvent::Interrupted { fence, reason, at }])
+                Ok(vec![ReleaseJobEvent::Interrupted {
+                    fence,
+                    reason,
+                    tofu_exit: TofuExit::Unknown,
+                    at,
+                }])
+            }
+            ReleaseJobCommand::Interrupt {
+                fence,
+                reason,
+                tofu_exit,
+                at,
+            } => {
+                if job.status == JobStatus::Interrupted && job.fence == Some(fence) {
+                    return Ok(vec![]);
+                }
+                job.holding(fence)?;
+                Ok(vec![ReleaseJobEvent::Interrupted {
+                    fence,
+                    reason,
+                    tofu_exit,
+                    at,
+                }])
             }
         }
+    }
+}
+
+/// Every job of one release_state counts, whatever its kind.
+pub const MAX_ATTEMPTS: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interruption {
+    pub kind: JobKind,
+    pub attempt: i32,
+    pub reason: InterruptReason,
+    pub tofu_exit: TofuExit,
+    pub apply_started: bool,
+    pub prior_apply_started: bool,
+}
+
+/// What the next attempt does. The attempt itself works it out again from
+/// the jobs before it (see `prior_apply_started`); this names it for the
+/// release's events and for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryMode {
+    /// Plan again; plans have no side effects.
+    Replan,
+    /// Run the step as its first attempt did: apply the saved plan if there is
+    /// one, which nothing has touched because apply never started.
+    Rerun,
+    /// Apply had started, so re-plan only. An empty plan means the apply
+    /// landed; anything left fails the release for a human to review.
+    Verify,
+}
+
+impl RetryMode {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Replan => "plans again",
+            Self::Rerun => "runs the step again",
+            Self::Verify => "re-plans to check what the interrupted apply left",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryDecision {
+    Retry { attempt: i32, mode: RetryMode },
+    GiveUp { message: String },
+}
+
+impl Interruption {
+    pub fn describe(&self) -> String {
+        format!(
+            "{} step: {} (terraform exit: {})",
+            self.kind.as_str(),
+            self.reason.describe(),
+            self.tofu_exit.as_str()
+        )
+    }
+}
+
+/// At most [`MAX_ATTEMPTS`] jobs per release_state, and at most one more
+/// after any job that recorded `ApplyStarted`. `tofu_exit` is recorded but
+/// does not change the decision: a non-empty re-plan fails either way.
+pub fn decide_retry(interruption: &Interruption) -> RetryDecision {
+    let give_up = |why: &str| RetryDecision::GiveUp {
+        message: format!(
+            "interrupted {} times; last: {}{why}",
+            interruption.attempt,
+            interruption.describe()
+        ),
+    };
+    if interruption.prior_apply_started {
+        return give_up(
+            "; an earlier attempt had started applying, and it is retried only once after that",
+        );
+    }
+    if interruption.attempt >= MAX_ATTEMPTS {
+        return give_up("");
+    }
+    let mode = match (interruption.kind, interruption.apply_started) {
+        (JobKind::Plan, _) => RetryMode::Replan,
+        (JobKind::Apply, false) => RetryMode::Rerun,
+        (JobKind::Apply, true) => RetryMode::Verify,
+    };
+    RetryDecision::Retry {
+        attempt: interruption.attempt + 1,
+        mode,
     }
 }
 

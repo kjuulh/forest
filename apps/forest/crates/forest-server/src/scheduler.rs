@@ -16,7 +16,7 @@ use crate::{
         logger::DestinationLogger,
         terraformv1::{TerraformStateStore, TerraformStateStoreState, report_stale_lock_check},
     },
-    domains::release_job::{JobKind, Outcome},
+    domains::release_job::{InterruptReason, JobKind, Outcome},
     release_drain::ReleaseDrain,
     runner_manager::RunnerManager,
     secret_refs,
@@ -30,7 +30,8 @@ use crate::{
         },
         release_finalizer,
         release_jobs::{
-            self, Completion, JobScope, LeaseKeeper, ReleaseJobs, ReleaseJobsMode, ReleaseJobsState,
+            self, AfterInterrupt, Completion, JobScope, LeaseKeeper, ReleaseJobs, ReleaseJobsMode,
+            ReleaseJobsState,
         },
         release_logs_registry::{ReleaseLogsRegistry, ReleaseLogsRegistryState},
         release_registry::{ReleaseItem, ReleaseRegistry, ReleaseRegistryState},
@@ -99,8 +100,18 @@ impl Scheduler {
 
     pub fn with_release_jobs(mut self, mode: ReleaseJobsMode, run_cap: Duration) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("configured before it runs");
+        inner.release_jobs = inner
+            .release_jobs
+            .clone()
+            .with_retries(mode == ReleaseJobsMode::On);
         inner.release_jobs_mode = mode;
         inner.run_cap = run_cap;
+        self
+    }
+
+    pub fn with_destinations(mut self, destinations: DestinationServices) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("configured before it runs");
+        inner.destinations = destinations;
         self
     }
 
@@ -151,17 +162,41 @@ impl SchedulerInner {
             .await?
             .context("failed to find a destination")?;
 
-        match crate::services::supersede::collapse_queue(
-            &self.release_event_store,
-            &self.policy_registry,
-            &self.nats,
-            release_id,
-            release_state.project_id,
-            release_state.destination_id,
-            &dest.environment,
-        )
-        .await
+        let retry = match self.release_jobs_mode {
+            ReleaseJobsMode::On => self.release_jobs.retry_attempt(release_id).await?,
+            ReleaseJobsMode::Off => None,
+        };
+        if let Some(attempt) = retry {
+            tracing::info!(
+                %release_id,
+                attempt,
+                "retrying an interrupted release step: it was admitted already, so supersede, \
+                 soak and the plan guard are skipped"
+            );
+        } else if self.release_jobs_mode == ReleaseJobsMode::On
+            && self.release_jobs.retry_holds_target(release_id).await?
         {
+            tracing::debug!(
+                %release_id,
+                "leaving release queued: an interrupted release for the same target retries first"
+            );
+            return Ok(());
+        }
+
+        match if retry.is_some() {
+            Ok(crate::services::supersede::Verdict::Proceed)
+        } else {
+            crate::services::supersede::collapse_queue(
+                &self.release_event_store,
+                &self.policy_registry,
+                &self.nats,
+                release_id,
+                release_state.project_id,
+                release_state.destination_id,
+                &dest.environment,
+            )
+            .await
+        } {
             Ok(crate::services::supersede::Verdict::Proceed) => {}
             Ok(crate::services::supersede::Verdict::Superseded) => {
                 tracing::info!(
@@ -239,7 +274,7 @@ impl SchedulerInner {
                 .await?;
             return Ok(());
         }
-        for eval in &evaluations {
+        for eval in evaluations.iter().filter(|_| retry.is_none()) {
             if !eval.passed && eval.policy_type == PolicyType::SoakTime {
                 tracing::debug!(
                     %release_id,
@@ -252,13 +287,14 @@ impl SchedulerInner {
             }
         }
 
-        if crate::services::plan_guard::waits_for_outstanding_plan(
-            &self.release_event_store.db,
-            &self.nats,
-            &self.policy_registry,
-            &release_state,
-        )
-        .await
+        if retry.is_none()
+            && crate::services::plan_guard::waits_for_outstanding_plan(
+                &self.release_event_store.db,
+                &self.nats,
+                &self.policy_registry,
+                &release_state,
+            )
+            .await
         {
             return Ok(());
         }
@@ -761,8 +797,12 @@ impl SchedulerInner {
                         .await?;
                 }
             } else {
-                dest_svc.prepare(&logger, &release_item, &dest).await?;
-                dest_svc.release(&logger, &release_item, &dest).await?;
+                if self.release_jobs.prior_apply_started(&job).await? {
+                    verify_interrupted_apply(dest_svc, &logger, &release_item, &dest).await?;
+                } else {
+                    dest_svc.prepare(&logger, &release_item, &dest).await?;
+                    dest_svc.release(&logger, &release_item, &dest).await?;
+                }
 
                 if let Err(e) = crate::services::release_health::seed_pending(
                     &self.release_event_store.db,
@@ -821,6 +861,30 @@ impl SchedulerInner {
             return Ok(());
         }
 
+        if let Err(e) = &result
+            && !capped
+            && self.release_jobs.retries()
+            && let Some(tofu_exit) = crate::release_drain::interruption(e)
+        {
+            let after = self
+                .release_jobs
+                .interrupt(job, InterruptReason::Drained, tofu_exit)
+                .await?;
+            drop(keeper);
+            tracing::warn!(
+                %release_id,
+                job_id = %job.job_id,
+                destination,
+                ?after,
+                "release step interrupted by this replica's shutdown: {e:#}"
+            );
+            if let Some(AfterInterrupt::Failed { error }) = after {
+                self.notify_outcome(release_item, ReleaseStatus::Failed, Some(&error))
+                    .await;
+            }
+            return Ok(());
+        }
+
         let (outcome, error) = match &result {
             Ok(()) => (Outcome::Succeeded, None),
             Err(e) if capped => (
@@ -857,19 +921,29 @@ impl SchedulerInner {
                 ReleaseStatus::Failed
             }
         };
+        self.notify_outcome(release_item, status, error.as_deref())
+            .await;
+        Ok(())
+    }
+
+    async fn notify_outcome(
+        &self,
+        release_item: &ReleaseItem,
+        status: ReleaseStatus,
+        error: Option<&str>,
+    ) {
         if let Err(e) = release_finalizer::send_notification(
             &self.release_registry,
             &self.notification_registry,
             &self.destination_registry,
             release_item,
             status,
-            error.as_deref(),
+            error,
         )
         .await
         {
             tracing::warn!("failed to create release notification: {e:#}");
         }
-        Ok(())
     }
 
     async fn fail_before_start(
@@ -987,6 +1061,44 @@ async fn sweep_queued(inner: &SchedulerInner) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+pub const INTERRUPTED_AFTER_APPLY_STARTED: &str = "apply was interrupted after it started";
+
+/// An earlier attempt was interrupted after it had started applying. Applying
+/// its plan again could apply something nobody approved over a half-written
+/// state, so re-plan only: nothing left means the apply had landed.
+async fn verify_interrupted_apply(
+    dest_svc: &crate::destinations::DestinationService,
+    logger: &DestinationLogger,
+    release_item: &ReleaseItem,
+    dest: &forest_models::Destination,
+) -> anyhow::Result<()> {
+    logger.log_stdout(
+        "forest: an earlier attempt was interrupted while applying; re-planning to see what it left",
+    );
+    match dest_svc
+        .remaining_changes(logger, release_item, dest)
+        .await?
+    {
+        Some(0) => {
+            logger.log_stdout(
+                "forest: converged on retry: the interrupted apply had landed and nothing is left \
+                 to apply",
+            );
+            Ok(())
+        }
+        Some(remaining) => anyhow::bail!(
+            "{INTERRUPTED_AFTER_APPLY_STARTED}; the re-plan has {remaining} change{} left; review \
+             it and release again",
+            if remaining == 1 { "" } else { "s" }
+        ),
+        None => anyhow::bail!(
+            "{INTERRUPTED_AFTER_APPLY_STARTED}, and destination type {} cannot re-plan to check \
+             what landed; review it and release again",
+            dest.destination_type
+        ),
+    }
 }
 
 struct AbortOnDrop(tokio::task::AbortHandle);

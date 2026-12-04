@@ -218,7 +218,7 @@ impl ServeCommand {
             drain: drain.clone(),
         })
         .and(state.terraform_v1_server(self.terraform_host))
-        .and(ReleaseJobWatchdog::new(state))
+        .and(ReleaseJobWatchdog::new(state, self.release_jobs))
         .and(ReplicaHeartbeat::new(state.db.clone(), drain.clone()))
         .and(LifecycleDriver::new(drain.clone()))
         .and(TempDirCleanup::new(state.temp_cleanup.clone()));

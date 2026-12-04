@@ -15,6 +15,7 @@ pub enum ReleaseEventType {
     Cancelled,
     TimedOut,
     Superseded,
+    Requeued,
 }
 
 impl ReleaseEventType {
@@ -28,6 +29,7 @@ impl ReleaseEventType {
             Self::Cancelled => "release.cancelled",
             Self::TimedOut => "release.timed_out",
             Self::Superseded => "release.superseded",
+            Self::Requeued => "release.requeued",
         }
     }
 
@@ -41,6 +43,7 @@ impl ReleaseEventType {
             Self::Cancelled => "CANCELLED",
             Self::TimedOut => "TIMED_OUT",
             Self::Superseded => "SUPERSEDED",
+            Self::Requeued => "QUEUED",
         }
     }
 
@@ -54,6 +57,7 @@ impl ReleaseEventType {
             Self::Cancelled => &["QUEUED", "ASSIGNED", "RUNNING"],
             Self::TimedOut => &["ASSIGNED", "RUNNING"],
             Self::Superseded => &["QUEUED"],
+            Self::Requeued => &["ASSIGNED", "RUNNING"],
         }
     }
 }
@@ -398,6 +402,18 @@ impl ReleaseEventStore {
                 .execute(&mut *conn)
                 .await?;
             }
+            ReleaseEventType::Requeued => {
+                sqlx::query!(
+                    "UPDATE release_states SET
+                        status = $2, runner_id = NULL, assigned_at = NULL, started_at = NULL,
+                        last_heartbeat_at = NULL, error_message = NULL, updated_at = now()
+                     WHERE release_id = $1",
+                    release_id,
+                    target_status,
+                )
+                .execute(&mut *conn)
+                .await?;
+            }
             ReleaseEventType::Requested => {
                 unreachable!("Requested is handled by create_release")
             }
@@ -467,6 +483,13 @@ impl ReleaseEventStore {
         if let Some(organisation) = organisation {
             let org_subject = format!("forest.events.{organisation}");
             let _ = self.nats.publish(org_subject, "".into()).await;
+        }
+
+        if event_type == ReleaseEventType::Requeued {
+            let _ = self
+                .nats
+                .publish("forest.release.queued", release_id.to_string().into())
+                .await;
         }
 
         if matches!(
@@ -614,6 +637,19 @@ impl ReleaseEventStore {
                      AND active.destination_id = rs.destination_id
                      AND active.status IN ('ASSIGNED', 'RUNNING')
                )
+               AND (EXISTS (
+                   SELECT 1 FROM release_jobs own
+                   WHERE own.release_state_id = rs.release_id
+                     AND own.state = 'offered' AND own.attempt > 1
+               ) OR NOT EXISTS (
+                   SELECT 1 FROM release_states retry
+                   JOIN release_jobs j ON j.release_state_id = retry.release_id
+                   WHERE retry.project_id = rs.project_id
+                     AND retry.destination_id = rs.destination_id
+                     AND retry.release_id <> rs.release_id
+                     AND retry.status = 'QUEUED'
+                     AND j.state = 'offered' AND j.attempt > 1
+               ))
              ORDER BY rs.updated_at, rs.queued_at, rs.release_id
              LIMIT $1
              FOR UPDATE SKIP LOCKED",
@@ -623,6 +659,33 @@ impl ReleaseEventStore {
         .await?;
 
         Ok(rows)
+    }
+
+    /// Each release's requeues, oldest first, as the reason each attempt was
+    /// interrupted. Reads only `release.requeued`, so event types it does not
+    /// know are left alone.
+    pub async fn requeues(
+        &self,
+        release_ids: &[Uuid],
+    ) -> anyhow::Result<std::collections::HashMap<Uuid, Vec<String>>> {
+        let rows = sqlx::query!(
+            r#"SELECT release_id, payload->>'reason' AS "reason"
+               FROM release_events
+               WHERE release_id = ANY($1) AND event_type = 'release.requeued'
+               ORDER BY sequence"#,
+            release_ids,
+        )
+        .fetch_all(&self.db)
+        .await
+        .context("read the releases' requeues")?;
+        let mut requeues: std::collections::HashMap<Uuid, Vec<String>> = Default::default();
+        for row in rows {
+            requeues
+                .entry(row.release_id)
+                .or_default()
+                .push(row.reason.unwrap_or_default());
+        }
+        Ok(requeues)
     }
 
     pub async fn next_queued_for_destination(
