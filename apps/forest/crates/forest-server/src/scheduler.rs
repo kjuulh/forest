@@ -16,6 +16,7 @@ use crate::{
         logger::DestinationLogger,
         terraformv1::{TerraformStateStore, TerraformStateStoreState, report_stale_lock_check},
     },
+    domains::release_job::{JobKind, Outcome},
     release_drain::ReleaseDrain,
     runner_manager::RunnerManager,
     secret_refs,
@@ -28,6 +29,9 @@ use crate::{
             EventPayload, ReleaseEventStore, ReleaseEventStoreState, ReleaseEventType,
         },
         release_finalizer,
+        release_jobs::{
+            self, Completion, JobScope, LeaseKeeper, ReleaseJobs, ReleaseJobsMode, ReleaseJobsState,
+        },
         release_logs_registry::{ReleaseLogsRegistry, ReleaseLogsRegistryState},
         release_registry::{ReleaseItem, ReleaseRegistry, ReleaseRegistryState},
         release_token_registry::{
@@ -52,6 +56,9 @@ struct SchedulerInner {
     nats: async_nats::Client,
     disable_in_process: bool,
     drain: ReleaseDrain,
+    release_jobs: ReleaseJobs,
+    release_jobs_mode: ReleaseJobsMode,
+    run_cap: Duration,
 }
 
 pub struct Scheduler {
@@ -82,9 +89,19 @@ impl Scheduler {
                 nats: state.nats.clone(),
                 disable_in_process,
                 drain,
+                release_jobs: state.release_jobs(),
+                release_jobs_mode: ReleaseJobsMode::Off,
+                run_cap: release_jobs::DEFAULT_RUN_CAP,
             }),
             nats: state.nats.clone(),
         }
+    }
+
+    pub fn with_release_jobs(mut self, mode: ReleaseJobsMode, run_cap: Duration) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("configured before it runs");
+        inner.release_jobs_mode = mode;
+        inner.run_cap = run_cap;
+        self
     }
 
     pub fn drain(&self) -> &ReleaseDrain {
@@ -448,44 +465,87 @@ impl SchedulerInner {
 
         tracing::info!(%release_id, destination = %dest.name, "assigning release to in-process executor");
 
-        if let Err(e) = self
-            .release_event_store
-            .emit_event(
-                release_id,
-                ReleaseEventType::Assigned,
-                EventPayload {
-                    runner_id: Some("in-process".into()),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-        {
-            tracing::debug!(%release_id, "skipping release (already transitioned): {e}");
-            return Ok(());
-        }
+        let job = match self.release_jobs_mode {
+            ReleaseJobsMode::On => {
+                let claim_sent = tokio::time::Instant::now();
+                let kind = if release_state.mode == "plan" {
+                    JobKind::Plan
+                } else {
+                    JobKind::Apply
+                };
+                let owner = format!("embedded:{}", crate::replicas::replica_name());
+                match self
+                    .release_jobs
+                    .offer_and_claim(release_id, kind, &owner, "in-process")
+                    .await?
+                {
+                    Some(job) => {
+                        let keeper =
+                            LeaseKeeper::start(self.release_jobs.clone(), job.clone(), claim_sent);
+                        Some((job, keeper))
+                    }
+                    None => return Ok(()),
+                }
+            }
+            ReleaseJobsMode::Off => {
+                if let Err(e) = self
+                    .release_event_store
+                    .emit_event(
+                        release_id,
+                        ReleaseEventType::Assigned,
+                        EventPayload {
+                            runner_id: Some("in-process".into()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    tracing::debug!(%release_id, "skipping release (already transitioned): {e}");
+                    return Ok(());
+                }
 
-        tracing::debug!(%release_id, "transitioning to RUNNING (in-process)");
-        self.release_event_store
-            .emit_event(
-                release_id,
-                ReleaseEventType::Started,
-                EventPayload::default(),
-                None,
-            )
-            .await?;
+                tracing::debug!(%release_id, "transitioning to RUNNING (in-process)");
+                self.release_event_store
+                    .emit_event(
+                        release_id,
+                        ReleaseEventType::Started,
+                        EventPayload::default(),
+                        None,
+                    )
+                    .await?;
+                None
+            }
+        };
 
-        let dest_svc = self
-            .destinations
-            .get_destination(
-                &dest.destination_type.organisation,
-                &dest.destination_type.name,
-                dest.destination_type.version,
-            )
-            .context(anyhow::anyhow!(
-                "no implementation of: {} exists",
-                dest.destination_type
-            ))?;
+        let dest_svc = self.destinations.get_destination(
+            &dest.destination_type.organisation,
+            &dest.destination_type.name,
+            dest.destination_type.version,
+        );
+        let (dest_svc, job) = match (dest_svc, job) {
+            (Some(dest_svc), job) => (dest_svc, job),
+            (None, job) => {
+                let missing =
+                    anyhow::anyhow!("no implementation of: {} exists", dest.destination_type);
+                let Some((job, keeper)) = job else {
+                    return Err(missing);
+                };
+                let logger =
+                    DestinationLogger::new(release_item.clone(), self.release_log_registry.clone());
+                return self
+                    .finish_job(
+                        &job,
+                        keeper,
+                        Err(missing),
+                        false,
+                        &release_item,
+                        &logger,
+                        &dest.name,
+                    )
+                    .await;
+            }
+        };
 
         let purpose = secret_refs::release_purpose(release_id, &dest.name);
         let resolved = secret_refs::resolve_destination(
@@ -503,6 +563,21 @@ impl SchedulerInner {
                         .map(|r| r.masks.clone())
                         .unwrap_or_default(),
                 );
+
+        if let Some((job, keeper)) = job {
+            return self
+                .run_job(
+                    job,
+                    keeper,
+                    dest_svc,
+                    dest,
+                    release_item,
+                    logger,
+                    resolved,
+                    release_state.mode == "plan",
+                )
+                .await;
+        }
 
         let heartbeat_token = tokio_util::sync::CancellationToken::new();
         let _heartbeat_stops_with_this_task = heartbeat_token.clone().drop_guard();
@@ -632,6 +707,171 @@ impl SchedulerInner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_job(
+        &self,
+        job: JobScope,
+        keeper: LeaseKeeper,
+        dest_svc: &crate::destinations::DestinationService,
+        dest: forest_models::Destination,
+        release_item: ReleaseItem,
+        logger: DestinationLogger,
+        resolved: anyhow::Result<secret_refs::Resolved>,
+        is_plan_mode: bool,
+    ) -> anyhow::Result<()> {
+        let release_id = release_item.id;
+        let stop = CancellationToken::new();
+        let capped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _stop_watch = tokio::spawn({
+            let (lost, stop, capped, run_cap) = (
+                keeper.lost.clone(),
+                stop.clone(),
+                capped.clone(),
+                self.run_cap,
+            );
+            async move {
+                tokio::select! {
+                    _ = lost.cancelled() => {}
+                    _ = tokio::time::sleep(run_cap) => {
+                        capped.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                stop.cancel();
+            }
+        })
+        .abort_handle();
+        let _stop_watch = AbortOnDrop(_stop_watch);
+
+        let current = release_jobs::CurrentJob {
+            job: job.clone(),
+            jobs: self.release_jobs.clone(),
+        };
+        let work = release_jobs::with_job(Some(current), async {
+            let resolved = resolved?;
+            secret_refs::log_used(&logger, &resolved);
+            if is_plan_mode {
+                if !dest_svc.supports_plan() {
+                    dest_svc.prepare(&logger, &release_item, &dest).await?;
+                }
+                let plan_output = dest_svc.plan(&logger, &release_item, &dest).await?;
+                if let Some(output) = plan_output {
+                    let output = logger.mask(&output);
+                    self.release_jobs
+                        .write_plan_output(&job, release_id, &output)
+                        .await?;
+                }
+            } else {
+                dest_svc.prepare(&logger, &release_item, &dest).await?;
+                dest_svc.release(&logger, &release_item, &dest).await?;
+
+                if let Err(e) = crate::services::release_health::seed_pending(
+                    &self.release_event_store.db,
+                    &self.nats,
+                    release_item.release_intent_id,
+                    release_item.id,
+                    &dest.name,
+                    &dest.environment,
+                    &dest.organisation,
+                    &release_item.project,
+                )
+                .await
+                {
+                    tracing::warn!(%release_id, error = %e, "failed to seed health observation");
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let result = self.drain.run_release_stoppable(work, stop).await;
+
+        let capped = capped.load(std::sync::atomic::Ordering::SeqCst);
+        self.finish_job(
+            &job,
+            keeper,
+            result,
+            capped,
+            &release_item,
+            &logger,
+            &dest.name,
+        )
+        .await
+    }
+
+    /// Reports the run's result through the job's fence, unless the holder
+    /// lost its lease: then it reports nothing and the watchdog fails the
+    /// release. The lease is kept until the outcome is recorded.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_job(
+        &self,
+        job: &JobScope,
+        keeper: LeaseKeeper,
+        result: anyhow::Result<()>,
+        capped: bool,
+        release_item: &ReleaseItem,
+        logger: &DestinationLogger,
+        destination: &str,
+    ) -> anyhow::Result<()> {
+        let release_id = release_item.id;
+        if keeper.lost.is_cancelled() {
+            tracing::warn!(
+                %release_id,
+                job_id = %job.job_id,
+                fence = job.fence,
+                "release job lost its lease: reporting nothing, the lease watchdog fails it"
+            );
+            return Ok(());
+        }
+
+        let (outcome, error) = match &result {
+            Ok(()) => (Outcome::Succeeded, None),
+            Err(e) if capped => (
+                Outcome::Failed,
+                Some(logger.mask(&format!(
+                    "the release ran longer than the run cap of {} minutes \
+                     (FOREST_RELEASE_JOB_RUN_CAP_MINUTES) and was interrupted: {e:#}",
+                    self.run_cap.as_secs() / 60
+                ))),
+            ),
+            Err(e) => (Outcome::Failed, Some(logger.mask(&format!("{e:#}")))),
+        };
+        let completion = self
+            .release_jobs
+            .complete(job, outcome, error.clone())
+            .await?;
+        drop(keeper);
+        if completion != Completion::Released {
+            return Ok(());
+        }
+
+        let status = match outcome {
+            Outcome::Succeeded => {
+                tracing::info!(%release_id, destination, "release succeeded (in-process job)");
+                ReleaseStatus::Succeeded
+            }
+            Outcome::Failed => {
+                tracing::warn!(
+                    %release_id,
+                    destination,
+                    "release failed (in-process job): {}",
+                    error.as_deref().unwrap_or_default()
+                );
+                ReleaseStatus::Failed
+            }
+        };
+        if let Err(e) = release_finalizer::send_notification(
+            &self.release_registry,
+            &self.notification_registry,
+            &self.destination_registry,
+            release_item,
+            status,
+            error.as_deref(),
+        )
+        .await
+        {
+            tracing::warn!("failed to create release notification: {e:#}");
+        }
+        Ok(())
+    }
+
     async fn fail_before_start(
         &self,
         release_item: &ReleaseItem,
@@ -747,6 +987,14 @@ async fn sweep_queued(inner: &SchedulerInner) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub trait SchedulerState {

@@ -5,7 +5,7 @@ description: A forest process stops claiming before it is stopped and a deploy w
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/release_drain.rs
 tags: [releases, forest-server, runners, deployment, ecs, terraform]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-03T23:30:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-04T09:00:00Z }
 ---
 
 **A deploy, restart or loss of a forest-server replica should never kill a running plan or apply. Forest gets there in steps. The first: a replica stops claiming before it is stopped, and a deploy waits up to 20 minutes for the step it holds.**
@@ -60,11 +60,23 @@ Those take the SIGTERM path, and on Fargate that drain is about 85 seconds. A st
 
 A superseded replica keeps running, on the old code, for as long as its step takes: it still serves gRPC and the Terraform state backend, and runs its reapers and sweepers. So **database migrations stay expand-only across one deploy**: the previous version must keep working against the new schema. Stopping a superseded replica's background loops is a possible follow-up.
 
+### Step 2: a release step is a leased, fenced job
+
+Behind `FOREST_RELEASE_JOBS=on` (default off), each in-process plan or apply is a `forest-release-job` stream, `{release_id}/{attempt}`, projected to `release_jobs`. Interrupted still means Failed.
+
+- **Claim, complete and expire are each one transaction**, which also records the release's transition (`emit_event_in`). NATS is told after commit. Lock order everywhere: `release_jobs` → `release_states` → `terraform_state_locks`.
+- **The lease** is `leased_until` plus a `fence` (the claim's stream version) on the projection, renewed every 10 seconds without an event. The holder stops its own Terraform once no renewal it sent has succeeded for 30 seconds, and reports nothing. Any replica expires a lease 30 seconds after it ran out, by database time, and fails the release. The holder is dead about 40 seconds before that.
+- **Fencing reaches Terraform.** The state credential's principal is `job:<id>@<fence>`. State write, lock and unlock, the saved plan, the plan output and the `ApplyStarted` marker each check the fence with a share lock on the job row inside their own transaction. A job's locks are removed only by compare-and-delete on that principal.
+- **Attempts survive a rollback from step 3.** A claim takes the release's open offered attempt, or else the one after its highest, or else attempt 1. So this code also claims a retry that a step-3 server queued, as a fresh attempt through normal admission. The reaper skips a release only while a job holds it (`claimed`). An offered job left behind by a run without jobs does not hide that run from the reaper. This code does not apply step 3's retry rules. Step 3 discards the saved plan once `ApplyStarted` is recorded, so when this code claims such a retry, a stage that was planned and approved finds no saved plan. It fails safely with "Refusing to re-plan and apply something nobody approved — re-run the release". A deploy without a plan stage re-plans, as a re-run does.
+- **Run cap.** A live lease shows the process is alive, not that Terraform is progressing, so the holder interrupts and fails its own step after `FOREST_RELEASE_JOB_RUN_CAP_MINUTES` (default 180). The reaper skips job-backed releases, decided in its SQL.
+- **Rollback.** The migration only adds a table. `release_states` keeps `runner_id = in-process` and its heartbeat columns. Older servers accept a `job:` credential, because the principal is opaque to verification, but they read its lock as an operator's and never clear it, and their reaper still times out a job-backed step after an hour. Turning the flag off is the first rollback; the lease watchdog runs either way.
+- **Accepted cost.** If the database is unreachable for more than 30 seconds, every holder stops its Terraform.
+
 ## Steps
 
 1. **forest-server deploys wait for in-flight steps** (this change): the lifecycle contract, the claim guard and gate, the ECS adapter, `TF_HTTP_RETRY_MAX=10` and `TF_HTTP_RETRY_WAIT_MAX=30` so a state call that hits a rolling replica is retried, the deploy wait, and task-role IAM in infrastructure-platform.
-2. A `forest-release-job` mire aggregate per step attempt: claims by optimistic concurrency, a lease with a fence, guarded heartbeat, expiry and completion. Interrupted still means Failed.
-3. Interrupted steps are retryable. A plan is re-planned. An apply is re-applied from its saved plan only if it never started; otherwise it is re-planned, and a changed plan goes back to approval. The state backend is fenced, and a dead fence's locks are released.
+2. **Release steps are leased, fenced jobs** (behind `FOREST_RELEASE_JOBS`; see above): the `forest-release-job` aggregate, the guarded heartbeat, expiry and completion, the fenced state backend, and lock release on expiry. Interrupted still means Failed.
+3. Interrupted steps are retryable. A plan is re-planned. An apply is re-applied from its saved plan only if it never started (`ApplyStarted`); otherwise it is re-planned, and a changed plan goes back to approval. `FOREST_RELEASE_JOBS` is removed once jobs have soaked.
 4. Separate `forest-runner` processes claim steps over gRPC, with no database access.
 5. The runner ECS service in infrastructure-platform; embedded execution is then turned off in prod.
 6. Metrics (oldest offered step, lease expiries, in-flight count) and alerts.
@@ -73,4 +85,4 @@ Scaling stays with the platform: Forest exposes metrics and never scales itself.
 
 ## Status
 
-Draft. Step 1 is in review. Before it reaches prod it is verified on dev: a deploy during a long apply, and `--force-new-deployment` with the same task definition, both wait for the protected task.
+Draft. Steps 1 and 2 are in review. Step 2 rolls out on dev with the flag on first: a deploy during a 10-minute apply, a replica stopped mid-apply, and a rollback during a job-backed apply. Before it reaches prod it is verified on dev: a deploy during a long apply, and `--force-new-deployment` with the same task definition, both wait for the protected task.

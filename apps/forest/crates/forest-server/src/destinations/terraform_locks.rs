@@ -12,6 +12,7 @@ pub const LEGACY_LOCK_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 const IN_PROCESS_PREFIX: &str = "release:";
 const RUNNER_PREFIX: &str = "runner:";
+const JOB_PREFIX: &str = "job:";
 
 const TERMINAL_STATUSES: &[&str] = &[
     "SUCCEEDED",
@@ -49,6 +50,11 @@ pub enum Holder {
         release_id: Option<Uuid>,
         runner: String,
     },
+    Job {
+        release_id: Uuid,
+        job_id: String,
+        fence: i64,
+    },
     Operator {
         principal: String,
     },
@@ -72,6 +78,17 @@ impl Holder {
                     replica: replica.filter(|r| !r.is_empty()),
                 };
             }
+        }
+        if let Some(rest) = principal.strip_prefix(JOB_PREFIX)
+            && let Some((job_id, fence)) = rest.rsplit_once('@')
+            && let Ok(fence) = fence.parse()
+            && let Some((release_id, _)) = crate::domains::release_job::parse_job_id(job_id)
+        {
+            return Holder::Job {
+                release_id,
+                job_id: job_id.to_string(),
+                fence,
+            };
         }
         if let Some(rest) = principal.strip_prefix(RUNNER_PREFIX) {
             return match rest
@@ -97,6 +114,7 @@ impl Holder {
         match self {
             Holder::InProcessRelease { release_id, .. } => Some(*release_id),
             Holder::RunnerRelease { release_id, .. } => *release_id,
+            Holder::Job { release_id, .. } => Some(*release_id),
             _ => None,
         }
     }
@@ -126,6 +144,9 @@ impl Holder {
                 release_id: None,
                 runner,
             } => format!("forest runner {runner}"),
+            Holder::Job { job_id, fence, .. } => {
+                format!("forest release job {job_id} (fence {fence})")
+            }
             Holder::Operator { principal } => principal.clone(),
             Holder::Legacy => "an unknown holder".to_string(),
         }
@@ -225,6 +246,12 @@ pub fn runner_principal(release_id: Uuid, runner_id: &str) -> String {
     format!("{RUNNER_PREFIX}{release_id}:{runner_id}")
 }
 
+/// Code from before release jobs reads this as an operator's principal: it
+/// accepts the credential and keeps the lock until `forest state unlock`.
+pub fn job_principal(job_id: &str, fence: i64) -> String {
+    format!("{JOB_PREFIX}{job_id}@{fence}")
+}
+
 pub fn is_terminal(status: &str) -> bool {
     TERMINAL_STATUSES.contains(&status)
 }
@@ -238,10 +265,24 @@ pub enum OwnerState {
         replica_liveness: Liveness,
     },
     RunnerRelease,
+    Job {
+        job_id: String,
+        fence: i64,
+        job: Option<JobRecord>,
+    },
     Operator,
     Legacy {
         other_release_active: bool,
     },
+}
+
+/// The job's row as the database saw it; `lease_over` is
+/// `leased_until + EXPIRY_GRACE < now()` by database time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    pub state: String,
+    pub fence: Option<i64>,
+    pub lease_over: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +357,37 @@ pub fn decide(
             lock.holder(),
             lock.since()
         )),
+        OwnerState::Job {
+            job_id,
+            fence,
+            job: None,
+        } => StaleLockDecision::Keep(format!(
+            "locked by release job {job_id} (fence {fence}), which forest has no record of; \
+             {unlock_hint}"
+        )),
+        OwnerState::Job {
+            job_id,
+            fence,
+            job: Some(job),
+        } => {
+            let fence_dead = job.state != "claimed" || job.fence != Some(*fence);
+            if !fence_dead {
+                StaleLockDecision::Keep(format!(
+                    "locked by release job {job_id} (fence {fence}), which still holds its lease"
+                ))
+            } else if !job.lease_over {
+                StaleLockDecision::Keep(format!(
+                    "locked by release job {job_id} (fence {fence}), which no longer holds its \
+                     lease; the lock is kept until the lease and its grace have run out"
+                ))
+            } else {
+                StaleLockDecision::Release(format!(
+                    "release job {job_id} that held it with fence {fence} is {} and its lease \
+                     ran out",
+                    job.state
+                ))
+            }
+        }
         OwnerState::Operator => StaleLockDecision::Keep(format!(
             "locked by {} since {}; clear it with `forest state unlock`",
             lock.holder(),
@@ -409,6 +481,103 @@ mod tests {
                 fields: vec![],
             },
         }
+    }
+
+    fn job(state: &str, fence: Option<i64>, lease_over: bool) -> OwnerState {
+        OwnerState::Job {
+            job_id: "0190f000-0000-7000-8000-000000000000/1".into(),
+            fence: 2,
+            job: Some(JobRecord {
+                state: state.into(),
+                fence,
+                lease_over,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_job_principal_parses_back_to_its_job_and_fence() {
+        let release_id = Uuid::now_v7();
+        let job_id = format!("{release_id}/1");
+        assert_eq!(
+            Holder::parse(Some(&job_principal(&job_id, 7))),
+            Holder::Job {
+                release_id,
+                job_id,
+                fence: 7
+            }
+        );
+    }
+
+    #[test]
+    fn a_malformed_job_principal_is_an_operator_and_kept() {
+        for principal in [
+            "job:nonsense@2",
+            "job:0190f000-0000-7000-8000-000000000000/1",
+        ] {
+            assert_eq!(
+                Holder::parse(Some(principal)),
+                Holder::Operator {
+                    principal: principal.into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_lock_is_kept_while_its_fence_holds_the_lease_however_old() {
+        let (lock, now) = lock(600, None);
+        let decision = decide(&lock, &job("claimed", Some(2), true), now, STALE);
+        assert!(
+            matches!(decision, StaleLockDecision::Keep(_)),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn a_dead_fences_lock_is_kept_until_the_lease_and_grace_have_run_out() {
+        let (lock, now) = lock(600, None);
+        for owner in [
+            job("claimed", Some(3), false),
+            job("interrupted", Some(2), false),
+            job("failed", Some(2), false),
+        ] {
+            let decision = decide(&lock, &owner, now, STALE);
+            assert!(
+                matches!(decision, StaleLockDecision::Keep(_)),
+                "{owner:?}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dead_fences_lock_is_released_once_the_lease_and_grace_ran_out() {
+        let (lock, now) = lock(1, None);
+        for owner in [
+            job("claimed", Some(3), true),
+            job("interrupted", Some(2), true),
+            job("succeeded", Some(2), true),
+        ] {
+            let decision = decide(&lock, &owner, now, STALE);
+            assert!(
+                matches!(decision, StaleLockDecision::Release(_)),
+                "{owner:?}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lock_of_an_unknown_job_is_kept() {
+        let (lock, now) = lock(600, None);
+        let owner = OwnerState::Job {
+            job_id: "x/1".into(),
+            fence: 2,
+            job: None,
+        };
+        assert!(matches!(
+            decide(&lock, &owner, now, STALE),
+            StaleLockDecision::Keep(_)
+        ));
     }
 
     #[test]

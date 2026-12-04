@@ -17,9 +17,14 @@ use crate::{
     runner_manager::RunnerManager,
     scheduler::SchedulerState,
     servehttp::ServeHttp,
+    services::release_jobs::{ReleaseJobWatchdog, ReleaseJobsMode},
     state::State,
     temp_dir::TempDirCleanup,
 };
+
+/// A job's terraform state credential lasts `RUNNER_TTL` (6 hours) and is
+/// not renewed mid-run, so the cap leaves half an hour of it.
+const MAX_RUN_CAP_MINUTES: u64 = 330;
 
 #[derive(clap::Parser)]
 pub struct ServeCommand {
@@ -60,6 +65,21 @@ pub struct ServeCommand {
     #[arg(long, env = "FOREST_ECS_STOP_BUDGET_SECS", default_value_t = 120)]
     ecs_stop_budget_secs: u64,
 
+    /// Run in-process releases as leased, fenced jobs. Off keeps the release
+    /// path from before jobs; expiring the leases of jobs already running
+    /// happens either way.
+    #[arg(long, env = "FOREST_RELEASE_JOBS", value_enum, default_value = "off")]
+    release_jobs: ReleaseJobsMode,
+
+    /// Minutes a job-backed release may run before its own replica interrupts
+    /// it and fails it (at most 330).
+    #[arg(
+        long,
+        env = "FOREST_RELEASE_JOB_RUN_CAP_MINUTES",
+        default_value_t = 180
+    )]
+    release_job_run_cap_minutes: u64,
+
     /// Days after which an organisation secret is re-sealed under a fresh
     /// data key and the current KMS key material. At least 1.
     #[arg(
@@ -78,6 +98,11 @@ enum LifecycleKind {
 
 impl ServeCommand {
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=MAX_RUN_CAP_MINUTES).contains(&self.release_job_run_cap_minutes),
+            "FOREST_RELEASE_JOB_RUN_CAP_MINUTES must be between 1 and {MAX_RUN_CAP_MINUTES}, \
+             inside the 6-hour terraform state credential"
+        );
         anyhow::ensure!(
             self.secrets_data_key_max_age_days >= 1,
             "FOREST_SECRETS_DATA_KEY_MAX_AGE_DAYS must be at least 1"
@@ -120,6 +145,7 @@ impl ServeCommand {
         );
 
         tracing::info!(
+            release_jobs = ?self.release_jobs,
             drain_timeout_secs = drain.timeout().as_secs(),
             shutdown_budget_secs = drain.shutdown_budget().as_secs(),
             lifecycle = if ecs.is_some() { "ecs" } else { "none" },
@@ -146,11 +172,18 @@ impl ServeCommand {
     ) -> notmad::Mad {
         let runner_manager = RunnerManager::new();
 
-        let mut at_sigterm = stage(state.scheduler(
-            runner_manager.clone(),
-            self.disable_in_process,
-            drain.clone(),
-        ))
+        let mut at_sigterm = stage(
+            state
+                .scheduler(
+                    runner_manager.clone(),
+                    self.disable_in_process,
+                    drain.clone(),
+                )
+                .with_release_jobs(
+                    self.release_jobs,
+                    Duration::from_secs(self.release_job_run_cap_minutes * 60),
+                ),
+        )
         .and(ReleaseReaper::new(state, runner_manager.clone()))
         .and(OAuthReaper::new(state))
         .and(
@@ -185,6 +218,7 @@ impl ServeCommand {
             drain: drain.clone(),
         })
         .and(state.terraform_v1_server(self.terraform_host))
+        .and(ReleaseJobWatchdog::new(state))
         .and(ReplicaHeartbeat::new(state.db.clone(), drain.clone()))
         .and(LifecycleDriver::new(drain.clone()))
         .and(TempDirCleanup::new(state.temp_cleanup.clone()));

@@ -8,5 +8,6 @@ pub mod policy;
 pub mod policy_decision;
 pub mod policy_script;
 pub mod release_integration;
+pub mod release_job;
 pub mod release_policy;
 pub mod trigger;

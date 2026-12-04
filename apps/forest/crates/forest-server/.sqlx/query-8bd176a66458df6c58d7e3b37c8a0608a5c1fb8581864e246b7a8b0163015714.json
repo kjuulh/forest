@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT release_id, release_intent_id, status, runner_id\n             FROM release_states\n             WHERE status IN ('ASSIGNED', 'RUNNING')\n               AND last_heartbeat_at IS NOT NULL\n               AND last_heartbeat_at < now() - make_interval(secs => $1::double precision)\n             FOR UPDATE SKIP LOCKED",
+  "query": "SELECT release_id, release_intent_id, status, runner_id\n             FROM release_states\n             WHERE\n               ((status = 'ASSIGNED' AND assigned_at < now() - make_interval(secs => $1::double precision))\n               OR (status = 'RUNNING' AND started_at < now() - make_interval(secs => $2::double precision)))\n               AND NOT EXISTS (\n                   SELECT 1 FROM release_jobs j\n                   WHERE j.release_state_id = release_states.release_id\n                     AND j.state = 'claimed'\n               )\n             FOR UPDATE SKIP LOCKED",
   "describe": {
     "columns": [
       {
@@ -50,6 +50,7 @@
     ],
     "parameters": {
       "Left": [
+        "Float8",
         "Float8"
       ]
     },
@@ -60,5 +61,5 @@
       true
     ]
   },
-  "hash": "5f4f27269370fc1fe71d44ffb8d1455a6f767674eba20fa4da483a129c0ccdb8"
+  "hash": "8bd176a66458df6c58d7e3b37c8a0608a5c1fb8581864e246b7a8b0163015714"
 }

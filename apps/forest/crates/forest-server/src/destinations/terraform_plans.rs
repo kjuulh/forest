@@ -2,6 +2,8 @@ use anyhow::Context;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::services::release_jobs::JobScope;
+
 pub const PLAN_RETENTION_DAYS: i32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +30,21 @@ impl TerraformPlanStore {
         destination_id: Uuid,
         plans: &[SavedPlan],
     ) -> anyhow::Result<()> {
+        self.save_fenced(release_intent_id, destination_id, plans, None)
+            .await
+    }
+
+    pub async fn save_fenced(
+        &self,
+        release_intent_id: Uuid,
+        destination_id: Uuid,
+        plans: &[SavedPlan],
+        job: Option<&JobScope>,
+    ) -> anyhow::Result<()> {
         let mut tx = self.db.begin().await.context("begin save plans")?;
+        if let Some(job) = job {
+            job.check(&mut tx).await?;
+        }
 
         sqlx::query!(
             "DELETE FROM terraform_plans WHERE release_intent_id = $1 AND destination_id = $2",

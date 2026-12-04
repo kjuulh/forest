@@ -322,6 +322,44 @@ impl ReleaseDrain {
         }
     }
 
+    /// [`Self::run_release`] that can also be stopped on its own: once `stop`
+    /// fires, the work is interrupted (SIGINT to terraform) and abandoned
+    /// after the interrupt grace, like a shutdown does to every release.
+    pub async fn run_release_stoppable<T>(
+        &self,
+        work: impl Future<Output = anyhow::Result<T>>,
+        stop: CancellationToken,
+    ) -> anyhow::Result<T> {
+        let interrupt = self.inner.interrupt.child_token();
+        let interrupt_grace = self.inner.interrupt_grace;
+        let work = AssertUnwindSafe(INTERRUPT.scope(interrupt.clone(), work))
+            .catch_unwind()
+            .map(|result| match result {
+                Ok(result) => result,
+                Err(panic) => {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    tracing::error!("release task panicked: {message}");
+                    Err(anyhow::anyhow!("release task panicked: {message}"))
+                }
+            });
+        tokio::select! {
+            biased;
+            result = work => result,
+            _ = self.inner.abandon.cancelled() => Err(anyhow::anyhow!(
+                "{INTERRUPTED}: the release did not finish within the drain window"
+            )),
+            _ = async {
+                stop.cancelled().await;
+                interrupt.cancel();
+                tokio::time::sleep(interrupt_grace).await;
+            } => Err(anyhow::anyhow!("the release was stopped and did not exit on interrupt")),
+        }
+    }
+
     /// Stops claiming at once; [`ReleaseDrain::drain`] counts its window from
     /// the first call.
     pub fn start_draining(&self) {

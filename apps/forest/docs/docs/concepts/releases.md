@@ -171,3 +171,21 @@ Interrupted releases are failed, not re-queued: a half-applied Terraform run, a 
 Remote runners are not failed when the server they are connected to shuts down: the server closes their stream after the drain and they reconnect to another replica. A runner reconnects only after the release it is running ends, so a remote release that outlives the drain by more than the 90-second heartbeat window is still reaped.
 
 Why it works this way, and what comes next, is recorded in the `release-runners` decision in the repository's knowledge bundle (`docs/decisions/release-runners.md`).
+
+## Who owns a running release
+
+After forest-server v0.3.21, a server started with `FOREST_RELEASE_JOBS=on` (flag `--release-jobs on`; default `off`) runs each in-process plan or apply as a **job** with an owner and a lease, instead of only marking the release running. Nothing changes in how you start or follow a release, and a failure still fails the release as before. What changes is who may finish it and when another replica may give up on it.
+
+- **One owner, recorded.** The replica that starts a release claims its job, `embedded:<replica>`, in the same transaction that moves the release to running. The job's history records who held it and when.
+- **A lease, renewed every 10 seconds.** The owner holds the release for 60 seconds at a time. A replica that has not managed to renew for 30 seconds stops its own Terraform (SIGINT, then a kill after 15 seconds) and reports nothing more. That covers a replica cut off from the database as well as one that is frozen.
+- **Expiry fails the release.** When a lease has been over for 30 seconds more, any replica marks the job interrupted and fails the release with "release interrupted: its forest-server replica stopped renewing the release's lease". It also removes the Terraform state lock that job held. The owner has stopped by then, so nothing can still be applying. The release reaper's 90-second heartbeat and one-hour timeouts do not apply to these releases.
+- **A fenced owner cannot write.** Each claim carries a fence number, and the Terraform state backend accepts a state write, lock or unlock only from the current fence (an old one gets HTTP 409, or 423 for a lock). The saved plan and plan output are fenced the same way.
+- **A run cap instead of the one-hour timeout.** The owner interrupts and fails its own release after `FOREST_RELEASE_JOB_RUN_CAP_MINUTES` (default 180, at most 330): "the release ran longer than the run cap". A live lease proves the server is alive, not that Terraform is making progress.
+
+Releases run by remote runners are not jobs yet, and keep the reaper's rules. An interrupted job is not retried: re-run the release once you have checked the destination, as for a server restart.
+
+Things to know when operating it:
+
+- **Losing the database stops every job.** Every owner stops its Terraform once it has failed to renew for 30 seconds, even though no replica can expire anything while the database is down. A database failover that takes longer than that fails every running release.
+- **An owner that loses its lease after Terraform finished still reports nothing**, so the release fails although the change was applied. Check the destination before re-running.
+- **Rolling back to a server without jobs.** Older servers accept a job's state credential, but read its lock as an operator's: they never clear it, so a lock a dead job left needs `forest state unlock`. They also apply the reaper's one-hour timeout to releases that are still running as jobs.

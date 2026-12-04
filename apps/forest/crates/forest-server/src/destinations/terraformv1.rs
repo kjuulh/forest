@@ -28,13 +28,17 @@ use crate::{
         logger::DestinationLogger,
         terraform_credentials::{self, CredentialKey, Rejection, Scope, Verified},
         terraform_locks::{
-            self, Holder, LockInfo, OwnerState, StaleLockCheck, StaleLockDecision, StateLock,
+            self, Holder, JobRecord, LockInfo, OwnerState, StaleLockCheck, StaleLockDecision,
+            StateLock,
         },
         terraform_plans::{SavedPlan, TerraformPlanStore},
     },
     services::{
-        artifact_staging_registry::ArtifactStagingRegistry, change_evidence,
-        integration_events::IntegrationEvents, release_policy::ReleasePolicies,
+        artifact_staging_registry::ArtifactStagingRegistry,
+        change_evidence,
+        integration_events::IntegrationEvents,
+        release_jobs::{self, JobScope},
+        release_policy::ReleasePolicies,
         release_registry::ReleaseItem,
     },
     temp_dir::TempDirectories,
@@ -90,13 +94,28 @@ impl TerraformStateStore {
         Ok(row)
     }
 
-    pub async fn add(&self, project_id: &str, lock_id: &str, state: &str) -> anyhow::Result<()> {
-        if let Some(lock) = self.get_lock(project_id).await?
-            && lock == lock_id
-        {
-        } else {
+    pub async fn add(
+        &self,
+        project_id: &str,
+        lock_id: &str,
+        state: &str,
+        principal: &str,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.db.begin().await.context("begin state write")?;
+        if let Some(job) = job_scope(principal) {
+            job.check(&mut tx).await?;
+        }
+
+        let lock = sqlx::query_scalar!(
+            r#"SELECT lock_id FROM terraform_state_locks WHERE state_id = $1 FOR SHARE"#,
+            project_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("read terraform state lock")?;
+        if lock.as_deref() != Some(lock_id) {
             anyhow::bail!("lock id doesn't match the currently held lock for project");
-        };
+        }
 
         tracing::debug!(project_id, "saving state");
 
@@ -108,10 +127,11 @@ impl TerraformStateStore {
             project_id,
             state,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .context("write terraform state")?;
 
+        tx.commit().await.context("commit state write")?;
         Ok(())
     }
 
@@ -371,6 +391,17 @@ impl TerraformStateStore {
         )
     }
 
+    /// Valid for the run like the in-process credential; the fence, not the
+    /// expiry, is what stops a holder that lost its lease.
+    pub fn job_credential(&self, state_id: &str, job: &JobScope) -> String {
+        self.key.issue(
+            state_id,
+            Scope::ReadWrite,
+            &job.principal(),
+            terraform_credentials::RUNNER_TTL,
+        )
+    }
+
     pub fn runner_credential(
         &self,
         state_id: &str,
@@ -527,6 +558,26 @@ impl TerraformStateStore {
                 }
             }
             Holder::RunnerRelease { .. } => OwnerState::RunnerRelease,
+            Holder::Job { job_id, fence, .. } => {
+                let job = sqlx::query!(
+                    r#"SELECT state, fence,
+                              COALESCE(leased_until, '-infinity')
+                                  + make_interval(secs => $2::double precision) < now()
+                                  AS "lease_over!"
+                       FROM release_jobs WHERE id = $1"#,
+                    job_id,
+                    release_jobs::EXPIRY_GRACE.as_secs_f64(),
+                )
+                .fetch_optional(&self.db)
+                .await
+                .context("read the release job holding the lock")?
+                .map(|r| JobRecord {
+                    state: r.state,
+                    fence: r.fence,
+                    lease_over: r.lease_over,
+                });
+                OwnerState::Job { job_id, fence, job }
+            }
             Holder::Operator { .. } => OwnerState::Operator,
             Holder::Legacy => {
                 let other_release_active = sqlx::query_scalar!(
@@ -607,6 +658,13 @@ impl TerraformStateStore {
         let release_id = holder.release_id();
         let replica = holder.replica().map(str::to_string);
         let mut tx = self.db.begin().await.context("begin lock tx")?;
+        if let Some(job) = job_scope(principal) {
+            match job.check(&mut tx).await {
+                Ok(()) => {}
+                Err(e) if release_jobs::is_fenced(&e) => return Ok(LockState::Fenced),
+                Err(e) => return Err(e),
+            }
+        }
 
         let existing: Option<String> = sqlx::query_scalar!(
             r#"
@@ -660,7 +718,17 @@ impl TerraformStateStore {
         &self,
         project_id: String,
         lock_id: &str,
+        principal: &str,
     ) -> anyhow::Result<UnlockState> {
+        let mut tx = self.db.begin().await.context("begin unlock tx")?;
+        if let Some(job) = job_scope(principal) {
+            match job.check(&mut tx).await {
+                Ok(()) => {}
+                Err(e) if release_jobs::is_fenced(&e) => return Ok(UnlockState::Fenced),
+                Err(e) => return Err(e),
+            }
+        }
+
         let deleted = sqlx::query!(
             r#"
                 DELETE FROM terraform_state_locks
@@ -669,23 +737,21 @@ impl TerraformStateStore {
             project_id,
             lock_id,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .context("delete state lock")?
         .rows_affected();
 
-        if deleted > 0 {
-            return Ok(UnlockState::Available);
-        }
-
-        let held_by_other = sqlx::query_scalar!(
-            r#"SELECT 1 FROM terraform_state_locks WHERE state_id = $1"#,
-            project_id,
-        )
-        .fetch_optional(&self.db)
-        .await
-        .context("check state lock holder")?
-        .is_some();
+        let held_by_other = deleted == 0
+            && sqlx::query_scalar!(
+                r#"SELECT 1 FROM terraform_state_locks WHERE state_id = $1"#,
+                project_id,
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .context("check state lock holder")?
+            .is_some();
+        tx.commit().await.context("commit unlock tx")?;
 
         if held_by_other {
             Ok(UnlockState::NotOwnedLock)
@@ -713,10 +779,21 @@ fn list_or_none(names: &[String]) -> String {
 enum LockState {
     Held,
     Wait,
+    Fenced,
 }
 enum UnlockState {
     Available,
     NotOwnedLock,
+    Fenced,
+}
+
+/// Only a job's principal is fenced; every older principal keeps working
+/// unchecked, so replicas on either side of a deploy accept each other's runs.
+fn job_scope(principal: &str) -> Option<JobScope> {
+    match Holder::parse(Some(principal)) {
+        Holder::Job { job_id, fence, .. } => Some(JobScope { job_id, fence }),
+        _ => None,
+    }
 }
 
 pub trait TerraformStateStoreState {
@@ -845,13 +922,17 @@ impl TerraformV1Server {
         headers: http::HeaderMap,
         body: String,
     ) -> Result<impl IntoResponse, ApiError> {
-        Self::authorise(&state, &state_id, &headers, "write", true)?;
+        let verified = Self::authorise(&state, &state_id, &headers, "write", true)?;
 
         if let Err(e) = state
             .terraform_state_store()
-            .add(&state_id, &req.lock_id, &body)
+            .add(&state_id, &req.lock_id, &body, &verified.principal)
             .await
         {
+            if release_jobs::is_fenced(&e) {
+                tracing::warn!(state_id, principal = %verified.principal, "terraform state write refused: {e}");
+                return Err(ApiError::Conflict);
+            }
             tracing::error!("failed to save state: {e:#}");
             return Err(ApiError::InternalServerError);
         }
@@ -893,6 +974,14 @@ impl TerraformV1Server {
 
         match lock {
             LockState::Held => Ok(StatusCode::OK.into_response()),
+            LockState::Fenced => {
+                tracing::warn!(
+                    state_id,
+                    principal = %verified.principal,
+                    "terraform state lock refused: the release job no longer holds its lease"
+                );
+                Err(ApiError::Locked)
+            }
             LockState::Wait => {
                 let holder = store.current_lock(&state_id).await.ok().flatten();
                 let body = match holder {
@@ -921,13 +1010,13 @@ impl TerraformV1Server {
         headers: http::HeaderMap,
         body: axum::body::Bytes,
     ) -> Result<impl IntoResponse, ApiError> {
-        Self::authorise(&state, &state_id, &headers, "unlock", true)?;
+        let verified = Self::authorise(&state, &state_id, &headers, "unlock", true)?;
         let req = LockRequest::parse(&body)?;
         tracing::info!(lock_id = req.lock_id, state_id, "unlocking state");
 
         let Ok(lock) = state
             .terraform_state_store()
-            .attempt_unlock(state_id, &req.lock_id)
+            .attempt_unlock(state_id, &req.lock_id, &verified.principal)
             .await
         else {
             tracing::warn!("failed to unlock state");
@@ -937,6 +1026,7 @@ impl TerraformV1Server {
         match lock {
             UnlockState::Available => Ok(()),
             UnlockState::NotOwnedLock => Err(ApiError::BadRequest),
+            UnlockState::Fenced => Err(ApiError::Conflict),
         }
     }
 }
@@ -961,6 +1051,8 @@ pub enum ApiError {
     InternalServerError,
     Unauthorized,
     Forbidden,
+    Conflict,
+    Locked,
 }
 
 impl IntoResponse for ApiError {
@@ -983,6 +1075,14 @@ impl IntoResponse for ApiError {
                     .into_response();
             }
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "this credential is read-only"),
+            ApiError::Conflict => (
+                StatusCode::CONFLICT,
+                "this credential's release job no longer holds its lease",
+            ),
+            ApiError::Locked => (
+                StatusCode::LOCKED,
+                "this credential's release job no longer holds its lease",
+            ),
         }
         .into_response()
     }
@@ -1210,9 +1310,12 @@ impl TerraformV1Destination {
         destination: &Destination,
         release: &ReleaseItem,
     ) -> Vec<(&'static str, String)> {
-        let password = self
-            .tf_state
-            .in_process_credential(state_id, destination, release.id);
+        let password = match release_jobs::current() {
+            Some(current) => self.tf_state.job_credential(state_id, &current.job),
+            None => self
+                .tf_state
+                .in_process_credential(state_id, destination, release.id),
+        };
         let (base, lock, unlock) = self.tf_state.addresses(state_id);
         vec![
             ("TF_HTTP_LOCK_ADDRESS", lock),
@@ -1286,7 +1389,12 @@ impl TerraformV1Destination {
         .await?;
 
         self.plans
-            .save(release.release_intent_id, release.destination_id, &saved)
+            .save_fenced(
+                release.release_intent_id,
+                release.destination_id,
+                &saved,
+                release_jobs::current().map(|c| c.job).as_ref(),
+            )
             .await
             .context("save plans")?;
         self.record_policy_plan(
@@ -1331,6 +1439,7 @@ impl TerraformV1Destination {
         )
         .await?;
         self.record_evidence(logger, release, &plans).await;
+        release_jobs::apply_starting().await?;
         apply_staged_roots(logger, destination, &env, &staged.root, &staged.dirs).await
     }
 
@@ -1450,6 +1559,7 @@ impl TerraformV1Destination {
                     let plan = show_plan(destination, dir, &env).await?;
                     self.record_evidence(logger, release, std::slice::from_ref(&plan))
                         .await;
+                    release_jobs::apply_starting().await?;
                     run_command(
                         logger,
                         destination,

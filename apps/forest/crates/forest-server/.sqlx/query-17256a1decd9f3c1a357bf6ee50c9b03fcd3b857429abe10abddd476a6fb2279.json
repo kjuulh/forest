@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH job AS (\n                   UPDATE release_jobs\n                   SET leased_until = now() + make_interval(secs => $3::double precision)\n                   WHERE id = $1 AND fence = $2 AND state = 'claimed' AND leased_until >= now()\n                   RETURNING release_state_id\n               ), release AS (\n                   UPDATE release_states SET last_heartbeat_at = now()\n                   FROM job\n                   WHERE release_states.release_id = job.release_state_id\n                     AND release_states.status IN ('ASSIGNED', 'RUNNING')\n               )\n               SELECT count(*) AS \"renewed!\" FROM job",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "renewed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "17256a1decd9f3c1a357bf6ee50c9b03fcd3b857429abe10abddd476a6fb2279"
+}

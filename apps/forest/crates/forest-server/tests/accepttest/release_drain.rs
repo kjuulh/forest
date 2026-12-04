@@ -137,16 +137,16 @@ impl Hold {
     }
 }
 
-struct Queued {
-    fixture: Fixture,
+pub(super) struct Queued {
+    pub(super) fixture: Fixture,
     project_id: Uuid,
     destination_id: Uuid,
-    release_id: Uuid,
+    pub(super) release_id: Uuid,
     hold: Option<Hold>,
 }
 
 impl Queued {
-    async fn new(behaviour: &str) -> anyhow::Result<Self> {
+    pub(super) async fn new(behaviour: &str) -> anyhow::Result<Self> {
         let provider_url = start_stub_provider().await;
         let (given, _, _) = testcase::<ReleaseFlowData>().await?;
         let suffix = Uuid::now_v7();
@@ -226,7 +226,7 @@ impl Queued {
         })
     }
 
-    async fn let_the_claim_through(&mut self) -> anyhow::Result<()> {
+    pub(super) async fn let_the_claim_through(&mut self) -> anyhow::Result<()> {
         let hold = self.hold.take().expect("the release is held until claimed");
         hold.wait_for_a_claim(&self.fixture).await?;
         hold.tx.commit().await?;
@@ -268,7 +268,7 @@ impl Queued {
         Scheduler::new(&self.fixture.state, RunnerManager::new(), false, drain)
     }
 
-    async fn status(&self) -> (String, Option<String>) {
+    pub(super) async fn status(&self) -> (String, Option<String>) {
         sqlx::query_as("SELECT status, error_message FROM release_states WHERE release_id = $1")
             .bind(self.release_id)
             .fetch_one(&self.fixture.db)
@@ -287,7 +287,7 @@ impl Queued {
         .expect("event count")
     }
 
-    async fn wait_until_running(&self) {
+    pub(super) async fn wait_until_running(&self) {
         for _ in 0..100 {
             if self.status().await.0 == "RUNNING" {
                 return;
@@ -324,7 +324,7 @@ impl Queued {
         )
     }
 
-    async fn cleanup(&self) {
+    pub(super) async fn cleanup(&self) {
         let _ = sqlx::query(
             "UPDATE release_states
                 SET status = 'CANCELLED', error_message = 'acceptance test cleanup',
@@ -649,6 +649,7 @@ async fn sigterm_stops_the_reapers_at_once_and_what_releases_use_only_after_the_
             "forest-server/http",
             "forest-server/lifecycle",
             "forest-server/release-drain-hold",
+            "forest-server/release-job-watchdog",
             "forest-server/replica-heartbeat",
             "forest-server/temp-dir-cleanup",
             "forest-server/terraform-v1-server",

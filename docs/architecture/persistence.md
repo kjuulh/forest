@@ -54,6 +54,7 @@ The event log is append-only and replayed forever. **Secrets, credentials, ciphe
 | `org_secret_values` | Secret material that must be destroyable |
 | `org_events` | The existing per-organisation feed and audit log behind durable subscriptions. It is append-only already, and secret use (`resolved`) is audited here rather than growing an aggregate stream per use |
 | Lease and claim columns (`event_deliveries.leased_until`) | Ephemeral queue mechanics on a projection; not rebuilt from events |
+| `release_jobs.leased_until` and the watchdog's guarded expiry `UPDATE` | A release job's lease, moved by heartbeats without an event. The expiry marks the row before the `Interrupted` event is projected, in the same transaction. A rebuild derives the lease from the claim time, so rebuild only with no job claimed |
 | `release_states` / `release_events`, `terraform_plans`, sessions and tokens | Pre-mire stores. They are debt, to move stream by stream; don't extend them with new state |
 
 ## PostgreSQL rules
