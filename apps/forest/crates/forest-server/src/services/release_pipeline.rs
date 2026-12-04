@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,18 @@ pub enum StageConfig {
         #[serde(default)]
         on_timeout: GateTimeout,
     },
+    /// A decision point. In shadow mode, the only mode, it evaluates its
+    /// policies, records the route it would take, and succeeds at once, so
+    /// every stage after it runs as if it were not there.
+    Policy {
+        policies: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        routes: BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_route: Option<String>,
+        #[serde(default, skip_serializing_if = "ApprovalPolicyMode::is_shadow")]
+        mode: ApprovalPolicyMode,
+    },
 }
 
 /// How a plan stage's approval policies act. Only shadow exists: they are
@@ -66,16 +78,20 @@ impl ApprovalPolicyMode {
     /// The pipeline API's form: empty means shadow. `enforce` is refused until
     /// enforcement is signed off.
     pub fn parse(stage_id: &str, mode: &str) -> anyhow::Result<Self> {
+        Self::parse_field(stage_id, "approval_policy_mode", mode)
+    }
+
+    pub fn parse_field(stage_id: &str, field: &str, mode: &str) -> anyhow::Result<Self> {
         match mode {
             "" | "shadow" => Ok(Self::Shadow),
             "enforce" => anyhow::bail!(
-                "stage '{stage_id}': approval_policy_mode 'enforce' is not available yet; \
-                 approval policies run in shadow mode (recorded, never acted on) until \
+                "stage '{stage_id}': {field} 'enforce' is not available yet; \
+                 policies run in shadow mode (recorded, never acted on) until \
                  enforcement is signed off"
             ),
-            other => anyhow::bail!(
-                "stage '{stage_id}': approval_policy_mode '{other}' is not a mode; use 'shadow'"
-            ),
+            other => {
+                anyhow::bail!("stage '{stage_id}': {field} '{other}' is not a mode; use 'shadow'")
+            }
         }
     }
 
@@ -248,6 +264,12 @@ pub enum StageStatus {
     Failed,
     Cancelled,
     Superseded,
+    /// Reserved for enforced policy routing: a stage on a route not taken.
+    /// This server never sets it, but reads it and treats it as finished, so
+    /// a stage status a later routing server writes does not stop this one.
+    /// It does not make a rollback safe on its own: a server older than this
+    /// one cannot read a policy stage at all.
+    Skipped,
 }
 
 impl StageState {
@@ -277,6 +299,7 @@ pub enum StageType {
     Wait,
     Plan,
     Gate,
+    Policy,
 }
 
 impl StageType {
@@ -286,6 +309,7 @@ impl StageType {
             Self::Wait => "wait",
             Self::Plan => "plan",
             Self::Gate => "gate",
+            Self::Policy => "policy",
         }
     }
 }
@@ -303,14 +327,19 @@ impl StageConfig {
             Self::Wait { .. } => StageType::Wait,
             Self::Plan { .. } => StageType::Plan,
             Self::Gate { .. } => StageType::Gate,
+            Self::Policy { .. } => StageType::Policy,
         }
     }
 }
 
 fn validate_approval_policies(id: &str, names: &[String]) -> anyhow::Result<()> {
+    validate_policy_names(id, "approval policy", "approval policies", names)
+}
+
+fn validate_policy_names(id: &str, one: &str, many: &str, names: &[String]) -> anyhow::Result<()> {
     if names.len() > MAX_APPROVAL_POLICIES {
         anyhow::bail!(
-            "stage '{id}' names {} approval policies; the limit is {MAX_APPROVAL_POLICIES}",
+            "stage '{id}' names {} {many}; the limit is {MAX_APPROVAL_POLICIES}",
             names.len()
         );
     }
@@ -318,13 +347,108 @@ fn validate_approval_policies(id: &str, names: &[String]) -> anyhow::Result<()> 
     for name in names {
         if !crate::domains::policy_script::is_valid_name(name) {
             anyhow::bail!(
-                "stage '{id}' names approval policy '{name}', which is not a policy name: \
+                "stage '{id}' names {one} '{name}', which is not a policy name: \
                  1-63 characters of a-z, 0-9 and '-', starting with a letter or digit"
             );
         }
         if !seen.insert(name.as_str()) {
-            anyhow::bail!("stage '{id}' names approval policy '{name}' twice");
+            anyhow::bail!("stage '{id}' names {one} '{name}' twice");
         }
+    }
+    Ok(())
+}
+
+fn is_valid_route_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// What makes "a script never invents a destination" structural: a route can
+/// only name stages that wait on this stage, and every such stage is on
+/// exactly one route, so enforcing later changes no pipeline's meaning.
+fn validate_policy_stage(
+    id: &str,
+    policies: &[String],
+    routes: &BTreeMap<String, Vec<String>>,
+    default_route: Option<&str>,
+    stages: &PipelineStages,
+) -> anyhow::Result<()> {
+    if policies.is_empty() {
+        anyhow::bail!("policy stage '{id}' names no policies");
+    }
+    validate_policy_names(id, "policy", "policies", policies)?;
+
+    let mut route_of: HashMap<&str, &str> = HashMap::new();
+    for (route, targets) in routes {
+        if !is_valid_route_name(route) {
+            anyhow::bail!(
+                "policy stage '{id}' has route '{route}', which is not a route name: \
+                 a-z, 0-9 and '-' only"
+            );
+        }
+        if targets.is_empty() {
+            anyhow::bail!("policy stage '{id}': route '{route}' lists no stages");
+        }
+        for target in targets {
+            let Some(def) = stages.get(target) else {
+                anyhow::bail!(
+                    "policy stage '{id}': route '{route}' lists '{target}', which does not exist"
+                );
+            };
+            if !def.depends_on.iter().any(|d| d == id) {
+                anyhow::bail!(
+                    "policy stage '{id}': route '{route}' lists '{target}', which does not \
+                     depend on '{id}'"
+                );
+            }
+            if let Some(other) = route_of.insert(target.as_str(), route.as_str()) {
+                anyhow::bail!(
+                    "policy stage '{id}': stage '{target}' is on route '{other}' and route \
+                     '{route}'; a stage is on exactly one route"
+                );
+            }
+        }
+    }
+
+    if routes.is_empty() {
+        if let Some(default_route) = default_route {
+            anyhow::bail!(
+                "policy stage '{id}' has default_route '{default_route}' but declares no routes"
+            );
+        }
+        return Ok(());
+    }
+    match default_route {
+        None => anyhow::bail!(
+            "policy stage '{id}' declares routes, so it needs a default_route: the route an \
+             approve takes"
+        ),
+        Some(default_route) if !routes.contains_key(default_route) => anyhow::bail!(
+            "policy stage '{id}': default_route '{default_route}' is not one of its routes ({})",
+            routes
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Some(_) => {}
+    }
+
+    let mut unrouted: Vec<&str> = stages
+        .iter()
+        .filter(|(other, def)| {
+            def.depends_on.iter().any(|d| d == id) && !route_of.contains_key(other.as_str())
+        })
+        .map(|(other, _)| other.as_str())
+        .collect();
+    unrouted.sort_unstable();
+    if let Some(first) = unrouted.first() {
+        anyhow::bail!(
+            "policy stage '{id}' declares routes, but '{first}' depends on it without being on \
+             one; put every stage that depends on '{id}' on exactly one route"
+        );
     }
     Ok(())
 }
@@ -337,6 +461,15 @@ pub fn validate_pipeline(stages: &PipelineStages) -> anyhow::Result<()> {
     let ids: HashSet<&str> = stages.keys().map(|s| s.as_str()).collect();
 
     for (id, def) in stages {
+        if let StageConfig::Deploy { environment } | StageConfig::Plan { environment, .. } =
+            &def.config
+            && environment.trim().is_empty()
+        {
+            anyhow::bail!(
+                "{} stage '{id}' has no environment",
+                def.config.stage_type()
+            );
+        }
         if let StageConfig::Plan {
             destroy: true,
             auto_approve: true,
@@ -352,6 +485,18 @@ pub fn validate_pipeline(stages: &PipelineStages) -> anyhow::Result<()> {
         } = &def.config
         {
             validate_approval_policies(id, approval_policies)?;
+        }
+    }
+
+    for (id, def) in stages {
+        if let StageConfig::Policy {
+            policies,
+            routes,
+            default_route,
+            ..
+        } = &def.config
+        {
+            validate_policy_stage(id, policies, routes, default_route.as_deref(), stages)?;
         }
     }
 
@@ -491,6 +636,22 @@ pub fn has_superseded_dependency(
     })
 }
 
+/// Today's "all" join: a stage after a skipped one is skipped too.
+pub fn has_skipped_dependency(
+    stage_id: &str,
+    stages: &PipelineStages,
+    states: &StageStates,
+) -> bool {
+    let Some(def) = stages.get(stage_id) else {
+        return false;
+    };
+    def.depends_on.iter().any(|dep| {
+        states
+            .get(dep)
+            .is_some_and(|s| s.status == StageStatus::Skipped)
+    })
+}
+
 pub fn is_pipeline_complete(states: &StageStates) -> bool {
     states.values().all(|s| {
         matches!(
@@ -499,6 +660,7 @@ pub fn is_pipeline_complete(states: &StageStates) -> bool {
                 | StageStatus::Failed
                 | StageStatus::Cancelled
                 | StageStatus::Superseded
+                | StageStatus::Skipped
         )
     })
 }
@@ -905,6 +1067,242 @@ mod tests {
             },
         );
         stages
+    }
+
+    fn decide(
+        policies: &[&str],
+        routes: &[(&str, &[&str])],
+        default_route: Option<&str>,
+    ) -> StageDefinition {
+        StageDefinition {
+            depends_on: vec!["deploy-dev".into()],
+            config: StageConfig::Policy {
+                policies: policies.iter().map(|p| p.to_string()).collect(),
+                routes: routes
+                    .iter()
+                    .map(|(r, ss)| (r.to_string(), ss.iter().map(|s| s.to_string()).collect()))
+                    .collect(),
+                default_route: default_route.map(str::to_string),
+                mode: ApprovalPolicyMode::Shadow,
+            },
+        }
+    }
+
+    /// The design's example: dev, then a decision between staging and prod.
+    fn routed_pipeline(decide_stage: StageDefinition) -> PipelineStages {
+        let mut stages = PipelineStages::new();
+        stages.insert("deploy-dev".into(), StageDefinition::deploy("dev", vec![]));
+        stages.insert("decide".into(), decide_stage);
+        stages.insert(
+            "deploy-staging".into(),
+            StageDefinition::deploy("staging", vec!["decide".into()]),
+        );
+        stages.insert(
+            "plan-prod".into(),
+            StageDefinition::plan("prod", false, vec!["decide".into()]),
+        );
+        stages
+    }
+
+    fn the_routes() -> [(&'static str, &'static [&'static str]); 2] {
+        [
+            ("via-staging", &["deploy-staging"]),
+            ("skip-staging", &["plan-prod"]),
+        ]
+    }
+
+    fn refused(stages: &PipelineStages, says: &str) {
+        let err = validate_pipeline(stages).expect_err("refused");
+        assert!(err.to_string().contains(says), "{err}");
+    }
+
+    /// A client that cannot read a stage type, such as forage before its
+    /// stubs are regenerated, turns it into an environment-less deploy; saving
+    /// that back must fail rather than change the DAG.
+    #[test]
+    fn a_deploy_or_plan_stage_without_an_environment_is_refused() {
+        let mut stages = PipelineStages::new();
+        stages.insert("decide".into(), StageDefinition::deploy("", vec![]));
+        refused(&stages, "deploy stage 'decide' has no environment");
+        let mut stages = PipelineStages::new();
+        stages.insert(
+            "plan-prod".into(),
+            StageDefinition::plan(" ", false, vec![]),
+        );
+        refused(&stages, "plan stage 'plan-prod' has no environment");
+    }
+
+    #[test]
+    fn a_policy_stage_with_routes_and_a_default_route_is_valid() {
+        validate_pipeline(&routed_pipeline(decide(
+            &["route-by-change"],
+            &the_routes(),
+            Some("via-staging"),
+        )))
+        .expect("valid");
+    }
+
+    #[test]
+    fn a_policy_stage_without_routes_is_valid_and_needs_no_default() {
+        validate_pipeline(&routed_pipeline(decide(&["route-by-change"], &[], None)))
+            .expect("valid");
+    }
+
+    #[test]
+    fn a_policy_stage_names_one_to_sixteen_distinct_policies() {
+        refused(
+            &routed_pipeline(decide(&[], &[], None)),
+            "names no policies",
+        );
+        let many: Vec<String> = (0..=MAX_APPROVAL_POLICIES)
+            .map(|i| format!("p{i}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        refused(
+            &routed_pipeline(decide(&many, &[], None)),
+            "the limit is 16",
+        );
+        refused(
+            &routed_pipeline(decide(&["Route By Change"], &[], None)),
+            "not a policy name",
+        );
+        refused(&routed_pipeline(decide(&["a", "a"], &[], None)), "twice");
+    }
+
+    #[test]
+    fn a_route_name_is_lowercase_letters_digits_and_dashes() {
+        refused(
+            &routed_pipeline(decide(
+                &["p"],
+                &[
+                    ("Via_Staging", &["deploy-staging"]),
+                    ("skip-staging", &["plan-prod"]),
+                ],
+                Some("skip-staging"),
+            )),
+            "not a route name",
+        );
+    }
+
+    #[test]
+    fn a_route_lists_only_stages_that_exist() {
+        refused(
+            &routed_pipeline(decide(
+                &["p"],
+                &[
+                    ("via-staging", &["deploy-staging", "deploy-qa"]),
+                    ("skip-staging", &["plan-prod"]),
+                ],
+                Some("via-staging"),
+            )),
+            "'deploy-qa', which does not exist",
+        );
+    }
+
+    #[test]
+    fn a_route_lists_only_stages_that_depend_on_the_policy_stage() {
+        refused(
+            &routed_pipeline(decide(
+                &["p"],
+                &[
+                    ("via-staging", &["deploy-staging"]),
+                    ("skip-staging", &["plan-prod", "deploy-dev"]),
+                ],
+                Some("via-staging"),
+            )),
+            "'deploy-dev', which does not depend on 'decide'",
+        );
+    }
+
+    #[test]
+    fn a_stage_is_on_exactly_one_route() {
+        refused(
+            &routed_pipeline(decide(
+                &["p"],
+                &[
+                    ("via-staging", &["deploy-staging", "plan-prod"]),
+                    ("skip-staging", &["plan-prod"]),
+                ],
+                Some("via-staging"),
+            )),
+            "a stage is on exactly one route",
+        );
+        refused(
+            &routed_pipeline(decide(
+                &["p"],
+                &[("via-staging", &["deploy-staging"])],
+                Some("via-staging"),
+            )),
+            "'plan-prod' depends on it without being on",
+        );
+    }
+
+    #[test]
+    fn routes_need_a_default_route_that_is_one_of_them() {
+        refused(
+            &routed_pipeline(decide(&["p"], &the_routes(), None)),
+            "needs a default_route",
+        );
+        refused(
+            &routed_pipeline(decide(&["p"], &the_routes(), Some("via-qa"))),
+            "default_route 'via-qa' is not one of its routes",
+        );
+        refused(
+            &routed_pipeline(decide(&["p"], &[], Some("via-staging"))),
+            "declares no routes",
+        );
+    }
+
+    #[test]
+    fn a_policy_stage_mode_is_shadow_until_enforcement_is_signed_off() {
+        let err =
+            ApprovalPolicyMode::parse_field("decide", "mode", "enforce").expect_err("refused");
+        assert!(err.to_string().contains("not available yet"), "{err}");
+        assert!(err.to_string().contains("'decide': mode"), "{err}");
+        assert_eq!(
+            ApprovalPolicyMode::parse_field("decide", "mode", "shadow").unwrap(),
+            ApprovalPolicyMode::Shadow
+        );
+    }
+
+    #[test]
+    fn a_cycle_through_a_policy_stage_is_refused() {
+        let mut stages = routed_pipeline(decide(&["p"], &[], None));
+        stages.get_mut("deploy-dev").unwrap().depends_on = vec!["deploy-staging".into()];
+        refused(&stages, "cycle");
+    }
+
+    #[test]
+    fn a_policy_stage_round_trips_through_its_stored_form() {
+        let stages: PipelineStages = serde_json::from_value(serde_json::json!({
+            "decide": {"type": "policy", "policies": ["route-by-change"], "depends_on": [],
+                       "routes": {"via-staging": ["deploy-staging"]},
+                       "default_route": "via-staging", "mode": "shadow"}
+        }))
+        .unwrap();
+        let json = serde_json::to_value(&stages).unwrap();
+        assert_eq!(json["decide"]["type"], "policy");
+        assert_eq!(json["decide"]["routes"]["via-staging"][0], "deploy-staging");
+        assert!(
+            json["decide"].get("mode").is_none(),
+            "shadow is the default"
+        );
+        assert_eq!(stages["decide"].config.stage_type(), StageType::Policy);
+    }
+
+    #[test]
+    fn a_skipped_stage_is_finished_and_skips_what_depends_on_it() {
+        let stages = routed_pipeline(decide(&["p"], &[], None));
+        let mut states = init_stage_states(&stages);
+        states.get_mut("decide").unwrap().status = StageStatus::Skipped;
+        assert!(has_skipped_dependency("plan-prod", &stages, &states));
+        assert!(!has_failed_dependency("plan-prod", &stages, &states));
+        for state in states.values_mut() {
+            state.status = StageStatus::Skipped;
+        }
+        assert!(is_pipeline_complete(&states));
+        let read: StageStatus = serde_json::from_str("\"SKIPPED\"").unwrap();
+        assert_eq!(read, StageStatus::Skipped);
     }
 
     #[test]

@@ -25,9 +25,42 @@ const DELETED_DESTINATION: &str = "(deleted destination)";
 pub struct StageToDecide {
     pub intent_id: Uuid,
     pub stage_id: String,
-    pub environment: String,
-    pub destroy: bool,
     pub policies: Vec<String>,
+    pub site: Site,
+}
+
+#[derive(Debug, Clone)]
+pub enum Site {
+    /// A plan stage's approval gate, judging its own saved plans.
+    Approval { environment: String, destroy: bool },
+    /// A pipeline policy stage. It judges the plans of `plan_stage`, the most
+    /// recent plan stage before it, or no plan when there is none.
+    Stage {
+        routes: Vec<String>,
+        default_route: Option<String>,
+        plan_stage: Option<PlanStage>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanStage {
+    pub stage_id: String,
+    pub environment: String,
+}
+
+impl StageToDecide {
+    /// The route the stage takes on this decision: the policies' route,
+    /// default_route on approve, none for require_human or deny.
+    fn stage_route(&self, decision: &Decision) -> Option<String> {
+        let Site::Stage { default_route, .. } = &self.site else {
+            return None;
+        };
+        match &decision.outcome {
+            forest_policy::Outcome::Route(route) => Some(route.clone()),
+            forest_policy::Outcome::Approve => default_route.clone(),
+            forest_policy::Outcome::RequireHuman | forest_policy::Outcome::Deny => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +140,7 @@ impl PolicyDecisions {
             reason: decision.reason.clone(),
             mode: PolicyMode::Shadow,
             enforced: false,
+            stage_route: stage.stage_route(&decision),
             at: Utc::now(),
         });
 
@@ -129,17 +163,61 @@ impl PolicyDecisions {
         &self,
         stage: &StageToDecide,
     ) -> anyhow::Result<Option<(Vec<PolicyDecisionEvent>, Decision)>> {
-        if stage.destroy {
-            return Ok(Some((
-                vec![],
-                Decision::require_human("a destroy plan is approved by a person, never a policy"),
-            )));
-        }
-
-        let facts = self.facts(stage.intent_id).await?;
-        let releases = self.stage_releases(stage).await?;
+        let inputs = match &stage.site {
+            Site::Approval {
+                environment,
+                destroy,
+            } => {
+                if *destroy {
+                    return Ok(Some((
+                        vec![],
+                        Decision::require_human(
+                            "a destroy plan is approved by a person, never a policy",
+                        ),
+                    )));
+                }
+                match self.approval_inputs(stage, environment).await? {
+                    Some(inputs) => inputs,
+                    None => return Ok(None),
+                }
+            }
+            Site::Stage {
+                routes, plan_stage, ..
+            } => {
+                self.stage_inputs(stage, routes, plan_stage.as_ref())
+                    .await?
+            }
+        };
         let policies = self
-            .load_policies(&facts.organisation, &stage.policies)
+            .load_policies(&inputs.organisation, &stage.policies)
+            .await?;
+        let inputs = inputs.inputs;
+
+        let stage = stage.clone();
+        match tokio::task::spawn_blocking(move || judge(&stage, &inputs, &policies)).await {
+            Ok(judged) => Ok(Some(judged)),
+            Err(e) if e.is_panic() => {
+                tracing::error!(kind = "policy_evaluation_panicked", "policies panicked");
+                Ok(Some((
+                    vec![],
+                    Decision::require_human("evaluating the policies failed (panic)"),
+                )))
+            }
+            Err(e) => Err(anyhow::Error::new(e).context("run the policies")),
+        }
+    }
+
+    /// One input per destination release, each with the reduced plan
+    /// recorded for the saved plan that would be applied. None when every
+    /// saved plan is gone.
+    async fn approval_inputs(
+        &self,
+        stage: &StageToDecide,
+        environment: &str,
+    ) -> anyhow::Result<Option<Inputs>> {
+        let facts = self.facts(stage.intent_id).await?;
+        let releases = self
+            .stage_releases(stage.intent_id, &stage.stage_id)
             .await?;
         let plans = TerraformPlanStore::new(self.db.clone());
         let reduced = ReleasePolicies::new(self.events.clone());
@@ -152,63 +230,98 @@ impl PolicyDecisions {
                 .await
                 .context("load the saved plan for the approval policies")?;
             any_saved |= !saved.is_empty();
-            let (plan, fault) = match reduced
-                .plan(release.release_id, &saved_plans_digest(&saved))
-                .await
-            {
-                Ok(plan) => (plan, None),
-                Err(e) => match permanent_fault(&e) {
-                    Some(kind) => (
-                        None,
-                        Some(format!("the recorded plan is unreadable ({kind})")),
-                    ),
-                    None => {
-                        return Err(e.context("load the recorded plan for the approval policies"));
-                    }
-                },
-            };
-            let context = ReleaseContext {
-                organisation: facts.organisation.clone(),
-                project: facts.project.clone(),
-                environment: stage.environment.clone(),
-                destinations: vec![release.destination.clone()],
-                branch: facts.branch.clone(),
-                commit: facts.commit.clone(),
-                source_type: facts.source_type.clone(),
-                annotator: facts.annotator.clone(),
-                images: vec![],
-                plan,
-                stage: StageInfo {
-                    id: stage.stage_id.clone(),
-                    kind: StageKind::Approval,
-                },
-                routes: vec![],
-            };
+            let (plan, fault) = read_plan(
+                reduced
+                    .plan(release.release_id, &saved_plans_digest(&saved))
+                    .await,
+            )?;
             inputs.push(Input {
-                release,
-                context,
+                context: facts.context(
+                    environment,
+                    vec![release.destination.clone()],
+                    plan,
+                    stage,
+                    StageKind::Approval,
+                    vec![],
+                ),
+                release_id: Some(release.release_id),
+                destination: release.destination,
                 fault,
             });
         }
         if !any_saved {
             return Ok(None);
         }
+        Ok(Some(Inputs {
+            organisation: facts.organisation,
+            inputs,
+        }))
+    }
 
-        let stage = stage.clone();
-        match tokio::task::spawn_blocking(move || judge(&stage, &inputs, &policies)).await {
-            Ok(judged) => Ok(Some(judged)),
-            Err(e) if e.is_panic() => {
-                tracing::error!(
-                    kind = "policy_evaluation_panicked",
-                    "approval policies panicked"
-                );
-                Ok(Some((
-                    vec![],
-                    Decision::require_human("evaluating the approval policies failed (panic)"),
-                )))
+    /// One input per release of the plan stage before the policy stage, with
+    /// the latest plan recorded for it, or a single input without a plan. A
+    /// plan stage whose plan is unavailable is a fault, not "no plan stage",
+    /// so a script never mistakes one for the other.
+    async fn stage_inputs(
+        &self,
+        stage: &StageToDecide,
+        routes: &[String],
+        plan_stage: Option<&PlanStage>,
+    ) -> anyhow::Result<Inputs> {
+        let facts = self.facts(stage.intent_id).await?;
+        let mut inputs = Vec::new();
+        if let Some(plan_stage) = plan_stage {
+            let reduced = ReleasePolicies::new(self.events.clone());
+            for release in self
+                .stage_releases(stage.intent_id, &plan_stage.stage_id)
+                .await?
+            {
+                let (plan, fault) = match read_plan(reduced.latest_plan(release.release_id).await)?
+                {
+                    (None, None) => (
+                        None,
+                        Some(format!(
+                            "plan stage '{}' has no readable plan for {} (not recorded, or it \
+                             could not be reduced)",
+                            plan_stage.stage_id, release.destination
+                        )),
+                    ),
+                    read => read,
+                };
+                inputs.push(Input {
+                    context: facts.context(
+                        &plan_stage.environment,
+                        vec![release.destination.clone()],
+                        plan,
+                        stage,
+                        StageKind::Stage,
+                        routes.to_vec(),
+                    ),
+                    release_id: Some(release.release_id),
+                    destination: release.destination,
+                    fault,
+                });
             }
-            Err(e) => Err(anyhow::Error::new(e).context("run the approval policies")),
         }
+        if inputs.is_empty() {
+            inputs.push(Input {
+                context: facts.context(
+                    plan_stage.map_or("", |p| p.environment.as_str()),
+                    vec![],
+                    None,
+                    stage,
+                    StageKind::Stage,
+                    routes.to_vec(),
+                ),
+                release_id: None,
+                destination: String::new(),
+                fault: None,
+            });
+        }
+        Ok(Inputs {
+            organisation: facts.organisation,
+            inputs,
+        })
     }
 
     /// Fails only on an infrastructure error, which a later sweep retries. A
@@ -282,7 +395,7 @@ impl PolicyDecisions {
         )
         .fetch_one(&self.db)
         .await
-        .context("load the release's facts for its approval policies")?;
+        .context("load the release's facts for its policies")?;
         Ok(Facts {
             organisation: row.organisation,
             project: row.project,
@@ -293,19 +406,23 @@ impl PolicyDecisions {
         })
     }
 
-    async fn stage_releases(&self, stage: &StageToDecide) -> anyhow::Result<Vec<StageRelease>> {
+    async fn stage_releases(
+        &self,
+        intent_id: Uuid,
+        stage_id: &str,
+    ) -> anyhow::Result<Vec<StageRelease>> {
         let rows = sqlx::query!(
             r#"SELECT rs.release_id, rs.destination_id, d.name AS "destination?"
                FROM release_states rs
                LEFT JOIN destinations d ON d.id = rs.destination_id
                WHERE rs.release_intent_id = $1 AND rs.stage_id = $2
                ORDER BY rs.release_id"#,
-            stage.intent_id,
-            stage.stage_id,
+            intent_id,
+            stage_id,
         )
         .fetch_all(&self.db)
         .await
-        .context("load the stage's releases for its approval policies")?;
+        .context("load the stage's releases for its policies")?;
         Ok(rows
             .into_iter()
             .map(|r| StageRelease {
@@ -319,10 +436,63 @@ impl PolicyDecisions {
     }
 }
 
+struct Inputs {
+    organisation: String,
+    inputs: Vec<Input>,
+}
+
 struct Input {
-    release: StageRelease,
+    release_id: Option<Uuid>,
+    destination: String,
     context: ReleaseContext,
     fault: Option<String>,
+}
+
+impl Facts {
+    fn context(
+        &self,
+        environment: &str,
+        destinations: Vec<String>,
+        plan: Option<forest_policy::Plan>,
+        stage: &StageToDecide,
+        kind: StageKind,
+        routes: Vec<String>,
+    ) -> ReleaseContext {
+        ReleaseContext {
+            organisation: self.organisation.clone(),
+            project: self.project.clone(),
+            environment: environment.to_string(),
+            destinations,
+            branch: self.branch.clone(),
+            commit: self.commit.clone(),
+            source_type: self.source_type.clone(),
+            annotator: self.annotator.clone(),
+            images: vec![],
+            plan,
+            stage: StageInfo {
+                id: stage.stage_id.clone(),
+                kind,
+            },
+            routes,
+        }
+    }
+}
+
+/// A plan that cannot be read for a reason retrying will not fix is a
+/// recorded fault; anything else is an error a later pass retries.
+fn read_plan(
+    loaded: anyhow::Result<Option<forest_policy::Plan>>,
+) -> anyhow::Result<(Option<forest_policy::Plan>, Option<String>)> {
+    match loaded {
+        Ok(plan) => Ok((plan, None)),
+        Err(e) => match permanent_fault(&e) {
+            Some(kind) => Ok((
+                None,
+                Some(format!("the recorded plan is unreadable ({kind})")),
+            )),
+            None => Err(e.context("load the recorded plan for the policies")),
+        },
+    }
 }
 
 /// A fault that retrying cannot fix: it becomes a recorded require_human
@@ -344,7 +514,8 @@ fn judge(
     let mut events = Vec::new();
     let mut per_release = Vec::new();
     for Input {
-        release,
+        release_id,
+        destination,
         context,
         fault,
     } in inputs
@@ -383,8 +554,8 @@ fn judge(
             events.push(PolicyDecisionEvent::PolicyEvaluated {
                 intent_id: stage.intent_id,
                 stage_id: stage.stage_id.clone(),
-                release_id: release.release_id,
-                destination: release.destination.clone(),
+                release_id: *release_id,
+                destination: destination.clone(),
                 policy: policy.name.clone(),
                 version,
                 hash,

@@ -204,6 +204,9 @@ fn stages_from_proto(proto_stages: Vec<PipelineStage>) -> anyhow::Result<Pipelin
                 timeout_seconds: c.timeout_seconds,
                 on_timeout: crate::grpc::release_pipelines::gate_timeout_from_proto(c.on_timeout),
             },
+            Some(pipeline_stage::Config::Policy(c)) => {
+                crate::grpc::release_pipelines::policy_from_proto(&ps.id, c)?
+            }
             None => anyhow::bail!("stage '{}' is missing a config", ps.id),
         };
         if stages
@@ -266,6 +269,19 @@ fn stages_to_proto(stages: PipelineStages) -> Vec<PipelineStage> {
                             &on_timeout,
                         ),
                     },
+                )),
+                StageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => Some(pipeline_stage::Config::Policy(
+                    crate::grpc::release_pipelines::policy_to_proto(
+                        &policies,
+                        &routes,
+                        default_route.as_ref(),
+                        mode,
+                    ),
                 )),
             };
             PipelineStage {

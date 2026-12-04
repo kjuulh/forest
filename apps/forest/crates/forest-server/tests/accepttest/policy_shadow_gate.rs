@@ -4,7 +4,7 @@ use forest_server::destinations::terraformv1::saved_plans_digest;
 use forest_server::domains::policy_decision::{PolicyDecision, PolicyOutcome};
 use forest_server::intent_coordinator;
 use forest_server::services::policy_decisions::PolicyDecisionsState;
-use forest_server::services::policy_decisions::{PolicyDecisions, StageToDecide};
+use forest_server::services::policy_decisions::{PolicyDecisions, Site, StageToDecide};
 use forest_server::services::policy_scripts::PolicyScripts;
 use forest_server::services::release_policy::ReleasePolicies;
 use uuid::Uuid;
@@ -314,9 +314,11 @@ async fn an_infrastructure_failure_records_nothing_and_a_later_pass_decides() ->
     let stage = StageToDecide {
         intent_id: intent,
         stage_id: "plan-prod".into(),
-        environment: "prod".into(),
-        destroy: false,
         policies: vec!["sees-the-plan".into()],
+        site: Site::Approval {
+            environment: "prod".into(),
+            destroy: false,
+        },
     };
 
     let failed = PolicyDecisions::new(unreachable, s.f.state.event_store.clone())

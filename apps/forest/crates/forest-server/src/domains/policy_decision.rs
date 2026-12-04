@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Written once per plan stage and release intent, evaluations and decision
-/// in one save, so the stream is bounded and has no snapshot.
+/// Written once per plan or policy stage and release intent, evaluations and
+/// decision in one save, so the stream is bounded and has no snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, mire::EventData)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[mire(entity = "forest-policy-decision")]
@@ -11,7 +11,9 @@ pub enum PolicyDecisionEvent {
     PolicyEvaluated {
         intent_id: Uuid,
         stage_id: String,
-        release_id: Uuid,
+        /// None at a policy stage with no plan stage before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release_id: Option<Uuid>,
         destination: String,
         policy: String,
         version: Option<u32>,
@@ -39,6 +41,9 @@ pub enum PolicyDecisionEvent {
         reason: String,
         mode: PolicyMode,
         enforced: bool,
+        /// A policy stage only: the route it takes, or in shadow would take.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_route: Option<String>,
         at: DateTime<Utc>,
     },
 }
@@ -88,7 +93,7 @@ impl PolicyMode {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedEvaluation {
-    pub release_id: Uuid,
+    pub release_id: Option<Uuid>,
     pub destination: String,
     pub policy: String,
     pub version: Option<u32>,
@@ -109,6 +114,7 @@ pub struct RecordedDecision {
     pub reason: String,
     pub mode: PolicyMode,
     pub enforced: bool,
+    pub stage_route: Option<String>,
     pub at: DateTime<Utc>,
 }
 
@@ -161,6 +167,7 @@ impl mire::Aggregate for PolicyDecision {
                 reason,
                 mode,
                 enforced,
+                stage_route,
                 at,
                 ..
             } => {
@@ -170,6 +177,7 @@ impl mire::Aggregate for PolicyDecision {
                     reason: reason.clone(),
                     mode: *mode,
                     enforced: *enforced,
+                    stage_route: stage_route.clone(),
                     at: *at,
                 })
             }
@@ -213,7 +221,7 @@ mod tests {
         state.apply(&PolicyDecisionEvent::PolicyEvaluated {
             intent_id,
             stage_id: "plan-prod".into(),
-            release_id: Uuid::now_v7(),
+            release_id: Some(Uuid::now_v7()),
             destination: "prod".into(),
             policy: "image-only".into(),
             version: Some(3),
@@ -238,6 +246,7 @@ mod tests {
             reason: "image only".into(),
             mode: PolicyMode::Shadow,
             enforced: false,
+            stage_route: None,
             at: Utc::now(),
         });
         assert_eq!(state.evaluations.len(), 1);
@@ -257,6 +266,7 @@ mod tests {
                 reason: "r".into(),
                 mode: PolicyMode::Shadow,
                 enforced: false,
+                stage_route: None,
                 at: Utc::now(),
             }),
         };
@@ -269,6 +279,7 @@ mod tests {
                 reason: "again".into(),
                 mode: PolicyMode::Shadow,
                 enforced: false,
+                stage_route: None,
                 at: Utc::now(),
             }],
         }
@@ -287,6 +298,7 @@ mod tests {
             reason: "r".into(),
             mode: PolicyMode::Shadow,
             enforced: false,
+            stage_route: None,
             at: Utc::now(),
         };
         let json = serde_json::to_value(&event).unwrap();
@@ -294,5 +306,22 @@ mod tests {
         assert_eq!(json["outcome"], "require_human");
         assert_eq!(json["mode"], "shadow");
         assert_eq!(json["enforced"], false);
+        assert!(json.get("stage_route").is_none());
+    }
+
+    #[test]
+    fn a_decision_recorded_before_policy_stages_still_reads() {
+        let event: PolicyDecisionEvent = serde_json::from_value(serde_json::json!({
+            "type": "policy_evaluated", "intent_id": Uuid::nil(), "stage_id": "plan-prod",
+            "release_id": Uuid::nil(), "destination": "prod", "policy": "p",
+            "version": 1, "hash": "h", "input_digest": "d", "outcome": "approve",
+            "reason": "r", "mode": "shadow", "enforced": false, "duration_ms": 1,
+            "at": "2026-12-03T00:00:00Z"
+        }))
+        .unwrap();
+        let PolicyDecisionEvent::PolicyEvaluated { release_id, .. } = event else {
+            panic!("expected an evaluation");
+        };
+        assert_eq!(release_id, Some(Uuid::nil()));
     }
 }

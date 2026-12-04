@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use anyhow::Context;
 use forest_grpc_interface::{
     DeployStageConfig, GateStageConfig, GateTimeoutBehaviour, HealthStatus, PipelineStage,
-    PlanStageConfig, SignalRequirement, WaitStageConfig, pipeline_stage,
+    PlanStageConfig, PolicyRoute, PolicyStageConfig, SignalRequirement, WaitStageConfig,
+    pipeline_stage,
 };
 use serde::Deserialize;
 
@@ -72,6 +73,15 @@ enum JsonStageConfig {
         timeout_seconds: i64,
         #[serde(default)]
         on_timeout: JsonGateTimeout,
+    },
+    Policy {
+        policies: Vec<String>,
+        #[serde(default)]
+        routes: HashMap<String, Vec<String>>,
+        #[serde(default)]
+        default_route: Option<String>,
+        #[serde(default)]
+        mode: String,
     },
 }
 
@@ -165,6 +175,20 @@ pub fn parse_stages_from_json(json: &str) -> anyhow::Result<Vec<PipelineStage>> 
                         JsonGateTimeout::Proceed => GateTimeoutBehaviour::Proceed as i32,
                     },
                 }),
+                JsonStageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => pipeline_stage::Config::Policy(PolicyStageConfig {
+                    policies,
+                    routes: routes
+                        .into_iter()
+                        .map(|(route, stages)| (route, PolicyRoute { stages }))
+                        .collect(),
+                    default_route,
+                    mode,
+                }),
             };
 
             PipelineStage {
@@ -223,6 +247,32 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
                     .collect();
                 format!("gate({}, {}s)", reqs.join(" "), c.timeout_seconds)
             }
+            Some(pipeline_stage::Config::Policy(c)) => {
+                let mode = if c.mode.is_empty() {
+                    "shadow"
+                } else {
+                    c.mode.as_str()
+                };
+                let mut routes: Vec<String> = c
+                    .routes
+                    .iter()
+                    .map(|(route, r)| {
+                        let default = if c.default_route.as_deref() == Some(route.as_str()) {
+                            "*"
+                        } else {
+                            ""
+                        };
+                        format!("{route}{default}={}", r.stages.join("+"))
+                    })
+                    .collect();
+                routes.sort();
+                let routes = if routes.is_empty() {
+                    String::new()
+                } else {
+                    format!(", routes {}", routes.join(" "))
+                };
+                format!("policy({}{routes} ({mode}))", c.policies.join("+"))
+            }
             None => "unknown".to_string(),
         };
 
@@ -256,6 +306,27 @@ mod tests {
         assert_eq!(
             format_stages(&stages),
             "plan-prod: plan(prod, policies image-only (shadow))"
+        );
+    }
+
+    #[test]
+    fn a_policy_stage_carries_its_routes_to_the_server() {
+        let stages = parse_stages_from_json(
+            r#"{"decide": {"type": "policy", "policies": ["route-by-change"],
+                "routes": {"via-staging": ["deploy-staging"], "skip-staging": ["plan-prod"]},
+                "default_route": "via-staging", "mode": "shadow"}}"#,
+        )
+        .unwrap();
+        let Some(pipeline_stage::Config::Policy(policy)) = &stages[0].config else {
+            panic!("expected a policy stage");
+        };
+        assert_eq!(policy.policies, vec!["route-by-change".to_string()]);
+        assert_eq!(policy.routes["skip-staging"].stages, vec!["plan-prod"]);
+        assert_eq!(policy.default_route.as_deref(), Some("via-staging"));
+        assert_eq!(
+            format_stages(&stages),
+            "decide: policy(route-by-change, routes skip-staging=plan-prod \
+             via-staging*=deploy-staging (shadow))"
         );
     }
 

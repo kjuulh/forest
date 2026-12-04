@@ -843,6 +843,7 @@ impl ReleaseService for ReleaseServer {
                                         StageConfig::Wait { .. } => "wait",
                                         StageConfig::Plan { .. } => "plan",
                                         StageConfig::Gate { .. } => "gate",
+                                        StageConfig::Policy { .. } => "policy",
                                     })
                                     .unwrap_or("unknown");
 
@@ -1819,9 +1820,12 @@ impl ReleaseService for ReleaseServer {
             tonic::Status::not_found(format!("stage '{}' not found", req.stage_id))
         })?;
 
-        if !matches!(stage_def.config, StageConfig::Plan { .. }) {
+        if !matches!(
+            stage_def.config,
+            StageConfig::Plan { .. } | StageConfig::Policy { .. }
+        ) {
             return Err(tonic::Status::failed_precondition(
-                "stage is not a plan stage",
+                "stage is not a plan or policy stage",
             ));
         }
 
@@ -1880,7 +1884,8 @@ impl ReleaseService for ReleaseServer {
         let policy_decision = if matches!(
             &stage_def.config,
             StageConfig::Plan { approval_policies, .. } if !approval_policies.is_empty()
-        ) {
+        ) || matches!(stage_def.config, StageConfig::Policy { .. })
+        {
             use crate::services::policy_decisions::PolicyDecisionsState;
             match self
                 .state
@@ -1923,11 +1928,12 @@ fn policy_decision_to_proto(
         mode: decided.mode.as_str().into(),
         enforced: decided.enforced,
         decided_at: decided.at.to_rfc3339(),
+        stage_route: decided.stage_route,
         evaluations: decision
             .evaluations
             .into_iter()
             .map(|e| ApprovalPolicyEvaluation {
-                release_id: e.release_id.to_string(),
+                release_id: e.release_id.map(|id| id.to_string()).unwrap_or_default(),
                 destination_name: e.destination,
                 policy: e.policy,
                 version: e.version,
@@ -1993,6 +1999,7 @@ fn stage_status_to_proto(
         StageStatus::Failed => forest_grpc_interface::PipelineRunStageStatus::Failed,
         StageStatus::Cancelled => forest_grpc_interface::PipelineRunStageStatus::Cancelled,
         StageStatus::Superseded => forest_grpc_interface::PipelineRunStageStatus::Superseded,
+        StageStatus::Skipped => forest_grpc_interface::PipelineRunStageStatus::Skipped,
     }
 }
 
@@ -2025,6 +2032,12 @@ fn stage_def_to_type_fields(
         ),
         StageConfig::Gate { .. } => (
             forest_grpc_interface::PipelineRunStageType::Gate as i32,
+            None,
+            None,
+            None,
+        ),
+        StageConfig::Policy { .. } => (
+            forest_grpc_interface::PipelineRunStageType::Policy as i32,
             None,
             None,
             None,

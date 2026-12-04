@@ -275,6 +275,7 @@ enum PipelineRunStageType {
   PIPELINE_RUN_STAGE_TYPE_WAIT = 2;
   PIPELINE_RUN_STAGE_TYPE_PLAN = 3;
   PIPELINE_RUN_STAGE_TYPE_GATE = 4;
+  PIPELINE_RUN_STAGE_TYPE_POLICY = 5;
 }
 
 enum PipelineRunStageStatus {
@@ -287,6 +288,9 @@ enum PipelineRunStageStatus {
   PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL = 6;
   PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL = 7;
   PIPELINE_RUN_STAGE_STATUS_SUPERSEDED = 8;
+  // A stage on a policy route not taken. Not produced until routing is
+  // enforced.
+  PIPELINE_RUN_STAGE_STATUS_SKIPPED = 9;
 }
 
 message ApprovePlanStageRequest {
@@ -312,6 +316,7 @@ message GetPlanOutputResponse {
   string status = 2;
   repeated PlanDestinationOutput outputs = 3;
   // Unset when the stage names no approval policies or they have not run.
+  // Also served for a policy stage, with no plan outputs.
   optional ApprovalPolicyDecision policy_decision = 4;
 }
 
@@ -325,9 +330,13 @@ message ApprovalPolicyDecision {
   bool enforced = 5;
   string decided_at = 6;
   repeated ApprovalPolicyEvaluation evaluations = 7;
+  // A policy stage only: the route it takes (enforced) or would take
+  // (shadow); default_route for approve, unset for require_human or deny.
+  optional string stage_route = 8;
 }
 
 message ApprovalPolicyEvaluation {
+  // Empty for a policy stage with no plan stage before it.
   string release_id = 1;
   string destination_name = 2;
   string policy = 3;

@@ -64,6 +64,17 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
                     timeout_seconds: *timeout_seconds,
                     on_timeout: gate_timeout_to_proto(on_timeout),
                 })),
+                StageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => Some(pipeline_stage::Config::Policy(policy_to_proto(
+                    policies,
+                    routes,
+                    default_route.as_ref(),
+                    *mode,
+                ))),
             };
 
             PipelineStage {
@@ -83,6 +94,46 @@ pub(crate) fn plan_from_proto(stage_id: &str, c: PlanStageConfig) -> anyhow::Res
         approval_policies: c.approval_policies,
         approval_policy_mode: ApprovalPolicyMode::parse(stage_id, &c.approval_policy_mode)?,
     })
+}
+
+pub(crate) fn policy_from_proto(
+    stage_id: &str,
+    c: PolicyStageConfig,
+) -> anyhow::Result<StageConfig> {
+    Ok(StageConfig::Policy {
+        policies: c.policies,
+        routes: c
+            .routes
+            .into_iter()
+            .map(|(route, stages)| (route, stages.stages))
+            .collect(),
+        default_route: c.default_route,
+        mode: ApprovalPolicyMode::parse_field(stage_id, "mode", &c.mode)?,
+    })
+}
+
+pub(crate) fn policy_to_proto(
+    policies: &[String],
+    routes: &std::collections::BTreeMap<String, Vec<String>>,
+    default_route: Option<&String>,
+    mode: ApprovalPolicyMode,
+) -> PolicyStageConfig {
+    PolicyStageConfig {
+        policies: policies.to_vec(),
+        routes: routes
+            .iter()
+            .map(|(route, stages)| {
+                (
+                    route.clone(),
+                    PolicyRoute {
+                        stages: stages.clone(),
+                    },
+                )
+            })
+            .collect(),
+        default_route: default_route.cloned(),
+        mode: mode.as_str().to_string(),
+    }
 }
 
 pub(crate) fn approval_policy_mode_to_proto(
@@ -170,8 +221,9 @@ fn stages_from_proto(proto_stages: Vec<PipelineStage>) -> anyhow::Result<Pipelin
                 timeout_seconds: c.timeout_seconds,
                 on_timeout: gate_timeout_from_proto(c.on_timeout),
             },
+            Some(pipeline_stage::Config::Policy(c)) => policy_from_proto(&ps.id, c)?,
             None => anyhow::bail!(
-                "stage '{}' is missing a config (deploy, wait, plan, or gate)",
+                "stage '{}' is missing a config (deploy, wait, plan, gate or policy)",
                 ps.id
             ),
         };

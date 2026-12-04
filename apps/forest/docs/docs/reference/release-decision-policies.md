@@ -1,6 +1,6 @@
 # Release Decision Policies Reference
 
-After v0.3.21 (detect: `forest --help` lists `policy`). Policies are stored and tested, and a plan stage's `approval_policies` evaluate them in shadow mode: recorded, never acted on. Background: [Policies](../concepts/policies.md#release-decision-policies). These are not the guardrails of `forest project policy`.
+After v0.3.21 (detect: `forest --help` lists `policy`). Policies are stored and tested, and a plan stage's `approval_policies` and a `policy` stage evaluate them in shadow mode: recorded, never acted on. Background: [Policies](../concepts/policies.md#release-decision-policies). These are not the guardrails of `forest project policy`.
 
 ## Names, versions and limits
 
@@ -63,16 +63,33 @@ Evaluation happens once per plan stage per release: after all its plans have suc
 
 Org presets accept the same fields. The Terraform provider does not yet: its `stages` JSON refuses `approval_policies`, and applying a provider-managed pipeline replaces its stages, dropping policies set with the CLI.
 
+## Policy stage fields
+
+A stage with `"type": "policy"` (after v0.3.21; a server without it refuses the stage with `missing a config`). Checked when a pipeline or org preset is created or updated:
+
+| Field | |
+|---|---|
+| `policies` | Required. 1 to 16 names of the organisation's policies, each a valid policy name, no duplicates. Unknown names are accepted and count as `require_human` |
+| `routes` | Optional. Route name (`a-z`, `0-9`, `-`) to a non-empty list of stages. Each listed stage must exist and have this stage in its `depends_on`, and appear on exactly one route. When `routes` is set, every stage that depends on this stage must be on a route |
+| `default_route` | Required when `routes` is set, refused without it. One of the route names: the route an `approve` takes |
+| `mode` | `shadow` (default). `enforce` is refused with `stage '<id>': mode 'enforce' is not available yet`; any other value is refused |
+
+At run time, once its dependencies succeed, the stage is `SUCCEEDED` at once and the stages after it run as if it were not there. Its policies run once, after that pass commits, with `stage.kind` `stage` and `routes` the declared route names, sorted. The plan judged is that of the most recent plan stage before it: of the plan stages it depends on directly or transitively, the one with the latest completion time (ties go to the greater stage id). There is one `release` per destination release of that stage, with its `environment`, `destination` and the latest reduced plan recorded for the release (the saved plan may be applied or pruned by then). With no plan stage before it, the policies run once with `environment` and `destinations` empty and `plan` `null`. A database error records nothing and a later pass retries while the release is active; a missing policy, a script error, or a plan stage before it whose release has no readable recorded plan (never recorded, or recorded as unavailable) is a recorded `require_human` naming the fault, so a script never mistakes an unavailable plan for "no plan stage". Unlike a plan stage, a policy stage is decided even when the saved plans are gone, and its plan is not tied to the saved plan's digest (it must be before routing is enforced). The decision records `stage_route`: the route a policy returned, `default_route` for `approve`, unset for `require_human` or `deny`. A route the stage does not declare is `require_human`.
+
+Org presets accept the stage. The Terraform provider and Forage do not yet: their generated stubs predate it. The provider cannot declare one, and Forage shows it, and an `approval_policies` plan stage, as a deploy stage with no environment and without the policies. Saving that pipeline from Forage's editor is refused (`deploy stage '<id>' has no environment`, since every server after v0.3.21 refuses a deploy or plan stage without an environment) instead of silently rewriting the DAG.
+
+**Rolling back.** A server older than this one cannot read a pipeline with a policy stage, nor a decision recorded at one without a plan stage before it. Before rolling the server back below this version, let intents with policy stages finish or cancel them, and remove policy stages from pipelines and presets; otherwise those intents stop advancing (`parse pipeline stages`) and their decisions cannot be shown.
+
 ### What is recorded
 
-One event stream per release intent and stage (`forest-policy-decision`, written once):
+One event stream per release intent and plan or policy stage (`forest-policy-decision`, written once):
 
 | Event | Fields |
 |---|---|
-| `policy_evaluated` | one per policy per release: `intent_id`, `stage_id`, `release_id`, `destination`, `policy`, `version` and `hash` (unset when the policy could not be loaded), `input_digest` (sha256 of the `release` constant), `outcome`, `route`, `reason`, `error`, `log` (`print` output), `mode: shadow`, `enforced: false`, `duration_ms`, `at` |
-| `policy_decided` | one: `intent_id`, `stage_id`, the combined `outcome`, `route` and `reason`, `mode: shadow`, `enforced: false`, `at` |
+| `policy_evaluated` | one per policy per release: `intent_id`, `stage_id`, `release_id` (absent at a policy stage with no plan stage before it), `destination`, `policy`, `version` and `hash` (unset when the policy could not be loaded), `input_digest` (sha256 of the `release` constant), `outcome`, `route`, `reason`, `error`, `log` (`print` output), `mode: shadow`, `enforced: false`, `duration_ms`, `at` |
+| `policy_decided` | one: `intent_id`, `stage_id`, the combined `outcome`, `route` and `reason`, `mode: shadow`, `enforced: false`, at a policy stage `stage_route`, `at` |
 
-`forest release show` prints `policy (shadow): would <approve|require a person|deny> — <reason> [<policy>@v<n> sha256:<8 hex>, ...]` under the plan stage, and with `-v` one line per policy and destination. `--format json` adds a `policy` object to the stage. `GetPlanOutput` returns it as `policy_decision`, unset when the stage has no decision or the decision cannot be read.
+`forest release show` prints `policy (shadow): would <approve|require a person|deny> — <reason> [<policy>@v<n> sha256:<8 hex>, ...]` under the plan stage, and `policy stage (shadow): would <route <name>|wait for a person|deny> — <reason> [...]` under a policy stage; with `-v` one line per policy and destination. `--format json` adds a `policy` object to the stage, with `stage_route` for a policy stage. `GetPlanOutput` returns it as `policy_decision` for a plan or policy stage (a policy stage has no plan outputs), unset when the stage has no decision or the decision cannot be read.
 
 ## API
 

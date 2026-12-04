@@ -64,6 +64,17 @@ impl ReleasePolicies {
             .map(|p| p.plan))
     }
 
+    /// The release's latest reduced plan, whichever saved plan it described:
+    /// what a policy stage after the plan stage judges, even once the saved
+    /// plan is applied or pruned.
+    pub async fn latest_plan(&self, release_id: Uuid) -> anyhow::Result<Option<Plan>> {
+        let root = self
+            .events
+            .load_or_default::<ReleasePolicy>(&release_id.to_string())
+            .await?;
+        Ok(root.state.plan.map(|p| p.plan))
+    }
+
     /// One retry: two replicas can plan the same release around a handover.
     async fn record(&self, release_id: Uuid, event: ReleasePolicyEvent) -> anyhow::Result<()> {
         match self.append(release_id, event.clone()).await {

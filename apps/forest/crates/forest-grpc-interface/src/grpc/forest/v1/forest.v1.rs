@@ -2973,6 +2973,7 @@ pub struct GetPlanOutputResponse {
     #[prost(message, repeated, tag="3")]
     pub outputs: ::prost::alloc::vec::Vec<PlanDestinationOutput>,
     /// Unset when the stage names no approval policies or they have not run.
+    /// Also served for a policy stage, with no plan outputs.
     #[prost(message, optional, tag="4")]
     pub policy_decision: ::core::option::Option<ApprovalPolicyDecision>,
 }
@@ -2994,9 +2995,14 @@ pub struct ApprovalPolicyDecision {
     pub decided_at: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="7")]
     pub evaluations: ::prost::alloc::vec::Vec<ApprovalPolicyEvaluation>,
+    /// A policy stage only: the route it takes (enforced) or would take
+    /// (shadow); default_route for approve, unset for require_human or deny.
+    #[prost(string, optional, tag="8")]
+    pub stage_route: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ApprovalPolicyEvaluation {
+    /// Empty for a policy stage with no plan stage before it.
     #[prost(string, tag="1")]
     pub release_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -3224,6 +3230,7 @@ pub enum PipelineRunStageType {
     Wait = 2,
     Plan = 3,
     Gate = 4,
+    Policy = 5,
 }
 impl PipelineRunStageType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3237,6 +3244,7 @@ impl PipelineRunStageType {
             Self::Wait => "PIPELINE_RUN_STAGE_TYPE_WAIT",
             Self::Plan => "PIPELINE_RUN_STAGE_TYPE_PLAN",
             Self::Gate => "PIPELINE_RUN_STAGE_TYPE_GATE",
+            Self::Policy => "PIPELINE_RUN_STAGE_TYPE_POLICY",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3247,6 +3255,7 @@ impl PipelineRunStageType {
             "PIPELINE_RUN_STAGE_TYPE_WAIT" => Some(Self::Wait),
             "PIPELINE_RUN_STAGE_TYPE_PLAN" => Some(Self::Plan),
             "PIPELINE_RUN_STAGE_TYPE_GATE" => Some(Self::Gate),
+            "PIPELINE_RUN_STAGE_TYPE_POLICY" => Some(Self::Policy),
             _ => None,
         }
     }
@@ -3263,6 +3272,9 @@ pub enum PipelineRunStageStatus {
     AwaitingApproval = 6,
     AwaitingSignal = 7,
     Superseded = 8,
+    /// A stage on a policy route not taken. Not produced until routing is
+    /// enforced.
+    Skipped = 9,
 }
 impl PipelineRunStageStatus {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3280,6 +3292,7 @@ impl PipelineRunStageStatus {
             Self::AwaitingApproval => "PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL",
             Self::AwaitingSignal => "PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL",
             Self::Superseded => "PIPELINE_RUN_STAGE_STATUS_SUPERSEDED",
+            Self::Skipped => "PIPELINE_RUN_STAGE_STATUS_SKIPPED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3294,6 +3307,7 @@ impl PipelineRunStageStatus {
             "PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL" => Some(Self::AwaitingApproval),
             "PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL" => Some(Self::AwaitingSignal),
             "PIPELINE_RUN_STAGE_STATUS_SUPERSEDED" => Some(Self::Superseded),
+            "PIPELINE_RUN_STAGE_STATUS_SKIPPED" => Some(Self::Skipped),
             _ => None,
         }
     }
@@ -3640,6 +3654,30 @@ pub struct PlanStageConfig {
     #[prost(string, tag="5")]
     pub approval_policy_mode: ::prost::alloc::string::String,
 }
+/// A decision point in the pipeline. Shadow only for now: the policies are
+/// evaluated and the route they would take recorded, and the stage succeeds
+/// at once, so every stage after it runs.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PolicyStageConfig {
+    /// Organisation policy scripts, 1 to 16.
+    #[prost(string, repeated, tag="1")]
+    pub policies: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Route name to the stages it enables. Each listed stage depends on this
+    /// stage, and every stage that depends on it is on exactly one route.
+    #[prost(map="string, message", tag="2")]
+    pub routes: ::std::collections::HashMap<::prost::alloc::string::String, PolicyRoute>,
+    /// The route an approve takes. Required when routes is set.
+    #[prost(string, optional, tag="3")]
+    pub default_route: ::core::option::Option<::prost::alloc::string::String>,
+    /// Empty or "shadow". "enforce" is refused for now.
+    #[prost(string, tag="4")]
+    pub mode: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PolicyRoute {
+    #[prost(string, repeated, tag="1")]
+    pub stages: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SignalRequirement {
     #[prost(string, tag="1")]
@@ -3664,7 +3702,7 @@ pub struct PipelineStage {
     pub id: ::prost::alloc::string::String,
     #[prost(string, repeated, tag="2")]
     pub depends_on: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(oneof="pipeline_stage::Config", tags="10, 11, 12, 13")]
+    #[prost(oneof="pipeline_stage::Config", tags="10, 11, 12, 13, 14")]
     pub config: ::core::option::Option<pipeline_stage::Config>,
 }
 /// Nested message and enum types in `PipelineStage`.
@@ -3679,6 +3717,8 @@ pub mod pipeline_stage {
         Plan(super::PlanStageConfig),
         #[prost(message, tag="13")]
         Gate(super::GateStageConfig),
+        #[prost(message, tag="14")]
+        Policy(super::PolicyStageConfig),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3756,6 +3796,7 @@ pub enum StageType {
     Wait = 2,
     Plan = 3,
     Gate = 4,
+    Policy = 5,
 }
 impl StageType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3769,6 +3810,7 @@ impl StageType {
             Self::Wait => "STAGE_TYPE_WAIT",
             Self::Plan => "STAGE_TYPE_PLAN",
             Self::Gate => "STAGE_TYPE_GATE",
+            Self::Policy => "STAGE_TYPE_POLICY",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3779,6 +3821,7 @@ impl StageType {
             "STAGE_TYPE_WAIT" => Some(Self::Wait),
             "STAGE_TYPE_PLAN" => Some(Self::Plan),
             "STAGE_TYPE_GATE" => Some(Self::Gate),
+            "STAGE_TYPE_POLICY" => Some(Self::Policy),
             _ => None,
         }
     }
@@ -3825,6 +3868,9 @@ pub enum PipelineStageStatus {
     AwaitingApproval = 6,
     AwaitingSignal = 7,
     Superseded = 8,
+    /// A stage on a policy route not taken. Not produced until routing is
+    /// enforced.
+    Skipped = 9,
 }
 impl PipelineStageStatus {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3842,6 +3888,7 @@ impl PipelineStageStatus {
             Self::AwaitingApproval => "PIPELINE_STAGE_STATUS_AWAITING_APPROVAL",
             Self::AwaitingSignal => "PIPELINE_STAGE_STATUS_AWAITING_SIGNAL",
             Self::Superseded => "PIPELINE_STAGE_STATUS_SUPERSEDED",
+            Self::Skipped => "PIPELINE_STAGE_STATUS_SKIPPED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3856,6 +3903,7 @@ impl PipelineStageStatus {
             "PIPELINE_STAGE_STATUS_AWAITING_APPROVAL" => Some(Self::AwaitingApproval),
             "PIPELINE_STAGE_STATUS_AWAITING_SIGNAL" => Some(Self::AwaitingSignal),
             "PIPELINE_STAGE_STATUS_SUPERSEDED" => Some(Self::Superseded),
+            "PIPELINE_STAGE_STATUS_SKIPPED" => Some(Self::Skipped),
             _ => None,
         }
     }

@@ -181,7 +181,7 @@ impl ShowCommand {
             .iter()
             .filter(|s| stages_filter.map(|sf| s.stage_id == sf).unwrap_or(true))
         {
-            if !is_plan_stage(stage.stage_type) {
+            if !is_plan_stage(stage.stage_type) && !is_policy_stage(stage.stage_type) {
                 continue;
             }
             match grpc.get_plan_output(intent_id, &stage.stage_id).await {
@@ -530,6 +530,8 @@ struct StageView {
 struct PolicyDecisionView {
     outcome: String,
     route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_route: Option<String>,
     reason: String,
     mode: String,
     enforced: bool,
@@ -553,6 +555,7 @@ impl From<&forest_grpc_interface::ApprovalPolicyDecision> for PolicyDecisionView
         Self {
             outcome: d.outcome.clone(),
             route: d.route.clone(),
+            stage_route: d.stage_route.clone(),
             reason: d.reason.clone(),
             mode: d.mode.clone(),
             enforced: d.enforced,
@@ -715,8 +718,15 @@ impl ShowOutput {
             })
             .collect();
 
+        let policy_stages: Vec<&str> = intent_state
+            .stages
+            .iter()
+            .filter(|s| is_policy_stage(s.stage_type))
+            .map(|s| s.stage_id.as_str())
+            .collect();
         let plan_views: Vec<PlanView> = plan_outputs
             .iter()
+            .filter(|(stage_id, _)| !policy_stages.contains(&stage_id.as_str()))
             .map(|(stage_id, resp)| PlanView {
                 stage_id: stage_id.clone(),
                 status: resp.status.clone(),
@@ -816,7 +826,11 @@ impl ShowOutput {
             for s in &self.stages {
                 render_stage(&mut out, s);
                 if let Some(policy) = &s.policy {
-                    render_policy(&mut out, policy, self.verbose);
+                    if s.stage_type == "policy" {
+                        render_policy_stage(&mut out, policy, self.verbose);
+                    } else {
+                        render_policy(&mut out, policy, self.verbose);
+                    }
                 }
             }
             out.push('\n');
@@ -1003,6 +1017,46 @@ fn render_policy(out: &mut String, p: &PolicyDecisionView, verbose: bool) {
     } else {
         format!("would {verdict}")
     };
+    let _ = writeln!(
+        out,
+        "    policy ({mode}): {verdict} — {reason}{used}",
+        mode = p.mode,
+        reason = p.reason,
+        used = policies_used(p),
+    );
+    if verbose {
+        render_evaluations(out, p);
+    }
+}
+
+/// A policy stage says which route it took, or in shadow would have taken.
+fn render_policy_stage(out: &mut String, p: &PolicyDecisionView, verbose: bool) {
+    use std::fmt::Write;
+    let verdict = match (&p.stage_route, p.outcome.as_str()) {
+        (Some(route), _) => format!("route {route}"),
+        (None, "require_human") => "wait for a person".to_string(),
+        (None, "deny") => "deny".to_string(),
+        (None, "approve") => "continue".to_string(),
+        (None, other) => other.to_string(),
+    };
+    let verdict = if p.enforced {
+        format!("decided: {verdict}")
+    } else {
+        format!("would {verdict}")
+    };
+    let _ = writeln!(
+        out,
+        "    policy stage ({mode}): {verdict} — {reason}{used}",
+        mode = p.mode,
+        reason = p.reason,
+        used = policies_used(p),
+    );
+    if verbose {
+        render_evaluations(out, p);
+    }
+}
+
+fn policies_used(p: &PolicyDecisionView) -> String {
     let mut used: Vec<String> = Vec::new();
     for e in &p.evaluations {
         let id = policy_id(e);
@@ -1010,26 +1064,25 @@ fn render_policy(out: &mut String, p: &PolicyDecisionView, verbose: bool) {
             used.push(id);
         }
     }
-    let used = if used.is_empty() {
+    if used.is_empty() {
         String::new()
     } else {
         format!(" [{}]", used.join(", "))
-    };
-    let _ = writeln!(
-        out,
-        "    policy ({mode}): {verdict} — {reason}{used}",
-        mode = p.mode,
-        reason = p.reason,
-    );
-    if !verbose {
-        return;
     }
+}
+
+fn render_evaluations(out: &mut String, p: &PolicyDecisionView) {
+    use std::fmt::Write;
     for e in &p.evaluations {
+        let on = if e.destination.is_empty() {
+            String::new()
+        } else {
+            format!(" on {}", e.destination)
+        };
         let _ = writeln!(
             out,
-            "      {id} on {dest}: {outcome} — {reason} ({ms} ms)",
+            "      {id}{on}: {outcome} — {reason} ({ms} ms)",
             id = policy_id(e),
-            dest = e.destination,
             outcome = e.outcome,
             reason = e.reason,
             ms = e.duration_ms,
@@ -1065,11 +1118,16 @@ fn is_plan_stage(stage_type: i32) -> bool {
     stage_type == forest_grpc_interface::PipelineRunStageType::Plan as i32
 }
 
+fn is_policy_stage(stage_type: i32) -> bool {
+    stage_type == forest_grpc_interface::PipelineRunStageType::Policy as i32
+}
+
 fn stage_type_name(stage_type: i32) -> &'static str {
     match forest_grpc_interface::PipelineRunStageType::try_from(stage_type) {
         Ok(forest_grpc_interface::PipelineRunStageType::Deploy) => "deploy",
         Ok(forest_grpc_interface::PipelineRunStageType::Wait) => "wait",
         Ok(forest_grpc_interface::PipelineRunStageType::Plan) => "plan",
+        Ok(forest_grpc_interface::PipelineRunStageType::Policy) => "policy",
         _ => "unknown",
     }
 }
@@ -1082,6 +1140,7 @@ fn stage_status_name(status: i32) -> &'static str {
         Ok(forest_grpc_interface::PipelineRunStageStatus::Failed) => "FAILED",
         Ok(forest_grpc_interface::PipelineRunStageStatus::Cancelled) => "CANCELLED",
         Ok(forest_grpc_interface::PipelineRunStageStatus::Superseded) => "SUPERSEDED",
+        Ok(forest_grpc_interface::PipelineRunStageStatus::Skipped) => "SKIPPED",
         Ok(forest_grpc_interface::PipelineRunStageStatus::AwaitingApproval) => "AWAITING_APPROVAL",
         _ => "UNSPECIFIED",
     }
@@ -1183,6 +1242,7 @@ mod tests {
         PolicyDecisionView {
             outcome: "approve".into(),
             route: None,
+            stage_route: None,
             reason: "only images move".into(),
             mode: "shadow".into(),
             enforced: false,
@@ -1207,6 +1267,29 @@ mod tests {
             out,
             "    policy (shadow): would approve — only images move \
              [image-only@v3 sha256:abcd1234]\n"
+        );
+    }
+
+    #[test]
+    fn a_shadow_policy_stage_says_which_route_it_would_take() {
+        let mut out = String::new();
+        let mut decision = shadow_decision();
+        decision.stage_route = Some("via-staging".into());
+        render_policy_stage(&mut out, &decision, false);
+        assert_eq!(
+            out,
+            "    policy stage (shadow): would route via-staging — only images move \
+             [image-only@v3 sha256:abcd1234]\n"
+        );
+
+        let mut out = String::new();
+        decision.stage_route = None;
+        decision.outcome = "deny".into();
+        decision.reason = "not today".into();
+        render_policy_stage(&mut out, &decision, false);
+        assert!(
+            out.starts_with("    policy stage (shadow): would deny — not today"),
+            "{out}"
         );
     }
 
