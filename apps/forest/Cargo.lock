@@ -1485,7 +1485,7 @@ checksum = "f1fd14e42a067434aa0550170cd62d5cca5790e71be1a3b40fa768524e82652b"
 dependencies = [
  "anyhow",
  "async-trait",
- "notmad",
+ "notmad 0.11.0",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1709,7 +1709,7 @@ dependencies = [
  "jiff",
  "miette",
  "minijinja",
- "notmad",
+ "notmad 0.11.0",
  "noworkers",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -1775,7 +1775,7 @@ dependencies = [
  "aws-sdk-ecs",
  "axum",
  "forest-lifecycle",
- "notmad",
+ "notmad 0.14.0",
  "reqwest 0.13.3",
  "rustls 0.23.40",
  "serde",
@@ -1853,7 +1853,7 @@ dependencies = [
  "clap",
  "forest-grpc-interface",
  "futures",
- "notmad",
+ "notmad 0.11.0",
  "rand 0.10.1",
  "regex",
  "reqwest 0.12.28",
@@ -1911,7 +1911,6 @@ dependencies = [
  "chrono",
  "clap",
  "dotenvy",
- "drop-queue",
  "ed25519-dalek",
  "forest-ecs-task",
  "forest-grpc-interface",
@@ -1932,7 +1931,7 @@ dependencies = [
  "mire",
  "mire-sagas",
  "nostatus",
- "notmad",
+ "notmad 0.14.0",
  "noworkers",
  "petname",
  "proptest",
@@ -3265,6 +3264,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "notmad"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce62d7f6e918f78c134e3984b7a1777e36a8727b55f24d0b6be5b0dd3e35c323"
+dependencies = [
+ "anyhow",
+ "futures",
+ "futures-util",
+ "rand 0.10.1",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "noworkers"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4190,7 +4205,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "notmad",
+ "notmad 0.11.0",
  "serde",
  "serde_json",
  "tokio",
@@ -4640,7 +4655,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
- "notmad",
+ "notmad 0.11.0",
  "tokio",
  "tokio-util",
  "tracing",

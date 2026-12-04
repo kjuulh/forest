@@ -1,7 +1,7 @@
 use anyhow::Context;
-use drop_queue::DropQueue;
 use mire::EventStore;
 use sqlx::PgPool;
+use tokio_util::task::TaskTracker;
 
 async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
     if let Ok(creds) = std::env::var("NATS_CREDS") {
@@ -45,7 +45,7 @@ async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
 pub struct State {
     pub db: PgPool,
     pub nats: async_nats::Client,
-    pub drop_queue: DropQueue,
+    pub temp_cleanup: TaskTracker,
     pub event_store: EventStore,
     pub object_store: crate::object_store::ObjectStore,
     pub dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
@@ -175,7 +175,7 @@ impl State {
         Ok(Self {
             db: pool.clone(),
             nats,
-            drop_queue: DropQueue::new(),
+            temp_cleanup: TaskTracker::new(),
             event_store,
             object_store,
             dns_resolver,
@@ -216,7 +216,7 @@ impl State {
         Ok(Self {
             db: pool.clone(),
             nats,
-            drop_queue: DropQueue::new(),
+            temp_cleanup: TaskTracker::new(),
             event_store,
             object_store,
             dns_resolver,

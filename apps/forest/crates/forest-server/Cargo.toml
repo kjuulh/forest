@@ -26,7 +26,6 @@ async-trait.workspace = true
 semver.workspace = true
 futures.workspace = true
 notmad.workspace = true
-drop-queue.workspace = true
 rand.workspace = true
 noworkers.workspace = true
 

@@ -603,3 +603,64 @@ async fn an_in_process_release_stays_protected_until_it_finishes() -> anyhow::Re
     queued.cleanup().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_stops_the_reapers_at_once_and_what_releases_use_only_after_the_drain()
+-> anyhow::Result<()> {
+    use clap::Parser;
+
+    let fixture = crate::accepttest::fixtures::fixture().await?;
+    let serve = forest_server::cli::serve::ServeCommand::try_parse_from(["serve"])?;
+    let drain = ReleaseDrain::new(Duration::from_secs(60));
+    let ecs = EcsLifecycle::new(Arc::new(FakeTask::running()), Timing::default());
+    let topology = serve.server(&fixture.state, &drain, Some(ecs)).topology();
+
+    let names = |stage: usize| {
+        let mut names = topology.stages[stage].components.clone();
+        names.retain(|name| name != "forest-server/secret-rotator");
+        names.sort();
+        names
+    };
+    assert_eq!(topology.stages.len(), 2);
+    assert_eq!(
+        topology.stages[0].pre_stop, None,
+        "the first stage stops at SIGTERM"
+    );
+    assert_eq!(
+        names(0),
+        [
+            "forest-server/integration-event-recorder",
+            "forest-server/intent-coordinator",
+            "forest-server/oauth-reaper",
+            "forest-server/release-drain",
+            "forest-server/release-reaper",
+            "forest-server/scheduler",
+        ]
+    );
+    assert_eq!(
+        topology.stages[1].pre_stop.as_deref(),
+        Some("after the release drain")
+    );
+    assert_eq!(
+        names(1),
+        [
+            "forest-server/checks",
+            "forest-server/grpc",
+            "forest-server/http",
+            "forest-server/lifecycle",
+            "forest-server/release-drain-hold",
+            "forest-server/replica-heartbeat",
+            "forest-server/temp-dir-cleanup",
+            "forest-server/terraform-v1-server",
+            "forest/ecs-lifecycle",
+        ]
+    );
+    assert!(
+        !topology.stages[1]
+            .components
+            .iter()
+            .any(|name| name == "forest-server/secret-rotator"),
+        "the secret rotator stops at SIGTERM when it runs"
+    );
+    Ok(())
+}

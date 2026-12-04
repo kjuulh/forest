@@ -26,7 +26,8 @@ dotenvy.workspace = true
 async-trait.workspace = true
 semver = { workspace = true, features = ["serde"] }
 futures.workspace = true
-notmad.workspace = true
+# drop-queue's notmad feature implements Component for notmad 0.11.
+notmad = "0.11.0"
 drop-queue.workspace = true
 rand.workspace = true
 noworkers.workspace = true

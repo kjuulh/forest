@@ -33,6 +33,18 @@ On 3 December 2026 a forest-server prod deploy killed a running canopy-data-ui a
   - The stop budget is 120 seconds (`FOREST_ECS_STOP_BUDGET_SECS`, kept equal to the task's `stopTimeout`). The drain after SIGTERM is cut to leave 10 seconds of it unused, so it stays about 85 seconds.
   - Our deploy workflow (`.github/workflows/deploy-ecs.yml`) counts a deploy done once the only tasks left from older deployments are protected, with a 25-minute cap.
 
+### Step 1b: the shutdown order is two notmad stages
+
+forest-server's shutdown uses notmad 0.14's staged shutdown (`release_drain::staged_shutdown`) instead of wrapping components in `AfterDrain`. The order is unchanged:
+
+1. **At SIGTERM**, claiming closes and these stop: the scheduler, the release and OAuth reapers, the intent coordinator, the integration event recorder and the secret rotator. A reaper running during the drain could fail a release that is still finishing.
+2. **The release drain** is the next stage's pre-stop gate. Its window counts from SIGTERM: `FOREST_DRAIN_TIMEOUT_SECS` cut to the stop budget, then SIGINT and 15 seconds, then a 5-second handover.
+3. **After the drain**, what releases use stops: gRPC, HTTP, checks, the Terraform state backend, the replica heartbeat (which marks the replica stopped only if every release stopped), the lifecycle driver and the ECS adapter, and the temp-directory cleanup.
+
+notmad gives every stage the same force timeout, so it is the 5-second exit margin. A component that has not stopped by then is abandoned. For the first stage that is shorter than before (the whole budget): with nothing in flight, the process can now exit while a reaper or the rotator is mid-iteration, so their iterations must stay transactional. The drain itself bounds the gate, so the whole sequence stays within `shutdown_budget()` (about 110 seconds on Fargate). The server logs the order at startup as `shutdown order`.
+
+Temp directories, which can hold plans and rendered secret variables, are removed in a tracked background task when dropped, instead of through `drop-queue`. The cleanup stage waits for those tasks, and `garbage_collect` still removes what a killed process leaves behind. The forest CLI still uses `drop-queue`, so it stays on notmad 0.11.
+
 ### What protection does not cover
 
 Protection holds off deployments and scale-in only. It does not stop:

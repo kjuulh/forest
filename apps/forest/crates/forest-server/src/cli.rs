@@ -8,7 +8,7 @@ use crate::{
     state::{State, validate_config},
 };
 
-mod serve;
+pub mod serve;
 use serve::*;
 
 mod admin;

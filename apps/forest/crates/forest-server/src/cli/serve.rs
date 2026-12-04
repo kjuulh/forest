@@ -2,6 +2,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use forest_ecs_task::{EcsLifecycle, LocalTask, Timing};
 use forest_lifecycle::{Lifecycle, NoLifecycle};
+use notmad::stage;
 
 use crate::{
     checks::Checks,
@@ -10,13 +11,14 @@ use crate::{
     intent_coordinator::IntentCoordinator,
     lifecycle::LifecycleDriver,
     oauth_reaper::OAuthReaper,
-    release_drain::{AfterDrain, HANDOVER_GRACE, INTERRUPT_GRACE, ReleaseDrain},
+    release_drain::{HANDOVER_GRACE, INTERRUPT_GRACE, ReleaseDrain, staged_shutdown},
     release_reaper::ReleaseReaper,
     replicas::ReplicaHeartbeat,
     runner_manager::RunnerManager,
     scheduler::SchedulerState,
     servehttp::ServeHttp,
     state::State,
+    temp_dir::TempDirCleanup,
 };
 
 #[derive(clap::Parser)]
@@ -80,7 +82,6 @@ impl ServeCommand {
             self.secrets_data_key_max_age_days >= 1,
             "FOREST_SECRETS_DATA_KEY_MAX_AGE_DAYS must be at least 1"
         );
-        let runner_manager = RunnerManager::new();
         let ecs = match self.lifecycle {
             LifecycleKind::None => None,
             LifecycleKind::Ecs => {
@@ -125,52 +126,34 @@ impl ServeCommand {
             "graceful drain configured"
         );
 
-        let mut mad = notmad::Mad::builder();
-        if let Some(ecs) = ecs {
-            mad.add(AfterDrain::new(&drain, ecs));
-        }
-        mad.add_conditional(
-            state.secret_store.is_configured(),
-            crate::secrets::rotator::SecretRotator::new(
-                state.secret_store.clone(),
-                Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
-            ),
-        )
-        .add(AfterDrain::new(
-            &drain,
-            grpc::GrpcServer {
-                host: self.host,
-                state: state.clone(),
-                runner_manager: runner_manager.clone(),
-            },
-        ))
-        .add(AfterDrain::new(
-            &drain,
-            ServeHttp {
-                host: self.http_host,
-                object_store: state.object_store.clone(),
-                db: state.db.clone(),
-            },
-        ))
-        .add(AfterDrain::new(
-            &drain,
-            Checks {
-                state: state.clone(),
-                drain: drain.clone(),
-            },
-        ))
-        .add(AfterDrain::new(
-            &drain,
-            state.terraform_v1_server(self.terraform_host),
-        ))
-        .add(state.scheduler(
+        let mut mad = self.server(state, &drain, ecs);
+        tracing::info!(topology = %mad.topology().to_json(), "shutdown order");
+        mad.run().await?;
+
+        Ok(())
+    }
+
+    /// The server's components in shutdown order. Releases in flight at
+    /// SIGTERM use the gRPC API, the terraform state backend, the heartbeat and
+    /// the lifecycle, so those stop only after the drain. The reapers stop at
+    /// once, because one running during the drain could fail a release that
+    /// is still finishing.
+    pub fn server(
+        &self,
+        state: &State,
+        drain: &ReleaseDrain,
+        ecs: Option<EcsLifecycle>,
+    ) -> notmad::Mad {
+        let runner_manager = RunnerManager::new();
+
+        let mut at_sigterm = stage(state.scheduler(
             runner_manager.clone(),
             self.disable_in_process,
             drain.clone(),
         ))
-        .add(ReleaseReaper::new(state, runner_manager.clone()))
-        .add(OAuthReaper::new(state))
-        .add(
+        .and(ReleaseReaper::new(state, runner_manager.clone()))
+        .and(OAuthReaper::new(state))
+        .and(
             crate::services::integration_events::IntegrationEventRecorder::new(
                 crate::services::integration_events::IntegrationEvents::new(
                     state.db.clone(),
@@ -179,17 +162,36 @@ impl ServeCommand {
                 state.nats.clone(),
             ),
         )
-        .add(IntentCoordinator::new(state))
-        .add(AfterDrain::new(&drain, state.drop_queue.clone()))
-        .add(AfterDrain::new(
-            &drain,
-            ReplicaHeartbeat::new(state.db.clone(), drain.clone()),
-        ))
-        .add(AfterDrain::new(&drain, LifecycleDriver::new(drain.clone())))
-        .cancellation(Some(drain.shutdown_budget()))
-        .run()
-        .await?;
+        .and(IntentCoordinator::new(state));
+        if state.secret_store.is_configured() {
+            at_sigterm = at_sigterm.and(crate::secrets::rotator::SecretRotator::new(
+                state.secret_store.clone(),
+                Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
+            ));
+        }
 
-        Ok(())
+        let mut after_drain = stage(grpc::GrpcServer {
+            host: self.host,
+            state: state.clone(),
+            runner_manager,
+        })
+        .and(ServeHttp {
+            host: self.http_host,
+            object_store: state.object_store.clone(),
+            db: state.db.clone(),
+        })
+        .and(Checks {
+            state: state.clone(),
+            drain: drain.clone(),
+        })
+        .and(state.terraform_v1_server(self.terraform_host))
+        .and(ReplicaHeartbeat::new(state.db.clone(), drain.clone()))
+        .and(LifecycleDriver::new(drain.clone()))
+        .and(TempDirCleanup::new(state.temp_cleanup.clone()));
+        if let Some(ecs) = ecs {
+            after_drain = after_drain.and(ecs);
+        }
+
+        staged_shutdown(drain, at_sigterm, after_drain)
     }
 }

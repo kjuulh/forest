@@ -688,8 +688,6 @@ impl Component for Scheduler {
             "scheduler ready, sweep interval=5s"
         );
 
-        let _drained = self.inner.drain.drained().drop_guard();
-
         loop {
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
@@ -718,8 +716,7 @@ impl Component for Scheduler {
         }
 
         drop(subscriber);
-        let outcome = self.inner.drain.drain().await;
-        tracing::info!(?outcome, "scheduler drained");
+        self.inner.drain.start_draining();
 
         Ok(())
     }
