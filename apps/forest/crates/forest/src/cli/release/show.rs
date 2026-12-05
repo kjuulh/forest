@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::io::IsTerminal;
 
 use anyhow::Context;
 use serde::Serialize;
@@ -25,7 +26,9 @@ use crate::{
 /// then run that line. `--follow` streams until the release is terminal.
 #[derive(clap::Parser)]
 pub struct ShowCommand {
-    /// Release slug or release-intent UUID. Omit for an interactive picker.
+    /// Release slug, release-intent UUID, or the start of one (at least 8
+    /// characters, as `forest project releases` prints). Omit for an
+    /// interactive picker, or a list of recent releases without a terminal.
     #[arg()]
     target: Option<String>,
 
@@ -56,7 +59,28 @@ impl ShowCommand {
         let grpc = state.grpc_client();
 
         let resolved = match self.target.as_deref() {
-            Some(target) => resolve_target(state, target, self.organisation.as_deref()).await?,
+            Some(target) => {
+                resolve_target(
+                    state,
+                    target,
+                    self.organisation.as_deref(),
+                    self.project.as_deref(),
+                )
+                .await?
+            }
+            None if !std::io::stdin().is_terminal() => {
+                if self.follow || self.logs_only || self.stage.is_some() {
+                    anyhow::bail!(
+                        "--follow, --logs-only and --stage need a release: pass a slug or intent id"
+                    );
+                }
+                return list_recent_releases(
+                    state,
+                    self.organisation.as_deref(),
+                    self.project.as_deref(),
+                )
+                .await;
+            }
             None => {
                 pick_release_interactive(
                     state,
@@ -282,23 +306,40 @@ pub(crate) async fn resolve_target(
     state: &State,
     target: &str,
     organisation_hint: Option<&str>,
+    project_hint: Option<&str>,
 ) -> anyhow::Result<ResolvedRelease> {
     let grpc = state.grpc_client();
 
-    if let Ok(intent_id) = target.parse::<Uuid>() {
+    let intent_lookup = if let Ok(intent_id) = target.parse::<Uuid>() {
+        Some(IntentLookup::Exact(intent_id.to_string()))
+    } else if is_intent_prefix(target) {
+        Some(IntentLookup::Prefix(target.to_ascii_lowercase()))
+    } else {
+        None
+    };
+
+    if let Some(lookup) = intent_lookup {
         let organisation = match organisation_hint {
             Some(o) => o.to_string(),
             None => prompt_org_select(state).await?,
         };
+        let project_hint = match lookup {
+            IntentLookup::Exact(_) => None,
+            IntentLookup::Prefix(_) => project_hint,
+        };
         let states = grpc
-            .get_release_intent_states(&organisation, None, true)
+            .get_release_intent_states(&organisation, project_hint, true)
             .await
             .context("get release intent states")?;
-        let intent_state = states
-            .release_intents
-            .into_iter()
-            .find(|i| i.release_intent_id == intent_id.to_string())
-            .with_context(|| format!("release-intent {intent_id} not found in {organisation}"))?;
+        let scope = match project_hint {
+            Some(p) => format!("{organisation}/{p}"),
+            None => organisation.clone(),
+        };
+        let intent_state = find_intent(states.release_intents, &lookup, &scope)?;
+        let intent_id: Uuid = intent_state
+            .release_intent_id
+            .parse()
+            .context("release_intent_id")?;
         let artifact_id: Uuid = intent_state.artifact_id.parse().context("artifact_id")?;
 
         let annotations = grpc
@@ -387,31 +428,12 @@ pub(crate) async fn pick_release_interactive(
         }
     };
 
-    if intent_states.release_intents.is_empty() {
-        anyhow::bail!(
-            "no releases found for {organisation}{}",
-            project_name
-                .as_deref()
-                .map(|p| format!("/{p}"))
-                .unwrap_or_default()
-        );
-    }
-
-    let annotation_by_artifact: std::collections::HashMap<String, ReleaseAnnotation> = annotations
-        .into_iter()
-        .map(|a| (a.artifact_id.to_string(), a))
-        .collect();
-
-    let mut choices: Vec<IntentPickItem> = intent_states
-        .release_intents
-        .into_iter()
-        .map(|intent| IntentPickItem {
-            annotation: annotation_by_artifact.get(&intent.artifact_id).cloned(),
-            intent,
-        })
-        .collect();
-    choices.sort_by(|a, b| b.intent.created_at.cmp(&a.intent.created_at));
-    choices.truncate(20);
+    let choices = recent_releases(
+        &organisation,
+        project_name.as_deref(),
+        annotations,
+        intent_states.release_intents,
+    )?;
 
     let picked = inquire::Select::new("Select a release:", choices).prompt()?;
 
@@ -436,6 +458,164 @@ pub(crate) async fn pick_release_interactive(
         intent_id,
         intent_state: picked.intent,
     })
+}
+
+async fn list_recent_releases(
+    state: &State,
+    organisation_hint: Option<&str>,
+    project_hint: Option<&str>,
+) -> anyhow::Result<()> {
+    let grpc = state.grpc_client();
+
+    let organisation = match organisation_hint {
+        Some(o) => o.to_string(),
+        None => {
+            let resp = grpc
+                .list_my_organisations("")
+                .await
+                .context("list organisations")?;
+            match resp.organisations.as_slice() {
+                [only] => only.name.clone(),
+                [] => anyhow::bail!("no organisations available"),
+                _ => anyhow::bail!(
+                    "no terminal to pick a release; pass a release slug or intent id, or --organisation (and --project) to list recent releases"
+                ),
+            }
+        }
+    };
+
+    let (annotations, intent_states) = match project_hint {
+        Some(p) => tokio::try_join!(
+            grpc.get_release_annotations_by_project(&organisation, p),
+            grpc.get_release_intent_states(&organisation, Some(p), true)
+        )
+        .context("fetch releases")?,
+        None => {
+            let mut intents = grpc
+                .get_release_intent_states(&organisation, None, true)
+                .await
+                .context("fetch release intents")?;
+            intents
+                .release_intents
+                .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            intents.release_intents.truncate(20);
+            let projects: std::collections::BTreeSet<String> = intents
+                .release_intents
+                .iter()
+                .map(|i| i.project.clone())
+                .collect();
+            let mut annotations = Vec::new();
+            for project in &projects {
+                annotations.extend(
+                    grpc.get_release_annotations_by_project(&organisation, project)
+                        .await
+                        .with_context(|| format!("fetch releases of {project}"))?,
+                );
+            }
+            (annotations, intents)
+        }
+    };
+
+    let releases = recent_releases(
+        &organisation,
+        project_hint,
+        annotations,
+        intent_states.release_intents,
+    )?;
+    for release in &releases {
+        println!(
+            "{}  {}  {release}",
+            short_intent_id(&release.intent.release_intent_id),
+            release.intent.project
+        );
+    }
+    eprintln!("no terminal to pick a release; show one with: forest release show <slug|intent-id>");
+    Ok(())
+}
+
+fn recent_releases(
+    organisation: &str,
+    project: Option<&str>,
+    annotations: Vec<ReleaseAnnotation>,
+    intents: Vec<forest_grpc_interface::ReleaseIntentState>,
+) -> anyhow::Result<Vec<IntentPickItem>> {
+    if intents.is_empty() {
+        anyhow::bail!(
+            "no releases found for {organisation}{}",
+            project.map(|p| format!("/{p}")).unwrap_or_default()
+        );
+    }
+
+    let annotation_by_artifact: std::collections::HashMap<String, ReleaseAnnotation> = annotations
+        .into_iter()
+        .map(|a| (a.artifact_id.to_string(), a))
+        .collect();
+
+    let mut choices: Vec<IntentPickItem> = intents
+        .into_iter()
+        .map(|intent| IntentPickItem {
+            annotation: annotation_by_artifact.get(&intent.artifact_id).cloned(),
+            intent,
+        })
+        .collect();
+    choices.sort_by(|a, b| b.intent.created_at.cmp(&a.intent.created_at));
+    choices.truncate(20);
+    Ok(choices)
+}
+
+enum IntentLookup {
+    Exact(String),
+    Prefix(String),
+}
+
+fn is_intent_prefix(target: &str) -> bool {
+    target.len() >= 8
+        && target.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && target.chars().filter(char::is_ascii_hexdigit).count() >= 8
+}
+
+fn short_intent_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn find_intent(
+    intents: Vec<forest_grpc_interface::ReleaseIntentState>,
+    lookup: &IntentLookup,
+    scope: &str,
+) -> anyhow::Result<forest_grpc_interface::ReleaseIntentState> {
+    let mut matches: Vec<_> = intents
+        .into_iter()
+        .filter(|i| match lookup {
+            IntentLookup::Exact(id) => i.release_intent_id == *id,
+            IntentLookup::Prefix(prefix) => i.release_intent_id.starts_with(prefix.as_str()),
+        })
+        .collect();
+    match (matches.len(), lookup) {
+        (1, _) => Ok(matches.remove(0)),
+        (0, IntentLookup::Exact(id)) => anyhow::bail!("release-intent {id} not found in {scope}"),
+        (0, IntentLookup::Prefix(prefix)) => {
+            anyhow::bail!("no release intent in {scope} starts with '{prefix}'")
+        }
+        (_, IntentLookup::Exact(id)) => {
+            anyhow::bail!("release-intent {id} matched more than once in {scope}")
+        }
+        (_, IntentLookup::Prefix(prefix)) => {
+            let ids: Vec<_> = matches
+                .iter()
+                .map(|i| {
+                    format!(
+                        "  {} ({}, {})",
+                        i.release_intent_id, i.project, i.created_at
+                    )
+                })
+                .collect();
+            anyhow::bail!(
+                "'{prefix}' matches {} release intents in {scope}; give more characters:\n{}",
+                matches.len(),
+                ids.join("\n")
+            )
+        }
+    }
 }
 
 struct IntentPickItem {
@@ -1204,6 +1384,74 @@ async fn prompt_project_select_opt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn intent(id: &str) -> forest_grpc_interface::ReleaseIntentState {
+        forest_grpc_interface::ReleaseIntentState {
+            release_intent_id: id.into(),
+            project: "crowdin-sync".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_eight_characters_project_releases_prints_are_an_intent_prefix() {
+        assert!(is_intent_prefix("3f2a9c1b"));
+        assert!(is_intent_prefix("3F2A9C1B-77"));
+        assert!(!is_intent_prefix("3f2a9c1"));
+        assert!(!is_intent_prefix("drowsily-liberated-markhor"));
+        assert!(!is_intent_prefix("deadbeef-cafe-x"));
+    }
+
+    #[test]
+    fn a_unique_prefix_resolves_to_its_intent() {
+        let found = find_intent(
+            vec![
+                intent("3f2a9c1b-0000-4000-8000-000000000001"),
+                intent("7e11aa02-0000-4000-8000-000000000002"),
+            ],
+            &IntentLookup::Prefix("7e11aa02".into()),
+            "understory/crowdin-sync",
+        )
+        .unwrap();
+        assert_eq!(
+            found.release_intent_id,
+            "7e11aa02-0000-4000-8000-000000000002"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_prefix_lists_the_candidates() {
+        let err = find_intent(
+            vec![
+                intent("3f2a9c1b-0000-4000-8000-000000000001"),
+                intent("3f2a9c1b-0000-4000-8000-000000000002"),
+            ],
+            &IntentLookup::Prefix("3f2a9c1b".into()),
+            "understory",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("matches 2 release intents"), "{err}");
+        assert!(
+            err.contains("3f2a9c1b-0000-4000-8000-000000000002"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_prefix_says_where_it_looked() {
+        let err = find_intent(
+            vec![intent("3f2a9c1b-0000-4000-8000-000000000001")],
+            &IntentLookup::Prefix("00000000".into()),
+            "understory/crowdin-sync",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "no release intent in understory/crowdin-sync starts with '00000000'"
+        );
+    }
 
     fn succeeded_destination(signals: Vec<SignalView>) -> DestView {
         DestView {

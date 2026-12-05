@@ -82,7 +82,7 @@ pub(crate) async fn resolve(
     project: Option<&str>,
 ) -> anyhow::Result<ResolvedRelease> {
     match target {
-        Some(target) => resolve_target(state, target, organisation).await,
+        Some(target) => resolve_target(state, target, organisation, project).await,
         None => {
             crate::cli::release::show::pick_release_interactive(state, organisation, project).await
         }

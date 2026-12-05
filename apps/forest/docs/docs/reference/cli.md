@@ -309,6 +309,24 @@ forest release annotate --source-type ci --detect
 
 Do not also pass an environment to the release action: that can race the trigger.
 
+### `forest release show`
+
+Print a release's stages, destinations, plan output and deploy logs.
+
+```bash
+forest release show <slug|intent-id|intent-prefix> [--organisation <ORG>] [--project <PROJECT>]
+forest release show <slug> --follow
+```
+
+| Target | Lookup |
+|--------|--------|
+| slug | across organisations you belong to |
+| intent UUID | in `--organisation` (prompted for if you belong to several) |
+| intent prefix, 8 or more hex characters (after v0.3.21) | in `--organisation`, narrowed by `--project`; the `Release <prefix>` that `forest project releases` prints. An ambiguous prefix lists the matches. |
+| none | a picker of the 20 most recent releases; without a terminal on stdin (after v0.3.21), that list printed with each intent prefix and project, exit 0. With `--follow`, `--logs-only` or `--stage` it fails instead. |
+
+`forest release approve` resolves its target the same way.
+
 ---
 
 ## `forest project`
