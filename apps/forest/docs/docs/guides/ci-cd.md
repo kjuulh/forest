@@ -402,6 +402,32 @@ generic destination does not hand the provider the release's commit SHA, so an
 override reaches every environment, each one needs `strategy: "pin_image"`:
 the provider rejects pin-only keys under its default strategy.
 
+### Releasing a Lambda
+
+A Lambda built from `understory/lambda` takes the image tag through
+`image-component`, and `image-exists` makes the release fail when the build
+never pushed that image:
+
+```yaml
+jobs:
+  release:
+    needs: [build]
+    uses: understory-io/forest/.github/workflows/service-release.yml@stable
+    secrets: inherit
+    with:
+      image-component: understory/lambda
+      image-tag: ${{ github.sha }}
+      image-exists: 763173895271.dkr.ecr.eu-west-1.amazonaws.com/my-function:${{ github.sha }}
+```
+
+`image-tag` only rewrites a tag string, so without the check a release can
+point the function at an image that does not exist. For an ECR reference the
+workflow logs in to the registry the reference names with the
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets, which is why
+`secrets: inherit` matters here. The keys are used by that one step only. Any other registry must be readable without logging in. Both
+`image-exists` and the default CLI of v0.3.21, which syncs a project's preset
+tags on annotate, are on `stable` once forest moves it past this change.
+
 ### Why CI does not wait
 
 Because the destination does. An ECS provider, for instance, holds a rollout to
@@ -447,14 +473,20 @@ reasonable place to do that.
 
 | Input | Default | Why you would change it |
 |---|---|---|
-| `forest-version` | `v0.3.8` | An exact version, never `latest`. Callers track the workflow through `@stable`, so this is the one place "which forest CLI deploys our services" is decided. `v0.3.8` is the floor for projects that declare destinations without a component. |
+| `forest-version` | `v0.3.21` | An exact version, never `latest`. Callers track the workflow through `@stable`, so this is the one place "which forest CLI deploys our services" is decided. `v0.3.20` is the floor for a project that takes its trigger and pipeline from a preset: older CLIs do not sync `project.metadata.tags` on annotate. |
 | `cue-version` | `v0.17.1` | `forest release prepare` shells out to `cue`; forest does not vendor it. |
+| `deno-version` | `v2.9.7` | For components whose prepare hooks run on Deno. |
 | `working-directory` | `.` | The project's `forest.cue` lives in a subdirectory. |
+| `image-tag` | empty | Pin the image the build pushed: sets `<image-component>.image.tag`. |
+| `image-component` | `understory/service` | The component `image-tag` sets, such as `understory/lambda` or `understory/ecs-service`. |
+| `image-exists` | empty | A full image reference the release refuses to go ahead without. Needs docker with buildx on the runner (`ubuntu-latest` has it). |
+| `set` | empty | Extra `forest release prepare --set` values, one per line. Not for secrets. |
 | `runs-on` | `ubuntu-latest` | The job builds nothing, so it has no reason to occupy a self-hosted build machine. |
 
-`secrets: inherit` passes `FOREST_TOKEN` and `GO_PRIVATE_MODULES_PAT`. Both are
-org-level secrets with private visibility, so a private repo needs no setup of
-its own; a public one will not receive them.
+`secrets: inherit` passes `FOREST_TOKEN` and `GO_PRIVATE_MODULES_PAT`, and, when
+`image-exists` names an ECR image, `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY`. They are org-level secrets with private visibility, so
+a private repo needs no setup of its own; a public one will not receive them.
 
 ## Trigger-Based Flow
 
