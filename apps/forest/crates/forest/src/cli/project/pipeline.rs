@@ -218,6 +218,7 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
             }
             Some(pipeline_stage::Config::Plan(c)) => {
                 let auto = if c.auto_approve { ", auto" } else { "" };
+                let destroy = if c.destroy { ", destroy" } else { "" };
                 let policies = if c.approval_policies.is_empty() {
                     String::new()
                 } else {
@@ -228,7 +229,7 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
                     };
                     format!(", policies {} ({mode})", c.approval_policies.join("+"))
                 };
-                format!("plan({}{}{})", c.environment, auto, policies)
+                format!("plan({}{}{}{})", c.environment, destroy, auto, policies)
             }
             Some(pipeline_stage::Config::Gate(c)) => {
                 let reqs: Vec<String> = c
@@ -340,5 +341,14 @@ mod tests {
         };
         assert!(plan.approval_policies.is_empty());
         assert_eq!(format_stages(&stages), "plan-prod: plan(prod)");
+    }
+
+    #[test]
+    fn a_destroy_plan_stage_says_so() {
+        let stages = parse_stages_from_json(
+            r#"{"plan-destroy": {"type": "plan", "environment": "dev", "destroy": true}}"#,
+        )
+        .unwrap();
+        assert_eq!(format_stages(&stages), "plan-destroy: plan(dev, destroy)");
     }
 }

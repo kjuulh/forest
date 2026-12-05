@@ -32,6 +32,7 @@ forest project policy evaluate -o <org> -p <project> --target-environment prod -
 Read what they actually do, not their names:
 
 - **A trigger with `--use-pipeline` ignores its own `--env`/`--dest` and runs every stage of the pipeline.** `trigger list` still shows `environments: dev`. A trigger named `deploy-dev` therefore reaches prod if the pipeline has a prod stage. This was reproduced: it ran `deploy-dev`, parked `plan-prod`, and deployed prod after approval.
+- **A destroy plan stage** prints as `plan(<env>, destroy)` in `pipeline list` after v0.3.21. Older CLIs print it as plain `plan(<env>)`, so on those read `destroy` from the stages JSON (or the Terraform that made the pipeline) before releasing.
 - **Every regex is unanchored.** Trigger patterns (`--branch`, `--title`, `--author`, `--commit-message`, `--source-type`) and policy `--branch-pattern` are tested with "contains". `--branch main` fires for `feature/maintenance`; write `^main$`. A trigger pattern whose field is missing on the annotation does not match.
 - **`policy evaluate` is a partial diagnostic, not release approval.** It has no artifact selector: soak describes the latest successful deploy of **any artifact**, not the artifact you intend to release. A PASS does not prove that artifact has soaked, and an unrelated newer deploy can produce a FAIL. It also exits 0 with `[FAIL]` lines, so neither its exit status nor a PASS is an automation gate. The server evaluates the actual artifact when releasing it.
 

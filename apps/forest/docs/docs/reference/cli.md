@@ -381,6 +381,8 @@ Manage deployment policies. Subcommands: `create`, `list`, `update`, `delete`, `
 
 Manage release pipelines. Subcommands: `create`, `list`, `update`, `delete`.
 
+`list` prints each pipeline's stages as `<id>: <type>(...)`. A plan stage reads `plan(<env>[, destroy][, auto][, policies <names> (<mode>)])`; `destroy` is printed after v0.3.21, so an older CLI shows a destroy stage as plain `plan(<env>)`.
+
 ---
 
 ## `forest destination`
