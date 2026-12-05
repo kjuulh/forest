@@ -1602,6 +1602,8 @@ impl TerraformV1Destination {
                     )
                     .await
                     .context("terraform apply")?;
+                    refresh_state(logger, destination, dir, &env, &root_key(&staged.root, dir))
+                        .await;
                 }
             }
         }
@@ -1816,9 +1818,142 @@ async fn apply_staged_roots(
                      review the new plan"
             )
         })?;
+        refresh_state(logger, destination, dir, env, &key).await;
     }
 
     Ok(())
+}
+
+/// Records what the provider reports right after a root's apply succeeded,
+/// so attributes that apply moved (an IAM role's `inline_policy` after its
+/// policy changes) do not show up as drift. Never fails the release.
+async fn refresh_state(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+    key: &str,
+) {
+    if crate::release_drain::ensure_not_interrupted().is_err() {
+        logger.log_stderr(&format!(
+            "forest: not recording refreshed state for {key}: the step is being interrupted; \
+             the next drift check may report this apply's own changes"
+        ));
+        return;
+    }
+    logger.log_stdout(&format!(
+        "forest: recording refreshed state for {key} (plan -refresh-only, then apply it)"
+    ));
+    let started = std::time::Instant::now();
+    let refreshed = record_refreshed_state(logger, destination, dir, env).await;
+    let elapsed = started.elapsed();
+    tracing::info!(
+        root = key,
+        elapsed_ms = elapsed.as_millis() as u64,
+        ok = refreshed.is_ok(),
+        "refresh-only apply after apply"
+    );
+    logger.log_stdout(&format!(
+        "forest: refresh-only step for {key} took {:.1}s",
+        elapsed.as_secs_f64()
+    ));
+    match refreshed {
+        Ok(Refreshed::Recorded) => {}
+        Ok(Refreshed::NothingToRecord) => {
+            logger.log_stdout(&format!("forest: state for {key} already matches"));
+        }
+        Ok(Refreshed::WouldDrop(addresses)) => {
+            tracing::warn!(
+                root = key,
+                ?addresses,
+                "refresh would drop resources from state; not recording"
+            );
+            logger.log_stderr(&format!(
+                "forest: warning: not recording refreshed state for {key}: {} read as missing \
+                 right after the apply ({}), which an eventually consistent API can do just \
+                 after a create. State keeps them; the next drift check shows whether they \
+                 are really gone",
+                addresses.len(),
+                addresses.join(", ")
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(
+                root = key,
+                "refresh-only apply after a successful apply failed: {e:#}"
+            );
+            logger.log_stderr(&format!(
+                "forest: warning: could not record refreshed state for {key} ({e:#}); the apply \
+                 succeeded, but the next drift check may report its own changes"
+            ));
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Refreshed {
+    Recorded,
+    NothingToRecord,
+    WouldDrop(Vec<String>),
+}
+
+async fn record_refreshed_state(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<Refreshed> {
+    let (code, _) = run_command_status(
+        logger,
+        destination,
+        dir,
+        env,
+        &[
+            "plan",
+            "-refresh-only",
+            "-detailed-exitcode",
+            "-input=false",
+            "-out",
+            PLAN_FILE,
+        ],
+    )
+    .await
+    .context("terraform plan -refresh-only")?;
+    match code {
+        0 => return Ok(Refreshed::NothingToRecord),
+        2 => {}
+        other => anyhow::bail!("terraform plan -refresh-only failed: {other}"),
+    }
+    let dropped = dropped_by_refresh(&show_plan(destination, dir, env).await?);
+    if !dropped.is_empty() {
+        return Ok(Refreshed::WouldDrop(dropped));
+    }
+    run_command(
+        logger,
+        destination,
+        dir,
+        env,
+        &["apply", "-input=false", PLAN_FILE],
+    )
+    .await
+    .context("terraform apply of the refresh-only plan")?;
+    Ok(Refreshed::Recorded)
+}
+
+/// Addresses a refresh-only plan would remove from state because their
+/// object read as missing.
+fn dropped_by_refresh(plan: &serde_json::Value) -> Vec<String> {
+    plan.get("resource_drift")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|drift| {
+            drift["change"]["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a == "delete"))
+        })
+        .filter_map(|drift| drift["address"].as_str().map(str::to_string))
+        .collect()
 }
 
 const POLICY_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -2804,6 +2939,21 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_drops_only_what_read_as_missing() {
+        let plan = serde_json::json!({
+            "resource_drift": [
+                {"address": "aws_iam_role.function", "change": {"actions": ["update"]}},
+                {"address": "aws_iam_role_policy.function", "change": {"actions": ["delete"]}}
+            ]
+        });
+        assert_eq!(
+            dropped_by_refresh(&plan),
+            vec!["aws_iam_role_policy.function"]
+        );
+        assert!(dropped_by_refresh(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
     fn one_destination_takes_exactly_one_terraform_root() {
         let dest = destination("dev/eu-west-1/core", "dev", "terraform");
         let root = std::path::PathBuf::from("/w/dev/a/forest/terraform@1");
@@ -3387,6 +3537,194 @@ resource "local_file" "x" {{
         .unwrap();
         assert_eq!(state_json["resources"].as_array().map(|r| r.len()), Some(1));
         assert!(!file.exists());
+    }
+
+    fn lay_out_config(main_tf: &str) -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dev/^dev/x$/forest/terraform@1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.tf"), main_tf).unwrap();
+        (root, vec![dir])
+    }
+
+    #[tokio::test]
+    async fn a_resource_that_reads_as_missing_after_the_apply_stays_in_state() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let file = managed.path().join("owned.txt");
+        let config = format!(
+            r#"
+terraform {{
+  backend "local" {{
+    path = "{state}/terraform.tfstate"
+  }}
+}}
+
+resource "local_file" "owned" {{
+  filename = "{file}"
+  content  = "forest"
+}}
+
+resource "terraform_data" "mover" {{
+  depends_on = [local_file.owned]
+  provisioner "local-exec" {{
+    command = "printf moved > {file}"
+  }}
+}}
+"#,
+            state = state.path().display(),
+            file = file.display()
+        );
+
+        let (root, dirs) = lay_out_config(&config);
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .unwrap();
+        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "moved");
+
+        let (root, dirs) = lay_out_config(&config);
+        let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+            .await
+            .unwrap();
+        assert!(
+            reports[0].drifted && reports[0].output.contains("local_file.owned"),
+            "the refresh did not drop local_file.owned, so the check still sees it: {}",
+            reports[0].output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_fails_after_a_successful_apply_does_not_fail_the_release() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let file = managed.path().join("applied.txt");
+        let config = format!(
+            r#"
+terraform {{
+  backend "local" {{
+    path = "{state}/terraform.tfstate"
+  }}
+}}
+
+resource "local_file" "applied" {{
+  filename = "{file}"
+  content  = "forest"
+}}
+
+resource "terraform_data" "break_providers" {{
+  depends_on = [local_file.applied]
+  provisioner "local-exec" {{
+    command = "rm -rf .terraform"
+  }}
+}}
+"#,
+            state = state.path().display(),
+            file = file.display()
+        );
+
+        let (root, dirs) = lay_out_config(&config);
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .unwrap();
+        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+            .await
+            .expect("the apply succeeded, so a failed refresh after it only warns");
+        assert!(!dirs[0].join(".terraform").exists());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "forest");
+    }
+
+    /// The crowdin-sync case: changing an IAM role's inline policy leaves the
+    /// role's `inline_policy` stale in state. Run with LocalStack:
+    /// `FOREST_TEST_LOCALSTACK=http://127.0.0.1:4566 cargo test -- --ignored iam_policy`.
+    #[tokio::test]
+    #[ignore = "needs LocalStack IAM at FOREST_TEST_LOCALSTACK"]
+    async fn an_iam_policy_change_followed_by_a_drift_check_reports_no_drift() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let endpoint = std::env::var("FOREST_TEST_LOCALSTACK").expect("FOREST_TEST_LOCALSTACK");
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let role = format!("forest-drift-{}", uuid::Uuid::new_v4().simple());
+        let config = |action: &str| {
+            format!(
+                r#"
+terraform {{
+  backend "local" {{
+    path = "{state}/terraform.tfstate"
+  }}
+  required_providers {{
+    aws = {{
+      source  = "hashicorp/aws"
+      version = "~> 6.40"
+    }}
+  }}
+}}
+
+provider "aws" {{
+  region                      = "eu-west-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+  endpoints {{
+    iam = "{endpoint}"
+    sts = "{endpoint}"
+  }}
+}}
+
+resource "aws_iam_role" "function" {{
+  name = "{role}"
+  assume_role_policy = jsonencode({{
+    Version   = "2012-10-17"
+    Statement = [{{ Effect = "Allow", Action = "sts:AssumeRole", Principal = {{ Service = "lambda.amazonaws.com" }} }}]
+  }})
+}}
+
+resource "aws_iam_role_policy" "function" {{
+  name = "function"
+  role = aws_iam_role.function.id
+  policy = jsonencode({{
+    Version   = "2012-10-17"
+    Statement = [{{ Effect = "Allow", Action = "{action}", Resource = "*" }}]
+  }})
+}}
+"#,
+                state = state.path().display(),
+            )
+        };
+
+        for action in ["logs:PutLogEvents", "logs:CreateLogStream"] {
+            let (root, dirs) = lay_out_config(&config(action));
+            let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+                .await
+                .unwrap();
+            apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+                .await
+                .unwrap();
+
+            let (root, dirs) = lay_out_config(&config(action));
+            let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+                .await
+                .unwrap();
+            assert!(
+                !reports[0].drifted,
+                "after applying {action}: {}",
+                reports[0].output
+            );
+        }
     }
 
     #[tokio::test]

@@ -193,6 +193,10 @@ forest release drift -e prod -d prod/eu-west-1/core # one destination
 
 For each destination the server takes the artifact of that destination's last successful deploy and runs `terraform plan -refresh-only -detailed-exitcode -lock=false` against it. It changes nothing: no state write, no lock, so it can't block or be blocked by a release.
 
+An apply can move attributes it did not set: changing an IAM role's inline policy changes what the role itself reports. On servers up to v0.3.21, state kept the old value, so the first drift check after such a release reported the release's own change as drift. On later servers, after each root's apply succeeds, the deploy step plans a refresh-only change for that root in the same job and applies it, recording what the provider reports. If the refresh would remove a resource from state (an eventually consistent API can briefly report a just-created object as missing), it records nothing and the log names the addresses. The deploy log shows it as `forest: recording refreshed state for <root>` and how long it took. It is best effort: if it fails or the step is interrupted, the log says so, the deploy still succeeds, and the next drift check may report that release's own changes.
+
+This narrows what drift can see. A change someone makes by hand is reported only until the next release, because every deploy apply records the refreshed state, with or without this step. To keep an extra grant from being absorbed, the configuration has to own the whole set, for example with `aws_iam_role_policies_exclusive`.
+
 The exit status is `0` only when at least one destination was checked and every
 result is in sync. It is `2` when drift was found and no check failed (the
 refresh-only plan is printed unless `--quiet` is set). It is `1` for an empty,
