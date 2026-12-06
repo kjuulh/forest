@@ -5,7 +5,7 @@ description: A forest process stops claiming before it is stopped and a deploy w
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/release_drain.rs
 tags: [releases, forest-server, runners, deployment, ecs, terraform]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-04T14:58:02Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-05T21:30:00Z }
 ---
 
 **A deploy, restart or loss of a forest-server replica should never kill a running plan or apply. Forest gets there in steps. The first: a replica stops claiming before it is stopped, and a deploy waits up to 20 minutes for the step it holds.**
@@ -35,13 +35,13 @@ On 3 December 2026 a forest-server prod deploy killed a running canopy-data-ui a
 
 ### Step 1b: the shutdown order is two notmad stages
 
-forest-server's shutdown uses notmad 0.14's staged shutdown (`release_drain::staged_shutdown`) instead of wrapping components in `AfterDrain`. The order is unchanged:
+forest-server's shutdown uses notmad's staged shutdown with 0.15's per-stage limits (`release_drain::staged_shutdown`) instead of wrapping components in `AfterDrain`. The order is unchanged:
 
 1. **At SIGTERM**, claiming closes and these stop: the scheduler, the release and OAuth reapers, the intent coordinator, the integration event recorder and the secret rotator. A reaper running during the drain could fail a release that is still finishing.
 2. **The release drain** is the next stage's pre-stop gate. Its window counts from SIGTERM: `FOREST_DRAIN_TIMEOUT_SECS` cut to the stop budget, then SIGINT and 15 seconds, then a 5-second handover.
 3. **After the drain**, what releases use stops: gRPC, HTTP, checks, the Terraform state backend, the replica heartbeat (which marks the replica stopped only if every release stopped), the lifecycle driver and the ECS adapter, and the temp-directory cleanup.
 
-notmad gives every stage the same force timeout, so it is the 5-second exit margin. A component that has not stopped by then is abandoned. For the first stage that is shorter than before (the whole budget): with nothing in flight, the process can now exit while a reaper or the rotator is mid-iteration, so their iterations must stay transactional. The drain itself bounds the gate, so the whole sequence stays within `shutdown_budget()` (about 110 seconds on Fargate). The server logs the order at startup as `shutdown order`.
+Each stage has its own grace, after which what has not stopped is aborted at its next `.await` (notmad 0.15 aborts; 0.14 detached it and let it run on). The first stage gets `at_sigterm_grace()`: the drain window cut to between 5 and 30 seconds. It runs inside the drain window, which counts from SIGTERM, so it costs nothing (with a window under 5 seconds it can overrun it by the difference), and a reaper, the recorder or the rotator caught mid-iteration at SIGTERM usually finishes it. One that does not is dropped mid-iteration. Each of their writes is a single statement or one transaction, and the next run picks up what was not written, so a drop leaves nothing half-written. What a drop can lose is what follows a committed write: the release reaper's NATS status wake (consumers also poll) and its Slack/webhook notice for a release it failed just before the drop. The stage after the drain keeps the 5-second exit margin. The drain bounds its own gate, so the whole sequence stays within `shutdown_budget()` (about 110 seconds on Fargate). notmad's `shutdown_deadline` sits 5 seconds above it (115 seconds on Fargate) as the backstop for a `close()` that hangs. The server logs the order at startup as `shutdown order`.
 
 Temp directories, which can hold plans and rendered secret variables, are removed in a tracked background task when dropped, instead of through `drop-queue`. The cleanup stage waits for those tasks, and `garbage_collect` still removes what a killed process leaves behind. The forest CLI still uses `drop-queue`, so it stays on notmad 0.11.
 

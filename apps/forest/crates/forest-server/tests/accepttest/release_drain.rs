@@ -11,7 +11,7 @@ use std::sync::Arc;
 use forest_ecs_task::{EcsLifecycle, Timing, fake::FakeTask};
 use forest_lifecycle::Admission;
 use forest_server::release_drain::{
-    DrainOutcome, HANDOVER_GRACE, INTERRUPT_GRACE, INTERRUPTED, ReleaseDrain,
+    DrainOutcome, EXIT_MARGIN, HANDOVER_GRACE, INTERRUPT_GRACE, INTERRUPTED, ReleaseDrain,
 };
 use forest_server::runner_manager::RunnerManager;
 use forest_server::scheduler::Scheduler;
@@ -633,6 +633,8 @@ async fn sigterm_stops_the_reapers_at_once_and_what_releases_use_only_after_the_
         topology.stages[0].pre_stop, None,
         "the first stage stops at SIGTERM"
     );
+    assert_eq!(topology.stages[0].grace, Some(drain.at_sigterm_grace()));
+    assert_eq!(topology.stages[1].grace, Some(EXIT_MARGIN));
     assert_eq!(
         names(0),
         [
@@ -655,7 +657,6 @@ async fn sigterm_stops_the_reapers_at_once_and_what_releases_use_only_after_the_
             "forest-server/grpc",
             "forest-server/http",
             "forest-server/lifecycle",
-            "forest-server/release-drain-hold",
             "forest-server/release-job-watchdog",
             "forest-server/replica-heartbeat",
             "forest-server/temp-dir-cleanup",

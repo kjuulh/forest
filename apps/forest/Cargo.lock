@@ -1775,7 +1775,7 @@ dependencies = [
  "aws-sdk-ecs",
  "axum",
  "forest-lifecycle",
- "notmad 0.14.0",
+ "notmad 0.15.0",
  "reqwest 0.13.3",
  "rustls 0.23.40",
  "serde",
@@ -1931,7 +1931,7 @@ dependencies = [
  "mire",
  "mire-sagas",
  "nostatus",
- "notmad 0.14.0",
+ "notmad 0.15.0",
  "noworkers",
  "petname",
  "proptest",
@@ -3265,9 +3265,9 @@ dependencies = [
 
 [[package]]
 name = "notmad"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce62d7f6e918f78c134e3984b7a1777e36a8727b55f24d0b6be5b0dd3e35c323"
+checksum = "3eb9376ae026c9941ef3c13c510f477ce124f638aef83c46d4e355ca09702aeb"
 dependencies = [
  "anyhow",
  "futures",

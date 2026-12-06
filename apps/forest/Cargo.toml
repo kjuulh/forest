@@ -60,7 +60,7 @@ dotenvy = { version = "0.15" }
 async-trait = "0.1.88"
 semver = "1.0.26"
 futures = "0.3.31"
-notmad = "0.14.0"
+notmad = "0.15.0"
 drop-queue = { version = "0.0.9", features = ["notmad"] }
 rand = "0.10"
 noworkers = "0.1.0"

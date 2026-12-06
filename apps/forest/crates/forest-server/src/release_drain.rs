@@ -23,8 +23,13 @@ pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(15);
 pub const HANDOVER_GRACE: Duration = Duration::from_secs(5);
 pub const EXIT_MARGIN: Duration = Duration::from_secs(5);
+pub const AT_SIGTERM_GRACE: Duration = Duration::from_secs(30);
 /// Left unused of a lifecycle's stop budget, for SIGTERM delivery and teardown.
 pub const STOP_BUDGET_SLACK: Duration = Duration::from_secs(10);
+/// Must stay below [`STOP_BUDGET_SLACK`], or the deadline passes the stop
+/// budget. Holds only while the stop budget leaves a drain window (at least
+/// 35 s); below that `shutdown_budget()` itself does not fit.
+pub const DEADLINE_SLACK: Duration = Duration::from_secs(5);
 
 pub const INTERRUPTED: &str = "interrupted by forest-server shutdown";
 
@@ -206,6 +211,17 @@ impl ReleaseDrain {
 
     pub fn shutdown_budget(&self) -> Duration {
         self.inner.timeout + self.inner.interrupt_grace + self.inner.handover_grace + EXIT_MARGIN
+    }
+
+    /// Within the drain window, which counts from SIGTERM, so it adds nothing
+    /// to [`Self::shutdown_budget`] once the window is at least [`EXIT_MARGIN`];
+    /// a shorter window can be overrun by up to the difference.
+    pub fn at_sigterm_grace(&self) -> Duration {
+        self.inner.timeout.clamp(EXIT_MARGIN, AT_SIGTERM_GRACE)
+    }
+
+    pub fn shutdown_deadline(&self) -> Duration {
+        self.shutdown_budget() + DEADLINE_SLACK
     }
 
     pub fn is_draining(&self) -> bool {
@@ -524,17 +540,22 @@ pub async fn wait_interruptible(
 
 /// Builds forest-server's shutdown order. At SIGTERM `at_sigterm` stops and
 /// claiming closes; `after_drain` keeps serving until the release drain is
-/// over, because in-flight releases depend on it. Each stage is abandoned
-/// [`EXIT_MARGIN`] after it is asked to stop.
+/// over, because in-flight releases depend on it. What has not stopped by its
+/// stage's grace is aborted: [`ReleaseDrain::at_sigterm_grace`] after SIGTERM,
+/// [`EXIT_MARGIN`] after the drain.
 pub fn staged_shutdown(drain: &ReleaseDrain, at_sigterm: Stage, after_drain: Stage) -> Mad {
     let mut mad = Mad::builder();
-    mad.add(at_sigterm.and(CloseClaims(drain.clone())))
-        .add(
-            after_drain
-                .and(HoldForDrain)
-                .pre_stop(AwaitDrain(drain.clone())),
-        )
-        .cancellation(Some(EXIT_MARGIN));
+    mad.add(
+        at_sigterm
+            .and(CloseClaims(drain.clone()))
+            .cancellation(Some(drain.at_sigterm_grace())),
+    )
+    .add(
+        after_drain
+            .pre_stop(AwaitDrain(drain.clone()))
+            .cancellation(Some(EXIT_MARGIN)),
+    )
+    .shutdown_deadline(drain.shutdown_deadline());
     mad
 }
 
@@ -548,21 +569,6 @@ impl Component for CloseClaims {
     async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
         cancellation_token.cancelled().await;
         self.0.start_draining();
-        Ok(())
-    }
-}
-
-/// notmad skips a gate, or leaves it early, once every component of its stage
-/// has returned; this one returns only when asked, so the drain always runs.
-struct HoldForDrain;
-
-impl Component for HoldForDrain {
-    fn info(&self) -> ComponentInfo {
-        "forest-server/release-drain-hold".into()
-    }
-
-    async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
-        cancellation_token.cancelled().await;
         Ok(())
     }
 }
@@ -1124,7 +1130,262 @@ mod tests {
                 took >= drain.shutdown_budget() - Duration::from_millis(100),
                 "the drain used its whole window before giving up, took {took:?}"
             );
+            assert!(
+                took < drain.shutdown_deadline(),
+                "the stage graces end it, not the deadline"
+            );
             assert!(!drain.stopped_every_release());
+        }
+
+        struct MidIteration {
+            iteration: Duration,
+            finished: Arc<AtomicBool>,
+            dropped: Arc<Mutex<Option<Duration>>>,
+            start: Instant,
+        }
+
+        impl Component for MidIteration {
+            async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
+                let _dropped = SetOnDrop(self.dropped.clone(), self.start);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(self.iteration).await;
+                self.finished.store(true, Ordering::SeqCst);
+                cancellation_token.cancelled().await;
+                Ok(())
+            }
+        }
+
+        struct SetOnDrop(Arc<Mutex<Option<Duration>>>, Instant);
+
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = Some(self.1.elapsed());
+            }
+        }
+
+        fn mid_iteration(iteration: Duration, start: Instant) -> MidIteration {
+            MidIteration {
+                iteration,
+                finished: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(Mutex::new(None)),
+                start,
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_iteration_in_progress_at_sigterm_finishes_within_the_first_stages_grace() {
+            let drain =
+                ReleaseDrain::with_graces(Duration::from_secs(60), INTERRUPT_GRACE, HANDOVER_GRACE);
+            let start = Instant::now();
+            let reaper = mid_iteration(Duration::from_secs(20), start);
+            let finished = reaper.finished.clone();
+            let state_backend = Arc::new(Mutex::new(None));
+            let shutdown = CancellationToken::new();
+            let running = run(
+                staged_shutdown(
+                    &drain,
+                    stage(reaper),
+                    stage(Probe::Stops(drain.clone(), start, state_backend.clone())),
+                ),
+                &shutdown,
+            );
+
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(!drain.is_draining(), "nothing stops before SIGTERM");
+            shutdown.cancel();
+            running.await.unwrap().unwrap();
+
+            assert!(
+                finished.load(Ordering::SeqCst),
+                "the reaper wrote its whole iteration instead of being aborted mid-way"
+            );
+            let state_backend = state_backend.lock().unwrap().unwrap();
+            assert!(
+                state_backend.at >= Duration::from_secs(21),
+                "the second stage waited for the iteration, stopped at {:?}",
+                state_backend.at
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_first_stage_component_past_its_grace_is_aborted_while_the_drain_still_serves() {
+            let drain =
+                ReleaseDrain::with_graces(Duration::from_secs(60), INTERRUPT_GRACE, HANDOVER_GRACE);
+            let start = Instant::now();
+            let release = release_task(&drain, async {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                Ok(())
+            });
+            let reaper = mid_iteration(Duration::from_secs(600), start);
+            let (finished, dropped) = (reaper.finished.clone(), reaper.dropped.clone());
+            let state_backend = Arc::new(Mutex::new(None));
+            let shutdown = CancellationToken::new();
+            let running = run(
+                staged_shutdown(
+                    &drain,
+                    stage(reaper),
+                    stage(Probe::Stops(drain.clone(), start, state_backend.clone())),
+                ),
+                &shutdown,
+            );
+
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            shutdown.cancel();
+            running.await.unwrap().unwrap();
+            release.await.unwrap().unwrap();
+
+            let dropped = dropped.lock().unwrap().expect("the reaper was aborted");
+            let sigterm = Duration::from_secs(2);
+            assert!(
+                dropped >= sigterm + drain.at_sigterm_grace()
+                    && dropped < sigterm + drain.at_sigterm_grace() + Duration::from_secs(1),
+                "aborted at {dropped:?}, not at its grace"
+            );
+            assert!(!finished.load(Ordering::SeqCst));
+            let state_backend = state_backend.lock().unwrap().unwrap();
+            assert!(
+                state_backend.at >= Duration::from_secs(50) && state_backend.stopped_every_release,
+                "the second stage still waited for the release, stopped at {:?}",
+                state_backend.at
+            );
+        }
+
+        struct ClaimsThenHangs {
+            drain: ReleaseDrain,
+            renewals: Arc<Mutex<Vec<Duration>>>,
+            start: Instant,
+            release: Mutex<Option<tokio::sync::oneshot::Sender<anyhow::Result<()>>>>,
+        }
+
+        impl Component for ClaimsThenHangs {
+            async fn run(&self, _: CancellationToken) -> Result<(), MadError> {
+                let (renewals, start) = (self.renewals.clone(), self.start);
+                let keeper = crate::services::release_jobs::LeaseKeeper::start_with(
+                    move |_| {
+                        renewals.lock().unwrap().push(start.elapsed());
+                        async { Ok(true) }
+                    },
+                    crate::services::release_jobs::JobScope {
+                        job_id: "job".into(),
+                        fence: 1,
+                    },
+                    Instant::now(),
+                );
+                let tx = self.release.lock().unwrap().take().unwrap();
+                let runner = self.drain.clone();
+                self.drain.spawn(async move {
+                    let result = runner
+                        .run_release(async {
+                            tokio::select! {
+                                _ = keeper.lost.cancelled() => anyhow::bail!("self-fenced"),
+                                _ = tokio::time::sleep(Duration::from_secs(75)) => Ok(()),
+                            }
+                        })
+                        .await;
+                    let _ = tx.send(result);
+                });
+                std::future::pending().await
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_release_jobs_lease_and_the_watchdog_outlive_an_aborted_first_stage_until_the_drain_ends()
+         {
+            let drain = ReleaseDrain::with_lifecycle(
+                DEFAULT_DRAIN_TIMEOUT,
+                INTERRUPT_GRACE,
+                HANDOVER_GRACE,
+                Arc::new(EcsLifecycle::new(
+                    Arc::new(FakeTask::running()),
+                    Timing::default(),
+                )),
+            );
+            let start = Instant::now();
+            let renewals = Arc::new(Mutex::new(Vec::new()));
+            let (tx, release) = tokio::sync::oneshot::channel();
+            let scheduler = ClaimsThenHangs {
+                drain: drain.clone(),
+                renewals: renewals.clone(),
+                start,
+                release: Mutex::new(Some(tx)),
+            };
+            let watchdog = Arc::new(Mutex::new(None));
+            let shutdown = CancellationToken::new();
+            let running = run(
+                staged_shutdown(
+                    &drain,
+                    stage(scheduler),
+                    stage(Probe::Stops(drain.clone(), start, watchdog.clone())),
+                ),
+                &shutdown,
+            );
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            shutdown.cancel();
+            running.await.unwrap().unwrap();
+
+            release
+                .await
+                .unwrap()
+                .expect("the lease kept renewing, so the job never self-fenced");
+            let last_renewal = *renewals.lock().unwrap().last().unwrap();
+            assert!(
+                last_renewal
+                    > Duration::from_secs(1)
+                        + drain.at_sigterm_grace()
+                        + crate::services::release_jobs::SELF_FENCE_AFTER,
+                "renewals went on after the first stage was aborted, last at {last_renewal:?}"
+            );
+            let watchdog = watchdog.lock().unwrap().unwrap();
+            assert!(
+                watchdog.at >= Duration::from_secs(75) && watchdog.stopped_every_release,
+                "the watchdog stopped only after the drain, at {:?}",
+                watchdog.at
+            );
+        }
+
+        struct ClosesNever;
+
+        impl Component for ClosesNever {
+            async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
+                cancellation_token.cancelled().await;
+                Ok(())
+            }
+
+            async fn close(&self) -> Result<(), MadError> {
+                std::future::pending().await
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_close_that_hangs_ends_at_the_deadline_below_the_stop_budget() {
+            let drain = ReleaseDrain::with_lifecycle(
+                DEFAULT_DRAIN_TIMEOUT,
+                INTERRUPT_GRACE,
+                HANDOVER_GRACE,
+                Arc::new(EcsLifecycle::new(
+                    Arc::new(FakeTask::running()),
+                    Timing::default(),
+                )),
+            );
+            let mad = staged_shutdown(&drain, stage(ClosesNever), stage(ClosesNever));
+            let shutdown = CancellationToken::new();
+            let running = run(mad, &shutdown);
+            drain.spawn(std::future::pending());
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let start = Instant::now();
+            shutdown.cancel();
+            running.await.unwrap().unwrap();
+
+            let took = start.elapsed();
+            assert!(
+                took >= drain.shutdown_deadline() - Duration::from_millis(100)
+                    && took <= drain.shutdown_deadline(),
+                "took {took:?}, deadline {:?}",
+                drain.shutdown_deadline()
+            );
+            assert!(took < Duration::from_secs(120));
         }
 
         struct Returns;
@@ -1161,15 +1422,36 @@ mod tests {
                     Timing::default(),
                 )),
             );
+            let topology = staged_shutdown(&drain, stage(Returns), stage(Returns)).topology();
+            let grace = |index: usize| {
+                topology.stages[index]
+                    .grace
+                    .expect("every stage is bounded")
+            };
+
             assert!(
-                EXIT_MARGIN <= drain.timeout(),
+                grace(0) <= drain.timeout(),
                 "the drain window counts from SIGTERM, so the first stage's grace runs inside it"
             );
             assert_eq!(
-                drain.timeout() + INTERRUPT_GRACE + HANDOVER_GRACE + EXIT_MARGIN,
+                topology.stages[1].pre_stop_timeout, None,
+                "the drain gate bounds itself, so notmad never cuts it short"
+            );
+            assert_eq!(
+                drain.timeout() + INTERRUPT_GRACE + HANDOVER_GRACE + grace(1),
                 drain.shutdown_budget()
             );
-            assert!(drain.shutdown_budget() < Duration::from_secs(120));
+            assert!(drain.shutdown_budget() < drain.shutdown_deadline());
+            assert!(drain.shutdown_deadline() < Duration::from_secs(120));
+        }
+
+        #[test]
+        fn the_first_stages_grace_stays_inside_a_short_drain_window_and_never_below_the_exit_margin()
+         {
+            let grace = |secs| ReleaseDrain::new(Duration::from_secs(secs)).at_sigterm_grace();
+            assert_eq!(grace(1200), AT_SIGTERM_GRACE);
+            assert_eq!(grace(12), Duration::from_secs(12));
+            assert_eq!(grace(1), EXIT_MARGIN);
         }
     }
 }
