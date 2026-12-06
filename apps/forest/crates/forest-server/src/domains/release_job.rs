@@ -111,6 +111,13 @@ pub enum ReleaseJobEvent {
         tofu_exit: TofuExit,
         at: DateTime<Utc>,
     },
+    /// The release left the queue another way (cancelled, superseded, failed,
+    /// or run by a server without jobs) while this attempt was still offered,
+    /// so nobody may claim it. `release_status` is what the release was then.
+    Withdrawn {
+        release_status: String,
+        at: DateTime<Utc>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,11 +129,15 @@ pub enum JobStatus {
     Succeeded,
     Failed,
     Interrupted,
+    Withdrawn,
 }
 
 impl JobStatus {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Interrupted)
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Interrupted | Self::Withdrawn
+        )
     }
 }
 
@@ -161,6 +172,7 @@ impl mire::Aggregate for ReleaseJob {
             ReleaseJobEvent::Succeeded { .. } => self.status = JobStatus::Succeeded,
             ReleaseJobEvent::Failed { .. } => self.status = JobStatus::Failed,
             ReleaseJobEvent::Interrupted { .. } => self.status = JobStatus::Interrupted,
+            ReleaseJobEvent::Withdrawn { .. } => self.status = JobStatus::Withdrawn,
         }
     }
 }
@@ -235,6 +247,13 @@ pub enum ReleaseJobCommand {
         fence: i64,
         reason: InterruptReason,
         tofu_exit: TofuExit,
+        at: DateTime<Utc>,
+    },
+    /// The caller has read that the release is no longer `QUEUED`. Only an
+    /// offered job is withdrawn: a claimed one belongs to its holder, whose
+    /// completion or expiry ends it.
+    Withdraw {
+        release_status: String,
         at: DateTime<Utc>,
     },
 }
@@ -360,6 +379,10 @@ impl mire::Command for ReleaseJobCommand {
                     at,
                 }])
             }
+            ReleaseJobCommand::Withdraw { release_status, at } => match job.status {
+                JobStatus::Offered => Ok(vec![ReleaseJobEvent::Withdrawn { release_status, at }]),
+                _ => Ok(vec![]),
+            },
         }
     }
 }

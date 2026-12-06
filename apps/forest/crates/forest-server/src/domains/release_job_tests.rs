@@ -171,6 +171,58 @@ fn a_released_job_can_be_claimed_again() {
     assert_eq!(job.fence, Some(4));
 }
 
+fn withdraw() -> ReleaseJobCommand {
+    ReleaseJobCommand::Withdraw {
+        release_status: "CANCELLED".into(),
+        at: at(),
+    }
+}
+
+#[test]
+fn an_offered_job_is_withdrawn_once_and_then_cannot_be_claimed() {
+    let mut job = ReleaseJob::default();
+    run(&mut job, offer()).unwrap();
+    assert_eq!(run(&mut job, withdraw()), Ok(1));
+    assert_eq!(job.status, JobStatus::Withdrawn);
+    assert!(job.status.is_terminal());
+    assert_eq!(run(&mut job, withdraw()), Ok(0));
+    assert_eq!(
+        run(&mut job, claim("embedded:r1", 3)),
+        Err(ReleaseJobError::Ended)
+    );
+    assert_eq!(
+        run(&mut job, offer()),
+        Ok(0),
+        "a withdrawn job is not offered again"
+    );
+    assert_eq!(run(&mut job, expire(3)), Ok(0));
+}
+
+#[test]
+fn withdrawing_a_claimed_or_ended_job_records_nothing() {
+    let mut job = claimed("embedded:r1");
+    assert_eq!(run(&mut job, withdraw()), Ok(0));
+    assert_eq!(job.status, JobStatus::Claimed);
+    run(&mut job, complete(2, Outcome::Succeeded)).unwrap();
+    assert_eq!(run(&mut job, withdraw()), Ok(0));
+    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(run(&mut ReleaseJob::default(), withdraw()), Ok(0));
+}
+
+#[test]
+fn a_withdrawn_event_round_trips() {
+    let event = ReleaseJobEvent::Withdrawn {
+        release_status: "FAILED".into(),
+        at: at(),
+    };
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["type"], "withdrawn");
+    assert_eq!(
+        serde_json::from_value::<ReleaseJobEvent>(json).unwrap(),
+        event
+    );
+}
+
 #[test]
 fn a_job_id_round_trips_and_rejects_anything_else() {
     let id = Uuid::now_v7();

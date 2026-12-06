@@ -6,6 +6,17 @@
 //! the target lock: the job row it then writes is offered, so no requeue
 //! holds it.
 //!
+//! **A claim commits only together with its release's QUEUED → ASSIGNED.**
+//! That transition is refused for a release that is not `QUEUED`, and the
+//! refusal rolls the whole claim back, so an offered job left on a release
+//! that ended another way can never be claimed. The watchdog withdraws such
+//! jobs ([`ReleaseJobs::withdraw_stale`]), but only as cleanup.
+//!
+//! **Outside a transaction, an offered job exists only on a `QUEUED`
+//! release.** The sweep relies on it: anything that offers a job, or moves a
+//! release with an offered job out of `QUEUED` and back, must do both in one
+//! transaction, or the sweep withdraws the job in between.
+//!
 //! **Timing.** The holder renews its lease every [`HEARTBEAT_EVERY`]. If no
 //! renewal it *sent* has succeeded for [`SELF_FENCE_AFTER`], it interrupts its
 //! own terraform (SIGINT), kills it after `INTERRUPT_GRACE` and reports
@@ -160,6 +171,13 @@ pub enum AfterInterrupt {
 pub struct Expired {
     pub release_id: Uuid,
     pub after: AfterInterrupt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithdrawnJob {
+    pub job_id: String,
+    pub release_id: Uuid,
+    pub release_status: String,
 }
 
 #[derive(Clone)]
@@ -513,6 +531,100 @@ impl ReleaseJobs {
         Ok(Some(Expired {
             release_id: row.release_state_id,
             after,
+        }))
+    }
+
+    pub async fn stale_offered_count(&self) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT count(*) AS "stale!" FROM release_jobs j
+               JOIN release_states rs ON rs.release_id = j.release_state_id
+               WHERE j.state = 'offered' AND rs.status <> 'QUEUED'"#,
+        )
+        .fetch_one(&self.db)
+        .await
+        .context("count offered release jobs whose release left the queue")?)
+    }
+
+    /// Safe on every replica at once: a job claimed or withdrawn meanwhile is
+    /// skipped until the next tick.
+    pub async fn withdraw_stale(&self) -> anyhow::Result<Vec<WithdrawnJob>> {
+        let stale = sqlx::query_scalar!(
+            r#"SELECT j.id FROM release_jobs j
+               JOIN release_states rs ON rs.release_id = j.release_state_id
+               WHERE j.state = 'offered' AND rs.status <> 'QUEUED'
+               ORDER BY j.created_at
+               LIMIT 100"#,
+        )
+        .fetch_all(&self.db)
+        .await
+        .context("find offered release jobs whose release left the queue")?;
+
+        let mut withdrawn = Vec::new();
+        for id in stale {
+            match self.withdraw(&id).await {
+                Ok(Some(job)) => {
+                    tracing::info!(
+                        job_id = %job.job_id,
+                        release_id = %job.release_id,
+                        release_status = %job.release_status,
+                        "withdrew an offered release job whose release left the queue"
+                    );
+                    withdrawn.push(job);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(job_id = %id, "could not withdraw release job: {e:#}"),
+            }
+        }
+        Ok(withdrawn)
+    }
+
+    /// The release's status is read without a lock. A release that is not
+    /// `QUEUED` returns to the queue only through a requeue, which claims
+    /// nothing and offers a new attempt in its own transaction, so the job
+    /// read here stays unclaimable. `Release` would break that by moving a
+    /// claimed job back to offered on a running release: whatever starts
+    /// calling it must requeue the release in the same transaction.
+    async fn withdraw(&self, id: &str) -> anyhow::Result<Option<WithdrawnJob>> {
+        let mut scope = self.events.begin_transaction().await?;
+        let Some(mut root) = scope.load::<ReleaseJob>(id).await? else {
+            scope.rollback().await?;
+            return Ok(None);
+        };
+        let release = sqlx::query!(
+            r#"SELECT rs.release_id, rs.status, now() AS "now!"
+               FROM release_jobs j JOIN release_states rs ON rs.release_id = j.release_state_id
+               WHERE j.id = $1"#,
+            id,
+        )
+        .fetch_optional(&mut **scope.tx())
+        .await
+        .context("read the release of an offered job")?;
+        let Some(release) = release.filter(|r| r.status != "QUEUED") else {
+            scope.rollback().await?;
+            return Ok(None);
+        };
+
+        let base = root.version;
+        root.execute(ReleaseJobCommand::Withdraw {
+            release_status: release.status.clone(),
+            at: release.now,
+        })?;
+        let events = pending(&mut root);
+        if events.is_empty() {
+            scope.rollback().await?;
+            return Ok(None);
+        }
+        match scope.save(&mut root).await {
+            Ok(()) => {}
+            Err(mire::EventStoreError::ConcurrencyConflict { .. }) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        project_all(id, base, &events, &mut *scope.tx()).await?;
+        scope.commit().await?;
+        Ok(Some(WithdrawnJob {
+            job_id: id.to_string(),
+            release_id: release.release_id,
+            release_status: release.status,
         }))
     }
 
@@ -1014,6 +1126,7 @@ pub async fn apply_release_job(
         ReleaseJobEvent::Succeeded { .. } => "succeeded",
         ReleaseJobEvent::Failed { .. } => "failed",
         ReleaseJobEvent::Interrupted { .. } => "interrupted",
+        ReleaseJobEvent::Withdrawn { .. } => "withdrawn",
     };
     sqlx::query!(
         r#"UPDATE release_jobs SET
@@ -1181,6 +1294,14 @@ impl Component for ReleaseJobWatchdog {
     }
 
     async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
+        match self.jobs.stale_offered_count().await {
+            Ok(stale) => tracing::info!(
+                stale,
+                "offered release jobs waiting to be withdrawn (their release left the queue): \
+                 {stale}"
+            ),
+            Err(e) => tracing::warn!("could not count stale offered release jobs: {e:#}"),
+        }
         let mut interval = tokio::time::interval(WATCHDOG_EVERY);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1198,6 +1319,9 @@ impl Component for ReleaseJobWatchdog {
                     }
                 }
                 Err(e) => tracing::error!("release job watchdog error: {e:#}"),
+            }
+            if let Err(e) = self.jobs.withdraw_stale().await {
+                tracing::error!("release job watchdog error: {e:#}");
             }
         }
         Ok(())

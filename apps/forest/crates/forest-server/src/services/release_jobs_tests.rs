@@ -935,8 +935,8 @@ async fn expired(jobs: &ReleaseJobs) -> (Uuid, JobScope) {
 async fn an_attempt_a_retrying_server_queued_is_the_one_claimed() {
     let jobs = jobs().await;
     let (release, _) = expired(&jobs).await;
-    offer_attempt(&jobs, release, 2).await;
     requeue(&jobs, release).await;
+    offer_attempt(&jobs, release, 2).await;
 
     let job = jobs
         .offer_and_claim(release, JobKind::Apply, "embedded:test", "in-process")
@@ -966,8 +966,8 @@ async fn a_release_queued_again_without_an_offered_attempt_gets_the_next_one() {
 async fn a_legacy_run_with_a_leftover_offered_job_is_still_reaped() {
     let jobs = jobs().await;
     let (release, _) = expired(&jobs).await;
-    offer_attempt(&jobs, release, 2).await;
     requeue(&jobs, release).await;
+    offer_attempt(&jobs, release, 2).await;
     for event in [ReleaseEventType::Assigned, ReleaseEventType::Started] {
         jobs.releases
             .emit_event(release, event, EventPayload::default(), None)
@@ -1164,4 +1164,265 @@ async fn a_release_that_ends_failed_drops_its_saved_plan_even_before_apply_start
         .await
         .unwrap();
     assert!(!has_saved_plan(&jobs, capped).await);
+}
+
+async fn end_release(jobs: &ReleaseJobs, release: Uuid, status: &str) {
+    sqlx::query(
+        "UPDATE release_states SET status = $2, completed_at = now(), updated_at = now()
+         WHERE release_id = $1",
+    )
+    .bind(release)
+    .bind(status)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+}
+
+/// An attempt offered while the release was queued, left behind when the
+/// release ended without going through the job, as a force release's cancel
+/// or the runner webhook does.
+async fn offered_on(jobs: &ReleaseJobs, status: &str) -> (Uuid, String) {
+    let release = queued_release(jobs).await;
+    offer_attempt(jobs, release, 1).await;
+    end_release(jobs, release, status).await;
+    (release, job_id(release, 1))
+}
+
+async fn stream_of(jobs: &ReleaseJobs, id: &str) -> Vec<ReleaseJobEvent> {
+    jobs.events
+        .read_stream_all(&format!("forest-release-job-{id}"), 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|recorded| serde_json::from_value(recorded.data).unwrap())
+        .collect()
+}
+
+async fn withdrawals(jobs: &ReleaseJobs, id: &str) -> usize {
+    stream_of(jobs, id)
+        .await
+        .iter()
+        .filter(|e| matches!(e, ReleaseJobEvent::Withdrawn { .. }))
+        .count()
+}
+
+async fn state_of(jobs: &ReleaseJobs, id: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM release_jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&jobs.db)
+        .await
+        .unwrap()
+}
+
+/// Other tests leave stale jobs behind and each sweep takes the oldest 100,
+/// so sweep until this one has gone.
+async fn sweep_until_withdrawn(jobs: &ReleaseJobs, id: &str) {
+    for _ in 0..100 {
+        jobs.withdraw_stale().await.unwrap();
+        if state_of(jobs, id).await == "withdrawn" {
+            return;
+        }
+    }
+    panic!("{id} was never withdrawn");
+}
+
+#[tokio::test]
+async fn the_sweep_withdraws_an_offered_job_whose_release_ended() {
+    let jobs = jobs().await;
+    for status in ["FAILED", "SUCCEEDED", "CANCELLED", "SUPERSEDED", "RUNNING"] {
+        let (_, id) = offered_on(&jobs, status).await;
+        sweep_until_withdrawn(&jobs, &id).await;
+        assert_eq!(withdrawals(&jobs, &id).await, 1, "{status}");
+        assert!(
+            matches!(
+                stream_of(&jobs, &id).await.last(),
+                Some(ReleaseJobEvent::Withdrawn { release_status, .. }) if release_status == status
+            ),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_leaves_an_offered_job_on_a_queued_release_alone() {
+    let jobs = jobs().await;
+    let release = queued_release(&jobs).await;
+    offer_attempt(&jobs, release, 1).await;
+    let id = job_id(release, 1);
+    assert!(
+        !jobs
+            .withdraw_stale()
+            .await
+            .unwrap()
+            .iter()
+            .any(|w| w.job_id == id)
+    );
+    assert_eq!(jobs.withdraw(&id).await.unwrap(), None);
+    assert_eq!(state_of(&jobs, &id).await, "offered");
+    assert_eq!(withdrawals(&jobs, &id).await, 0);
+
+    retire(&jobs, release).await;
+    sweep_until_withdrawn(&jobs, &id).await;
+}
+
+#[tokio::test]
+async fn two_concurrent_sweeps_withdraw_a_job_once() {
+    let jobs = jobs().await;
+    for _ in 0..10 {
+        let (_, id) = offered_on(&jobs, "FAILED").await;
+        let (a, b) = tokio::join!(jobs.withdraw(&id), jobs.withdraw(&id));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(a.is_none() || b.is_none(), "{a:?} / {b:?}");
+        sweep_until_withdrawn(&jobs, &id).await;
+        assert_eq!(withdrawals(&jobs, &id).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn an_offered_job_on_a_release_that_left_the_queue_is_never_claimed() {
+    let jobs = jobs().await;
+    for ended in ["FAILED", "SUCCEEDED", "CANCELLED"] {
+        let mut stale_row_tried = false;
+        for _ in 0..10 {
+            let (release, id) = offered_on(&jobs, ended).await;
+            let release_events = release_event_count(&jobs, release).await;
+
+            let claim = jobs
+                .offer_and_claim(release, JobKind::Apply, "embedded:test", "in-process")
+                .await
+                .unwrap();
+
+            assert_eq!(claim, None, "{ended}");
+            assert_eq!(status(&jobs, release).await, ended);
+            assert_eq!(release_event_count(&jobs, release).await, release_events);
+            assert_eq!(claimed_jobs(&jobs, release).await, 0, "{ended}");
+            for attempt in 1..=2 {
+                assert!(
+                    !stream_of(&jobs, &job_id(release, attempt))
+                        .await
+                        .iter()
+                        .any(|e| matches!(e, ReleaseJobEvent::Claimed { .. })),
+                    "{ended}: a claim was written"
+                );
+            }
+            if state_of(&jobs, &id).await == "offered" {
+                stale_row_tried = true;
+                break;
+            }
+        }
+        assert!(
+            stale_row_tried,
+            "{ended}: other tests' sweeps withdrew the stale row before every claim"
+        );
+    }
+}
+
+async fn release_event_count(jobs: &ReleaseJobs, release: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM release_events WHERE release_id = $1")
+        .bind(release)
+        .fetch_one(&jobs.db)
+        .await
+        .unwrap()
+}
+
+async fn claimed_jobs(jobs: &ReleaseJobs, release: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM release_jobs WHERE release_state_id = $1 AND state = 'claimed'",
+    )
+    .bind(release)
+    .fetch_one(&jobs.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_sweep_racing_a_claim_on_an_ended_release_withdraws_and_claims_nothing() {
+    let jobs = jobs().await;
+    for _ in 0..50 {
+        let (release, id) = offered_on(&jobs, "CANCELLED").await;
+        let (withdrawn, claim) = tokio::join!(
+            jobs.withdraw(&id),
+            jobs.offer_and_claim(release, JobKind::Apply, "embedded:test", "in-process"),
+        );
+        if let Err(e) = &withdrawn {
+            assert!(!is_deadlock(e), "{e:?}");
+        }
+        withdrawn.unwrap();
+        assert_eq!(claim.unwrap(), None);
+        assert_eq!(claimed_jobs(&jobs, release).await, 0);
+        sweep_until_withdrawn(&jobs, &id).await;
+        assert_eq!(withdrawals(&jobs, &id).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_racing_a_claim_on_a_queued_release_leaves_the_claim_alone() {
+    let jobs = jobs().await;
+    for _ in 0..50 {
+        let release = queued_release(&jobs).await;
+        offer_attempt(&jobs, release, 1).await;
+        let id = job_id(release, 1);
+        let (withdrawn, claim) = tokio::join!(
+            jobs.withdraw(&id),
+            jobs.offer_and_claim(release, JobKind::Apply, "embedded:test", "in-process"),
+        );
+        assert_eq!(withdrawn.unwrap(), None);
+        let claim = claim.unwrap().expect("claimed");
+        assert_eq!(claim.job_id, id);
+        assert_eq!(state_of(&jobs, &id).await, "claimed");
+        assert_eq!(status(&jobs, release).await, "RUNNING");
+        assert_eq!(withdrawals(&jobs, &id).await, 0);
+        jobs.complete(&claim, Outcome::Succeeded, None)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replaying_a_withdrawal_leaves_the_job_withdrawn() {
+    let jobs = jobs().await;
+    let (_, id) = offered_on(&jobs, "FAILED").await;
+    sweep_until_withdrawn(&jobs, &id).await;
+
+    let mut conn = jobs.db.acquire().await.unwrap();
+    let recorded = jobs
+        .events
+        .read_stream_all(&format!("forest-release-job-{id}"), 0)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        for event in &recorded {
+            let data: ReleaseJobEvent = serde_json::from_value(event.data.clone()).unwrap();
+            apply_release_job(&id, event.stream_version, &data, &mut conn)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(state_of(&jobs, &id).await, "withdrawn");
+    let version: i64 = sqlx::query_scalar("SELECT stream_version FROM release_jobs WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&jobs.db)
+        .await
+        .unwrap();
+    assert_eq!(version, recorded.len() as i64);
+}
+
+#[tokio::test]
+async fn readers_that_predate_withdrawal_ignore_a_withdrawn_job() {
+    let jobs = jobs().await;
+    let (release, id) = offered_on(&jobs, "RUNNING").await;
+    sweep_until_withdrawn(&jobs, &id).await;
+    assert_eq!(jobs.retry_attempt(release).await.unwrap(), None);
+
+    let newer = sibling(&jobs, release, "deploy").await;
+    end_release(&jobs, release, "SUCCEEDED").await;
+    assert!(!jobs.retry_holds_target(newer).await.unwrap());
+    let claim = jobs
+        .offer_and_claim(newer, JobKind::Apply, "embedded:test", "in-process")
+        .await
+        .unwrap()
+        .expect("a withdrawn job holds no target");
+    jobs.complete(&claim, Outcome::Succeeded, None)
+        .await
+        .unwrap();
 }
