@@ -5,7 +5,7 @@ description: A plan stage or approval policy waiting for a human is recorded as 
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/intent_coordinator.rs
 tags: [approvals, notifications, slack, github, pipelines]
 status: stable
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-08T12:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-08T18:00:00Z }
 ---
 
 **Today Forest records nothing when a release starts waiting for a human, and names nobody to ask. This decision records each wait as an approval on a mire stream, with the people to tell. Forage delivers it in two places. Approvers get a Slack DM, plus an opt-in daily digest. The pull request gets one comment that shows what merging it would release, and any approval its own releases are waiting for.** Requested by Kasper on 4 December 2026.
@@ -69,7 +69,7 @@ Neither raises a notification or an org event when it starts waiting. `pipeline/
   - The author already gets the release DM with **Review plan**, so an author who is also an approver gets no second DM.
 - **Resolution.** On `Approved`, `Rejected` or `Closed`, the DM is edited in place: "Approved by kjuulh", "Rejected by …", "Superseded by a newer plan", "Cancelled".
 - **The channel thread.** The "Approval needed" thread reply moves to `Requested`, so it no longer races the coordinator. The release DM and channel message keep their "needs approval" rendering.
-- **Delivery state.** Delivery is recorded on Forage's existing `forage-event-delivery` aggregate, keyed `approval/{approval}/{slack_user}`, with the message reference, so the edit finds it.
+- **Delivery state.** Delivery is recorded in Forest, not Forage: Forage calls `RecordApprovalNotification` after it sends a DM, with the Slack team, channel and message ts, so the edit finds it. Forest keeps one delivery per approval and recipient on a `forest-approval-notification` stream. Changed by Kasper on 8 December 2026, because Forage state belongs in Forest ([Persistence](/architecture/persistence.md)); it replaces recording on Forage's `forage-event-delivery` aggregate.
 - **Age and rate.**
   - Events older than 24 hours are dropped, as for today's DMs. An approval that is still pending after that reaches people only through the digest and the PR comment.
   - A user gets at most 10 approval DMs an hour, counted from their deliveries. Beyond that, one "and N more waiting" message is sent, and edited as N grows.
@@ -110,6 +110,7 @@ Neither raises a notification or an org event when it starts waiting. `pipeline/
 
 All are authorised before the query (`grpc/authorize.rs`) and scoped to one org:
 - `GetApproval` and the approvals list behind the digest and the PR comment: org members, who already see the same waits on release pages, and Forage's service account.
+- `RecordApprovalNotification` and `ListApprovalNotifications`: Forage's service account only. They hold Slack channel and message references, which no person needs.
 - `PreviewRelease`: org members and Forage's service account, for projects in that org only. It shows pipeline and approver names only to callers who can already see the project.
 
 ## Status
@@ -132,6 +133,9 @@ Accepted by Kasper on 8 December 2026.
 - `approvers` on plan stages and approval policies is stored with the pipeline and policy config and checked on save: members' usernames or `admins`; unknown, duplicate and blank names are refused where a person saves a pipeline, policy or org preset, not when a preset is materialised. It is carried through the proto, the CLI (`policy create|update --type approval --approver`), org presets, Forage's pipeline editor and policy forms, and the Terraform provider. `Requested.approvers` is resolved when the wait starts: from the release's plan stage (frozen when the release was created), or the union of the environment's enabled approval policies' `approvers`. It holds current members' user ids, and `admins` expands to the organisation's admins at that moment. It is never updated afterwards, so plans that parked before approvers were read (from #420 until #424) keep empty approvers and reach no one by DM.
 - Plans already parked when this shipped are requested on their next coordinator pass, with `requested_at` set to that pass, not to when they parked. Forage delivery (step 2) must not treat that first burst as new.
 - `ApprovalService` (`GetApproval`, `ListApprovals`) reads them, for org members and Forage's service account; the Approvals reference documents it and the org events.
+- DM delivery is recorded on the `forest-approval-notification` stream, one stream per `{approval}/{recipient user id}` holding a single `Notified { organisation, approval_id, recipient_user_id, slack_team_id, slack_channel, slack_ts, at }`, and projected to `approval_notifications`. The first delivery wins. `RecordApprovalNotification` and `ListApprovalNotifications` are for service accounts only and announce nothing.
+- `Approval` carries `author_user_id` and `author_attribution`, the release's author by the same rule as release notifications' personal recipient, read from the annotation when the approval is read. The first cut of the DM goes to that author (decided by Kasper on 8 December 2026), not to `approvers`.
+- `CreateEventSubscription` takes `from_latest`, which starts a new durable subscription after the organisation's newest org event instead of at 0, so Forage's approval subscription does not replay history (including the burst of approvals requested when step 1 shipped).
 
 **Planned order**, each a small PR that Kasper merges:
 1. Forest: the `forest-approval` aggregate with its write sites and org events (built), approval-policy waits (built), `approvers` on plan stages and approval policies (carried through every client), and `GetApproval` (built).

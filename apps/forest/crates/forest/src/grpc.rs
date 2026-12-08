@@ -3152,6 +3152,7 @@ impl GrpcClient {
                 resource_types,
                 actions,
                 projects,
+                from_latest: false,
             })
             .await
             .map_err(grpc_err)

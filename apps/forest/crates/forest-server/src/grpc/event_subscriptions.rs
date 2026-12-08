@@ -69,6 +69,7 @@ impl EventSubscriptionService for EventSubscriptionsServer {
                 projects: req.projects,
                 created_by_app_id: app_id,
                 created_by_user_id: user_id,
+                from_latest: req.from_latest,
             })
             .await
             .context("create event subscription")

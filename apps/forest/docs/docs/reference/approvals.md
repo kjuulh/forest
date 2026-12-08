@@ -26,6 +26,8 @@ An approval is recorded each time a release waits for a human. Available on serv
 | `finished` | The release intent ended while it waited |
 | `waived` | The approval policy was disabled, retargeted or lowered before it was satisfied |
 
+`author_user_id` is the release's author as a Forest user id, decided by the same rule as release notifications' personal recipient: the user who annotated the release, or the detected commit author through a GitHub identity or email linked to their Forest account. It is empty for a bot author, an author with no linked account, or a machine actor. `author_attribution` says how it was decided: `actor`, `github_id` or `email`. It can be empty while `author_user_id` is set, for an author linked before this was tracked, so decide on `author_user_id`. Both are read from the release when the approval is read, after v0.3.21.
+
 `approvers` lists the user ids to tell. It is set once, when the wait starts, and never updated:
 
 - A `plan` approval takes the release's plan stage `approvers`, as the pipeline stood when the release was created.
@@ -43,6 +45,20 @@ Both methods need Member access to `organisation`. App tokens read their own org
 | `ListApprovals` | `organisation`, optional `project`, `open_only`, `approver_user_id`, `release_intent_ids`, `limit` (0 means 50, at most 200, negative is `INVALID_ARGUMENT`) | Newest first |
 
 Timestamps are RFC 3339 strings. Unset fields are empty strings.
+
+### Slack DM deliveries
+
+Forage records each Slack DM it sends about an approval, so it can edit the message in place when the approval resolves. Both methods are for service accounts only; any other caller gets `PERMISSION_DENIED`. Available on servers after v0.3.21.
+
+| Method | Request | Returns |
+|---|---|---|
+| `RecordApprovalNotification` | `organisation`, `approval_id`, `recipient_user_id`, `slack_team_id`, `slack_channel`, `slack_ts` | The stored delivery and `recorded` |
+| `ListApprovalNotifications` | `organisation`, optional `approval_id`, `recipient_user_id`, `notified_since` (RFC 3339), `limit` (0 means 50, at most 200, negative is `INVALID_ARGUMENT`) | Newest first |
+
+- One delivery is kept per approval and recipient. The first one wins: a repeat returns it unchanged with `recorded = false`. A caller that sent a second message (a retry after a crash, or two replicas) should delete its own when the returned `slack_ts` differs, because nothing will edit it.
+- The approval must belong to `organisation`, else `NOT_FOUND`.
+- The Slack fields are required and at most 64 bytes each.
+- Recording a delivery announces no org event.
 
 ## Org events
 

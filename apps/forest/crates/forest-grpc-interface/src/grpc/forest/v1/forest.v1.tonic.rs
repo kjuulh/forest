@@ -138,6 +138,64 @@ pub mod approval_service_client {
                 .insert(GrpcMethod::new("forest.v1.ApprovalService", "ListApprovals"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn record_approval_notification(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RecordApprovalNotificationRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RecordApprovalNotificationResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/forest.v1.ApprovalService/RecordApprovalNotification",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "forest.v1.ApprovalService",
+                        "RecordApprovalNotification",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn list_approval_notifications(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListApprovalNotificationsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListApprovalNotificationsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/forest.v1.ApprovalService/ListApprovalNotifications",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "forest.v1.ApprovalService",
+                        "ListApprovalNotifications",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -165,6 +223,20 @@ pub mod approval_service_server {
             request: tonic::Request<super::ListApprovalsRequest>,
         ) -> std::result::Result<
             tonic::Response<super::ListApprovalsResponse>,
+            tonic::Status,
+        >;
+        async fn record_approval_notification(
+            &self,
+            request: tonic::Request<super::RecordApprovalNotificationRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RecordApprovalNotificationResponse>,
+            tonic::Status,
+        >;
+        async fn list_approval_notifications(
+            &self,
+            request: tonic::Request<super::ListApprovalNotificationsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListApprovalNotificationsResponse>,
             tonic::Status,
         >;
     }
@@ -320,6 +392,110 @@ pub mod approval_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ListApprovalsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/forest.v1.ApprovalService/RecordApprovalNotification" => {
+                    #[allow(non_camel_case_types)]
+                    struct RecordApprovalNotificationSvc<T: ApprovalService>(pub Arc<T>);
+                    impl<
+                        T: ApprovalService,
+                    > tonic::server::UnaryService<
+                        super::RecordApprovalNotificationRequest,
+                    > for RecordApprovalNotificationSvc<T> {
+                        type Response = super::RecordApprovalNotificationResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                super::RecordApprovalNotificationRequest,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ApprovalService>::record_approval_notification(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = RecordApprovalNotificationSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/forest.v1.ApprovalService/ListApprovalNotifications" => {
+                    #[allow(non_camel_case_types)]
+                    struct ListApprovalNotificationsSvc<T: ApprovalService>(pub Arc<T>);
+                    impl<
+                        T: ApprovalService,
+                    > tonic::server::UnaryService<
+                        super::ListApprovalNotificationsRequest,
+                    > for ListApprovalNotificationsSvc<T> {
+                        type Response = super::ListApprovalNotificationsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                super::ListApprovalNotificationsRequest,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ApprovalService>::list_approval_notifications(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ListApprovalNotificationsSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

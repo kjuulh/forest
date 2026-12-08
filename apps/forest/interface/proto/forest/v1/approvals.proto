@@ -13,6 +13,15 @@ service ApprovalService {
   rpc GetApproval(GetApprovalRequest) returns (GetApprovalResponse);
   // Newest first.
   rpc ListApprovals(ListApprovalsRequest) returns (ListApprovalsResponse);
+  // Records the Slack DM a recipient got for an approval. The first delivery
+  // per approval and recipient wins; a repeat returns it with recorded =
+  // false, and a caller whose own message differs from it should delete its
+  // own, since nothing will ever edit it. Service accounts only.
+  rpc RecordApprovalNotification(RecordApprovalNotificationRequest)
+      returns (RecordApprovalNotificationResponse);
+  // Newest first. Service accounts only.
+  rpc ListApprovalNotifications(ListApprovalNotificationsRequest)
+      returns (ListApprovalNotificationsResponse);
 }
 
 message Approval {
@@ -38,6 +47,15 @@ message Approval {
   string resolved_by_user_id = 13;
   string requested_at = 14;
   string resolved_at = 15;
+  // The release's author as a Forest user id, by the same rule as release
+  // notifications' source_user_id: empty for a bot author, an author with no
+  // linked Forest account, or a machine actor.
+  string author_user_id = 16;
+  // How author_user_id was established: "actor" (the user who annotated the
+  // release), "github_id" or "email". It can be empty while author_user_id is
+  // set, for an author linked before this was tracked, so decide on
+  // author_user_id.
+  string author_attribution = 17;
 }
 
 message GetApprovalRequest {
@@ -64,4 +82,46 @@ message ListApprovalsRequest {
 
 message ListApprovalsResponse {
   repeated Approval approvals = 1;
+}
+
+message ApprovalNotification {
+  string organisation = 1;
+  string approval_id = 2;
+  string recipient_user_id = 3;
+  string slack_team_id = 4;
+  // The DM's channel and message ts, which chat.update needs to edit it.
+  string slack_channel = 5;
+  string slack_ts = 6;
+  string notified_at = 7;
+}
+
+message RecordApprovalNotificationRequest {
+  string organisation = 1;
+  // An approval of this organisation, else NOT_FOUND.
+  string approval_id = 2;
+  string recipient_user_id = 3;
+  string slack_team_id = 4;
+  string slack_channel = 5;
+  string slack_ts = 6;
+}
+
+message RecordApprovalNotificationResponse {
+  // The stored delivery: this one, or the earlier one when recorded is false.
+  ApprovalNotification notification = 1;
+  bool recorded = 2;
+}
+
+message ListApprovalNotificationsRequest {
+  string organisation = 1;
+  // Each filter is skipped when empty.
+  string approval_id = 2;
+  string recipient_user_id = 3;
+  // RFC 3339; only deliveries at or after it.
+  string notified_since = 4;
+  // 0 means 50; at most 200; negative is INVALID_ARGUMENT.
+  int32 limit = 5;
+}
+
+message ListApprovalNotificationsResponse {
+  repeated ApprovalNotification notifications = 1;
 }

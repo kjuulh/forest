@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, organisation, project, kind, intent_id, stage_id, environment,\n                      release_slug, approvers, status, close_reason, resolved_by,\n                      resolved_by_user_id, requested_at, resolved_at\n               FROM approvals\n               WHERE organisation = $1\n                 AND ($2::text IS NULL OR project = $2)\n                 AND (NOT $3 OR status = 'open')\n                 AND ($4::uuid IS NULL OR $4 = ANY(approvers))\n                 AND (cardinality($6::uuid[]) = 0 OR intent_id = ANY($6))\n               ORDER BY requested_at DESC\n               LIMIT $5",
+  "query": "SELECT ap.id, ap.organisation, ap.project, ap.kind, ap.intent_id, ap.stage_id,\n                      ap.environment, ap.release_slug, ap.approvers, ap.status, ap.close_reason,\n                      ap.resolved_by, ap.resolved_by_user_id, ap.requested_at, ap.resolved_at,\n                      a.metadata AS \"annotation_metadata?\",\n                      a.source->>'user_id' AS \"source_user_id?\",\n                      a.actor_type AS \"actor_type?\"\n               FROM approvals ap\n               LEFT JOIN release_intents ri ON ri.id = ap.intent_id\n               LEFT JOIN annotations a ON a.id = ri.annotation_id\n               WHERE ap.organisation = $1\n                 AND ($2::text IS NULL OR ap.project = $2)\n                 AND (NOT $3 OR ap.status = 'open')\n                 AND ($4::uuid IS NULL OR $4 = ANY(ap.approvers))\n                 AND (cardinality($6::uuid[]) = 0 OR ap.intent_id = ANY($6))\n               ORDER BY ap.requested_at DESC\n               LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -167,6 +167,34 @@
             "name": "resolved_at"
           }
         }
+      },
+      {
+        "ordinal": 15,
+        "name": "annotation_metadata?",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "annotations",
+            "name": "metadata"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "source_user_id?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "actor_type?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "annotations",
+            "name": "actor_type"
+          }
+        }
       }
     ],
     "parameters": {
@@ -194,8 +222,11 @@
       true,
       true,
       false,
+      true,
+      false,
+      null,
       true
     ]
   },
-  "hash": "c17818cb087ef9f08e5e6ea4f7178ff6a247f3a75a19685abc45ff482a981de1"
+  "hash": "fefe480bfea5e1f960999f29a3dfaf9695121605678e4701c96b3db24b866afa"
 }

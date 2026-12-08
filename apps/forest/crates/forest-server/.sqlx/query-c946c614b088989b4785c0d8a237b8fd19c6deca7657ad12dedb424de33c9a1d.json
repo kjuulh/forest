@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE annotations SET metadata = '{\"forest.author.github_login\": \"renovate[bot]\"}'\n          WHERE id = (SELECT annotation_id FROM release_intents WHERE id = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c946c614b088989b4785c0d8a237b8fd19c6deca7657ad12dedb424de33c9a1d"
+}

@@ -39,6 +39,17 @@ pub struct Approval {
     pub requested_at: ::prost::alloc::string::String,
     #[prost(string, tag="15")]
     pub resolved_at: ::prost::alloc::string::String,
+    /// The release's author as a Forest user id, by the same rule as release
+    /// notifications' source_user_id: empty for a bot author, an author with no
+    /// linked Forest account, or a machine actor.
+    #[prost(string, tag="16")]
+    pub author_user_id: ::prost::alloc::string::String,
+    /// How author_user_id was established: "actor" (the user who annotated the
+    /// release), "github_id" or "email". It can be empty while author_user_id is
+    /// set, for an author linked before this was tracked, so decide on
+    /// author_user_id.
+    #[prost(string, tag="17")]
+    pub author_attribution: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetApprovalRequest {
@@ -75,6 +86,69 @@ pub struct ListApprovalsRequest {
 pub struct ListApprovalsResponse {
     #[prost(message, repeated, tag="1")]
     pub approvals: ::prost::alloc::vec::Vec<Approval>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ApprovalNotification {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub approval_id: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub recipient_user_id: ::prost::alloc::string::String,
+    #[prost(string, tag="4")]
+    pub slack_team_id: ::prost::alloc::string::String,
+    /// The DM's channel and message ts, which chat.update needs to edit it.
+    #[prost(string, tag="5")]
+    pub slack_channel: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub slack_ts: ::prost::alloc::string::String,
+    #[prost(string, tag="7")]
+    pub notified_at: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RecordApprovalNotificationRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// An approval of this organisation, else NOT_FOUND.
+    #[prost(string, tag="2")]
+    pub approval_id: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub recipient_user_id: ::prost::alloc::string::String,
+    #[prost(string, tag="4")]
+    pub slack_team_id: ::prost::alloc::string::String,
+    #[prost(string, tag="5")]
+    pub slack_channel: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub slack_ts: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RecordApprovalNotificationResponse {
+    /// The stored delivery: this one, or the earlier one when recorded is false.
+    #[prost(message, optional, tag="1")]
+    pub notification: ::core::option::Option<ApprovalNotification>,
+    #[prost(bool, tag="2")]
+    pub recorded: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListApprovalNotificationsRequest {
+    #[prost(string, tag="1")]
+    pub organisation: ::prost::alloc::string::String,
+    /// Each filter is skipped when empty.
+    #[prost(string, tag="2")]
+    pub approval_id: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub recipient_user_id: ::prost::alloc::string::String,
+    /// RFC 3339; only deliveries at or after it.
+    #[prost(string, tag="4")]
+    pub notified_since: ::prost::alloc::string::String,
+    /// 0 means 50; at most 200; negative is INVALID_ARGUMENT.
+    #[prost(int32, tag="5")]
+    pub limit: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListApprovalNotificationsResponse {
+    #[prost(message, repeated, tag="1")]
+    pub notifications: ::prost::alloc::vec::Vec<ApprovalNotification>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct App {
@@ -836,6 +910,10 @@ pub struct CreateEventSubscriptionRequest {
     pub actions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag="5")]
     pub projects: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Start after the organisation's newest event instead of replaying its
+    /// history from the beginning.
+    #[prost(bool, tag="6")]
+    pub from_latest: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CreateEventSubscriptionResponse {

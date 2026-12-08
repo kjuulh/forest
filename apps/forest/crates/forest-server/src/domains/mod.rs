@@ -1,5 +1,6 @@
 pub mod app;
 pub mod approval;
+pub mod approval_notification;
 pub mod component;
 pub mod destination;
 pub mod device_login;

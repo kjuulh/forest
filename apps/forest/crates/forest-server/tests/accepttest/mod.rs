@@ -1,3 +1,4 @@
+mod approval_notifications;
 mod approvers;
 mod artifact_access;
 mod assertions;

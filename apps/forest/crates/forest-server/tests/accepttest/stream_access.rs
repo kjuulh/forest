@@ -126,6 +126,7 @@ async fn a_durable_subscription(fixture: &Fixture, owner: &Member) -> String {
                 resource_types: vec![],
                 actions: vec![],
                 projects: vec![],
+                from_latest: false,
             },
         ))
         .await
@@ -348,4 +349,77 @@ async fn forest_reserved_subscription_names_are_refused_to_members() {
         .await
         .expect_err("a member must not move Forage's cursor");
     assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_from_latest_skips_the_organisations_history() {
+    use crate::accepttest::fixtures::{RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, restricted_fixture};
+
+    let fx = restricted_fixture().await.expect("fixture");
+    let organisation = format!("service-org-{}", uuid::Uuid::now_v7());
+    sqlx::query("INSERT INTO organisations (id, name) VALUES ($1, $2)")
+        .bind(uuid::Uuid::now_v7())
+        .bind(&organisation)
+        .execute(&fx.db)
+        .await
+        .expect("organisation");
+    let newest: i64 = sqlx::query_scalar(
+        "INSERT INTO org_events (organisation, resource_type, action, resource_id)
+         VALUES ($1, 'approval', 'requested', 'old') RETURNING sequence",
+    )
+    .bind(&organisation)
+    .fetch_one(&fx.db)
+    .await
+    .expect("an earlier event");
+
+    let client = EventSubscriptionServiceClient::new(fx.channel.clone());
+    let create = |name: &str, from_latest: bool| {
+        let req = CreateEventSubscriptionRequest {
+            organisation: organisation.clone(),
+            name: name.into(),
+            resource_types: vec!["approval".into()],
+            from_latest,
+            ..Default::default()
+        };
+        let mut client = client.clone();
+        async move {
+            client
+                .create_event_subscription(authed(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, req))
+                .await
+                .expect("create subscription")
+                .into_inner()
+                .subscription
+                .expect("subscription")
+                .cursor
+        }
+    };
+
+    assert_eq!(create("forage-approvals", true).await, newest);
+    assert_eq!(create("forage-everything", false).await, 0);
+
+    let quiet = format!("service-org-{}", uuid::Uuid::now_v7());
+    sqlx::query("INSERT INTO organisations (id, name) VALUES ($1, $2)")
+        .bind(uuid::Uuid::now_v7())
+        .bind(&quiet)
+        .execute(&fx.db)
+        .await
+        .expect("organisation");
+    let cursor = client
+        .clone()
+        .create_event_subscription(authed(
+            RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY,
+            CreateEventSubscriptionRequest {
+                organisation: quiet,
+                name: "forage-approvals".into(),
+                from_latest: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("create subscription")
+        .into_inner()
+        .subscription
+        .expect("subscription")
+        .cursor;
+    assert_eq!(cursor, 0, "an organisation with no events starts at 0");
 }

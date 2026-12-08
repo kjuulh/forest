@@ -105,6 +105,9 @@ message CreateEventSubscriptionRequest {
   repeated string resource_types = 3;
   repeated string actions = 4;
   repeated string projects = 5;
+  // Start after the organisation's newest event instead of replaying its
+  // history from the beginning.
+  bool from_latest = 6;
 }
 
 message CreateEventSubscriptionResponse {

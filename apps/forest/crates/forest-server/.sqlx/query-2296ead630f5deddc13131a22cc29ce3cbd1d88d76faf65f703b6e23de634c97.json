@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE annotations SET source = jsonb_build_object('user_id', $2::text), actor_type = 'user'\n          WHERE id = (SELECT annotation_id FROM release_intents WHERE id = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2296ead630f5deddc13131a22cc29ce3cbd1d88d76faf65f703b6e23de634c97"
+}

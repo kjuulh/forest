@@ -1424,6 +1424,67 @@ async fn members_read_their_organisations_approvals_and_no_one_elses() -> anyhow
         ("plan", "open", "plan-prod")
     );
     assert_eq!(got.release_intent_id, a.to_string());
+    assert_eq!(
+        (got.author_user_id.as_str(), got.author_attribution.as_str()),
+        ("", "")
+    );
+
+    let author = Uuid::now_v7();
+    sqlx::query!(
+        "UPDATE annotations SET source = jsonb_build_object('user_id', $2::text), actor_type = 'user'
+          WHERE id = (SELECT annotation_id FROM release_intents WHERE id = $1)",
+        a,
+        author.to_string(),
+    )
+    .execute(&s.f.db)
+    .await?;
+    let get = |id: String| {
+        let mut client = client.clone();
+        let req = authed(
+            &token,
+            forest_grpc_interface::GetApprovalRequest {
+                organisation: org.clone(),
+                id,
+            },
+        );
+        async move {
+            client
+                .get_approval(req)
+                .await
+                .map(|r| r.into_inner().approval.expect("approval"))
+        }
+    };
+    let got = get(id.clone()).await?;
+    assert_eq!(
+        (got.author_user_id.as_str(), got.author_attribution.as_str()),
+        (author.to_string().as_str(), "actor")
+    );
+    let listed = client
+        .clone()
+        .list_approvals(authed(
+            &token,
+            forest_grpc_interface::ListApprovalsRequest {
+                organisation: org.clone(),
+                release_intent_ids: vec![a.to_string()],
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .approvals;
+    assert_eq!(listed[0].author_user_id, author.to_string());
+    sqlx::query!(
+        r#"UPDATE annotations SET metadata = '{"forest.author.github_login": "renovate[bot]"}'
+          WHERE id = (SELECT annotation_id FROM release_intents WHERE id = $1)"#,
+        a,
+    )
+    .execute(&s.f.db)
+    .await?;
+    let got = get(id.clone()).await?;
+    assert_eq!(
+        (got.author_user_id.as_str(), got.author_attribution.as_str()),
+        ("", "")
+    );
 
     let listed = client
         .list_approvals(authed(
