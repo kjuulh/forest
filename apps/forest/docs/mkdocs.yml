@@ -89,6 +89,7 @@ nav:
       - CLI Reference: reference/cli.md
       - CUE Schema Reference: reference/cue-schema.md
       - Configuration Files: reference/configuration-files.md
+      - Approvals: reference/approvals.md
       - Integration Events: reference/integration-events.md
       - Organisation Secrets: reference/organisation-secrets.md
       - Release Decision Policies: reference/release-decision-policies.md

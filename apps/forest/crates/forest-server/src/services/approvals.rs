@@ -12,6 +12,7 @@ use crate::domains::approval::{
     Approval, ApprovalCommand, ApprovalEvent, ApprovalKind, ApprovalRequest, CloseReason,
     plan_stream_id, policy_stream_id,
 };
+use crate::services::approvers::ADMINS;
 use crate::services::release_pipeline::{
     ApprovalStatus, PipelineStages, StageConfig, StageState, StageStates, StageStatus,
 };
@@ -132,6 +133,14 @@ pub async fn sync_plan_approvals(
     };
     let now = Utc::now();
     for (stage_id, environment, wanted) in due {
+        let approvers = match (&wanted, stages.get(stage_id).map(|d| &d.config)) {
+            (Wanted::Request, Some(StageConfig::Plan { approvers, .. }))
+                if !open.contains(stage_id) =>
+            {
+                resolve_approvers(scope, &intent.organisation, approvers).await?
+            }
+            _ => Vec::new(),
+        };
         let command = command(
             wanted,
             ApprovalKind::Plan,
@@ -139,6 +148,7 @@ pub async fn sync_plan_approvals(
             intent_id,
             stage_id,
             environment,
+            approvers,
             now,
         );
         record(scope, &plan_stream_id(intent_id, stage_id), command).await?;
@@ -203,6 +213,13 @@ pub async fn sync_policy_approvals(
     };
     let now = Utc::now();
     for (stage_id, environment, wanted) in due {
+        let approvers = match wanted {
+            Wanted::Request => {
+                let names = policy_approvers(scope, intent_id, environment).await?;
+                resolve_approvers(scope, &intent.organisation, &names).await?
+            }
+            _ => Vec::new(),
+        };
         let command = command(
             wanted,
             ApprovalKind::Policy,
@@ -210,11 +227,62 @@ pub async fn sync_policy_approvals(
             intent_id,
             stage_id,
             environment,
+            approvers,
             now,
         );
         record(scope, &policy_stream_id(intent_id, environment), command).await?;
     }
     Ok(())
+}
+
+async fn policy_approvers(
+    scope: &mut mire::TransactionScope<'_>,
+    intent_id: Uuid,
+    environment: &str,
+) -> anyhow::Result<Vec<String>> {
+    sqlx::query_scalar!(
+        r#"SELECT DISTINCT a.approver AS "approver!"
+           FROM policies p
+           JOIN release_intents ri ON ri.project_id = p.project_id
+           CROSS JOIN LATERAL jsonb_array_elements_text(
+               CASE WHEN jsonb_typeof(p.config->'approvers') = 'array'
+                    THEN p.config->'approvers' ELSE '[]'::jsonb END) AS a(approver)
+           WHERE ri.id = $1 AND p.enabled AND p.policy_type = 'approval'
+             AND p.config->>'target_environment' = $2"#,
+        intent_id,
+        environment,
+    )
+    .fetch_all(&mut **scope.tx())
+    .await
+    .context("load approval policy approvers")
+}
+
+/// Current members only, at the moment the wait starts: `admins` is the
+/// organisation's admins then, a listed user who has left is skipped, and
+/// usernames match exactly, case included.
+async fn resolve_approvers(
+    scope: &mut mire::TransactionScope<'_>,
+    organisation: &str,
+    names: &[String],
+) -> anyhow::Result<Vec<Uuid>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let admins = names.iter().any(|n| n == ADMINS);
+    sqlx::query_scalar!(
+        r#"SELECT u.id
+           FROM organisation_members m
+           JOIN organisations o ON o.id = m.organisation_id
+           JOIN users u ON u.id = m.user_id
+           WHERE o.name = $1 AND (u.username = ANY($2) OR ($3 AND m.role = 'admin'))
+           ORDER BY u.id"#,
+        organisation,
+        names,
+        admins,
+    )
+    .fetch_all(&mut **scope.tx())
+    .await
+    .context("resolve approvers")
 }
 
 struct IntentFacts {
@@ -301,6 +369,7 @@ fn command(
     intent_id: Uuid,
     stage_id: &str,
     environment: &str,
+    approvers: Vec<Uuid>,
     at: DateTime<Utc>,
 ) -> ApprovalCommand {
     match wanted {
@@ -313,7 +382,7 @@ fn command(
                 stage_id: stage_id.to_string(),
                 environment: environment.to_string(),
                 release_slug: intent.slug.clone(),
-                approvers: Vec::new(),
+                approvers,
             },
             at,
         },

@@ -1386,6 +1386,326 @@ async fn a_rejection_leaves_a_policy_wait_open_and_disabling_the_policy_waives_i
     Ok(())
 }
 
+async fn members_read_their_organisations_approvals_and_no_one_elses() -> anyhow::Result<()> {
+    use forest_grpc_interface::approval_service_client::ApprovalServiceClient;
+
+    let s = Scene::new().await?;
+    let other = Scene::new().await?;
+    let (token, _) = s.member().await;
+    let (outsider, _) = other.member().await;
+    let org = sqlx::query_scalar!(
+        "SELECT organisation FROM projects WHERE id = $1",
+        s.project_id,
+    )
+    .fetch_one(&s.f.db)
+    .await?;
+    let a = s.parked().await;
+    let id = format!("{a}/plan/plan-prod");
+    let mut client = ApprovalServiceClient::new(s.f.channel.clone());
+
+    let got = client
+        .get_approval(authed(
+            &token,
+            forest_grpc_interface::GetApprovalRequest {
+                organisation: org.clone(),
+                id: id.clone(),
+            },
+        ))
+        .await?
+        .into_inner()
+        .approval
+        .expect("approval");
+    assert_eq!(
+        (
+            got.kind.as_str(),
+            got.status.as_str(),
+            got.stage_id.as_str()
+        ),
+        ("plan", "open", "plan-prod")
+    );
+    assert_eq!(got.release_intent_id, a.to_string());
+
+    let listed = client
+        .list_approvals(authed(
+            &token,
+            forest_grpc_interface::ListApprovalsRequest {
+                organisation: org.clone(),
+                open_only: true,
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .approvals;
+    assert_eq!(
+        listed.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        [id.as_str()]
+    );
+
+    let by_approver = client
+        .list_approvals(authed(
+            &token,
+            forest_grpc_interface::ListApprovalsRequest {
+                organisation: org.clone(),
+                approver_user_id: Uuid::now_v7().to_string(),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .approvals;
+    assert!(by_approver.is_empty());
+
+    let denied = client
+        .get_approval(authed(
+            &outsider,
+            forest_grpc_interface::GetApprovalRequest {
+                organisation: org.clone(),
+                id,
+            },
+        ))
+        .await
+        .expect_err("another organisation's member");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+    let other_org = sqlx::query_scalar!(
+        "SELECT organisation FROM projects WHERE id = $1",
+        other.project_id,
+    )
+    .fetch_one(&other.f.db)
+    .await?;
+    let cross = client
+        .get_approval(authed(
+            &outsider,
+            forest_grpc_interface::GetApprovalRequest {
+                organisation: other_org.clone(),
+                id: format!("{a}/plan/plan-prod"),
+            },
+        ))
+        .await
+        .expect_err("another organisation's approval under one's own organisation");
+    assert_eq!(cross.code(), tonic::Code::NotFound);
+    let own = client
+        .list_approvals(authed(
+            &outsider,
+            forest_grpc_interface::ListApprovalsRequest {
+                organisation: other_org,
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .approvals;
+    assert!(own.is_empty(), "{own:?}");
+
+    let b = s.parked().await;
+    let only_b = client
+        .list_approvals(authed(
+            &token,
+            forest_grpc_interface::ListApprovalsRequest {
+                organisation: org.clone(),
+                release_intent_ids: vec![b.to_string()],
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .approvals;
+    assert_eq!(
+        only_b
+            .iter()
+            .map(|a| a.release_intent_id.as_str())
+            .collect::<Vec<_>>(),
+        [b.to_string().as_str()]
+    );
+    let newest = client
+        .list_approvals(authed(
+            &token,
+            forest_grpc_interface::ListApprovalsRequest {
+                organisation: org.clone(),
+                project: "agent-gateway".into(),
+                limit: 1,
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .approvals;
+    assert_eq!(newest.len(), 1);
+    assert_eq!(newest[0].release_intent_id, b.to_string());
+
+    for bad in [
+        forest_grpc_interface::ListApprovalsRequest {
+            organisation: org.clone(),
+            approver_user_id: "not-a-uuid".into(),
+            ..Default::default()
+        },
+        forest_grpc_interface::ListApprovalsRequest {
+            organisation: org.clone(),
+            limit: -1,
+            ..Default::default()
+        },
+        forest_grpc_interface::ListApprovalsRequest {
+            organisation: org.clone(),
+            release_intent_ids: vec!["nope".into()],
+            ..Default::default()
+        },
+    ] {
+        let refused = client
+            .list_approvals(authed(&token, bad))
+            .await
+            .expect_err("invalid request");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    }
+
+    s.cleanup().await;
+    other.cleanup().await;
+    Ok(())
+}
+
+async fn a_wait_tells_the_approvers_its_stage_or_policy_names() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+    let (_, member) = s.member().await;
+    let (_, admin) = s.member().await;
+    sqlx::query!(
+        "UPDATE organisation_members SET role = 'admin'
+          WHERE user_id = (SELECT id FROM users WHERE username = $1)",
+        admin,
+    )
+    .execute(&s.f.db)
+    .await?;
+    let ids = |names: Vec<String>, db: sqlx::PgPool| async move {
+        let mut ids = sqlx::query_scalar!("SELECT id FROM users WHERE username = ANY($1)", &names)
+            .fetch_all(&db)
+            .await
+            .expect("user ids");
+        ids.sort();
+        ids
+    };
+    let approvers_of = |id: String, db: sqlx::PgPool| async move {
+        sqlx::query_scalar!("SELECT approvers FROM approvals WHERE id = $1", id)
+            .fetch_one(&db)
+            .await
+            .expect("approval")
+    };
+    let other = Scene::new().await?;
+    let (_, outsider) = other.member().await;
+
+    let plan = Uuid::now_v7();
+    sqlx::query!(
+        r#"INSERT INTO release_intents
+               (id, artifact, annotation_id, project_id, status, stages, stage_states)
+           VALUES ($1, $2, $3, $4, 'ACTIVE', $5, $6)"#,
+        plan,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        s.project_id,
+        serde_json::json!({
+            "plan-prod": {
+                "type": "plan", "environment": "prod", "depends_on": [],
+                "approvers": [member, "admins", "left-the-org", outsider]
+            }
+        }),
+        serde_json::json!({ "plan-prod": { "status": "ACTIVE" } }),
+    )
+    .execute(&s.f.db)
+    .await?;
+    s.release(plan, "plan-prod", "plan", "SUCCEEDED", -60).await;
+    s.evaluate(plan).await;
+    assert_eq!(
+        approvers_of(format!("{plan}/plan/plan-prod"), s.f.db.clone()).await,
+        ids(vec![member.clone(), admin.clone()], s.f.db.clone()).await
+    );
+    sqlx::query!(
+        "UPDATE organisation_members SET role = 'member'
+          WHERE user_id = (SELECT id FROM users WHERE username = $1)",
+        admin,
+    )
+    .execute(&s.f.db)
+    .await?;
+    s.evaluate(plan).await;
+    assert_eq!(
+        approvers_of(format!("{plan}/plan/plan-prod"), s.f.db.clone()).await,
+        ids(vec![member.clone(), admin.clone()], s.f.db.clone()).await,
+        "a recorded request keeps the approvers it was made with"
+    );
+
+    for (name, enabled, config) in [
+        (
+            "two-eyes",
+            true,
+            serde_json::json!({
+                "target_environment": s.environment,
+                "required_approvals": 1,
+                "approvers": [member],
+            }),
+        ),
+        (
+            "admin-eyes",
+            true,
+            serde_json::json!({
+                "target_environment": s.environment,
+                "required_approvals": 1,
+                "approvers": [admin],
+            }),
+        ),
+        (
+            "nulled",
+            true,
+            serde_json::json!({
+                "target_environment": s.environment,
+                "required_approvals": 1,
+                "approvers": null,
+            }),
+        ),
+        (
+            "switched-off",
+            false,
+            serde_json::json!({
+                "target_environment": s.environment,
+                "required_approvals": 1,
+                "approvers": [outsider],
+            }),
+        ),
+    ] {
+        sqlx::query!(
+            r#"INSERT INTO policies (project_id, name, policy_type, config, enabled)
+               VALUES ($1, $2, 'approval', $3, $4)"#,
+            s.project_id,
+            name,
+            config,
+            enabled,
+        )
+        .execute(&s.f.db)
+        .await?;
+    }
+    let deploy = Uuid::now_v7();
+    sqlx::query!(
+        r#"INSERT INTO release_intents
+               (id, artifact, annotation_id, project_id, status, stages, stage_states)
+           VALUES ($1, $2, $3, $4, 'ACTIVE', $5, $6)"#,
+        deploy,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        s.project_id,
+        serde_json::json!({
+            "deploy": { "type": "deploy", "environment": s.environment, "depends_on": [] }
+        }),
+        serde_json::json!({ "deploy": { "status": "PENDING" } }),
+    )
+    .execute(&s.f.db)
+    .await?;
+    s.evaluate(deploy).await;
+    assert_eq!(
+        approvers_of(format!("{deploy}/policy/{}", s.environment), s.f.db.clone()).await,
+        ids(vec![member, admin], s.f.db.clone()).await
+    );
+
+    s.cleanup().await;
+    other.cleanup().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plan_waits_for_outstanding_plan() -> anyhow::Result<()> {
     use anyhow::Context;
@@ -1489,6 +1809,14 @@ async fn plan_waits_for_outstanding_plan() -> anyhow::Result<()> {
     a_rejection_leaves_a_policy_wait_open_and_disabling_the_policy_waives_it()
         .await
         .context("a rejection leaves a policy wait open and disabling the policy waives it")?;
+
+    members_read_their_organisations_approvals_and_no_one_elses()
+        .await
+        .context("members read their organisation's approvals and no one else's")?;
+
+    a_wait_tells_the_approvers_its_stage_or_policy_names()
+        .await
+        .context("a wait tells the approvers its stage or policy names")?;
 
     Ok(())
 }

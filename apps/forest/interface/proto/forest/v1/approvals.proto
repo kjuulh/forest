@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package forest.v1;
+
+// Approvals: each time a release waits for a human, either a plan stage
+// parked for approval or a deploy stage held back by approval policies. Who
+// is listed in approvers decides who is told, never who may approve.
+//
+// Organisation members and app tokens read their own organisation; a service
+// account may read any organisation. OAuth client tokens need releases:read.
+// Timestamps are RFC 3339; unset fields are empty strings.
+service ApprovalService {
+  rpc GetApproval(GetApprovalRequest) returns (GetApprovalResponse);
+  // Newest first.
+  rpc ListApprovals(ListApprovalsRequest) returns (ListApprovalsResponse);
+}
+
+message Approval {
+  // "<intent>/plan/<stage>" or "<intent>/policy/<environment>"; the
+  // resource_id of the approval's org events.
+  string id = 1;
+  string organisation = 2;
+  string project = 3;
+  // "plan" or "policy".
+  string kind = 4;
+  string release_intent_id = 5;
+  string stage_id = 6;
+  string environment = 7;
+  string release_slug = 8;
+  // User ids to tell; empty tells nobody.
+  repeated string approvers = 9;
+  // "open", "approved", "rejected" or "closed".
+  string status = 10;
+  // Set when closed: "superseded", "stale", "cancelled", "finished" or
+  // "waived".
+  string close_reason = 11;
+  string resolved_by = 12;
+  string resolved_by_user_id = 13;
+  string requested_at = 14;
+  string resolved_at = 15;
+}
+
+message GetApprovalRequest {
+  string organisation = 1;
+  string id = 2;
+}
+
+message GetApprovalResponse {
+  Approval approval = 1;
+}
+
+message ListApprovalsRequest {
+  string organisation = 1;
+  // Empty lists every project of the organisation.
+  string project = 2;
+  bool open_only = 3;
+  // Only approvals listing this user id as an approver.
+  string approver_user_id = 4;
+  // 0 means 50; at most 200; negative is INVALID_ARGUMENT.
+  int32 limit = 5;
+  // Only approvals of these release intents (UUIDs).
+  repeated string release_intent_ids = 6;
+}
+
+message ListApprovalsResponse {
+  repeated Approval approvals = 1;
+}

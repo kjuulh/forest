@@ -2,6 +2,7 @@
 
 Reference: exact descriptions of commands, schemas, files and APIs, to look up while you work.
 
+- [Approvals Reference](approvals.md) — Approval kinds and statuses, the ApprovalService API, `approval` org events
 - [CLI Reference](cli.md) — Complete command reference
 - [CUE Schema Reference](cue-schema.md) — All SDK types and constraints
 - [Configuration Files](configuration-files.md) — File formats and locations

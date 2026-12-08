@@ -107,6 +107,8 @@ const SCOPED_METHODS: &[(&str, &[&str])] = &[
             "/forest.v1.EnvironmentService/ListEnvironments",
             "/forest.v1.ReleasePipelineService/ListReleasePipelines",
             "/forest.v1.PolicyService/GetExternalApprovalState",
+            "/forest.v1.ApprovalService/GetApproval",
+            "/forest.v1.ApprovalService/ListApprovals",
         ],
     ),
 ];
@@ -417,6 +419,8 @@ mod scoped_token_tests {
         "/forest.v1.EnvironmentService/ListEnvironments",
         "/forest.v1.ReleasePipelineService/ListReleasePipelines",
         "/forest.v1.PolicyService/GetExternalApprovalState",
+        "/forest.v1.ApprovalService/GetApproval",
+        "/forest.v1.ApprovalService/ListApprovals",
     ];
 
     #[test]

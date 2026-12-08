@@ -1,7 +1,8 @@
 use std::net::SocketAddr;
 
 use forest_grpc_interface::{
-    app_service_server::AppServiceServer, artifact_service_server::ArtifactServiceServer,
+    app_service_server::AppServiceServer, approval_service_server::ApprovalServiceServer,
+    artifact_service_server::ArtifactServiceServer,
     destination_service_server::DestinationServiceServer,
     environment_service_server::EnvironmentServiceServer, event_service_server::EventServiceServer,
     event_sink_service_server::EventSinkServiceServer,
@@ -35,6 +36,7 @@ use crate::{
     state::State,
 };
 
+mod approvals;
 mod apps;
 mod artifacts;
 pub(crate) mod authorize;
@@ -147,6 +149,9 @@ impl GrpcServer {
                 state: self.state.clone(),
             }))
             .add_service(EventSinkServiceServer::new(event_sinks::EventSinksServer {
+                state: self.state.clone(),
+            }))
+            .add_service(ApprovalServiceServer::new(approvals::ApprovalsServer {
                 state: self.state.clone(),
             }))
             .add_service(EventSubscriptionServiceServer::new(

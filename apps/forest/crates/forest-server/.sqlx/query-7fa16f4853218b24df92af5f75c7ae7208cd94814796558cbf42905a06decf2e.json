@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.id\n           FROM organisation_members m\n           JOIN organisations o ON o.id = m.organisation_id\n           JOIN users u ON u.id = m.user_id\n           WHERE o.name = $1 AND (u.username = ANY($2) OR ($3 AND m.role = 'admin'))\n           ORDER BY u.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7fa16f4853218b24df92af5f75c7ae7208cd94814796558cbf42905a06decf2e"
+}

@@ -109,7 +109,7 @@ Neither raises a notification or an org event when it starts waiting. `pipeline/
 ### Who may call the new RPCs
 
 All are authorised before the query (`grpc/authorize.rs`) and scoped to one org:
-- `GetApproval` and the approvals list behind the digest and the PR comment: org members (reading only their own pending approvals), and Forage's service account.
+- `GetApproval` and the approvals list behind the digest and the PR comment: org members, who already see the same waits on release pages, and Forage's service account.
 - `PreviewRelease`: org members and Forage's service account, for projects in that org only. It shows pipeline and approver names only to callers who can already see the project.
 
 ## Status
@@ -129,12 +129,12 @@ Accepted by Kasper on 8 December 2026.
 - Approvals are projected to `approvals`. When an event is first saved, it is announced as an org event: `resource_type = approval`, `resource_id` = the stream id without its category, and `action` = `requested`, `approved`, `rejected` or `closed`. `metadata` carries `kind`, `intent_id`, `stage_id`, `environment`, and `by` or `reason`.
 - A rebuild of `approvals` replays through the projection only and announces nothing.
 - Approve now writes `approved_by`.
-- `approvers` on plan stages and approval policies is stored with the pipeline and policy config and checked on save: members' usernames or `admins`; unknown, duplicate and blank names are refused where a person saves a pipeline, policy or org preset, not when a preset is materialised. It is carried through the proto, the CLI (`policy create|update --type approval --approver`), org presets, Forage's pipeline editor and policy forms, and the Terraform provider. `Requested.approvers` stays empty until the approvals read it.
+- `approvers` on plan stages and approval policies is stored with the pipeline and policy config and checked on save: members' usernames or `admins`; unknown, duplicate and blank names are refused where a person saves a pipeline, policy or org preset, not when a preset is materialised. It is carried through the proto, the CLI (`policy create|update --type approval --approver`), org presets, Forage's pipeline editor and policy forms, and the Terraform provider. `Requested.approvers` is resolved when the wait starts: from the release's plan stage (frozen when the release was created), or the union of the environment's enabled approval policies' `approvers`. It holds current members' user ids, and `admins` expands to the organisation's admins at that moment. It is never updated afterwards, so plans that parked before approvers were read (from #420 until #424) keep empty approvers and reach no one by DM.
 - Plans already parked when this shipped are requested on their next coordinator pass, with `requested_at` set to that pass, not to when they parked. Forage delivery (step 2) must not treat that first burst as new.
-- The org events get a reference entry with `GetApproval`, when Forage starts reading them.
+- `ApprovalService` (`GetApproval`, `ListApprovals`) reads them, for org members and Forage's service account; the Approvals reference documents it and the org events.
 
 **Planned order**, each a small PR that Kasper merges:
-1. Forest: the `forest-approval` aggregate with its write sites and org events (built), approval-policy waits (built), `approvers` on plan stages and approval policies (carried through every client), and `GetApproval`.
+1. Forest: the `forest-approval` aggregate with its write sites and org events (built), approval-policy waits (built), `approvers` on plan stages and approval policies (carried through every client), and `GetApproval` (built).
 2. Forage: approval DMs, the channel thread move, and the preference.
 3. The digest: the Forest setting and scheduler, then Forage delivery.
 4. Forest `PreviewRelease`, the GitHub App permission (Kasper accepts it), the sticky comment, and the shared action's `--context-pr` and head-SHA fix.
