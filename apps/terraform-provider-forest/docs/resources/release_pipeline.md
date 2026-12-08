@@ -30,7 +30,7 @@ resource "forest_release_pipeline" "dev_then_prod" {
 
 - `name` (String)
 - `project` (String)
-- `stages` (String) JSON array of stages in forest.v1.PipelineStage form, usually written with jsonencode: `[{ id = "dev", deploy = { environment = "dev" } }, { id = "prod", depends_on = ["dev"], deploy = { environment = "prod" } }]`. Stage kinds: deploy, wait, plan, gate.
+- `stages` (String) JSON array of stages in forest.v1.PipelineStage form, usually written with jsonencode: `[{ id = "dev", deploy = { environment = "dev" } }, { id = "prod", depends_on = ["dev"], deploy = { environment = "prod" } }]`. Stage kinds: deploy, wait, plan, gate, policy. A plan stage's `approvers` lists who is told when it waits for approval: organisation members' usernames or `admins`; it does not limit who may approve.
 
 ### Optional
 

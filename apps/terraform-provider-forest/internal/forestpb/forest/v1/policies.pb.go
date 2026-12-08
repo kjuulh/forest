@@ -192,8 +192,11 @@ type ExternalApprovalConfig struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	TargetEnvironment string                 `protobuf:"bytes,1,opt,name=target_environment,json=targetEnvironment,proto3" json:"target_environment,omitempty"`
 	RequiredApprovals int32                  `protobuf:"varint,2,opt,name=required_approvals,json=requiredApprovals,proto3" json:"required_approvals,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Who is told when a release waits on this policy: Forest usernames of
+	// organisation members, or "admins". It never limits who may approve.
+	Approvers     []string `protobuf:"bytes,3,rep,name=approvers,proto3" json:"approvers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ExternalApprovalConfig) Reset() {
@@ -238,6 +241,13 @@ func (x *ExternalApprovalConfig) GetRequiredApprovals() int32 {
 		return x.RequiredApprovals
 	}
 	return 0
+}
+
+func (x *ExternalApprovalConfig) GetApprovers() []string {
+	if x != nil {
+		return x.Approvers
+	}
+	return nil
 }
 
 type SupersedePendingConfig struct {
@@ -1682,10 +1692,11 @@ const file_forest_v1_policies_proto_rawDesc = "" +
 	"\x10duration_seconds\x18\x03 \x01(\x03R\x0fdurationSeconds\"o\n" +
 	"\x17BranchRestrictionConfig\x12-\n" +
 	"\x12target_environment\x18\x01 \x01(\tR\x11targetEnvironment\x12%\n" +
-	"\x0ebranch_pattern\x18\x02 \x01(\tR\rbranchPattern\"v\n" +
+	"\x0ebranch_pattern\x18\x02 \x01(\tR\rbranchPattern\"\x94\x01\n" +
 	"\x16ExternalApprovalConfig\x12-\n" +
 	"\x12target_environment\x18\x01 \x01(\tR\x11targetEnvironment\x12-\n" +
-	"\x12required_approvals\x18\x02 \x01(\x05R\x11requiredApprovals\"\x9f\x01\n" +
+	"\x12required_approvals\x18\x02 \x01(\x05R\x11requiredApprovals\x12\x1c\n" +
+	"\tapprovers\x18\x03 \x03(\tR\tapprovers\"\x9f\x01\n" +
 	"\x16SupersedePendingConfig\x12-\n" +
 	"\x12target_environment\x18\x01 \x01(\tR\x11targetEnvironment\x12(\n" +
 	"\x10same_branch_only\x18\x02 \x01(\bR\x0esameBranchOnly\x12,\n" +

@@ -32,6 +32,9 @@ message PlanStageConfig {
     // Empty or "shadow": the decision is recorded and the stage parks or
     // auto-approves as it would without it. "enforce" is refused for now.
     string approval_policy_mode = 5;
+    // Who is told when the stage waits for approval: Forest usernames of
+    // organisation members, or "admins". It never limits who may approve.
+    repeated string approvers = 6;
 }
 
 // A decision point in the pipeline. Shadow only for now: the policies are

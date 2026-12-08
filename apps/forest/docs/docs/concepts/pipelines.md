@@ -19,7 +19,7 @@ forest project pipeline create -o my-org -p my-service --name rollout --stages-j
 | Type | Fields |
 |---|---|
 | `deploy` | `environment` |
-| `plan` | `environment`, `auto_approve` (default `false`), `destroy` (default `false`), `approval_policies` (default none), `approval_policy_mode` (`shadow`, the default and only mode) |
+| `plan` | `environment`, `auto_approve` (default `false`), `destroy` (default `false`), `approval_policies` (default none), `approval_policy_mode` (`shadow`, the default and only mode), `approvers` (after v0.3.21, default none; see [Approvers](#approvers)) |
 | `wait` | `duration_seconds` |
 | `gate` | `requires: [{signal, in: [...]}]`, `timeout_seconds`, `on_timeout: "fail" \| "proceed"` |
 | `policy` | After v0.3.21. `policies` (1 to 16 organisation policy names), `routes` (route name to the stages it enables, default none), `default_route` (required with `routes`), `mode` (`shadow`, the default and only mode). See [Policy stages](#policy-stages-shadow-mode) |
@@ -50,6 +50,18 @@ forest release reject  <slug> -o my-org -p my-service -r "<what to change>"
 ```
 
 For `forest/terraform@1` destinations, what you approve is what gets applied. The plan stage saves the binary plan with the provider lock file, and the deploy stage of the same release applies **that file** without planning again. If the state changed in between, terraform refuses the stale plan and the deploy fails; re-run the release and review the new plan. Saved plans are deleted once their apply is attempted, and pruned after 7 days if never applied.
+
+### Approvers
+
+After v0.3.21 a plan stage can name who should be told when it waits for approval:
+
+```json
+"plan-prod": {"type": "plan", "environment": "prod", "approvers": ["kjuulh", "admins"]}
+```
+
+Each entry is the username of a current member of the project's organisation (matched exactly, case included), or `admins`, which means the organisation's admins at the time the stage parks. The list is checked when the pipeline or org preset is saved: an unknown name, a duplicate or a blank entry is refused, so a typo can't leave a wait that tells nobody. Someone who leaves the organisation later is skipped, and releases keep running, but every later save of that pipeline or preset (CLI, Forage, a Terraform apply) is refused until their name is removed.
+
+Approvers are told; they are not the only ones who may approve. Any member of the organisation can still approve or reject the plan. Forest stores the list now; the notifications that use it arrive in a later release, and with no list nobody new is told, as before.
 
 ### Approval policies (shadow mode)
 

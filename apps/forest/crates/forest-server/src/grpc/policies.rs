@@ -6,7 +6,7 @@ use tonic::Response;
 
 use crate::{
     actor::Actor,
-    grpc::{artifacts::GrpcErrorExt, authorize},
+    grpc::{artifacts::GrpcErrorExt, authorize, release_pipelines::require_known_approvers},
     services::{
         event_bus::{EventBusState, EventPayload},
         org_rules::{self, OrgRuleSetRegistryState},
@@ -54,6 +54,7 @@ fn record_to_grpc(r: policy_svc::PolicyRecord) -> Policy {
             Some(ExternalApprovalConfig {
                 target_environment: c.target_environment,
                 required_approvals: c.required_approvals,
+                approvers: c.approvers,
             }),
             None,
         ),
@@ -148,6 +149,7 @@ fn extract_config(
             Ok(PolicyConfig::Approval(policy_svc::ApprovalConfig {
                 target_environment: ac.target_environment,
                 required_approvals: ac.required_approvals,
+                approvers: ac.approvers,
             }))
         }
         (_, None) => anyhow::bail!("config is required"),
@@ -183,9 +185,17 @@ fn extract_update_config(
             Ok(Some(PolicyConfig::Approval(policy_svc::ApprovalConfig {
                 target_environment: ac.target_environment,
                 required_approvals: ac.required_approvals,
+                approvers: ac.approvers,
             })))
         }
         None => Ok(None),
+    }
+}
+
+fn approver_owners<'a>(name: &str, config: &'a PolicyConfig) -> Vec<(String, &'a [String])> {
+    match config {
+        PolicyConfig::Approval(c) => vec![(format!("policy '{name}'"), c.approvers.as_slice())],
+        _ => Vec::new(),
     }
 }
 
@@ -220,6 +230,12 @@ impl PolicyService for PoliciesServer {
             .to_internal_error()?;
 
         let config = extract_config(req.policy_type, req.config).to_internal_error()?;
+        require_known_approvers(
+            &self.state.db,
+            &project.organisation,
+            &approver_owners(&req.name, &config),
+        )
+        .await?;
 
         let policy_type = config.policy_type().as_str().to_string();
         let config_json = config.to_json().to_internal_error()?;
@@ -278,6 +294,14 @@ impl PolicyService for PoliciesServer {
             .to_internal_error()?;
 
         let config = extract_update_config(req.config).to_internal_error()?;
+        if let Some(config) = &config {
+            require_known_approvers(
+                &self.state.db,
+                &project.organisation,
+                &approver_owners(&req.name, config),
+            )
+            .await?;
+        }
 
         let config_tuple = match config {
             Some(c) => Some((

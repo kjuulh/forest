@@ -30,7 +30,7 @@ resource "forest_policy" "soak" {
 
 ### Required
 
-- `config` (String) JSON config for the policy type, usually written with jsonencode. soak_time: {source_environment, target_environment, duration_seconds}; branch_restriction: {target_environment, branch_pattern}; external_approval: {target_environment, required_approvals}; supersede_pending: {target_environment, same_branch_only, cancel_in_progress}.
+- `config` (String) JSON config for the policy type, usually written with jsonencode. soak_time: {source_environment, target_environment, duration_seconds}; branch_restriction: {target_environment, branch_pattern}; external_approval: {target_environment, required_approvals, approvers}, where approvers (optional) lists organisation members' usernames or `admins` to tell when a release waits; supersede_pending: {target_environment, same_branch_only, cancel_in_progress}.
 - `name` (String)
 - `project` (String)
 - `type` (String)

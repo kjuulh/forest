@@ -793,6 +793,7 @@ mod tests {
                     destroy: false,
                     approval_policies: Vec::new(),
                     approval_policy_mode: Default::default(),
+                    approvers: Vec::new(),
                 },
             },
         );
@@ -953,6 +954,7 @@ mod tests {
             destroy: false,
             approval_policies: Vec::new(),
             approval_policy_mode: Default::default(),
+            approvers: Vec::new(),
         };
         assert!(waits(&me(project), &[a]));
     }

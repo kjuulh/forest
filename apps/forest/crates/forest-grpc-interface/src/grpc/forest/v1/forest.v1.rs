@@ -3376,6 +3376,10 @@ pub struct ExternalApprovalConfig {
     pub target_environment: ::prost::alloc::string::String,
     #[prost(int32, tag="2")]
     pub required_approvals: i32,
+    /// Who is told when a release waits on this policy: Forest usernames of
+    /// organisation members, or "admins". It never limits who may approve.
+    #[prost(string, repeated, tag="3")]
+    pub approvers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SupersedePendingConfig {
@@ -3660,6 +3664,10 @@ pub struct PlanStageConfig {
     /// auto-approves as it would without it. "enforce" is refused for now.
     #[prost(string, tag="5")]
     pub approval_policy_mode: ::prost::alloc::string::String,
+    /// Who is told when the stage waits for approval: Forest usernames of
+    /// organisation members, or "admins". It never limits who may approve.
+    #[prost(string, repeated, tag="6")]
+    pub approvers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// A decision point in the pipeline. Shadow only for now: the policies are
 /// evaluated and the route they would take recorded, and the stage succeeds

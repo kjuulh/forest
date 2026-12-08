@@ -535,6 +535,8 @@ pub enum PolicyConfig {
     Approval {
         target_environment: String,
         required_approvals: i32,
+        #[serde(default)]
+        approvers: Vec<String>,
     },
     SupersedePending {
         target_environment: String,
@@ -600,11 +602,26 @@ pub enum PipelineStageConfig {
         auto_approve: bool,
         #[serde(default)]
         destroy: bool,
+        #[serde(default)]
+        approval_policies: Vec<String>,
+        #[serde(default)]
+        approval_policy_mode: String,
+        #[serde(default)]
+        approvers: Vec<String>,
     },
     Gate {
         requires: Vec<SignalRequirement>,
         timeout_seconds: i64,
         on_timeout: String,
+    },
+    Policy {
+        policies: Vec<String>,
+        #[serde(default)]
+        routes: std::collections::BTreeMap<String, Vec<String>>,
+        #[serde(default)]
+        default_route: Option<String>,
+        #[serde(default)]
+        mode: String,
     },
 }
 

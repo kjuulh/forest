@@ -377,11 +377,21 @@ Manage release triggers. Subcommands: `create`, `list`, `update`, `delete`.
 
 Manage deployment policies. Subcommands: `create`, `list`, `update`, `delete`, `evaluate`.
 
+`--type` is `soak_time`, `branch_restriction`, `supersede_pending` or, after v0.3.21, `approval` (alias `external_approval`):
+
+| Flag (approval) | Meaning |
+| --- | --- |
+| `--target-environment <ENV>` | Required. The environment whose deploys wait for approvals |
+| `--required-approvals <N>` | Approvals needed before a deploy proceeds. Default 1 on `create`; required on `update` |
+| `--approver <NAME>` | Who is told when a release waits: an organisation member's username or `admins`. Repeatable. It does not limit who may approve; an unknown name is refused |
+
+`update --type approval` replaces the whole config, so pass `--required-approvals` and every `--approver` again; leaving approvers out clears the list. `create` and `list` print `approvers:` when a policy has any.
+
 ### `forest project pipeline`
 
 Manage release pipelines. Subcommands: `create`, `list`, `update`, `delete`.
 
-`list` prints each pipeline's stages as `<id>: <type>(...)`. A plan stage reads `plan(<env>[, destroy][, auto][, policies <names> (<mode>)])`; `destroy` is printed after v0.3.21, so an older CLI shows a destroy stage as plain `plan(<env>)`.
+`list` prints each pipeline's stages as `<id>: <type>(...)`. A plan stage reads `plan(<env>[, destroy][, auto][, policies <names> (<mode>)][, approvers <names>])`; `destroy` and `approvers` are printed after v0.3.21, so an older CLI shows a destroy stage as plain `plan(<env>)` and leaves approvers out. Names in a list are joined with `+`.
 
 ---
 

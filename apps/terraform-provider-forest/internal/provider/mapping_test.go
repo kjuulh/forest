@@ -2,9 +2,12 @@ package provider
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	forestv1 "github.com/understory-io/forest/apps/terraform-provider-forest/internal/forestpb/forest/v1"
 )
 
 func TestDestinationTypeRoundTrips(t *testing.T) {
@@ -131,5 +134,22 @@ func TestRuleSetSpecIgnoresStageOrder(t *testing.T) {
 	}
 	if written != returned {
 		t.Fatalf("stage order changed the spec:\n%s\n%s", written, returned)
+	}
+}
+
+func TestApproversAreCarriedOnPlanStagesAndApprovalPolicies(t *testing.T) {
+	stages, err := canonicalStages(`[{"id":"plan-prod","plan":{"environment":"prod","approval_policies":["image-only"],"approvers":["kjuulh","admins"]}}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stages, `"approvers":["kjuulh","admins"]`) || !strings.Contains(stages, `"approval_policies":["image-only"]`) {
+		t.Fatalf("plan stage lost its approvers or approval policies: %s", stages)
+	}
+	m, err := policyConfig("external_approval", `{"target_environment":"prod","required_approvals":1,"approvers":["kjuulh"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.(*forestv1.ExternalApprovalConfig).GetApprovers(); len(got) != 1 || got[0] != "kjuulh" {
+		t.Fatalf("approval policy lost its approvers: %v", got)
 	}
 }

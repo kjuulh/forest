@@ -67,6 +67,8 @@ enum JsonStageConfig {
         approval_policies: Vec<String>,
         #[serde(default)]
         approval_policy_mode: String,
+        #[serde(default)]
+        approvers: Vec<String>,
     },
     Gate {
         requires: Vec<JsonSignalRequirement>,
@@ -150,12 +152,14 @@ pub fn parse_stages_from_json(json: &str) -> anyhow::Result<Vec<PipelineStage>> 
                     destroy,
                     approval_policies,
                     approval_policy_mode,
+                    approvers,
                 } => pipeline_stage::Config::Plan(PlanStageConfig {
                     environment,
                     auto_approve,
                     destroy,
                     approval_policies,
                     approval_policy_mode,
+                    approvers,
                 }),
                 JsonStageConfig::Gate {
                     requires,
@@ -229,7 +233,15 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
                     };
                     format!(", policies {} ({mode})", c.approval_policies.join("+"))
                 };
-                format!("plan({}{}{}{})", c.environment, destroy, auto, policies)
+                let approvers = if c.approvers.is_empty() {
+                    String::new()
+                } else {
+                    format!(", approvers {}", c.approvers.join("+"))
+                };
+                format!(
+                    "plan({}{}{}{}{})",
+                    c.environment, destroy, auto, policies, approvers
+                )
             }
             Some(pipeline_stage::Config::Gate(c)) => {
                 let reqs: Vec<String> = c
@@ -341,6 +353,23 @@ mod tests {
         };
         assert!(plan.approval_policies.is_empty());
         assert_eq!(format_stages(&stages), "plan-prod: plan(prod)");
+    }
+
+    #[test]
+    fn a_plan_stage_carries_its_approvers_to_the_server() {
+        let stages = parse_stages_from_json(
+            r#"{"plan-prod": {"type": "plan", "environment": "prod",
+                "approvers": ["kjuulh", "admins"]}}"#,
+        )
+        .unwrap();
+        let Some(pipeline_stage::Config::Plan(plan)) = &stages[0].config else {
+            panic!("expected a plan stage");
+        };
+        assert_eq!(plan.approvers, vec!["kjuulh", "admins"]);
+        assert_eq!(
+            format_stages(&stages),
+            "plan-prod: plan(prod, approvers kjuulh+admins)"
+        );
     }
 
     #[test]

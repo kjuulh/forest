@@ -52,7 +52,15 @@ forest project policy create -o my-org -p my-service \
 
 ### Approval
 
-The server also has an approval policy, which gates pipeline stages until enough approvals are recorded. The CLI cannot create one. Plan stages with `auto_approve: false` are the CLI-managed approval gate ([pipelines](pipelines.md)).
+The server also has an approval policy, which gates pipeline stages until enough approvals are recorded. Plan stages with `auto_approve: false` are the usual approval gate ([pipelines](pipelines.md)). After v0.3.21 the CLI can create and update an approval policy, and it can name `approvers`, the people to tell when a release waits on it:
+
+```bash
+forest project policy create -o my-org -p my-service \
+  --name prod-approval --type approval --target-environment prod \
+  --required-approvals 1 --approver kjuulh --approver admins
+```
+
+Approvers follow the same rules as on a [plan stage](pipelines.md#approvers): members' usernames or `admins`, checked when the policy is saved (so a name whose owner has left blocks later saves until removed), and they decide who is told, not who may approve. `policy update --type approval` replaces the whole config, so it needs `--required-approvals` and every `--approver` again. Older CLIs cannot create an approval policy.
 
 An approval, rejection, approval-state read or `policy evaluate` with a release intent names a project and the intent, and the intent must belong to that project: the server refuses one in another project with `release intent belongs to another project` (since 2026-12-01). Release signals and health reports are checked the same way.
 

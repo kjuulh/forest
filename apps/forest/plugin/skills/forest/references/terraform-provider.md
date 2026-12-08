@@ -9,5 +9,5 @@ The provider (`apps/terraform-provider-forest`, source `understory-io/forest`) m
 - **Adopting existing config.** Use `import` blocks; IDs are `<organisation>/<name>` or `<organisation>/<project>/<name>`, and `<organisation>/<username>` for members. A plan with no changes proves the HCL matches.
 - **Gotchas.**
   - Before forest-server v0.3.20, a deleted trigger's or policy's name stays reserved, so replacing it under the same name fails.
-  - Stages, policy config and rule-set specs are protobuf-JSON strings (write them with `jsonencode`), compared by meaning.
+  - Stages, policy config and rule-set specs are protobuf-JSON strings (write them with `jsonencode`), compared by meaning. After v0.3.21 they carry a plan stage's `approval_policies` and `approvers`, the `policy` stage, and an `external_approval` config's `approvers` (members' usernames or `admins`, checked on apply, so an apply fails while a named person has left the org); older providers refuse those fields.
 - Plans and applies change live configuration on whatever server `FOREST_SERVER` points at: confirm with the user before applying.

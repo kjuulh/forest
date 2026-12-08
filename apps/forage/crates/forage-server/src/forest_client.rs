@@ -1369,6 +1369,19 @@ fn convert_pipeline_stage(s: forage_grpc::PipelineStage) -> PipelineStage {
             environment: p.environment,
             auto_approve: p.auto_approve,
             destroy: p.destroy,
+            approval_policies: p.approval_policies,
+            approval_policy_mode: p.approval_policy_mode,
+            approvers: p.approvers,
+        },
+        Some(forage_grpc::pipeline_stage::Config::Policy(p)) => PipelineStageConfig::Policy {
+            policies: p.policies,
+            routes: p
+                .routes
+                .into_iter()
+                .map(|(route, r)| (route, r.stages))
+                .collect(),
+            default_route: p.default_route,
+            mode: p.mode,
         },
         Some(forage_grpc::pipeline_stage::Config::Gate(g)) => PipelineStageConfig::Gate {
             requires: g
@@ -1489,10 +1502,37 @@ fn convert_stages_to_grpc(stages: &[PipelineStage]) -> Vec<forage_grpc::Pipeline
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
+                    approvers,
                 } => forage_grpc::pipeline_stage::Config::Plan(forage_grpc::PlanStageConfig {
                     environment: environment.clone(),
                     auto_approve: *auto_approve,
                     destroy: *destroy,
+                    approval_policies: approval_policies.clone(),
+                    approval_policy_mode: approval_policy_mode.clone(),
+                    approvers: approvers.clone(),
+                }),
+                PipelineStageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => forage_grpc::pipeline_stage::Config::Policy(forage_grpc::PolicyStageConfig {
+                    policies: policies.clone(),
+                    routes: routes
+                        .iter()
+                        .map(|(route, stages)| {
+                            (
+                                route.clone(),
+                                forage_grpc::PolicyRoute {
+                                    stages: stages.clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    default_route: default_route.clone(),
+                    mode: mode.clone(),
                 }),
                 PipelineStageConfig::Gate {
                     requires,
@@ -1567,6 +1607,7 @@ fn convert_policy(p: forage_grpc::Policy) -> Policy {
         Some(forage_grpc::policy::Config::ExternalApproval(c)) => PolicyConfig::Approval {
             target_environment: c.target_environment,
             required_approvals: c.required_approvals,
+            approvers: c.approvers,
         },
         Some(forage_grpc::policy::Config::SupersedePending(c)) => PolicyConfig::SupersedePending {
             target_environment: c.target_environment,
@@ -1623,6 +1664,7 @@ fn policy_config_to_grpc(
         PolicyConfig::Approval {
             target_environment,
             required_approvals,
+            approvers,
         } => (
             forage_grpc::PolicyType::ExternalApproval as i32,
             Some(
@@ -1630,6 +1672,7 @@ fn policy_config_to_grpc(
                     forage_grpc::ExternalApprovalConfig {
                         target_environment: target_environment.clone(),
                         required_approvals: *required_approvals,
+                        approvers: approvers.clone(),
                     },
                 ),
             ),
@@ -1685,12 +1728,14 @@ fn policy_config_to_org_rule_grpc(
         PolicyConfig::Approval {
             target_environment,
             required_approvals,
+            approvers,
         } => (
             forage_grpc::PolicyType::ExternalApproval as i32,
             Some(forage_grpc::org_policy_rule::Config::ExternalApproval(
                 forage_grpc::ExternalApprovalConfig {
                     target_environment: target_environment.clone(),
                     required_approvals: *required_approvals,
+                    approvers: approvers.clone(),
                 },
             )),
         ),
@@ -1726,6 +1771,7 @@ fn org_policy_rule_from_grpc(rule: forage_grpc::OrgPolicyRule) -> OrgPolicyRule 
         Some(forage_grpc::org_policy_rule::Config::ExternalApproval(c)) => PolicyConfig::Approval {
             target_environment: c.target_environment,
             required_approvals: c.required_approvals,
+            approvers: c.approvers,
         },
         Some(forage_grpc::org_policy_rule::Config::SupersedePending(c)) => {
             PolicyConfig::SupersedePending {
@@ -4786,6 +4832,46 @@ fn map_oauth_flow_status(status: tonic::Status) -> OAuthFlowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipeline_read_and_saved_keeps_approvers_approval_policies_and_policy_stages() {
+        let plan = forage_grpc::PipelineStage {
+            id: "plan-prod".into(),
+            depends_on: vec![],
+            config: Some(forage_grpc::pipeline_stage::Config::Plan(
+                forage_grpc::PlanStageConfig {
+                    environment: "prod".into(),
+                    approval_policies: vec!["image-only".into()],
+                    approval_policy_mode: "shadow".into(),
+                    approvers: vec!["kjuulh".into(), "admins".into()],
+                    ..Default::default()
+                },
+            )),
+        };
+        let decide = forage_grpc::PipelineStage {
+            id: "decide".into(),
+            depends_on: vec!["plan-prod".into()],
+            config: Some(forage_grpc::pipeline_stage::Config::Policy(
+                forage_grpc::PolicyStageConfig {
+                    policies: vec!["route-by-change".into()],
+                    routes: [(
+                        "fast".to_string(),
+                        forage_grpc::PolicyRoute {
+                            stages: vec!["deploy-prod".into()],
+                        },
+                    )]
+                    .into(),
+                    default_route: Some("fast".into()),
+                    mode: "shadow".into(),
+                },
+            )),
+        };
+        let read: Vec<PipelineStage> = vec![plan.clone(), decide.clone()]
+            .into_iter()
+            .map(convert_pipeline_stage)
+            .collect();
+        assert_eq!(convert_stages_to_grpc(&read), vec![plan, decide]);
+    }
 
     #[test]
     fn notification_stage_states_keep_superseded_and_awaiting_signal() {

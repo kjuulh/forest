@@ -122,7 +122,7 @@ Accepted by Kasper on 8 December 2026.
 - Approvals are projected to `approvals`. When an event is first saved, it is announced as an org event: `resource_type = approval`, `resource_id` = `{intent}/plan/{stage}` (the stream id without its category), and `action` = `requested`, `approved`, `rejected` or `closed`. `metadata` carries `intent_id`, `stage_id`, `environment`, and `by` or `reason`.
 - A rebuild of `approvals` replays through the projection only and announces nothing.
 - Approve now writes `approved_by`.
-- `approvers` is always empty until stages can name them.
+- `approvers` on plan stages and approval policies is stored with the pipeline and policy config and checked on save: members' usernames or `admins`; unknown, duplicate and blank names are refused where a person saves a pipeline, policy or org preset, not when a preset is materialised. It is carried through the proto, the CLI (`policy create|update --type approval --approver`), org presets, Forage's pipeline editor and policy forms, and the Terraform provider. `Requested.approvers` stays empty until the approvals read it.
 - Plans already parked when this shipped are requested on their next coordinator pass, with `requested_at` set to that pass, not to when they parked. Forage delivery (step 2) must not treat that first burst as new.
 - The org events get a reference entry with `GetApproval`, when Forage starts reading them.
 

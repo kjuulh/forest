@@ -1,3 +1,4 @@
+mod approvers;
 mod artifact_access;
 mod assertions;
 mod authz_coverage;

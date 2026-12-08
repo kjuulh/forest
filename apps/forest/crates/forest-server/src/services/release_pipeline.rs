@@ -37,6 +37,9 @@ pub enum StageConfig {
         approval_policies: Vec<String>,
         #[serde(default, skip_serializing_if = "ApprovalPolicyMode::is_shadow")]
         approval_policy_mode: ApprovalPolicyMode,
+        /// Who is told about the wait; it never limits who may approve.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        approvers: Vec<String>,
     },
     Gate {
         requires: Vec<SignalRequirement>,
@@ -160,6 +163,7 @@ impl StageDefinition {
                 destroy: false,
                 approval_policies: Vec::new(),
                 approval_policy_mode: ApprovalPolicyMode::Shadow,
+                approvers: Vec::new(),
             },
         }
     }
@@ -173,6 +177,7 @@ impl StageDefinition {
                 destroy: true,
                 approval_policies: Vec::new(),
                 approval_policy_mode: ApprovalPolicyMode::Shadow,
+                approvers: Vec::new(),
             },
         }
     }
@@ -481,10 +486,13 @@ pub fn validate_pipeline(stages: &PipelineStages) -> anyhow::Result<()> {
             );
         }
         if let StageConfig::Plan {
-            approval_policies, ..
+            approval_policies,
+            approvers,
+            ..
         } = &def.config
         {
             validate_approval_policies(id, approval_policies)?;
+            crate::services::approvers::validate(&format!("stage '{id}'"), approvers)?;
         }
     }
 
@@ -1044,6 +1052,7 @@ mod tests {
                     destroy: true,
                     approval_policies: Vec::new(),
                     approval_policy_mode: ApprovalPolicyMode::Shadow,
+                    approvers: Vec::new(),
                 },
             },
         );
@@ -1063,6 +1072,7 @@ mod tests {
                     destroy: false,
                     approval_policies: names.iter().map(|n| n.to_string()).collect(),
                     approval_policy_mode: ApprovalPolicyMode::Shadow,
+                    approvers: Vec::new(),
                 },
             },
         );
@@ -1374,6 +1384,31 @@ mod tests {
             StageDefinition::deploy("dev", vec!["destroy-dev".into()]),
         );
         validate_pipeline(&stages).expect("valid");
+    }
+
+    #[test]
+    fn a_plan_stage_saved_before_approvers_reads_and_writes_unchanged() {
+        let json = serde_json::json!({
+            "plan-prod": {"type": "plan", "depends_on": [], "environment": "prod",
+                          "auto_approve": false, "destroy": false}
+        });
+        let stages: PipelineStages = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            &stages["plan-prod"].config,
+            StageConfig::Plan { approvers, .. } if approvers.is_empty()
+        ));
+        assert_eq!(serde_json::to_value(&stages).unwrap(), json);
+    }
+
+    #[test]
+    fn a_plan_stage_naming_an_approver_twice_is_refused() {
+        let stages: PipelineStages = serde_json::from_value(serde_json::json!({
+            "plan-prod": {"type": "plan", "environment": "prod",
+                          "approvers": ["kjuulh", "kjuulh"]}
+        }))
+        .unwrap();
+        let err = validate_pipeline(&stages).expect_err("duplicate approver");
+        assert!(err.to_string().contains("twice"), "{err}");
     }
 
     #[test]

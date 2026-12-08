@@ -78,6 +78,7 @@ const (
 	PipelineRunStageType_PIPELINE_RUN_STAGE_TYPE_WAIT        PipelineRunStageType = 2
 	PipelineRunStageType_PIPELINE_RUN_STAGE_TYPE_PLAN        PipelineRunStageType = 3
 	PipelineRunStageType_PIPELINE_RUN_STAGE_TYPE_GATE        PipelineRunStageType = 4
+	PipelineRunStageType_PIPELINE_RUN_STAGE_TYPE_POLICY      PipelineRunStageType = 5
 )
 
 // Enum value maps for PipelineRunStageType.
@@ -88,6 +89,7 @@ var (
 		2: "PIPELINE_RUN_STAGE_TYPE_WAIT",
 		3: "PIPELINE_RUN_STAGE_TYPE_PLAN",
 		4: "PIPELINE_RUN_STAGE_TYPE_GATE",
+		5: "PIPELINE_RUN_STAGE_TYPE_POLICY",
 	}
 	PipelineRunStageType_value = map[string]int32{
 		"PIPELINE_RUN_STAGE_TYPE_UNSPECIFIED": 0,
@@ -95,6 +97,7 @@ var (
 		"PIPELINE_RUN_STAGE_TYPE_WAIT":        2,
 		"PIPELINE_RUN_STAGE_TYPE_PLAN":        3,
 		"PIPELINE_RUN_STAGE_TYPE_GATE":        4,
+		"PIPELINE_RUN_STAGE_TYPE_POLICY":      5,
 	}
 )
 
@@ -137,6 +140,9 @@ const (
 	PipelineRunStageStatus_PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL PipelineRunStageStatus = 6
 	PipelineRunStageStatus_PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL   PipelineRunStageStatus = 7
 	PipelineRunStageStatus_PIPELINE_RUN_STAGE_STATUS_SUPERSEDED        PipelineRunStageStatus = 8
+	// A stage on a policy route not taken. Not produced until routing is
+	// enforced.
+	PipelineRunStageStatus_PIPELINE_RUN_STAGE_STATUS_SKIPPED PipelineRunStageStatus = 9
 )
 
 // Enum value maps for PipelineRunStageStatus.
@@ -151,6 +157,7 @@ var (
 		6: "PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL",
 		7: "PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL",
 		8: "PIPELINE_RUN_STAGE_STATUS_SUPERSEDED",
+		9: "PIPELINE_RUN_STAGE_STATUS_SKIPPED",
 	}
 	PipelineRunStageStatus_value = map[string]int32{
 		"PIPELINE_RUN_STAGE_STATUS_UNSPECIFIED":       0,
@@ -162,6 +169,7 @@ var (
 		"PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL": 6,
 		"PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL":   7,
 		"PIPELINE_RUN_STAGE_STATUS_SUPERSEDED":        8,
+		"PIPELINE_RUN_STAGE_STATUS_SKIPPED":           9,
 	}
 )
 
@@ -2415,8 +2423,13 @@ type ReleaseStepState struct {
 	StartedAt       *string                `protobuf:"bytes,8,opt,name=started_at,json=startedAt,proto3,oneof" json:"started_at,omitempty"`
 	CompletedAt     *string                `protobuf:"bytes,9,opt,name=completed_at,json=completedAt,proto3,oneof" json:"completed_at,omitempty"`
 	ErrorMessage    *string                `protobuf:"bytes,10,opt,name=error_message,json=errorMessage,proto3,oneof" json:"error_message,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The step's current or last attempt. Absent until an interrupted step is
+	// retried; then 2 or 3.
+	Attempt *int32 `protobuf:"varint,11,opt,name=attempt,proto3,oneof" json:"attempt,omitempty"`
+	// Why each earlier attempt was interrupted, oldest first.
+	Interruptions []string `protobuf:"bytes,12,rep,name=interruptions,proto3" json:"interruptions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReleaseStepState) Reset() {
@@ -2517,6 +2530,20 @@ func (x *ReleaseStepState) GetErrorMessage() string {
 		return *x.ErrorMessage
 	}
 	return ""
+}
+
+func (x *ReleaseStepState) GetAttempt() int32 {
+	if x != nil && x.Attempt != nil {
+		return *x.Attempt
+	}
+	return 0
+}
+
+func (x *ReleaseStepState) GetInterruptions() []string {
+	if x != nil {
+		return x.Interruptions
+	}
+	return nil
 }
 
 type DestinationState struct {
@@ -3138,11 +3165,14 @@ func (x *GetPlanOutputRequest) GetStageId() string {
 type GetPlanOutputResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Deprecated: use `outputs`.
-	PlanOutput    string                   `protobuf:"bytes,1,opt,name=plan_output,json=planOutput,proto3" json:"plan_output,omitempty"`
-	Status        string                   `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	Outputs       []*PlanDestinationOutput `protobuf:"bytes,3,rep,name=outputs,proto3" json:"outputs,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PlanOutput string                   `protobuf:"bytes,1,opt,name=plan_output,json=planOutput,proto3" json:"plan_output,omitempty"`
+	Status     string                   `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	Outputs    []*PlanDestinationOutput `protobuf:"bytes,3,rep,name=outputs,proto3" json:"outputs,omitempty"`
+	// Unset when the stage names no approval policies or they have not run.
+	// Also served for a policy stage, with no plan outputs.
+	PolicyDecision *ApprovalPolicyDecision `protobuf:"bytes,4,opt,name=policy_decision,json=policyDecision,proto3,oneof" json:"policy_decision,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetPlanOutputResponse) Reset() {
@@ -3196,6 +3226,251 @@ func (x *GetPlanOutputResponse) GetOutputs() []*PlanDestinationOutput {
 	return nil
 }
 
+func (x *GetPlanOutputResponse) GetPolicyDecision() *ApprovalPolicyDecision {
+	if x != nil {
+		return x.PolicyDecision
+	}
+	return nil
+}
+
+type ApprovalPolicyDecision struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// approve, require_human, deny or route.
+	Outcome string  `protobuf:"bytes,1,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	Route   *string `protobuf:"bytes,2,opt,name=route,proto3,oneof" json:"route,omitempty"`
+	Reason  string  `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	// shadow: recorded, never acted on.
+	Mode        string                      `protobuf:"bytes,4,opt,name=mode,proto3" json:"mode,omitempty"`
+	Enforced    bool                        `protobuf:"varint,5,opt,name=enforced,proto3" json:"enforced,omitempty"`
+	DecidedAt   string                      `protobuf:"bytes,6,opt,name=decided_at,json=decidedAt,proto3" json:"decided_at,omitempty"`
+	Evaluations []*ApprovalPolicyEvaluation `protobuf:"bytes,7,rep,name=evaluations,proto3" json:"evaluations,omitempty"`
+	// A policy stage only: the route it takes (enforced) or would take
+	// (shadow); default_route for approve, unset for require_human or deny.
+	StageRoute    *string `protobuf:"bytes,8,opt,name=stage_route,json=stageRoute,proto3,oneof" json:"stage_route,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApprovalPolicyDecision) Reset() {
+	*x = ApprovalPolicyDecision{}
+	mi := &file_forest_v1_releases_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApprovalPolicyDecision) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApprovalPolicyDecision) ProtoMessage() {}
+
+func (x *ApprovalPolicyDecision) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_releases_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApprovalPolicyDecision.ProtoReflect.Descriptor instead.
+func (*ApprovalPolicyDecision) Descriptor() ([]byte, []int) {
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *ApprovalPolicyDecision) GetOutcome() string {
+	if x != nil {
+		return x.Outcome
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyDecision) GetRoute() string {
+	if x != nil && x.Route != nil {
+		return *x.Route
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyDecision) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyDecision) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyDecision) GetEnforced() bool {
+	if x != nil {
+		return x.Enforced
+	}
+	return false
+}
+
+func (x *ApprovalPolicyDecision) GetDecidedAt() string {
+	if x != nil {
+		return x.DecidedAt
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyDecision) GetEvaluations() []*ApprovalPolicyEvaluation {
+	if x != nil {
+		return x.Evaluations
+	}
+	return nil
+}
+
+func (x *ApprovalPolicyDecision) GetStageRoute() string {
+	if x != nil && x.StageRoute != nil {
+		return *x.StageRoute
+	}
+	return ""
+}
+
+type ApprovalPolicyEvaluation struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Empty for a policy stage with no plan stage before it.
+	ReleaseId       string `protobuf:"bytes,1,opt,name=release_id,json=releaseId,proto3" json:"release_id,omitempty"`
+	DestinationName string `protobuf:"bytes,2,opt,name=destination_name,json=destinationName,proto3" json:"destination_name,omitempty"`
+	Policy          string `protobuf:"bytes,3,opt,name=policy,proto3" json:"policy,omitempty"`
+	// Unset when the policy could not be loaded.
+	Version       *uint32  `protobuf:"varint,4,opt,name=version,proto3,oneof" json:"version,omitempty"`
+	Hash          *string  `protobuf:"bytes,5,opt,name=hash,proto3,oneof" json:"hash,omitempty"`
+	InputDigest   string   `protobuf:"bytes,6,opt,name=input_digest,json=inputDigest,proto3" json:"input_digest,omitempty"`
+	Outcome       string   `protobuf:"bytes,7,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	Route         *string  `protobuf:"bytes,8,opt,name=route,proto3,oneof" json:"route,omitempty"`
+	Reason        string   `protobuf:"bytes,9,opt,name=reason,proto3" json:"reason,omitempty"`
+	Error         *string  `protobuf:"bytes,10,opt,name=error,proto3,oneof" json:"error,omitempty"`
+	DurationMs    uint64   `protobuf:"varint,11,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
+	Log           []string `protobuf:"bytes,12,rep,name=log,proto3" json:"log,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApprovalPolicyEvaluation) Reset() {
+	*x = ApprovalPolicyEvaluation{}
+	mi := &file_forest_v1_releases_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApprovalPolicyEvaluation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApprovalPolicyEvaluation) ProtoMessage() {}
+
+func (x *ApprovalPolicyEvaluation) ProtoReflect() protoreflect.Message {
+	mi := &file_forest_v1_releases_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApprovalPolicyEvaluation.ProtoReflect.Descriptor instead.
+func (*ApprovalPolicyEvaluation) Descriptor() ([]byte, []int) {
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *ApprovalPolicyEvaluation) GetReleaseId() string {
+	if x != nil {
+		return x.ReleaseId
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetDestinationName() string {
+	if x != nil {
+		return x.DestinationName
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetPolicy() string {
+	if x != nil {
+		return x.Policy
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetVersion() uint32 {
+	if x != nil && x.Version != nil {
+		return *x.Version
+	}
+	return 0
+}
+
+func (x *ApprovalPolicyEvaluation) GetHash() string {
+	if x != nil && x.Hash != nil {
+		return *x.Hash
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetInputDigest() string {
+	if x != nil {
+		return x.InputDigest
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetOutcome() string {
+	if x != nil {
+		return x.Outcome
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetRoute() string {
+	if x != nil && x.Route != nil {
+		return *x.Route
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetError() string {
+	if x != nil && x.Error != nil {
+		return *x.Error
+	}
+	return ""
+}
+
+func (x *ApprovalPolicyEvaluation) GetDurationMs() uint64 {
+	if x != nil {
+		return x.DurationMs
+	}
+	return 0
+}
+
+func (x *ApprovalPolicyEvaluation) GetLog() []string {
+	if x != nil {
+		return x.Log
+	}
+	return nil
+}
+
 type PlanDestinationOutput struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	DestinationId   string                 `protobuf:"bytes,1,opt,name=destination_id,json=destinationId,proto3" json:"destination_id,omitempty"`
@@ -3208,7 +3483,7 @@ type PlanDestinationOutput struct {
 
 func (x *PlanDestinationOutput) Reset() {
 	*x = PlanDestinationOutput{}
-	mi := &file_forest_v1_releases_proto_msgTypes[45]
+	mi := &file_forest_v1_releases_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3220,7 +3495,7 @@ func (x *PlanDestinationOutput) String() string {
 func (*PlanDestinationOutput) ProtoMessage() {}
 
 func (x *PlanDestinationOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[45]
+	mi := &file_forest_v1_releases_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3233,7 +3508,7 @@ func (x *PlanDestinationOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanDestinationOutput.ProtoReflect.Descriptor instead.
 func (*PlanDestinationOutput) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{45}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *PlanDestinationOutput) GetDestinationId() string {
@@ -3276,7 +3551,7 @@ type CheckDriftRequest struct {
 
 func (x *CheckDriftRequest) Reset() {
 	*x = CheckDriftRequest{}
-	mi := &file_forest_v1_releases_proto_msgTypes[46]
+	mi := &file_forest_v1_releases_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3288,7 +3563,7 @@ func (x *CheckDriftRequest) String() string {
 func (*CheckDriftRequest) ProtoMessage() {}
 
 func (x *CheckDriftRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[46]
+	mi := &file_forest_v1_releases_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3301,7 +3576,7 @@ func (x *CheckDriftRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckDriftRequest.ProtoReflect.Descriptor instead.
 func (*CheckDriftRequest) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{46}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *CheckDriftRequest) GetProject() *Project {
@@ -3334,7 +3609,7 @@ type CheckDriftResponse struct {
 
 func (x *CheckDriftResponse) Reset() {
 	*x = CheckDriftResponse{}
-	mi := &file_forest_v1_releases_proto_msgTypes[47]
+	mi := &file_forest_v1_releases_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3346,7 +3621,7 @@ func (x *CheckDriftResponse) String() string {
 func (*CheckDriftResponse) ProtoMessage() {}
 
 func (x *CheckDriftResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[47]
+	mi := &file_forest_v1_releases_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3359,7 +3634,7 @@ func (x *CheckDriftResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckDriftResponse.ProtoReflect.Descriptor instead.
 func (*CheckDriftResponse) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{47}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *CheckDriftResponse) GetDestinations() []*DestinationDrift {
@@ -3382,7 +3657,7 @@ type DestinationDrift struct {
 
 func (x *DestinationDrift) Reset() {
 	*x = DestinationDrift{}
-	mi := &file_forest_v1_releases_proto_msgTypes[48]
+	mi := &file_forest_v1_releases_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3394,7 +3669,7 @@ func (x *DestinationDrift) String() string {
 func (*DestinationDrift) ProtoMessage() {}
 
 func (x *DestinationDrift) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[48]
+	mi := &file_forest_v1_releases_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3407,7 +3682,7 @@ func (x *DestinationDrift) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DestinationDrift.ProtoReflect.Descriptor instead.
 func (*DestinationDrift) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{48}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *DestinationDrift) GetDestinationName() string {
@@ -3458,7 +3733,7 @@ type ReportReleaseFailedRequest struct {
 
 func (x *ReportReleaseFailedRequest) Reset() {
 	*x = ReportReleaseFailedRequest{}
-	mi := &file_forest_v1_releases_proto_msgTypes[49]
+	mi := &file_forest_v1_releases_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3470,7 +3745,7 @@ func (x *ReportReleaseFailedRequest) String() string {
 func (*ReportReleaseFailedRequest) ProtoMessage() {}
 
 func (x *ReportReleaseFailedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[49]
+	mi := &file_forest_v1_releases_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3483,7 +3758,7 @@ func (x *ReportReleaseFailedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportReleaseFailedRequest.ProtoReflect.Descriptor instead.
 func (*ReportReleaseFailedRequest) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{49}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *ReportReleaseFailedRequest) GetSlug() string {
@@ -3522,7 +3797,7 @@ type ReportReleaseFailedResponse struct {
 
 func (x *ReportReleaseFailedResponse) Reset() {
 	*x = ReportReleaseFailedResponse{}
-	mi := &file_forest_v1_releases_proto_msgTypes[50]
+	mi := &file_forest_v1_releases_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3534,7 +3809,7 @@ func (x *ReportReleaseFailedResponse) String() string {
 func (*ReportReleaseFailedResponse) ProtoMessage() {}
 
 func (x *ReportReleaseFailedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[50]
+	mi := &file_forest_v1_releases_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3547,7 +3822,7 @@ func (x *ReportReleaseFailedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportReleaseFailedResponse.ProtoReflect.Descriptor instead.
 func (*ReportReleaseFailedResponse) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{50}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{52}
 }
 
 type Source struct {
@@ -3563,7 +3838,7 @@ type Source struct {
 
 func (x *Source) Reset() {
 	*x = Source{}
-	mi := &file_forest_v1_releases_proto_msgTypes[51]
+	mi := &file_forest_v1_releases_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3575,7 +3850,7 @@ func (x *Source) String() string {
 func (*Source) ProtoMessage() {}
 
 func (x *Source) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[51]
+	mi := &file_forest_v1_releases_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3588,7 +3863,7 @@ func (x *Source) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Source.ProtoReflect.Descriptor instead.
 func (*Source) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{51}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *Source) GetUser() string {
@@ -3638,7 +3913,7 @@ type ArtifactContext struct {
 
 func (x *ArtifactContext) Reset() {
 	*x = ArtifactContext{}
-	mi := &file_forest_v1_releases_proto_msgTypes[52]
+	mi := &file_forest_v1_releases_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3650,7 +3925,7 @@ func (x *ArtifactContext) String() string {
 func (*ArtifactContext) ProtoMessage() {}
 
 func (x *ArtifactContext) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[52]
+	mi := &file_forest_v1_releases_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3663,7 +3938,7 @@ func (x *ArtifactContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArtifactContext.ProtoReflect.Descriptor instead.
 func (*ArtifactContext) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{52}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *ArtifactContext) GetTitle() string {
@@ -3712,7 +3987,7 @@ type Artifact struct {
 
 func (x *Artifact) Reset() {
 	*x = Artifact{}
-	mi := &file_forest_v1_releases_proto_msgTypes[53]
+	mi := &file_forest_v1_releases_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3724,7 +3999,7 @@ func (x *Artifact) String() string {
 func (*Artifact) ProtoMessage() {}
 
 func (x *Artifact) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[53]
+	mi := &file_forest_v1_releases_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3737,7 +4012,7 @@ func (x *Artifact) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Artifact.ProtoReflect.Descriptor instead.
 func (*Artifact) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{53}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *Artifact) GetId() string {
@@ -3824,7 +4099,7 @@ type ArtifactDestination struct {
 
 func (x *ArtifactDestination) Reset() {
 	*x = ArtifactDestination{}
-	mi := &file_forest_v1_releases_proto_msgTypes[54]
+	mi := &file_forest_v1_releases_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3836,7 +4111,7 @@ func (x *ArtifactDestination) String() string {
 func (*ArtifactDestination) ProtoMessage() {}
 
 func (x *ArtifactDestination) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[54]
+	mi := &file_forest_v1_releases_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3849,7 +4124,7 @@ func (x *ArtifactDestination) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArtifactDestination.ProtoReflect.Descriptor instead.
 func (*ArtifactDestination) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{54}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ArtifactDestination) GetName() string {
@@ -3907,7 +4182,7 @@ type Project struct {
 
 func (x *Project) Reset() {
 	*x = Project{}
-	mi := &file_forest_v1_releases_proto_msgTypes[55]
+	mi := &file_forest_v1_releases_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3919,7 +4194,7 @@ func (x *Project) String() string {
 func (*Project) ProtoMessage() {}
 
 func (x *Project) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[55]
+	mi := &file_forest_v1_releases_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3932,7 +4207,7 @@ func (x *Project) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Project.ProtoReflect.Descriptor instead.
 func (*Project) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{55}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *Project) GetOrganisation() string {
@@ -3985,7 +4260,7 @@ type ProjectMetadata struct {
 
 func (x *ProjectMetadata) Reset() {
 	*x = ProjectMetadata{}
-	mi := &file_forest_v1_releases_proto_msgTypes[56]
+	mi := &file_forest_v1_releases_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3997,7 +4272,7 @@ func (x *ProjectMetadata) String() string {
 func (*ProjectMetadata) ProtoMessage() {}
 
 func (x *ProjectMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[56]
+	mi := &file_forest_v1_releases_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4010,7 +4285,7 @@ func (x *ProjectMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectMetadata.ProtoReflect.Descriptor instead.
 func (*ProjectMetadata) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{56}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *ProjectMetadata) GetGitUrl() string {
@@ -4075,7 +4350,7 @@ type Ref struct {
 
 func (x *Ref) Reset() {
 	*x = Ref{}
-	mi := &file_forest_v1_releases_proto_msgTypes[57]
+	mi := &file_forest_v1_releases_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4087,7 +4362,7 @@ func (x *Ref) String() string {
 func (*Ref) ProtoMessage() {}
 
 func (x *Ref) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[57]
+	mi := &file_forest_v1_releases_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4100,7 +4375,7 @@ func (x *Ref) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ref.ProtoReflect.Descriptor instead.
 func (*Ref) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{57}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *Ref) GetCommitSha() string {
@@ -4147,7 +4422,7 @@ type OrganisationRef struct {
 
 func (x *OrganisationRef) Reset() {
 	*x = OrganisationRef{}
-	mi := &file_forest_v1_releases_proto_msgTypes[58]
+	mi := &file_forest_v1_releases_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4159,7 +4434,7 @@ func (x *OrganisationRef) String() string {
 func (*OrganisationRef) ProtoMessage() {}
 
 func (x *OrganisationRef) ProtoReflect() protoreflect.Message {
-	mi := &file_forest_v1_releases_proto_msgTypes[58]
+	mi := &file_forest_v1_releases_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4172,7 +4447,7 @@ func (x *OrganisationRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OrganisationRef.ProtoReflect.Descriptor instead.
 func (*OrganisationRef) Descriptor() ([]byte, []int) {
-	return file_forest_v1_releases_proto_rawDescGZIP(), []int{58}
+	return file_forest_v1_releases_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *OrganisationRef) GetOrganisation() string {
@@ -4376,7 +4651,7 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"\v_wait_untilB\x12\n" +
 	"\x10_approval_statusB\x0f\n" +
 	"\r_auto_approveB\x10\n" +
-	"\x0e_gate_deadline\"\xd1\x03\n" +
+	"\x0e_gate_deadline\"\xa2\x04\n" +
 	"\x10ReleaseStepState\x12\x1d\n" +
 	"\n" +
 	"release_id\x18\x01 \x01(\tR\treleaseId\x12\x1e\n" +
@@ -4391,14 +4666,18 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"started_at\x18\b \x01(\tH\x03R\tstartedAt\x88\x01\x01\x12&\n" +
 	"\fcompleted_at\x18\t \x01(\tH\x04R\vcompletedAt\x88\x01\x01\x12(\n" +
 	"\rerror_message\x18\n" +
-	" \x01(\tH\x05R\ferrorMessage\x88\x01\x01B\v\n" +
+	" \x01(\tH\x05R\ferrorMessage\x88\x01\x01\x12\x1d\n" +
+	"\aattempt\x18\v \x01(\x05H\x06R\aattempt\x88\x01\x01\x12$\n" +
+	"\rinterruptions\x18\f \x03(\tR\rinterruptionsB\v\n" +
 	"\t_stage_idB\f\n" +
 	"\n" +
 	"_queued_atB\x0e\n" +
 	"\f_assigned_atB\r\n" +
 	"\v_started_atB\x0f\n" +
 	"\r_completed_atB\x10\n" +
-	"\x0e_error_message\"\xd8\x05\n" +
+	"\x0e_error_messageB\n" +
+	"\n" +
+	"\b_attempt\"\xd8\x05\n" +
 	"\x10DestinationState\x12%\n" +
 	"\x0edestination_id\x18\x01 \x01(\tR\rdestinationId\x12)\n" +
 	"\x10destination_name\x18\x02 \x01(\tR\x0fdestinationName\x12 \n" +
@@ -4485,12 +4764,48 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"\x17RejectPlanStageResponse\"]\n" +
 	"\x14GetPlanOutputRequest\x12*\n" +
 	"\x11release_intent_id\x18\x01 \x01(\tR\x0freleaseIntentId\x12\x19\n" +
-	"\bstage_id\x18\x02 \x01(\tR\astageId\"\x8c\x01\n" +
+	"\bstage_id\x18\x02 \x01(\tR\astageId\"\xf1\x01\n" +
 	"\x15GetPlanOutputResponse\x12\x1f\n" +
 	"\vplan_output\x18\x01 \x01(\tR\n" +
 	"planOutput\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12:\n" +
-	"\aoutputs\x18\x03 \x03(\v2 .forest.v1.PlanDestinationOutputR\aoutputs\"\xa2\x01\n" +
+	"\aoutputs\x18\x03 \x03(\v2 .forest.v1.PlanDestinationOutputR\aoutputs\x12O\n" +
+	"\x0fpolicy_decision\x18\x04 \x01(\v2!.forest.v1.ApprovalPolicyDecisionH\x00R\x0epolicyDecision\x88\x01\x01B\x12\n" +
+	"\x10_policy_decision\"\xbb\x02\n" +
+	"\x16ApprovalPolicyDecision\x12\x18\n" +
+	"\aoutcome\x18\x01 \x01(\tR\aoutcome\x12\x19\n" +
+	"\x05route\x18\x02 \x01(\tH\x00R\x05route\x88\x01\x01\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x12\n" +
+	"\x04mode\x18\x04 \x01(\tR\x04mode\x12\x1a\n" +
+	"\benforced\x18\x05 \x01(\bR\benforced\x12\x1d\n" +
+	"\n" +
+	"decided_at\x18\x06 \x01(\tR\tdecidedAt\x12E\n" +
+	"\vevaluations\x18\a \x03(\v2#.forest.v1.ApprovalPolicyEvaluationR\vevaluations\x12$\n" +
+	"\vstage_route\x18\b \x01(\tH\x01R\n" +
+	"stageRoute\x88\x01\x01B\b\n" +
+	"\x06_routeB\x0e\n" +
+	"\f_stage_route\"\x9b\x03\n" +
+	"\x18ApprovalPolicyEvaluation\x12\x1d\n" +
+	"\n" +
+	"release_id\x18\x01 \x01(\tR\treleaseId\x12)\n" +
+	"\x10destination_name\x18\x02 \x01(\tR\x0fdestinationName\x12\x16\n" +
+	"\x06policy\x18\x03 \x01(\tR\x06policy\x12\x1d\n" +
+	"\aversion\x18\x04 \x01(\rH\x00R\aversion\x88\x01\x01\x12\x17\n" +
+	"\x04hash\x18\x05 \x01(\tH\x01R\x04hash\x88\x01\x01\x12!\n" +
+	"\finput_digest\x18\x06 \x01(\tR\vinputDigest\x12\x18\n" +
+	"\aoutcome\x18\a \x01(\tR\aoutcome\x12\x19\n" +
+	"\x05route\x18\b \x01(\tH\x02R\x05route\x88\x01\x01\x12\x16\n" +
+	"\x06reason\x18\t \x01(\tR\x06reason\x12\x19\n" +
+	"\x05error\x18\n" +
+	" \x01(\tH\x03R\x05error\x88\x01\x01\x12\x1f\n" +
+	"\vduration_ms\x18\v \x01(\x04R\n" +
+	"durationMs\x12\x10\n" +
+	"\x03log\x18\f \x03(\tR\x03logB\n" +
+	"\n" +
+	"\b_versionB\a\n" +
+	"\x05_hashB\b\n" +
+	"\x06_routeB\b\n" +
+	"\x06_error\"\xa2\x01\n" +
 	"\x15PlanDestinationOutput\x12%\n" +
 	"\x0edestination_id\x18\x01 \x01(\tR\rdestinationId\x12)\n" +
 	"\x10destination_name\x18\x02 \x01(\tR\x0fdestinationName\x12\x1f\n" +
@@ -4597,13 +4912,14 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"LogChannel\x12\x1b\n" +
 	"\x17LOG_CHANNEL_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12LOG_CHANNEL_STDOUT\x10\x01\x12\x16\n" +
-	"\x12LOG_CHANNEL_STDERR\x10\x02*\xc9\x01\n" +
+	"\x12LOG_CHANNEL_STDERR\x10\x02*\xed\x01\n" +
 	"\x14PipelineRunStageType\x12'\n" +
 	"#PIPELINE_RUN_STAGE_TYPE_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1ePIPELINE_RUN_STAGE_TYPE_DEPLOY\x10\x01\x12 \n" +
 	"\x1cPIPELINE_RUN_STAGE_TYPE_WAIT\x10\x02\x12 \n" +
 	"\x1cPIPELINE_RUN_STAGE_TYPE_PLAN\x10\x03\x12 \n" +
-	"\x1cPIPELINE_RUN_STAGE_TYPE_GATE\x10\x04*\x92\x03\n" +
+	"\x1cPIPELINE_RUN_STAGE_TYPE_GATE\x10\x04\x12\"\n" +
+	"\x1ePIPELINE_RUN_STAGE_TYPE_POLICY\x10\x05*\xb9\x03\n" +
 	"\x16PipelineRunStageStatus\x12)\n" +
 	"%PIPELINE_RUN_STAGE_STATUS_UNSPECIFIED\x10\x00\x12%\n" +
 	"!PIPELINE_RUN_STAGE_STATUS_PENDING\x10\x01\x12$\n" +
@@ -4613,7 +4929,8 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"#PIPELINE_RUN_STAGE_STATUS_CANCELLED\x10\x05\x12/\n" +
 	"+PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL\x10\x06\x12-\n" +
 	")PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL\x10\a\x12(\n" +
-	"$PIPELINE_RUN_STAGE_STATUS_SUPERSEDED\x10\b*\x95\x01\n" +
+	"$PIPELINE_RUN_STAGE_STATUS_SUPERSEDED\x10\b\x12%\n" +
+	"!PIPELINE_RUN_STAGE_STATUS_SKIPPED\x10\t*\x95\x01\n" +
 	"\vDriftStatus\x12\x1c\n" +
 	"\x18DRIFT_STATUS_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14DRIFT_STATUS_IN_SYNC\x10\x01\x12\x18\n" +
@@ -4657,7 +4974,7 @@ func file_forest_v1_releases_proto_rawDescGZIP() []byte {
 }
 
 var file_forest_v1_releases_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_forest_v1_releases_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
+var file_forest_v1_releases_proto_msgTypes = make([]protoimpl.MessageInfo, 63)
 var file_forest_v1_releases_proto_goTypes = []any{
 	(LogChannel)(0),                        // 0: forest.v1.LogChannel
 	(PipelineRunStageType)(0),              // 1: forest.v1.PipelineRunStageType
@@ -4708,47 +5025,49 @@ var file_forest_v1_releases_proto_goTypes = []any{
 	(*RejectPlanStageResponse)(nil),        // 46: forest.v1.RejectPlanStageResponse
 	(*GetPlanOutputRequest)(nil),           // 47: forest.v1.GetPlanOutputRequest
 	(*GetPlanOutputResponse)(nil),          // 48: forest.v1.GetPlanOutputResponse
-	(*PlanDestinationOutput)(nil),          // 49: forest.v1.PlanDestinationOutput
-	(*CheckDriftRequest)(nil),              // 50: forest.v1.CheckDriftRequest
-	(*CheckDriftResponse)(nil),             // 51: forest.v1.CheckDriftResponse
-	(*DestinationDrift)(nil),               // 52: forest.v1.DestinationDrift
-	(*ReportReleaseFailedRequest)(nil),     // 53: forest.v1.ReportReleaseFailedRequest
-	(*ReportReleaseFailedResponse)(nil),    // 54: forest.v1.ReportReleaseFailedResponse
-	(*Source)(nil),                         // 55: forest.v1.Source
-	(*ArtifactContext)(nil),                // 56: forest.v1.ArtifactContext
-	(*Artifact)(nil),                       // 57: forest.v1.Artifact
-	(*ArtifactDestination)(nil),            // 58: forest.v1.ArtifactDestination
-	(*Project)(nil),                        // 59: forest.v1.Project
-	(*ProjectMetadata)(nil),                // 60: forest.v1.ProjectMetadata
-	(*Ref)(nil),                            // 61: forest.v1.Ref
-	(*OrganisationRef)(nil),                // 62: forest.v1.OrganisationRef
-	nil,                                    // 63: forest.v1.AnnotateReleaseRequest.MetadataEntry
-	nil,                                    // 64: forest.v1.Artifact.MetadataEntry
+	(*ApprovalPolicyDecision)(nil),         // 49: forest.v1.ApprovalPolicyDecision
+	(*ApprovalPolicyEvaluation)(nil),       // 50: forest.v1.ApprovalPolicyEvaluation
+	(*PlanDestinationOutput)(nil),          // 51: forest.v1.PlanDestinationOutput
+	(*CheckDriftRequest)(nil),              // 52: forest.v1.CheckDriftRequest
+	(*CheckDriftResponse)(nil),             // 53: forest.v1.CheckDriftResponse
+	(*DestinationDrift)(nil),               // 54: forest.v1.DestinationDrift
+	(*ReportReleaseFailedRequest)(nil),     // 55: forest.v1.ReportReleaseFailedRequest
+	(*ReportReleaseFailedResponse)(nil),    // 56: forest.v1.ReportReleaseFailedResponse
+	(*Source)(nil),                         // 57: forest.v1.Source
+	(*ArtifactContext)(nil),                // 58: forest.v1.ArtifactContext
+	(*Artifact)(nil),                       // 59: forest.v1.Artifact
+	(*ArtifactDestination)(nil),            // 60: forest.v1.ArtifactDestination
+	(*Project)(nil),                        // 61: forest.v1.Project
+	(*ProjectMetadata)(nil),                // 62: forest.v1.ProjectMetadata
+	(*Ref)(nil),                            // 63: forest.v1.Ref
+	(*OrganisationRef)(nil),                // 64: forest.v1.OrganisationRef
+	nil,                                    // 65: forest.v1.AnnotateReleaseRequest.MetadataEntry
+	nil,                                    // 66: forest.v1.Artifact.MetadataEntry
 }
 var file_forest_v1_releases_proto_depIdxs = []int32{
-	63, // 0: forest.v1.AnnotateReleaseRequest.metadata:type_name -> forest.v1.AnnotateReleaseRequest.MetadataEntry
-	55, // 1: forest.v1.AnnotateReleaseRequest.source:type_name -> forest.v1.Source
-	56, // 2: forest.v1.AnnotateReleaseRequest.context:type_name -> forest.v1.ArtifactContext
-	59, // 3: forest.v1.AnnotateReleaseRequest.project:type_name -> forest.v1.Project
-	61, // 4: forest.v1.AnnotateReleaseRequest.ref:type_name -> forest.v1.Ref
-	57, // 5: forest.v1.AnnotateReleaseResponse.artifact:type_name -> forest.v1.Artifact
-	57, // 6: forest.v1.GetArtifactBySlugResponse.artifact:type_name -> forest.v1.Artifact
-	59, // 7: forest.v1.GetArtifactsByProjectRequest.project:type_name -> forest.v1.Project
-	57, // 8: forest.v1.GetArtifactsByProjectResponse.artifact:type_name -> forest.v1.Artifact
+	65, // 0: forest.v1.AnnotateReleaseRequest.metadata:type_name -> forest.v1.AnnotateReleaseRequest.MetadataEntry
+	57, // 1: forest.v1.AnnotateReleaseRequest.source:type_name -> forest.v1.Source
+	58, // 2: forest.v1.AnnotateReleaseRequest.context:type_name -> forest.v1.ArtifactContext
+	61, // 3: forest.v1.AnnotateReleaseRequest.project:type_name -> forest.v1.Project
+	63, // 4: forest.v1.AnnotateReleaseRequest.ref:type_name -> forest.v1.Ref
+	59, // 5: forest.v1.AnnotateReleaseResponse.artifact:type_name -> forest.v1.Artifact
+	59, // 6: forest.v1.GetArtifactBySlugResponse.artifact:type_name -> forest.v1.Artifact
+	61, // 7: forest.v1.GetArtifactsByProjectRequest.project:type_name -> forest.v1.Project
+	59, // 8: forest.v1.GetArtifactsByProjectResponse.artifact:type_name -> forest.v1.Artifact
 	12, // 9: forest.v1.ReleaseResponse.intents:type_name -> forest.v1.ReleaseIntent
 	17, // 10: forest.v1.WaitReleaseEvent.status_update:type_name -> forest.v1.ReleaseStatusUpdate
 	18, // 11: forest.v1.WaitReleaseEvent.log_line:type_name -> forest.v1.ReleaseLogLine
 	16, // 12: forest.v1.WaitReleaseEvent.stage_update:type_name -> forest.v1.PipelineStageUpdate
 	15, // 13: forest.v1.WaitReleaseEvent.replay_complete:type_name -> forest.v1.ReplayComplete
 	0,  // 14: forest.v1.ReleaseLogLine.channel:type_name -> forest.v1.LogChannel
-	62, // 15: forest.v1.GetOrganisationsResponse.organisations:type_name -> forest.v1.OrganisationRef
-	62, // 16: forest.v1.GetProjectsRequest.organisation:type_name -> forest.v1.OrganisationRef
-	59, // 17: forest.v1.CreateProjectResponse.project:type_name -> forest.v1.Project
-	59, // 18: forest.v1.GetProjectResponse.project:type_name -> forest.v1.Project
-	60, // 19: forest.v1.UpdateProjectRequest.metadata:type_name -> forest.v1.ProjectMetadata
-	59, // 20: forest.v1.UpdateProjectResponse.project:type_name -> forest.v1.Project
+	64, // 15: forest.v1.GetOrganisationsResponse.organisations:type_name -> forest.v1.OrganisationRef
+	64, // 16: forest.v1.GetProjectsRequest.organisation:type_name -> forest.v1.OrganisationRef
+	61, // 17: forest.v1.CreateProjectResponse.project:type_name -> forest.v1.Project
+	61, // 18: forest.v1.GetProjectResponse.project:type_name -> forest.v1.Project
+	62, // 19: forest.v1.UpdateProjectRequest.metadata:type_name -> forest.v1.ProjectMetadata
+	61, // 20: forest.v1.UpdateProjectResponse.project:type_name -> forest.v1.Project
 	31, // 21: forest.v1.GetReleasesByActorResponse.releases:type_name -> forest.v1.ReleaseIntentSummary
-	59, // 22: forest.v1.ReleaseIntentSummary.project:type_name -> forest.v1.Project
+	61, // 22: forest.v1.ReleaseIntentSummary.project:type_name -> forest.v1.Project
 	32, // 23: forest.v1.ReleaseIntentSummary.destinations:type_name -> forest.v1.ReleaseDestinationStatus
 	40, // 24: forest.v1.GetDestinationStatesResponse.destinations:type_name -> forest.v1.DestinationState
 	41, // 25: forest.v1.GetDestinationStatesResponse.pipeline_runs:type_name -> forest.v1.PipelineRunState
@@ -4760,58 +5079,60 @@ var file_forest_v1_releases_proto_depIdxs = []int32{
 	42, // 31: forest.v1.PipelineRunState.stages:type_name -> forest.v1.PipelineRunStage
 	1,  // 32: forest.v1.PipelineRunStage.stage_type:type_name -> forest.v1.PipelineRunStageType
 	2,  // 33: forest.v1.PipelineRunStage.status:type_name -> forest.v1.PipelineRunStageStatus
-	49, // 34: forest.v1.GetPlanOutputResponse.outputs:type_name -> forest.v1.PlanDestinationOutput
-	59, // 35: forest.v1.CheckDriftRequest.project:type_name -> forest.v1.Project
-	52, // 36: forest.v1.CheckDriftResponse.destinations:type_name -> forest.v1.DestinationDrift
-	3,  // 37: forest.v1.DestinationDrift.status:type_name -> forest.v1.DriftStatus
-	64, // 38: forest.v1.Artifact.metadata:type_name -> forest.v1.Artifact.MetadataEntry
-	55, // 39: forest.v1.Artifact.source:type_name -> forest.v1.Source
-	56, // 40: forest.v1.Artifact.context:type_name -> forest.v1.ArtifactContext
-	59, // 41: forest.v1.Artifact.project:type_name -> forest.v1.Project
-	58, // 42: forest.v1.Artifact.destinations:type_name -> forest.v1.ArtifactDestination
-	61, // 43: forest.v1.Artifact.ref:type_name -> forest.v1.Ref
-	60, // 44: forest.v1.Project.metadata:type_name -> forest.v1.ProjectMetadata
-	4,  // 45: forest.v1.ReleaseService.AnnotateRelease:input_type -> forest.v1.AnnotateReleaseRequest
-	10, // 46: forest.v1.ReleaseService.Release:input_type -> forest.v1.ReleaseRequest
-	53, // 47: forest.v1.ReleaseService.ReportReleaseFailed:input_type -> forest.v1.ReportReleaseFailedRequest
-	13, // 48: forest.v1.ReleaseService.WaitRelease:input_type -> forest.v1.WaitReleaseRequest
-	6,  // 49: forest.v1.ReleaseService.GetArtifactBySlug:input_type -> forest.v1.GetArtifactBySlugRequest
-	8,  // 50: forest.v1.ReleaseService.GetArtifactsByProject:input_type -> forest.v1.GetArtifactsByProjectRequest
-	29, // 51: forest.v1.ReleaseService.GetReleasesByActor:input_type -> forest.v1.GetReleasesByActorRequest
-	19, // 52: forest.v1.ReleaseService.GetOrganisations:input_type -> forest.v1.GetOrganisationsRequest
-	21, // 53: forest.v1.ReleaseService.GetProjects:input_type -> forest.v1.GetProjectsRequest
-	23, // 54: forest.v1.ReleaseService.CreateProject:input_type -> forest.v1.CreateProjectRequest
-	25, // 55: forest.v1.ReleaseService.GetProject:input_type -> forest.v1.GetProjectRequest
-	27, // 56: forest.v1.ReleaseService.UpdateProject:input_type -> forest.v1.UpdateProjectRequest
-	33, // 57: forest.v1.ReleaseService.GetDestinationStates:input_type -> forest.v1.GetDestinationStatesRequest
-	35, // 58: forest.v1.ReleaseService.GetReleaseIntentStates:input_type -> forest.v1.GetReleaseIntentStatesRequest
-	43, // 59: forest.v1.ReleaseService.ApprovePlanStage:input_type -> forest.v1.ApprovePlanStageRequest
-	45, // 60: forest.v1.ReleaseService.RejectPlanStage:input_type -> forest.v1.RejectPlanStageRequest
-	47, // 61: forest.v1.ReleaseService.GetPlanOutput:input_type -> forest.v1.GetPlanOutputRequest
-	50, // 62: forest.v1.ReleaseService.CheckDrift:input_type -> forest.v1.CheckDriftRequest
-	5,  // 63: forest.v1.ReleaseService.AnnotateRelease:output_type -> forest.v1.AnnotateReleaseResponse
-	11, // 64: forest.v1.ReleaseService.Release:output_type -> forest.v1.ReleaseResponse
-	54, // 65: forest.v1.ReleaseService.ReportReleaseFailed:output_type -> forest.v1.ReportReleaseFailedResponse
-	14, // 66: forest.v1.ReleaseService.WaitRelease:output_type -> forest.v1.WaitReleaseEvent
-	7,  // 67: forest.v1.ReleaseService.GetArtifactBySlug:output_type -> forest.v1.GetArtifactBySlugResponse
-	9,  // 68: forest.v1.ReleaseService.GetArtifactsByProject:output_type -> forest.v1.GetArtifactsByProjectResponse
-	30, // 69: forest.v1.ReleaseService.GetReleasesByActor:output_type -> forest.v1.GetReleasesByActorResponse
-	20, // 70: forest.v1.ReleaseService.GetOrganisations:output_type -> forest.v1.GetOrganisationsResponse
-	22, // 71: forest.v1.ReleaseService.GetProjects:output_type -> forest.v1.GetProjectsResponse
-	24, // 72: forest.v1.ReleaseService.CreateProject:output_type -> forest.v1.CreateProjectResponse
-	26, // 73: forest.v1.ReleaseService.GetProject:output_type -> forest.v1.GetProjectResponse
-	28, // 74: forest.v1.ReleaseService.UpdateProject:output_type -> forest.v1.UpdateProjectResponse
-	34, // 75: forest.v1.ReleaseService.GetDestinationStates:output_type -> forest.v1.GetDestinationStatesResponse
-	36, // 76: forest.v1.ReleaseService.GetReleaseIntentStates:output_type -> forest.v1.GetReleaseIntentStatesResponse
-	44, // 77: forest.v1.ReleaseService.ApprovePlanStage:output_type -> forest.v1.ApprovePlanStageResponse
-	46, // 78: forest.v1.ReleaseService.RejectPlanStage:output_type -> forest.v1.RejectPlanStageResponse
-	48, // 79: forest.v1.ReleaseService.GetPlanOutput:output_type -> forest.v1.GetPlanOutputResponse
-	51, // 80: forest.v1.ReleaseService.CheckDrift:output_type -> forest.v1.CheckDriftResponse
-	63, // [63:81] is the sub-list for method output_type
-	45, // [45:63] is the sub-list for method input_type
-	45, // [45:45] is the sub-list for extension type_name
-	45, // [45:45] is the sub-list for extension extendee
-	0,  // [0:45] is the sub-list for field type_name
+	51, // 34: forest.v1.GetPlanOutputResponse.outputs:type_name -> forest.v1.PlanDestinationOutput
+	49, // 35: forest.v1.GetPlanOutputResponse.policy_decision:type_name -> forest.v1.ApprovalPolicyDecision
+	50, // 36: forest.v1.ApprovalPolicyDecision.evaluations:type_name -> forest.v1.ApprovalPolicyEvaluation
+	61, // 37: forest.v1.CheckDriftRequest.project:type_name -> forest.v1.Project
+	54, // 38: forest.v1.CheckDriftResponse.destinations:type_name -> forest.v1.DestinationDrift
+	3,  // 39: forest.v1.DestinationDrift.status:type_name -> forest.v1.DriftStatus
+	66, // 40: forest.v1.Artifact.metadata:type_name -> forest.v1.Artifact.MetadataEntry
+	57, // 41: forest.v1.Artifact.source:type_name -> forest.v1.Source
+	58, // 42: forest.v1.Artifact.context:type_name -> forest.v1.ArtifactContext
+	61, // 43: forest.v1.Artifact.project:type_name -> forest.v1.Project
+	60, // 44: forest.v1.Artifact.destinations:type_name -> forest.v1.ArtifactDestination
+	63, // 45: forest.v1.Artifact.ref:type_name -> forest.v1.Ref
+	62, // 46: forest.v1.Project.metadata:type_name -> forest.v1.ProjectMetadata
+	4,  // 47: forest.v1.ReleaseService.AnnotateRelease:input_type -> forest.v1.AnnotateReleaseRequest
+	10, // 48: forest.v1.ReleaseService.Release:input_type -> forest.v1.ReleaseRequest
+	55, // 49: forest.v1.ReleaseService.ReportReleaseFailed:input_type -> forest.v1.ReportReleaseFailedRequest
+	13, // 50: forest.v1.ReleaseService.WaitRelease:input_type -> forest.v1.WaitReleaseRequest
+	6,  // 51: forest.v1.ReleaseService.GetArtifactBySlug:input_type -> forest.v1.GetArtifactBySlugRequest
+	8,  // 52: forest.v1.ReleaseService.GetArtifactsByProject:input_type -> forest.v1.GetArtifactsByProjectRequest
+	29, // 53: forest.v1.ReleaseService.GetReleasesByActor:input_type -> forest.v1.GetReleasesByActorRequest
+	19, // 54: forest.v1.ReleaseService.GetOrganisations:input_type -> forest.v1.GetOrganisationsRequest
+	21, // 55: forest.v1.ReleaseService.GetProjects:input_type -> forest.v1.GetProjectsRequest
+	23, // 56: forest.v1.ReleaseService.CreateProject:input_type -> forest.v1.CreateProjectRequest
+	25, // 57: forest.v1.ReleaseService.GetProject:input_type -> forest.v1.GetProjectRequest
+	27, // 58: forest.v1.ReleaseService.UpdateProject:input_type -> forest.v1.UpdateProjectRequest
+	33, // 59: forest.v1.ReleaseService.GetDestinationStates:input_type -> forest.v1.GetDestinationStatesRequest
+	35, // 60: forest.v1.ReleaseService.GetReleaseIntentStates:input_type -> forest.v1.GetReleaseIntentStatesRequest
+	43, // 61: forest.v1.ReleaseService.ApprovePlanStage:input_type -> forest.v1.ApprovePlanStageRequest
+	45, // 62: forest.v1.ReleaseService.RejectPlanStage:input_type -> forest.v1.RejectPlanStageRequest
+	47, // 63: forest.v1.ReleaseService.GetPlanOutput:input_type -> forest.v1.GetPlanOutputRequest
+	52, // 64: forest.v1.ReleaseService.CheckDrift:input_type -> forest.v1.CheckDriftRequest
+	5,  // 65: forest.v1.ReleaseService.AnnotateRelease:output_type -> forest.v1.AnnotateReleaseResponse
+	11, // 66: forest.v1.ReleaseService.Release:output_type -> forest.v1.ReleaseResponse
+	56, // 67: forest.v1.ReleaseService.ReportReleaseFailed:output_type -> forest.v1.ReportReleaseFailedResponse
+	14, // 68: forest.v1.ReleaseService.WaitRelease:output_type -> forest.v1.WaitReleaseEvent
+	7,  // 69: forest.v1.ReleaseService.GetArtifactBySlug:output_type -> forest.v1.GetArtifactBySlugResponse
+	9,  // 70: forest.v1.ReleaseService.GetArtifactsByProject:output_type -> forest.v1.GetArtifactsByProjectResponse
+	30, // 71: forest.v1.ReleaseService.GetReleasesByActor:output_type -> forest.v1.GetReleasesByActorResponse
+	20, // 72: forest.v1.ReleaseService.GetOrganisations:output_type -> forest.v1.GetOrganisationsResponse
+	22, // 73: forest.v1.ReleaseService.GetProjects:output_type -> forest.v1.GetProjectsResponse
+	24, // 74: forest.v1.ReleaseService.CreateProject:output_type -> forest.v1.CreateProjectResponse
+	26, // 75: forest.v1.ReleaseService.GetProject:output_type -> forest.v1.GetProjectResponse
+	28, // 76: forest.v1.ReleaseService.UpdateProject:output_type -> forest.v1.UpdateProjectResponse
+	34, // 77: forest.v1.ReleaseService.GetDestinationStates:output_type -> forest.v1.GetDestinationStatesResponse
+	36, // 78: forest.v1.ReleaseService.GetReleaseIntentStates:output_type -> forest.v1.GetReleaseIntentStatesResponse
+	44, // 79: forest.v1.ReleaseService.ApprovePlanStage:output_type -> forest.v1.ApprovePlanStageResponse
+	46, // 80: forest.v1.ReleaseService.RejectPlanStage:output_type -> forest.v1.RejectPlanStageResponse
+	48, // 81: forest.v1.ReleaseService.GetPlanOutput:output_type -> forest.v1.GetPlanOutputResponse
+	53, // 82: forest.v1.ReleaseService.CheckDrift:output_type -> forest.v1.CheckDriftResponse
+	65, // [65:83] is the sub-list for method output_type
+	47, // [47:65] is the sub-list for method input_type
+	47, // [47:47] is the sub-list for extension type_name
+	47, // [47:47] is the sub-list for extension extendee
+	0,  // [0:47] is the sub-list for field type_name
 }
 
 func init() { file_forest_v1_releases_proto_init() }
@@ -4837,17 +5158,20 @@ func file_forest_v1_releases_proto_init() {
 	file_forest_v1_releases_proto_msgTypes[36].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[38].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[41].OneofWrappers = []any{}
-	file_forest_v1_releases_proto_msgTypes[49].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[44].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[45].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[46].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[51].OneofWrappers = []any{}
-	file_forest_v1_releases_proto_msgTypes[52].OneofWrappers = []any{}
-	file_forest_v1_releases_proto_msgTypes[57].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[53].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[54].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[59].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_forest_v1_releases_proto_rawDesc), len(file_forest_v1_releases_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   61,
+			NumMessages:   63,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

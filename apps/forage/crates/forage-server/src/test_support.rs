@@ -981,6 +981,7 @@ impl ForestPlatform for MockPlatformClient {
                 forage_core::platform::PolicyConfig::Approval {
                     target_environment: String::new(),
                     required_approvals: 1,
+                    approvers: Vec::new(),
                 },
             ),
             created_at: "2026-03-08T00:00:00Z".into(),

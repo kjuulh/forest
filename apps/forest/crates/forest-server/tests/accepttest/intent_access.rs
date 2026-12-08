@@ -127,6 +127,7 @@ async fn an_outsider_with_an_approval_policy(fixture: &Fixture, environment: &st
                     ExternalApprovalConfig {
                         target_environment: environment.into(),
                         required_approvals: 1,
+                        approvers: Vec::new(),
                     },
                 )),
             },

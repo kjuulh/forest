@@ -9,6 +9,7 @@ use tonic::Response;
 use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
+        approvers,
         org_rules::{self, OrgRuleSetRegistryState},
         release_pipeline::{
             ApprovalPolicyMode, CreatePipelineParams, GateTimeout, PipelineStages,
@@ -45,6 +46,7 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
                     destroy,
                     approval_policies,
                     approval_policy_mode,
+                    approvers,
                 } => Some(pipeline_stage::Config::Plan(PlanStageConfig {
                     environment: environment.clone(),
                     auto_approve: *auto_approve,
@@ -54,6 +56,7 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
                         approval_policies,
                         *approval_policy_mode,
                     ),
+                    approvers: approvers.clone(),
                 })),
                 StageConfig::Gate {
                     requires,
@@ -93,7 +96,31 @@ pub(crate) fn plan_from_proto(stage_id: &str, c: PlanStageConfig) -> anyhow::Res
         destroy: c.destroy,
         approval_policies: c.approval_policies,
         approval_policy_mode: ApprovalPolicyMode::parse(stage_id, &c.approval_policy_mode)?,
+        approvers: c.approvers,
     })
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn require_known_approvers(
+    db: &sqlx::PgPool,
+    organisation: &str,
+    owners: &[(String, &[String])],
+) -> Result<(), tonic::Status> {
+    for (owner, names) in owners {
+        approvers::validate(owner, names)
+            .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+    }
+    if let Some((owner, unknown)) = approvers::first_unknown(db, organisation, owners)
+        .await
+        .to_internal_error()?
+    {
+        return Err(tonic::Status::invalid_argument(approvers::unknown_message(
+            organisation,
+            &owner,
+            &unknown,
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn policy_from_proto(
@@ -287,6 +314,12 @@ impl ReleasePipelineService for ReleasePipelinesServer {
         let stages = stages_from_proto(req.stages)
             .context("invalid stages")
             .to_internal_error()?;
+        require_known_approvers(
+            &self.state.db,
+            &project.organisation,
+            &approvers::of_stages(&stages),
+        )
+        .await?;
 
         let rec = self
             .state
@@ -342,6 +375,14 @@ impl ReleasePipelineService for ReleasePipelinesServer {
         } else {
             None
         };
+        if let Some(stages) = &stages {
+            require_known_approvers(
+                &self.state.db,
+                &project.organisation,
+                &approvers::of_stages(stages),
+            )
+            .await?;
+        }
 
         let rec = self
             .state

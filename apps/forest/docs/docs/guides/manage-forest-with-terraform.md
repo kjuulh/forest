@@ -112,6 +112,8 @@ resource "forest_org_rule_set" "data_service" {
 }
 ```
 
+After v0.3.21 a plan stage, in a preset or a `forest_release_pipeline`, can name who is told when it waits for approval: `{ id = "plan-prod", plan = { environment = "data-prod", approvers = ["kjuulh", "admins"] } }`. An `external_approval` policy's `config` takes `approvers` the same way. Each name must be a member of the organisation, or `admins`, or the apply fails, including after someone named has left the organisation, until their name is removed; any member can still approve ([Approvers](../concepts/pipelines.md#approvers)).
+
 Keep `forest_trigger`, `forest_release_pipeline` and `forest_policy` for the rare project that needs something no preset offers. A project's own resource with a preset's name wins over the preset.
 
 ## Run it through Forest

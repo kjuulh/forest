@@ -1,4 +1,5 @@
 pub mod app_aggregate;
+pub mod approvers;
 pub mod apps;
 pub mod component_aggregate;
 pub mod component_registry;

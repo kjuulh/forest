@@ -18,10 +18,15 @@ const ICONS = {
   close:  '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
 };
 
+ICONS.gate = ICONS.wait;
+ICONS.policy = ICONS.plan;
+
 const TYPE_STYLE = {
   deploy: { label: "Deploy", accent: "#3b82f6", tint: "rgba(59,130,246,0.10)", icon: ICONS.deploy },
   wait:   { label: "Wait",   accent: "#f59e0b", tint: "rgba(245,158,11,0.12)", icon: ICONS.wait },
   plan:   { label: "Plan",   accent: "#8b5cf6", tint: "rgba(139,92,246,0.12)", icon: ICONS.plan },
+  gate:   { label: "Gate",   accent: "#6b7280", tint: "rgba(107,114,128,0.12)", icon: ICONS.wait },
+  policy: { label: "Policy", accent: "#6b7280", tint: "rgba(107,114,128,0.12)", icon: ICONS.plan },
 };
 
 function svgIcon(name, size = 16, strokeWidth = 2) {
@@ -122,6 +127,8 @@ class PipelineBuilder extends HTMLElement {
     if (config.Deploy !== undefined) return "deploy";
     if (config.Wait !== undefined) return "wait";
     if (config.Plan !== undefined) return "plan";
+    if (config.Gate !== undefined) return "gate";
+    if (config.Policy !== undefined) return "policy";
     return "deploy";
   }
 
@@ -137,7 +144,16 @@ class PipelineBuilder extends HTMLElement {
     const config = type === "wait"
       ? { Wait: { duration_seconds: s.duration_seconds || 0 } }
       : type === "plan"
-      ? { Plan: { environment: s.environment || "", auto_approve: !!s.auto_approve } }
+      ? {
+          Plan: {
+            environment: s.environment || "",
+            auto_approve: !!s.auto_approve,
+            destroy: !!s.destroy,
+            approval_policies: Array.isArray(s.approval_policies) ? s.approval_policies.slice() : [],
+            approval_policy_mode: s.approval_policy_mode || "",
+            approvers: Array.isArray(s.approvers) ? s.approvers.slice() : [],
+          },
+        }
       : { Deploy: { environment: s.environment || "" } };
     return {
       id: s.name || "",
@@ -742,7 +758,12 @@ class PipelineBuilder extends HTMLElement {
       const s = config.Wait.duration_seconds;
       return s ? (s >= 60 ? `${Math.floor(s/60)}m${s%60 ? ` ${s%60}s` : ""}` : `${s}s`) : "";
     }
-    if (config.Plan) return (config.Plan.environment || "") + (config.Plan.auto_approve ? " · auto" : "");
+    if (config.Plan) {
+      const approvers = config.Plan.approvers || [];
+      return (config.Plan.environment || "") +
+        (config.Plan.auto_approve ? " · auto" : "") +
+        (approvers.length ? ` · ${approvers.join(", ")}` : "");
+    }
     return "";
   }
 
@@ -1116,6 +1137,12 @@ class PipelineBuilder extends HTMLElement {
     for (const s of this.stages) {
       if (s.id === oldId) s.id = newId;
       s.depends_on = s.depends_on.map((d) => d === oldId ? newId : d);
+      const routes = s.config && s.config.Policy && s.config.Policy.routes;
+      if (routes) {
+        for (const route of Object.keys(routes)) {
+          routes[route] = routes[route].map((d) => d === oldId ? newId : d);
+        }
+      }
     }
     if (this.positions[oldId]) {
       this.positions[newId] = this.positions[oldId];
@@ -1256,7 +1283,11 @@ class PipelineBuilder extends HTMLElement {
       return group;
     })()));
 
-    if (type === "deploy") {
+    if (!stage.config.Deploy && !stage.config.Wait && !stage.config.Plan) {
+      const note = el("p", "text-xs text-gray-500");
+      note.textContent = "This stage type is kept as it is on save; edit its settings with the forest CLI.";
+      body.append(note);
+    } else if (type === "deploy") {
       body.append(this._field("Environment", this._textInput(stage.config.Deploy.environment || "", (v) => {
         stage.config.Deploy.environment = v.trim();
         this._sync();
@@ -1298,6 +1329,12 @@ class PipelineBuilder extends HTMLElement {
       lt.append(lt1, lt2);
       label.append(check, lt);
       body.append(label);
+
+      body.append(this._field("Approvers", this._textInput((stage.config.Plan.approvers || []).join(", "), (v) => {
+        stage.config.Plan.approvers = v.split(/[\s,]+/).filter(Boolean);
+        this._sync();
+        this._refreshSelectedNode();
+      }, "e.g. kjuulh, admins"), "Told when the plan waits · usernames or admins · any member can still approve"));
     }
 
     const otherIds = this.stages.map((s) => s.id).filter((id) => id && id !== stage.id);

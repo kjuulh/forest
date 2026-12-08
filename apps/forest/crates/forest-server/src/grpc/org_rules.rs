@@ -7,6 +7,7 @@ use tonic::Response;
 use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
+        approvers,
         event_bus::{EventBusState, EventPayload},
         org_rules::{
             OrgRuleSetInput, OrgRuleSetRecord, OrgRuleSetRegistryState,
@@ -14,6 +15,7 @@ use crate::{
             StoredOrgReleasePipelineRule as SvcOrgReleasePipelineRule,
             StoredOrgTriggerRule as SvcOrgTriggerRule, StoredProjectSelector as SvcProjectSelector,
         },
+        policy::ApprovalConfig,
         release_pipeline::{PipelineStages, StageConfig, StageDefinition},
     },
     state::State,
@@ -66,6 +68,7 @@ fn policy_from_proto(rule: OrgPolicyRule) -> anyhow::Result<SvcOrgPolicyRule> {
             serde_json::to_value(crate::services::policy::ApprovalConfig {
                 target_environment: c.target_environment,
                 required_approvals: c.required_approvals,
+                approvers: c.approvers,
             })?,
         ),
         (4, Some(org_policy_rule::Config::SupersedePending(c))) => (
@@ -120,6 +123,7 @@ fn policy_to_proto(rule: SvcOrgPolicyRule) -> OrgPolicyRule {
                     org_policy_rule::Config::ExternalApproval(ExternalApprovalConfig {
                         target_environment: c.target_environment,
                         required_approvals: c.required_approvals,
+                        approvers: c.approvers,
                     })
                 })
         }
@@ -246,6 +250,7 @@ fn stages_to_proto(stages: PipelineStages) -> Vec<PipelineStage> {
                     destroy,
                     approval_policies,
                     approval_policy_mode,
+                    approvers,
                 } => Some(pipeline_stage::Config::Plan(PlanStageConfig {
                     environment,
                     auto_approve,
@@ -256,6 +261,7 @@ fn stages_to_proto(stages: PipelineStages) -> Vec<PipelineStage> {
                             approval_policy_mode,
                         ),
                     approval_policies,
+                    approvers,
                 })),
                 StageConfig::Gate {
                     requires,
@@ -370,6 +376,41 @@ fn split_rule_set(
     ))
 }
 
+#[allow(clippy::result_large_err)]
+async fn require_known_approvers(
+    db: &sqlx::PgPool,
+    organisation: &str,
+    policies: &[SvcOrgPolicyRule],
+    release_pipelines: &[SvcOrgReleasePipelineRule],
+) -> Result<(), tonic::Status> {
+    let approval_configs = policies
+        .iter()
+        .filter(|rule| rule.policy_type == "approval")
+        .map(|rule| {
+            serde_json::from_value::<ApprovalConfig>(rule.config.clone())
+                .map(|c| (format!("policy rule '{}'", rule.name), c.approvers))
+                .map_err(|e| tonic::Status::invalid_argument(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut owners: Vec<(String, &[String])> = approval_configs
+        .iter()
+        .map(|(owner, names)| (owner.clone(), names.as_slice()))
+        .collect();
+    for rule in release_pipelines {
+        owners.extend(
+            approvers::of_stages(&rule.stages)
+                .into_iter()
+                .map(|(stage, names)| {
+                    (
+                        format!("release pipeline rule '{}' {stage}", rule.name),
+                        names,
+                    )
+                }),
+        );
+    }
+    crate::grpc::release_pipelines::require_known_approvers(db, organisation, &owners).await
+}
+
 #[async_trait::async_trait]
 impl OrgRuleSetService for OrgRulesServer {
     async fn create_org_rule_set(
@@ -392,6 +433,8 @@ impl OrgRuleSetService for OrgRulesServer {
             authorize::OrgRole::Admin,
         )
         .await?;
+        require_known_approvers(&self.state.db, &organisation, &policies, &release_pipelines)
+            .await?;
 
         let rec = self
             .state
@@ -446,6 +489,8 @@ impl OrgRuleSetService for OrgRulesServer {
             authorize::OrgRole::Admin,
         )
         .await?;
+        require_known_approvers(&self.state.db, &organisation, &policies, &release_pipelines)
+            .await?;
 
         let rec = self
             .state

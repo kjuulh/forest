@@ -46,7 +46,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 		Required: true,
 		Description: "JSON config for the policy type, usually written with jsonencode. soak_time: " +
 			"{source_environment, target_environment, duration_seconds}; branch_restriction: {target_environment, branch_pattern}; " +
-			"external_approval: {target_environment, required_approvals}; supersede_pending: {target_environment, same_branch_only, cancel_in_progress}.",
+			"external_approval: {target_environment, required_approvals, approvers}, where approvers (optional) lists organisation members' usernames or `admins` to tell when a release waits; supersede_pending: {target_environment, same_branch_only, cancel_in_progress}.",
 	}
 	resp.Schema = schema.Schema{
 		Description: "A project release policy (guardrail). Import with `<organisation>/<project>/<name>`.",
