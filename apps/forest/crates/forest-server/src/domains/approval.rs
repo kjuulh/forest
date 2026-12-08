@@ -2,13 +2,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// A plan stage parks at most once per intent and resolves once, so the
-/// stream holds a request and one outcome and has no snapshot.
+/// A plan stage parks once per intent, a deploy environment waits on
+/// approval policies once per intent, and each resolves once, so the stream
+/// holds a request and one outcome and has no snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, mire::EventData)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[mire(entity = "forest-approval")]
 pub enum ApprovalEvent {
     Requested {
+        #[serde(default)]
+        kind: ApprovalKind,
         organisation: String,
         project: String,
         intent_id: Uuid,
@@ -40,6 +43,23 @@ pub enum ApprovalEvent {
     },
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    #[default]
+    Plan,
+    Policy,
+}
+
+impl ApprovalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Policy => "policy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseReason {
@@ -47,6 +67,7 @@ pub enum CloseReason {
     Stale,
     Cancelled,
     Finished,
+    Waived,
 }
 
 impl CloseReason {
@@ -56,6 +77,7 @@ impl CloseReason {
             Self::Stale => "stale",
             Self::Cancelled => "cancelled",
             Self::Finished => "finished",
+            Self::Waived => "waived",
         }
     }
 }
@@ -96,8 +118,13 @@ pub fn plan_stream_id(intent_id: Uuid, stage_id: &str) -> String {
     format!("{intent_id}/plan/{stage_id}")
 }
 
+pub fn policy_stream_id(intent_id: Uuid, environment: &str) -> String {
+    format!("{intent_id}/policy/{environment}")
+}
+
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
+    pub kind: ApprovalKind,
     pub organisation: String,
     pub project: String,
     pub intent_id: Uuid,
@@ -142,6 +169,7 @@ impl mire::Command for ApprovalCommand {
         let event = match (self, state.state) {
             (ApprovalCommand::Request { request, at }, ApprovalState::NonExistent) => {
                 ApprovalEvent::Requested {
+                    kind: request.kind,
                     organisation: request.organisation,
                     project: request.project,
                     intent_id: request.intent_id,

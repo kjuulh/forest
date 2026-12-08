@@ -35,7 +35,7 @@ Neither raises a notification or an org event when it starts waiting. `pipeline/
 
 - **Stream.** A new aggregate, category `forest-approval`, one stream per wait:
   - `{intent}/plan/{stage}` for a plan stage;
-  - `{intent}/policy/{environment}/{policy}` for an approval policy.
+  - `{intent}/policy/{environment}` for a deploy stage waiting on approval policies. Decisions are counted per intent and environment across that environment's approval policies, so one wait covers them all.
 
   Within one intent a plan stage parks at most once, and a re-plan is a new release with a new intent, so the stream id is the whole idempotency key. A stream holds a handful of events, so no snapshot is needed.
 - **Events.**
@@ -116,10 +116,17 @@ All are authorised before the query (`grpc/authorize.rs`) and scoped to one org:
 
 Accepted by Kasper on 8 December 2026.
 
-**Built:** plan-stage approvals on the `forest-approval` stream (`domains/approval.rs`, `services/approvals.rs`).
+**Built:** plan-stage and approval-policy approvals on the `forest-approval` stream (`domains/approval.rs`, `services/approvals.rs`).
+- A deploy stage the coordinator holds back on approval policies is requested with `kind = policy`.
+  - When it proceeds with its approvals met, it is approved by the last approving decision.
+  - When it proceeds because its policy was disabled, retargeted or lowered first, it is closed as `waived`.
+  - When the stage fails, is superseded or its intent ends, it is closed.
+  - A rejecting decision never blocks or fails the stage, so a policy approval is never `rejected`; it stays open.
+  - A wait nobody approves stays open as long as its intent is active, because approving it would still deploy. A newer release to the same environment does not end it today.
+  - Policy decisions themselves stay in `approval_decisions`.
 - The coordinator, approve and reject, and the plan guard's stale and superseded paths call `sync_plan_approvals` in their own transaction.
-- Events: `Requested { organisation, project, intent_id, stage_id, environment, release_slug, approvers, requested_at }`, `Approved`/`Rejected { by, by_user_id, at }` and `Closed { reason, at }`. The kind is the `/plan/` segment of the stream id.
-- Approvals are projected to `approvals`. When an event is first saved, it is announced as an org event: `resource_type = approval`, `resource_id` = `{intent}/plan/{stage}` (the stream id without its category), and `action` = `requested`, `approved`, `rejected` or `closed`. `metadata` carries `intent_id`, `stage_id`, `environment`, and `by` or `reason`.
+- Events: `Requested { kind, organisation, project, intent_id, stage_id, environment, release_slug, approvers, requested_at }`, `Approved`/`Rejected { by, by_user_id, at }` and `Closed { reason: superseded | stale | cancelled | finished | waived, at }`. `kind` is `plan` or `policy`, matching the `/plan/` or `/policy/` segment of the stream id.
+- Approvals are projected to `approvals`. When an event is first saved, it is announced as an org event: `resource_type = approval`, `resource_id` = the stream id without its category, and `action` = `requested`, `approved`, `rejected` or `closed`. `metadata` carries `kind`, `intent_id`, `stage_id`, `environment`, and `by` or `reason`.
 - A rebuild of `approvals` replays through the projection only and announces nothing.
 - Approve now writes `approved_by`.
 - `approvers` on plan stages and approval policies is stored with the pipeline and policy config and checked on save: members' usernames or `admins`; unknown, duplicate and blank names are refused where a person saves a pipeline, policy or org preset, not when a preset is materialised. It is carried through the proto, the CLI (`policy create|update --type approval --approver`), org presets, Forage's pipeline editor and policy forms, and the Terraform provider. `Requested.approvers` stays empty until the approvals read it.
@@ -127,7 +134,7 @@ Accepted by Kasper on 8 December 2026.
 - The org events get a reference entry with `GetApproval`, when Forage starts reading them.
 
 **Planned order**, each a small PR that Kasper merges:
-1. Forest: the `forest-approval` aggregate with its write sites and org events (built), approval-policy waits, `approvers` on plan stages and approval policies (carried through every client), and `GetApproval`.
+1. Forest: the `forest-approval` aggregate with its write sites and org events (built), approval-policy waits (built), `approvers` on plan stages and approval policies (carried through every client), and `GetApproval`.
 2. Forage: approval DMs, the channel thread move, and the preference.
 3. The digest: the Forest setting and scheduler, then Forage delivery.
 4. Forest `PreviewRelease`, the GitHub App permission (Kasper accepts it), the sticky comment, and the shared action's `--context-pr` and head-SHA fix.

@@ -1147,6 +1147,7 @@ async fn replaying_an_approval_neither_moves_it_back_nor_announces() -> anyhow::
     approvals::apply_approval(&id, 2, &closed, &mut conn).await?;
     approvals::apply_approval(&id, 2, &closed, &mut conn).await?;
     let requested = ApprovalEvent::Requested {
+        kind: Default::default(),
         organisation: "ignored".into(),
         project: "ignored".into(),
         intent_id: a,
@@ -1218,6 +1219,168 @@ async fn a_refused_approval_records_nothing() -> anyhow::Result<()> {
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert_eq!(s.approval(a).await, Some(("open".into(), None, None)));
     assert_eq!(s.approval_announcements(a).await, ["requested"]);
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn a_deploy_waiting_on_an_approval_policy_is_an_approval_until_approved() -> anyhow::Result<()>
+{
+    let s = Scene::new().await?;
+    let policy_id = sqlx::query_scalar!(
+        r#"INSERT INTO policies (project_id, name, policy_type, config)
+           VALUES ($1, 'two-eyes', 'approval', $2) RETURNING id"#,
+        s.project_id,
+        serde_json::json!({ "target_environment": s.environment, "required_approvals": 1 }),
+    )
+    .fetch_one(&s.f.db)
+    .await?;
+    let a = Uuid::now_v7();
+    sqlx::query!(
+        r#"INSERT INTO release_intents
+               (id, artifact, annotation_id, project_id, status, stages, stage_states)
+           VALUES ($1, $2, $3, $4, 'ACTIVE', $5, $6)"#,
+        a,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        s.project_id,
+        serde_json::json!({
+            "deploy": { "type": "deploy", "environment": s.environment, "depends_on": [] }
+        }),
+        serde_json::json!({ "deploy": { "status": "PENDING" } }),
+    )
+    .execute(&s.f.db)
+    .await?;
+    let id = format!("{a}/policy/{}", s.environment);
+    let row = |db: sqlx::PgPool, id: String| async move {
+        sqlx::query!(
+            "SELECT kind, stage_id, status, resolved_by FROM approvals WHERE id = $1",
+            id,
+        )
+        .fetch_optional(&db)
+        .await
+        .expect("load approval")
+        .map(|r| (r.kind, r.stage_id, r.status, r.resolved_by))
+    };
+
+    s.evaluate(a).await;
+    s.evaluate(a).await;
+    assert_eq!(
+        row(s.f.db.clone(), id.clone()).await,
+        Some(("policy".into(), "deploy".into(), "open".into(), None))
+    );
+
+    sqlx::query!(
+        "INSERT INTO approval_decisions
+             (release_intent_id, policy_id, target_environment, user_id, username, decision)
+         VALUES ($1, $2, $3, $4, 'reviewer', 'approved')",
+        a,
+        policy_id,
+        s.environment,
+        Uuid::now_v7(),
+    )
+    .execute(&s.f.db)
+    .await?;
+    s.evaluate(a).await;
+
+    assert_eq!(
+        row(s.f.db.clone(), id.clone()).await,
+        Some((
+            "policy".into(),
+            "deploy".into(),
+            "approved".into(),
+            Some("reviewer".into())
+        ))
+    );
+    let actions = sqlx::query_scalar!(
+        "SELECT action FROM org_events WHERE resource_type = 'approval' AND resource_id = $1
+          ORDER BY sequence",
+        id,
+    )
+    .fetch_all(&s.f.db)
+    .await?;
+    assert_eq!(actions, ["requested", "approved"]);
+    let kinds = sqlx::query_scalar!(
+        r#"SELECT metadata->>'kind' AS "kind!" FROM org_events
+            WHERE resource_type = 'approval' AND resource_id = $1"#,
+        id,
+    )
+    .fetch_all(&s.f.db)
+    .await?;
+    assert_eq!(kinds, ["policy", "policy"]);
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn a_rejection_leaves_a_policy_wait_open_and_disabling_the_policy_waives_it()
+-> anyhow::Result<()> {
+    let s = Scene::new().await?;
+    let policy_id = sqlx::query_scalar!(
+        r#"INSERT INTO policies (project_id, name, policy_type, config)
+           VALUES ($1, 'two-eyes', 'approval', $2) RETURNING id"#,
+        s.project_id,
+        serde_json::json!({ "target_environment": s.environment, "required_approvals": 1 }),
+    )
+    .fetch_one(&s.f.db)
+    .await?;
+    let a = Uuid::now_v7();
+    sqlx::query!(
+        r#"INSERT INTO release_intents
+               (id, artifact, annotation_id, project_id, status, stages, stage_states)
+           VALUES ($1, $2, $3, $4, 'ACTIVE', $5, $6)"#,
+        a,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        s.project_id,
+        serde_json::json!({
+            "deploy": { "type": "deploy", "environment": s.environment, "depends_on": [] }
+        }),
+        serde_json::json!({ "deploy": { "status": "PENDING" } }),
+    )
+    .execute(&s.f.db)
+    .await?;
+    let id = format!("{a}/policy/{}", s.environment);
+    let status = |db: sqlx::PgPool, id: String| async move {
+        sqlx::query!(
+            "SELECT status, close_reason, resolved_by FROM approvals WHERE id = $1",
+            id,
+        )
+        .fetch_one(&db)
+        .await
+        .map(|r| (r.status, r.close_reason, r.resolved_by))
+        .expect("load approval")
+    };
+
+    s.evaluate(a).await;
+    sqlx::query!(
+        "INSERT INTO approval_decisions
+             (release_intent_id, policy_id, target_environment, user_id, username, decision)
+         VALUES ($1, $2, $3, $4, 'reviewer', 'rejected')",
+        a,
+        policy_id,
+        s.environment,
+        Uuid::now_v7(),
+    )
+    .execute(&s.f.db)
+    .await?;
+    s.evaluate(a).await;
+    assert_eq!(
+        status(s.f.db.clone(), id.clone()).await,
+        ("open".into(), None, None)
+    );
+
+    sqlx::query!(
+        "UPDATE policies SET enabled = false WHERE id = $1",
+        policy_id
+    )
+    .execute(&s.f.db)
+    .await?;
+    s.evaluate(a).await;
+    assert_eq!(
+        status(s.f.db.clone(), id.clone()).await,
+        ("closed".into(), Some("waived".into()), None)
+    );
 
     s.cleanup().await;
     Ok(())
@@ -1318,6 +1481,14 @@ async fn plan_waits_for_outstanding_plan() -> anyhow::Result<()> {
     a_refused_approval_records_nothing()
         .await
         .context("a refused approval records nothing")?;
+
+    a_deploy_waiting_on_an_approval_policy_is_an_approval_until_approved()
+        .await
+        .context("a deploy waiting on an approval policy is an approval until approved")?;
+
+    a_rejection_leaves_a_policy_wait_open_and_disabling_the_policy_waives_it()
+        .await
+        .context("a rejection leaves a policy wait open and disabling the policy waives it")?;
 
     Ok(())
 }

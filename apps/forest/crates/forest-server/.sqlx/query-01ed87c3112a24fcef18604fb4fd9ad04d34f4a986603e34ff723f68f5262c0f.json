@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT stage_id FROM approvals WHERE intent_id = $1 AND status = 'open'",
+  "query": "SELECT stage_id FROM approvals\n          WHERE intent_id = $1 AND status = 'open' AND kind = 'plan'",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "8024089add028c7e8792ea04c39fd2c7a039d8d73f8ae4186df4e987bc8ebf89"
+  "hash": "01ed87c3112a24fcef18604fb4fd9ad04d34f4a986603e34ff723f68f5262c0f"
 }

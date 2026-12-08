@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT organisation, project, intent_id, stage_id, environment FROM approvals WHERE id = $1",
+  "query": "SELECT organisation, project, intent_id, stage_id, environment, kind\n           FROM approvals WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,17 @@
             "name": "environment"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approvals",
+            "name": "kind"
+          }
+        }
       }
     ],
     "parameters": {
@@ -69,8 +80,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "d1a95ffdcbaf60e33a48b8f068918ee0a6a038ad01786bdfe0caff4e5265887e"
+  "hash": "336acffc00114871e17af1d9aef1c5e22ffe0fbf26ada40ca05bc9961b60a93e"
 }

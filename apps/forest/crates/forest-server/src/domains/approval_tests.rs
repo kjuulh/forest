@@ -7,6 +7,7 @@ use super::*;
 fn request() -> ApprovalCommand {
     ApprovalCommand::Request {
         request: ApprovalRequest {
+            kind: ApprovalKind::Plan,
             organisation: "understory".into(),
             project: "infra".into(),
             intent_id: Uuid::now_v7(),
@@ -100,4 +101,25 @@ fn a_resolved_approval_is_not_requested_again() {
     );
     assert!(run(&mut state, request()).is_empty());
     assert_eq!(state.state, ApprovalState::Closed);
+}
+
+#[test]
+fn a_request_recorded_before_kinds_existed_is_a_plan_approval() {
+    let event: ApprovalEvent = serde_json::from_value(serde_json::json!({
+        "type": "requested",
+        "organisation": "understory",
+        "project": "infra",
+        "intent_id": Uuid::now_v7(),
+        "stage_id": "plan-prod",
+        "environment": "prod",
+        "requested_at": Utc::now(),
+    }))
+    .expect("decode");
+    assert!(matches!(
+        event,
+        ApprovalEvent::Requested {
+            kind: ApprovalKind::Plan,
+            ..
+        }
+    ));
 }

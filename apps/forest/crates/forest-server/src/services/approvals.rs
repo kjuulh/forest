@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use mire::Command;
 use serde_json::json;
 use sqlx::PgConnection;
@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 pub use crate::domains::approval::Decider;
 use crate::domains::approval::{
-    Approval, ApprovalCommand, ApprovalEvent, ApprovalRequest, CloseReason, plan_stream_id,
+    Approval, ApprovalCommand, ApprovalEvent, ApprovalKind, ApprovalRequest, CloseReason,
+    plan_stream_id, policy_stream_id,
 };
 use crate::services::release_pipeline::{
     ApprovalStatus, PipelineStages, StageConfig, StageState, StageStates, StageStatus,
@@ -58,6 +59,34 @@ fn wanted(state: Option<&StageState>, intent_active: bool, actor: Option<&Decide
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum PolicyStep {
+    Request,
+    Proceeded,
+    Close(CloseReason),
+}
+
+fn policy_step(
+    state: Option<&StageState>,
+    waiting: bool,
+    open: bool,
+    intent_active: bool,
+) -> Option<PolicyStep> {
+    if waiting && intent_active {
+        return (!open).then_some(PolicyStep::Request);
+    }
+    if !open {
+        return None;
+    }
+    match state.map(|s| s.status) {
+        Some(StageStatus::Active | StageStatus::Succeeded) => Some(PolicyStep::Proceeded),
+        Some(StageStatus::Superseded) => Some(PolicyStep::Close(CloseReason::Superseded)),
+        _ if !intent_active => Some(PolicyStep::Close(CloseReason::Finished)),
+        Some(StageStatus::Pending) | None => None,
+        _ => Some(PolicyStep::Close(CloseReason::Cancelled)),
+    }
+}
+
 /// `actor` is who approved or rejected in this transaction, if anyone did.
 pub async fn sync_plan_approvals(
     scope: &mut mire::TransactionScope<'_>,
@@ -68,7 +97,8 @@ pub async fn sync_plan_approvals(
     actor: Option<&Decider>,
 ) -> anyhow::Result<()> {
     let open: HashSet<String> = sqlx::query_scalar!(
-        "SELECT stage_id FROM approvals WHERE intent_id = $1 AND status = 'open'",
+        "SELECT stage_id FROM approvals
+          WHERE intent_id = $1 AND status = 'open' AND kind = 'plan'",
         intent_id,
     )
     .fetch_all(&mut **scope.tx())
@@ -97,7 +127,107 @@ pub async fn sync_plan_approvals(
     }
     due.sort_by(|a, b| a.0.cmp(b.0));
 
-    let Some(intent) = sqlx::query!(
+    let Some(intent) = intent_facts(scope, intent_id).await? else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    for (stage_id, environment, wanted) in due {
+        let command = command(
+            wanted,
+            ApprovalKind::Plan,
+            &intent,
+            intent_id,
+            stage_id,
+            environment,
+            now,
+        );
+        record(scope, &plan_stream_id(intent_id, stage_id), command).await?;
+    }
+    Ok(())
+}
+
+/// `waiting` holds the deploy stages this pass held back on approval
+/// policies.
+pub async fn sync_policy_approvals(
+    scope: &mut mire::TransactionScope<'_>,
+    intent_id: Uuid,
+    stages: &PipelineStages,
+    stage_states: &StageStates,
+    waiting: &HashSet<String>,
+    intent_active: bool,
+) -> anyhow::Result<()> {
+    let open: HashSet<String> = sqlx::query_scalar!(
+        "SELECT stage_id FROM approvals
+          WHERE intent_id = $1 AND status = 'open' AND kind = 'policy'",
+        intent_id,
+    )
+    .fetch_all(&mut **scope.tx())
+    .await
+    .context("load open policy approvals")?
+    .into_iter()
+    .collect();
+    if open.is_empty() && waiting.is_empty() {
+        return Ok(());
+    }
+
+    let mut due: Vec<(&String, &String, Wanted)> = Vec::new();
+    for (stage_id, def) in stages {
+        let StageConfig::Deploy { environment } = &def.config else {
+            continue;
+        };
+        let step = policy_step(
+            stage_states.get(stage_id),
+            waiting.contains(stage_id),
+            open.contains(stage_id),
+            intent_active,
+        );
+        let wanted = match step {
+            None => continue,
+            Some(PolicyStep::Request) => Wanted::Request,
+            Some(PolicyStep::Close(reason)) => Wanted::Close(reason),
+            Some(PolicyStep::Proceeded) => match approval_met(scope, intent_id, environment).await?
+            {
+                true => Wanted::Approve(last_approver(scope, intent_id, environment).await?),
+                false => Wanted::Close(CloseReason::Waived),
+            },
+        };
+        due.push((stage_id, environment, wanted));
+    }
+    if due.is_empty() {
+        return Ok(());
+    }
+    due.sort_by(|a, b| a.0.cmp(b.0));
+
+    let Some(intent) = intent_facts(scope, intent_id).await? else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    for (stage_id, environment, wanted) in due {
+        let command = command(
+            wanted,
+            ApprovalKind::Policy,
+            &intent,
+            intent_id,
+            stage_id,
+            environment,
+            now,
+        );
+        record(scope, &policy_stream_id(intent_id, environment), command).await?;
+    }
+    Ok(())
+}
+
+struct IntentFacts {
+    organisation: String,
+    project: String,
+    slug: Option<String>,
+}
+
+async fn intent_facts(
+    scope: &mut mire::TransactionScope<'_>,
+    intent_id: Uuid,
+) -> anyhow::Result<Option<IntentFacts>> {
+    let row = sqlx::query!(
         r#"SELECT p.organisation, p.project, a.slug AS "slug?"
            FROM release_intents ri
            JOIN projects p ON p.id = ri.project_id
@@ -107,47 +237,110 @@ pub async fn sync_plan_approvals(
     )
     .fetch_optional(&mut **scope.tx())
     .await
-    .context("load the intent's project")?
-    else {
+    .context("load the intent's project")?;
+    if row.is_none() {
         tracing::warn!(%intent_id, "approvals not recorded: the intent's project is gone");
-        return Ok(());
-    };
+    }
+    Ok(row.map(|r| IntentFacts {
+        organisation: r.organisation,
+        project: r.project,
+        slug: r.slug,
+    }))
+}
 
-    let now = Utc::now();
-    for (stage_id, environment, wanted) in due {
-        let command = match wanted {
-            Wanted::Request => ApprovalCommand::Request {
-                request: ApprovalRequest {
-                    organisation: intent.organisation.clone(),
-                    project: intent.project.clone(),
-                    intent_id,
-                    stage_id: stage_id.clone(),
-                    environment: environment.clone(),
-                    release_slug: intent.slug.clone(),
-                    approvers: Vec::new(),
-                },
-                at: now,
+async fn approval_met(
+    scope: &mut mire::TransactionScope<'_>,
+    intent_id: Uuid,
+    environment: &str,
+) -> anyhow::Result<bool> {
+    let row = sqlx::query!(
+        r#"SELECT
+               (SELECT max(COALESCE((p.config->>'required_approvals')::bigint, 1))
+                  FROM policies p JOIN release_intents ri ON ri.project_id = p.project_id
+                 WHERE ri.id = $1 AND p.enabled AND p.policy_type = 'approval'
+                   AND p.config->>'target_environment' = $2) AS required,
+               (SELECT count(*) FROM approval_decisions
+                 WHERE release_intent_id = $1 AND target_environment = $2
+                   AND decision = 'approved') AS "approved!""#,
+        intent_id,
+        environment,
+    )
+    .fetch_one(&mut **scope.tx())
+    .await
+    .context("count approvals")?;
+    Ok(row
+        .required
+        .is_some_and(|required| row.approved >= required))
+}
+
+async fn last_approver(
+    scope: &mut mire::TransactionScope<'_>,
+    intent_id: Uuid,
+    environment: &str,
+) -> anyhow::Result<Option<Decider>> {
+    let row = sqlx::query!(
+        "SELECT user_id, username FROM approval_decisions
+          WHERE release_intent_id = $1 AND target_environment = $2 AND decision = 'approved'
+          ORDER BY created_at DESC LIMIT 1",
+        intent_id,
+        environment,
+    )
+    .fetch_optional(&mut **scope.tx())
+    .await
+    .context("load the last approver")?;
+    Ok(row.map(|r| Decider {
+        username: r.username,
+        user_id: Some(r.user_id),
+    }))
+}
+
+fn command(
+    wanted: Wanted,
+    kind: ApprovalKind,
+    intent: &IntentFacts,
+    intent_id: Uuid,
+    stage_id: &str,
+    environment: &str,
+    at: DateTime<Utc>,
+) -> ApprovalCommand {
+    match wanted {
+        Wanted::Request => ApprovalCommand::Request {
+            request: ApprovalRequest {
+                kind,
+                organisation: intent.organisation.clone(),
+                project: intent.project.clone(),
+                intent_id,
+                stage_id: stage_id.to_string(),
+                environment: environment.to_string(),
+                release_slug: intent.slug.clone(),
+                approvers: Vec::new(),
             },
-            Wanted::Approve(by) => ApprovalCommand::Approve { by, at: now },
-            Wanted::Reject(by) => ApprovalCommand::Reject { by, at: now },
-            Wanted::Close(reason) => ApprovalCommand::Close { reason, at: now },
-        };
+            at,
+        },
+        Wanted::Approve(by) => ApprovalCommand::Approve { by, at },
+        Wanted::Reject(by) => ApprovalCommand::Reject { by, at },
+        Wanted::Close(reason) => ApprovalCommand::Close { reason, at },
+    }
+}
 
-        let id = plan_stream_id(intent_id, stage_id);
-        let mut root = scope.load_or_default::<Approval>(&id).await?;
-        let events = command
-            .handle(&root.state)
-            .unwrap_or_else(|never| match never {});
-        if events.is_empty() {
-            continue;
-        }
-        let base = root.version;
-        root.record_many(events.clone());
-        scope.save(&mut root).await?;
-        for (offset, event) in events.iter().enumerate() {
-            apply_approval(&id, base + 1 + offset as i64, event, scope.tx()).await?;
-            announce(&id, event, scope.tx()).await?;
-        }
+async fn record(
+    scope: &mut mire::TransactionScope<'_>,
+    id: &str,
+    command: ApprovalCommand,
+) -> anyhow::Result<()> {
+    let mut root = scope.load_or_default::<Approval>(id).await?;
+    let events = command
+        .handle(&root.state)
+        .unwrap_or_else(|never| match never {});
+    if events.is_empty() {
+        return Ok(());
+    }
+    let base = root.version;
+    root.record_many(events.clone());
+    scope.save(&mut root).await?;
+    for (offset, event) in events.iter().enumerate() {
+        apply_approval(id, base + 1 + offset as i64, event, scope.tx()).await?;
+        announce(id, event, scope.tx()).await?;
     }
     Ok(())
 }
@@ -162,6 +355,7 @@ pub async fn apply_approval(
 ) -> anyhow::Result<()> {
     match event {
         ApprovalEvent::Requested {
+            kind,
             organisation,
             project,
             intent_id,
@@ -174,8 +368,8 @@ pub async fn apply_approval(
             sqlx::query!(
                 r#"INSERT INTO approvals
                        (id, organisation, project, intent_id, stage_id, environment,
-                        release_slug, approvers, status, requested_at, stream_version)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10)
+                        release_slug, approvers, status, requested_at, stream_version, kind)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10, $11)
                    ON CONFLICT (id) DO UPDATE SET
                        status = EXCLUDED.status,
                        approvers = EXCLUDED.approvers,
@@ -191,6 +385,7 @@ pub async fn apply_approval(
                 approvers,
                 requested_at,
                 stream_version,
+                kind.as_str(),
             )
             .execute(&mut *conn)
             .await
@@ -239,7 +434,8 @@ pub async fn apply_approval(
 
 async fn announce(id: &str, event: &ApprovalEvent, conn: &mut PgConnection) -> anyhow::Result<()> {
     let row = sqlx::query!(
-        "SELECT organisation, project, intent_id, stage_id, environment FROM approvals WHERE id = $1",
+        "SELECT organisation, project, intent_id, stage_id, environment, kind
+           FROM approvals WHERE id = $1",
         id,
     )
     .fetch_one(&mut *conn)
@@ -247,6 +443,7 @@ async fn announce(id: &str, event: &ApprovalEvent, conn: &mut PgConnection) -> a
     .context("load approval to announce")?;
 
     let mut metadata = json!({
+        "kind": row.kind,
         "intent_id": row.intent_id.to_string(),
         "stage_id": row.stage_id,
         "environment": row.environment,

@@ -70,3 +70,46 @@ fn a_wait_that_ends_without_a_decision_is_cancelled_or_finished() {
         Wanted::Close(CloseReason::Finished)
     );
 }
+
+#[test]
+fn a_held_back_deploy_is_requested_once() {
+    let s = stage(StageStatus::Pending, None);
+    assert_eq!(
+        policy_step(Some(&s), true, false, true),
+        Some(PolicyStep::Request)
+    );
+    assert_eq!(policy_step(Some(&s), true, true, true), None);
+    assert_eq!(policy_step(Some(&s), false, true, true), None);
+    assert_eq!(policy_step(Some(&s), false, false, true), None);
+}
+
+#[test]
+fn a_waiting_deploy_resolves_by_how_its_stage_moved() {
+    let cases = [
+        (StageStatus::Active, true, Some(PolicyStep::Proceeded)),
+        (StageStatus::Succeeded, true, Some(PolicyStep::Proceeded)),
+        (
+            StageStatus::Superseded,
+            true,
+            Some(PolicyStep::Close(CloseReason::Superseded)),
+        ),
+        (
+            StageStatus::Failed,
+            true,
+            Some(PolicyStep::Close(CloseReason::Cancelled)),
+        ),
+        (
+            StageStatus::Pending,
+            false,
+            Some(PolicyStep::Close(CloseReason::Finished)),
+        ),
+    ];
+    for (status, intent_active, expected) in cases {
+        let s = stage(status, None);
+        assert_eq!(
+            policy_step(Some(&s), false, true, intent_active),
+            expected,
+            "{status:?}"
+        );
+    }
+}

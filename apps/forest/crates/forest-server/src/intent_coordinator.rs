@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::State;
-use crate::services::approvals::sync_plan_approvals;
+use crate::services::approvals::{sync_plan_approvals, sync_policy_approvals};
 use crate::services::policy_decisions::{
     Decided, PlanStage, PolicyDecisionsState, Site, StageToDecide,
 };
@@ -473,6 +473,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     }
 
     let ready = find_ready_stages(&stages, &stage_states);
+    let mut awaiting_policy_approval: HashSet<String> = HashSet::new();
 
     for stage_id in &ready {
         let Some(stage_def) = stages.get(stage_id) else {
@@ -531,6 +532,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     check_approval_policies(tx, &intent.project_id, intent_id, environment).await?;
                 if let Some(reason) = approval_blocked {
                     tracing::debug!(%intent_id, stage_id, environment, "coordinator: deploy stage blocked by approval — {reason}");
+                    awaiting_policy_approval.insert(stage_id.clone());
                     continue;
                 }
 
@@ -942,6 +944,15 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         &stage_states,
         intent_status == "ACTIVE",
         None,
+    )
+    .await?;
+    sync_policy_approvals(
+        &mut scope,
+        intent_id,
+        &stages,
+        &stage_states,
+        &awaiting_policy_approval,
+        intent_status == "ACTIVE",
     )
     .await?;
     scope.commit().await?;
