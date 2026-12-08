@@ -1567,7 +1567,7 @@ impl TerraformV1Destination {
         let staged = self.stage(release, destination).await?;
 
         for dir in &staged.dirs {
-            run_command(logger, destination, dir, &env, &["init", "-input=false"])
+            init(logger, destination, dir, &env)
                 .await
                 .context("terraform init")?;
 
@@ -1632,7 +1632,7 @@ async fn replan_roots(
 
     let mut remaining = 0;
     for dir in dirs {
-        run_command(logger, destination, dir, env, &["init", "-input=false"])
+        init(logger, destination, dir, env)
             .await
             .context("terraform init")?;
         let (code, _) = run_command_status(logger, destination, dir, env, &plan_args)
@@ -1701,7 +1701,7 @@ async fn plan_roots(
     let mut outputs = Vec::new();
     let mut saved = Vec::new();
     for dir in dirs {
-        run_command(logger, destination, dir, env, &["init", "-input=false"])
+        init(logger, destination, dir, env)
             .await
             .context("terraform init")?;
 
@@ -1784,9 +1784,14 @@ async fn stage_saved_roots(
             .await
             .context("restore saved plan")?;
 
-        run_command(logger, destination, dir, env, &["init", "-input=false"])
+        let args: &[&str] = if plan.lock_file.is_some() {
+            &["init", "-input=false", "-lockfile=readonly"]
+        } else {
+            &["init", "-input=false"]
+        };
+        run_command(logger, destination, dir, env, args)
             .await
-            .context("terraform init")?;
+            .context("terraform init with the approved plan's lock file")?;
 
         plans.push(show_plan(destination, dir, env).await?);
     }
@@ -2039,6 +2044,17 @@ async fn run_command_status(
     tf_envs: &[(&str, String)],
     args: &[&str],
 ) -> anyhow::Result<(i32, String)> {
+    run_command_captured(logger, destination, path, tf_envs, args, false).await
+}
+
+async fn run_command_captured(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    path: &std::path::Path,
+    tf_envs: &[(&str, String)],
+    args: &[&str],
+    capture_stderr: bool,
+) -> anyhow::Result<(i32, String)> {
     tracing::debug!(path =% path.display(), "running terraform {} (capture)", args.join(" "));
 
     crate::release_drain::ensure_not_interrupted()?;
@@ -2072,21 +2088,32 @@ async fn run_command_status(
             }
         })
     });
-    if let Some(stderr) = proc.stderr.take() {
+    let stderr_task = proc.stderr.take().map(|stderr| {
         let logger = logger.clone();
+        let captured = captured.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stderr(&line);
+                if capture_stderr {
+                    let mut buf = captured.lock().await;
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&logger.mask(&line));
+                }
             }
-        });
-    }
+        })
+    });
 
     let exit = crate::release_drain::wait_interruptible(&mut proc)
         .await
         .context("terraform failed")?;
     if let Some(task) = stdout_task {
+        let _ = task.await;
+    }
+    if capture_stderr && let Some(task) = stderr_task {
         let _ = task.await;
     }
 
@@ -2111,7 +2138,7 @@ async fn drift_roots(
 
     let mut reports = Vec::new();
     for dir in dirs {
-        run_command(logger, destination, dir, env, &["init", "-input=false"])
+        init(logger, destination, dir, env)
             .await
             .context("terraform init")?;
 
@@ -2134,6 +2161,121 @@ async fn drift_roots(
         });
     }
     Ok(reports)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockFilePolicy {
+    Require,
+    Warn,
+}
+
+const LOCK_FILE_POLICY_KEY: &str = "terraform_lock_file";
+
+fn lock_file_policy(destination: &Destination) -> anyhow::Result<LockFilePolicy> {
+    match destination
+        .metadata
+        .get(LOCK_FILE_POLICY_KEY)
+        .map(|v| v.trim())
+        .unwrap_or_default()
+    {
+        "require" => Ok(LockFilePolicy::Require),
+        "" | "warn" => Ok(LockFilePolicy::Warn),
+        other => anyhow::bail!(
+            "destination '{}' sets {LOCK_FILE_POLICY_KEY} = \"{other}\"; use \"require\" or \"warn\"",
+            destination.name
+        ),
+    }
+}
+
+const LOCK_FILE_HOW_TO: &str = "commit one generated with `tofu providers lock \
+     -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64` next to the root's \
+     `terraform` block (Forest docs: guides/lock-terraform-providers)";
+
+/// The error OpenTofu gives under `-lockfile=readonly` when the lock lists
+/// other providers than the root needs. Hash additions pass; wrong hashes and
+/// versions outside the constraints fail plain `init` as well.
+const LOCK_DIFFERS: &str = "Provider dependency changes detected";
+
+enum ReadonlyInit {
+    Done,
+    LockDiffers,
+    Failed(i32),
+}
+
+async fn init_readonly(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<ReadonlyInit> {
+    let (code, output) = run_command_captured(
+        logger,
+        destination,
+        dir,
+        env,
+        &["init", "-input=false", "-lockfile=readonly"],
+        true,
+    )
+    .await?;
+    Ok(match code {
+        0 => ReadonlyInit::Done,
+        _ if output.contains(LOCK_DIFFERS) => ReadonlyInit::LockDiffers,
+        code => ReadonlyInit::Failed(code),
+    })
+}
+
+/// Fails under `require` when the root has no lock file or the lock lists
+/// other providers than the root needs; under `warn` both are only logged.
+/// Any other init failure fails under either setting.
+async fn init(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<()> {
+    let policy = lock_file_policy(destination)?;
+    let committed = tokio::fs::try_exists(dir.join(LOCK_FILE))
+        .await
+        .unwrap_or(false);
+
+    if !committed {
+        if policy == LockFilePolicy::Require {
+            anyhow::bail!(
+                "this terraform root has no {LOCK_FILE}, and destination '{}' requires one \
+                 ({LOCK_FILE_POLICY_KEY} = \"require\"): {LOCK_FILE_HOW_TO}",
+                destination.name
+            );
+        }
+        logger.log_stderr(&format!(
+            "forest: warning: this terraform root commits no {LOCK_FILE}, so init installs \
+             the newest provider versions its constraints allow. Destination '{}' will \
+             refuse that once it sets {LOCK_FILE_POLICY_KEY} = \"require\": {LOCK_FILE_HOW_TO}",
+            destination.name
+        ));
+        return run_command(logger, destination, dir, env, &["init", "-input=false"]).await;
+    }
+
+    match init_readonly(logger, destination, dir, env).await? {
+        ReadonlyInit::Done => Ok(()),
+        ReadonlyInit::Failed(code) => anyhow::bail!("terraform init failed: {code}"),
+        ReadonlyInit::LockDiffers if policy == LockFilePolicy::Require => anyhow::bail!(
+            "the committed {LOCK_FILE} lists other providers than this root uses (one \
+             missing, one it no longer needs, or a registry.terraform.io entry OpenTofu \
+             rewrites), and destination '{}' refuses to change it ({LOCK_FILE_POLICY_KEY} = \
+             \"require\"): {LOCK_FILE_HOW_TO}",
+            destination.name
+        ),
+        ReadonlyInit::LockDiffers => {
+            logger.log_stderr(&format!(
+                "forest: warning: the committed {LOCK_FILE} lists other providers than this \
+                 root uses (the init error above). Continuing with an init that rewrites it; \
+                 once destination '{}' sets {LOCK_FILE_POLICY_KEY} = \"require\", this release \
+                 fails here: {LOCK_FILE_HOW_TO}",
+                destination.name
+            ));
+            run_command(logger, destination, dir, env, &["init", "-input=false"]).await
+        }
+    }
 }
 
 async fn run_command(
@@ -2214,8 +2356,7 @@ async fn command(
     }
 
     if let Some(cache) = plugin_cache_dir().await {
-        cmd.env("TF_PLUGIN_CACHE_DIR", cache)
-            .env("TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE", "true");
+        cmd.env("TF_PLUGIN_CACHE_DIR", cache);
     }
 
     let bundled = std::env::var_os("FOREST_TERRAFORM_BUNDLED_PROVIDERS")
@@ -2428,6 +2569,19 @@ impl DestinationEdge for TerraformV1Destination {
                 required: false,
                 field_type: "text".into(),
                 default_value: String::new(),
+                sensitive: false,
+            },
+            forest_models::MetadataFieldSchema {
+                name: LOCK_FILE_POLICY_KEY.into(),
+                label: "Lock file".into(),
+                description: "\"require\": every Terraform root must commit a \
+                              .terraform.lock.hcl that init leaves unchanged, or the release \
+                              fails. \"warn\" (the default) reports a missing or mismatched \
+                              lock file in the release log and lets init resolve providers."
+                    .into(),
+                required: false,
+                field_type: "text".into(),
+                default_value: "warn".into(),
                 sensitive: false,
             },
             forest_models::MetadataFieldSchema {
@@ -2731,6 +2885,142 @@ mod tests {
                 description: String::new(),
                 fields: vec![],
             },
+        }
+    }
+
+    #[test]
+    fn the_lock_file_policy_defaults_to_warn_and_refuses_anything_unknown() {
+        let policy = |v: &[(&str, &str)]| lock_file_policy(&destination_with(v));
+        assert_eq!(policy(&[]).unwrap(), LockFilePolicy::Warn);
+        assert_eq!(
+            policy(&[("terraform_lock_file", "warn")]).unwrap(),
+            LockFilePolicy::Warn
+        );
+        assert_eq!(
+            policy(&[("terraform_lock_file", " require ")]).unwrap(),
+            LockFilePolicy::Require
+        );
+        assert!(policy(&[("terraform_lock_file", "required")]).is_err());
+    }
+
+    fn root_with_lock(lock: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.tf"),
+            "resource \"terraform_data\" \"x\" {}\n",
+        )
+        .unwrap();
+        if let Some(lock) = lock {
+            std::fs::write(dir.path().join(LOCK_FILE), lock).unwrap();
+        }
+        dir
+    }
+
+    /// Locks a provider the root does not use, which `init` would remove.
+    const STALE_LOCK: &str = r#"provider "registry.opentofu.org/hashicorp/random" {
+  version = "3.9.1"
+  hashes = [
+    "zh:0000000000000000000000000000000000000000000000000000000000000000",
+  ]
+}
+"#;
+
+    const REQUIRE: &[(&str, &str)] = &[("terraform_lock_file", "require")];
+
+    #[tokio::test]
+    async fn require_refuses_a_root_without_a_lock_file_before_terraform_runs() {
+        let root = root_with_lock(None);
+        let error = init(
+            &DestinationLogger::detached(),
+            &destination_with(REQUIRE),
+            root.path(),
+            &[],
+        )
+        .await
+        .expect_err("no lock file");
+
+        assert!(
+            format!("{error:#}").contains("has no .terraform.lock.hcl"),
+            "{error:#}"
+        );
+        assert!(!root.path().join(".terraform").exists(), "terraform ran");
+    }
+
+    #[tokio::test]
+    async fn require_fails_init_when_the_lock_file_does_not_match() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let root = root_with_lock(Some(STALE_LOCK));
+        let error = init(
+            &DestinationLogger::detached(),
+            &destination_with(REQUIRE),
+            root.path(),
+            &[],
+        )
+        .await
+        .expect_err("a lock init would change");
+
+        assert!(
+            format!("{error:#}").contains("lists other providers"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(LOCK_FILE)).unwrap(),
+            STALE_LOCK,
+            "the committed lock was changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_accepts_a_lock_file_init_leaves_alone() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let root = root_with_lock(Some("# no providers\n"));
+        init(
+            &DestinationLogger::detached(),
+            &destination_with(REQUIRE),
+            root.path(),
+            &[],
+        )
+        .await
+        .expect("a matching lock initialises");
+    }
+
+    #[tokio::test]
+    async fn the_deploy_stage_refuses_a_plan_lock_that_lists_other_providers() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = DestinationLogger::detached();
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+
+        let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
+        let (_, mut saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
+            .await
+            .expect("plan");
+        saved[0].lock_file = Some(STALE_LOCK.to_string());
+
+        let (apply_root, apply_dirs) = lay_out(state.path(), "approved");
+        stage_saved_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
+            .await
+            .expect_err("a lock the plan stage did not use");
+        assert_eq!(state_output(state.path()), None, "nothing was applied");
+    }
+
+    #[tokio::test]
+    async fn warn_lets_a_mismatched_or_missing_lock_file_through() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        for lock in [Some(STALE_LOCK), None] {
+            let root = root_with_lock(lock);
+            init(
+                &DestinationLogger::detached(),
+                &destination_with(&[]),
+                root.path(),
+                &[],
+            )
+            .await
+            .expect("warn never fails init over the lock file");
         }
     }
 

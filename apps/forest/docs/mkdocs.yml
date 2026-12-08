@@ -81,6 +81,7 @@ nav:
       - Operate Organisation Secrets: guides/operate-organisation-secrets.md
       - Manage Forest with Terraform: guides/manage-forest-with-terraform.md
       - Adopting Existing Infrastructure: guides/terraform-adoption.md
+      - Lock Terraform Providers: guides/lock-terraform-providers.md
       - Manage Organisation Secrets: guides/organisation-secrets.md
       - Move Destination Credentials into Secrets: guides/move-destination-secrets.md
       - Send Deployment Events to Dash0: guides/integration-event-sinks.md

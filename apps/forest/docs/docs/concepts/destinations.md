@@ -61,6 +61,25 @@ AWS access comes from the destination's metadata:
 
 A destination with none of these gets no AWS credentials. Through v0.3.19, every run inherited the server's whole environment, including its AWS identity. A destination that relied on that now needs `aws_role_arn`, or `aws_credentials = "server"`.
 
+## Terraform lock files
+
+After v0.3.21, a `forest/terraform@1` destination holds each root to its committed
+`.terraform.lock.hcl`, as its `terraform_lock_file` metadata says:
+
+| `terraform_lock_file` | A root without a lock file | A lock listing other providers than the root uses |
+|---|---|---|
+| `warn`, or unset | warning in the release log; `init` installs the newest versions the constraints allow | warning after `init -lockfile=readonly` fails; a plain `init` rewrites the lock |
+| `require` | the release fails before Terraform runs | `init -lockfile=readonly` fails the release |
+
+"Other providers" means one missing, one the root no longer uses, or a `registry.terraform.io`
+entry, which OpenTofu rewrites. Hashes `init` adds for another platform pass. Wrong hashes, or a
+locked version outside the constraints, fail `init` under either setting. Any other value of
+`terraform_lock_file` fails the release.
+
+Whatever the setting, the deploy stage restores the lock the plan stage used, so it installs exactly
+the providers of the approved plan. [Lock Terraform providers](../guides/lock-terraform-providers.md) has the steps; the decision
+is `docs/decisions/terraform-lock-files.md` in the forest repository.
+
 ## Terraform state
 
 A `forest/terraform@1` destination keeps state in forest-server, behind an
@@ -74,7 +93,7 @@ automatically.
 | `FOREST_TERRAFORM_STALE_LOCK_MINUTES` | Default 15 (flag `--terraform-stale-lock-minutes`). How long a lock with no recorded holder must have been held before a release may clear it; never less than 60 minutes; see [State locks](#state-locks). Forest-server after v0.3.18. |
 | `FOREST_REPLICA_GONE_SECS` | Default 1200, minimum 120 (flag `--replica-gone-secs`). Seconds without a heartbeat after which a server replica that did not shut down cleanly (crash, kill, stall) counts as gone, so the locks its ended releases left can be cleared. `FOREST_REPLICA_NAME` (else `HOSTNAME`) names the replica. Forest-server after v0.3.18. |
 
-| `FOREST_TERRAFORM_PLUGIN_CACHE_DIR` | Provider plugin cache shared by every run, so `init` installs a provider once per server process instead of on every plan and apply. Default `<tmp>/forest/terraform-plugin-cache`; an empty value turns it off. A run's lock file records the cached package's hash, and the deploy stage verifies against it. Nothing prunes old provider versions; the cache is cleared when the server's disk is. |
+| `FOREST_TERRAFORM_PLUGIN_CACHE_DIR` | Provider plugin cache shared by every run, so `init` installs a provider once per server process instead of on every plan and apply. Default `<tmp>/forest/terraform-plugin-cache`; an empty value turns it off. After v0.3.21 a cached provider is used only when the root's lock file already lists its hash; otherwise `init` downloads and verifies it (before, `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE` let any cached package in). Nothing prunes old provider versions; the cache is cleared when the server's disk is. |
 
 Generate one with `openssl rand -base64 32`.
 
