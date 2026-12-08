@@ -1525,19 +1525,27 @@ impl ReleaseService for ReleaseServer {
         )
         .await?;
 
-        let mut tx = self
+        let by = crate::services::approvals::Decider {
+            username: crate::grpc::secrets::actor_label(&self.state.db, &actor).await,
+            user_id: match actor {
+                crate::actor::Actor::User { user_id } => Some(user_id),
+                _ => None,
+            },
+        };
+        let mut scope = self
             .state
-            .db
-            .begin()
+            .event_store
+            .begin_transaction()
             .await
             .context("begin tx")
             .to_internal_error()?;
+        let tx = scope.tx();
 
         let intent = sqlx::query!(
             "SELECT stages, stage_states, status FROM release_intents WHERE id = $1 FOR UPDATE",
             intent_id,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .context("fetch intent")
         .to_internal_error()?
@@ -1595,6 +1603,7 @@ impl ReleaseService for ReleaseServer {
 
         state.approval_status = Some(ApprovalStatus::Approved);
         state.approval_at = Some(chrono::Utc::now().to_rfc3339());
+        state.approved_by = Some(by.username.clone());
 
         let stage_states_json = serde_json::to_value(&stage_states)
             .context("serialize stage_states")
@@ -1605,12 +1614,23 @@ impl ReleaseService for ReleaseServer {
             intent_id,
             stage_states_json,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("update intent")
         .to_internal_error()?;
 
-        tx.commit().await.context("commit").to_internal_error()?;
+        crate::services::approvals::sync_plan_approvals(
+            &mut scope,
+            intent_id,
+            &stages,
+            &stage_states,
+            true,
+            Some(&by),
+        )
+        .await
+        .context("record the approval")
+        .to_internal_error()?;
+        scope.commit().await.context("commit").to_internal_error()?;
 
         let _ = self
             .state
@@ -1657,19 +1677,27 @@ impl ReleaseService for ReleaseServer {
         )
         .await?;
 
-        let mut tx = self
+        let by = crate::services::approvals::Decider {
+            username: crate::grpc::secrets::actor_label(&self.state.db, &actor).await,
+            user_id: match actor {
+                crate::actor::Actor::User { user_id } => Some(user_id),
+                _ => None,
+            },
+        };
+        let mut scope = self
             .state
-            .db
-            .begin()
+            .event_store
+            .begin_transaction()
             .await
             .context("begin tx")
             .to_internal_error()?;
+        let tx = scope.tx();
 
         let intent = sqlx::query!(
             "SELECT stages, stage_states, status FROM release_intents WHERE id = $1 FOR UPDATE",
             intent_id,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .context("fetch intent")
         .to_internal_error()?
@@ -1730,12 +1758,23 @@ impl ReleaseService for ReleaseServer {
             intent_id,
             stage_states_json,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("update intent")
         .to_internal_error()?;
 
-        tx.commit().await.context("commit").to_internal_error()?;
+        crate::services::approvals::sync_plan_approvals(
+            &mut scope,
+            intent_id,
+            &stages,
+            &stage_states,
+            true,
+            Some(&by),
+        )
+        .await
+        .context("record the approval")
+        .to_internal_error()?;
+        scope.commit().await.context("commit").to_internal_error()?;
 
         let _ = self
             .state

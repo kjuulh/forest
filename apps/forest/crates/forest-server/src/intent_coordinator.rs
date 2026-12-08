@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::State;
+use crate::services::approvals::sync_plan_approvals;
 use crate::services::policy_decisions::{
     Decided, PlanStage, PolicyDecisionsState, Site, StageToDecide,
 };
@@ -112,7 +113,8 @@ async fn sweep_active_intents(state: &State) -> anyhow::Result<()> {
 }
 
 pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
-    let mut tx = state.db.begin().await?;
+    let mut scope = state.event_store.begin_transaction().await?;
+    let tx = scope.tx();
 
     let intent = sqlx::query!(
         "SELECT id, artifact, project_id, annotation_id, stages, stage_states, status
@@ -121,7 +123,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
          FOR UPDATE SKIP LOCKED",
         intent_id,
     )
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
     let Some(intent) = intent else {
@@ -129,7 +131,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     };
 
     if intent.stages.is_none() || intent.status != "ACTIVE" {
-        tx.commit().await?;
+        scope.commit().await?;
         return Ok(());
     }
 
@@ -149,7 +151,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
          WHERE release_intent_id = $1",
         intent_id,
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
 
     let mut releases_by_stage: HashMap<String, Vec<ReleaseRow>> = HashMap::new();
@@ -480,7 +482,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         match &stage_def.config {
             StageConfig::Deploy { environment } => {
                 let branch_blocked = check_branch_policies(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -506,13 +508,9 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     continue;
                 }
 
-                let soak_blocked = check_soak_time_policies(
-                    &mut tx,
-                    &intent.project_id,
-                    &intent.artifact,
-                    environment,
-                )
-                .await?;
+                let soak_blocked =
+                    check_soak_time_policies(tx, &intent.project_id, &intent.artifact, environment)
+                        .await?;
 
                 if let Some(reason) = soak_blocked {
                     tracing::debug!(
@@ -530,15 +528,14 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 }
 
                 let approval_blocked =
-                    check_approval_policies(&mut tx, &intent.project_id, intent_id, environment)
-                        .await?;
+                    check_approval_policies(tx, &intent.project_id, intent_id, environment).await?;
                 if let Some(reason) = approval_blocked {
                     tracing::debug!(%intent_id, stage_id, environment, "coordinator: deploy stage blocked by approval — {reason}");
                     continue;
                 }
 
                 let resolved = resolve_stage_destinations(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -584,7 +581,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         intent.artifact,
                         stage_id.as_str(),
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     sqlx::query!(
@@ -593,7 +590,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         ) VALUES ($1, 'release.requested', '{}')",
                         rid,
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     release_ids.push(rid.to_string());
@@ -697,7 +694,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             }
             StageConfig::Plan { environment, .. } => {
                 let branch_blocked = check_branch_policies(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -723,13 +720,9 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     continue;
                 }
 
-                let soak_blocked = check_soak_time_policies(
-                    &mut tx,
-                    &intent.project_id,
-                    &intent.artifact,
-                    environment,
-                )
-                .await?;
+                let soak_blocked =
+                    check_soak_time_policies(tx, &intent.project_id, &intent.artifact, environment)
+                        .await?;
 
                 if let Some(reason) = soak_blocked {
                     tracing::debug!(
@@ -747,7 +740,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 }
 
                 let resolved = resolve_stage_destinations(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -793,7 +786,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         intent.artifact,
                         stage_id.as_str(),
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     sqlx::query!(
@@ -802,7 +795,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         ) VALUES ($1, 'release.requested', '{}')",
                         rid,
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     release_ids.push(rid.to_string());
@@ -874,14 +867,14 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         intent_status,
         next_eval,
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     let org_project = sqlx::query!(
         "SELECT organisation, project FROM projects WHERE id = $1",
         intent.project_id,
     )
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
     if let Some(ref op) = org_project {
@@ -909,7 +902,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             meta.insert("stage_status".into(), status_str.into());
 
             crate::services::event_bus::EventBus::record(
-                &mut tx,
+                tx,
                 EventPayload {
                     organisation: op.organisation.clone(),
                     project: op.project.clone(),
@@ -928,7 +921,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             meta.insert("pipeline_status".into(), intent_status.into());
 
             crate::services::event_bus::EventBus::record(
-                &mut tx,
+                tx,
                 EventPayload {
                     organisation: op.organisation.clone(),
                     project: op.project.clone(),
@@ -942,7 +935,16 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         }
     }
 
-    tx.commit().await?;
+    sync_plan_approvals(
+        &mut scope,
+        intent_id,
+        &stages,
+        &stage_states,
+        intent_status == "ACTIVE",
+        None,
+    )
+    .await?;
+    scope.commit().await?;
 
     for rid in &new_release_ids {
         let _ = state

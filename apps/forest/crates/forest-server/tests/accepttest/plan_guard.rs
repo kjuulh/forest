@@ -1,3 +1,4 @@
+use forest_server::services::approvals;
 use forest_server::services::plan_guard;
 use forest_server::services::policy::PolicyRegistryState;
 use forest_server::services::release_event_store::ReleaseEventStoreState;
@@ -5,6 +6,15 @@ use forest_server::services::supersede::{self, Verdict};
 use uuid::Uuid;
 
 use crate::accepttest::fixtures::{Fixture, fixture};
+
+fn authed<T>(token: &str, inner: T) -> tonic::Request<T> {
+    let mut req = tonic::Request::new(inner);
+    req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {token}").parse().expect("metadata"),
+    );
+    req
+}
 
 struct Scene {
     f: Fixture,
@@ -244,6 +254,7 @@ impl Scene {
         let state = self.release_state(release_id).await;
         plan_guard::waits_for_outstanding_plan(
             &self.f.db,
+            &self.f.state.event_store,
             &self.f.state.nats,
             &self.f.state.policy_registry(),
             &state,
@@ -383,6 +394,140 @@ impl Scene {
         .fetch_one(&self.f.db)
         .await
         .expect("count log lines")
+    }
+
+    async fn evaluate(&self, intent: Uuid) {
+        forest_server::intent_coordinator::evaluate(&self.f.state, intent)
+            .await
+            .expect("evaluate intent");
+    }
+
+    async fn sync_approvals(&self, intent: Uuid, actor: Option<&str>) {
+        let actor = actor.map(|username| approvals::Decider {
+            username: username.into(),
+            user_id: None,
+        });
+        let row = sqlx::query!(
+            "SELECT stages, stage_states, status FROM release_intents WHERE id = $1",
+            intent,
+        )
+        .fetch_one(&self.f.db)
+        .await
+        .expect("load intent");
+        let stages = serde_json::from_value(row.stages.expect("stages")).expect("parse stages");
+        let states = serde_json::from_value(row.stage_states.expect("stage states"))
+            .expect("parse stage states");
+        let mut scope = self.f.state.event_store.begin_transaction().await.unwrap();
+        approvals::sync_plan_approvals(
+            &mut scope,
+            intent,
+            &stages,
+            &states,
+            row.status == "ACTIVE",
+            actor.as_ref(),
+        )
+        .await
+        .expect("sync approvals");
+        scope.commit().await.unwrap();
+    }
+
+    async fn approval(&self, intent: Uuid) -> Option<(String, Option<String>, Option<String>)> {
+        sqlx::query!(
+            "SELECT status, close_reason, resolved_by FROM approvals WHERE intent_id = $1",
+            intent,
+        )
+        .fetch_optional(&self.f.db)
+        .await
+        .expect("load approval")
+        .map(|r| (r.status, r.close_reason, r.resolved_by))
+    }
+
+    async fn approval_announcements(&self, intent: Uuid) -> Vec<String> {
+        sqlx::query_scalar!(
+            "SELECT action FROM org_events
+              WHERE resource_type = 'approval' AND resource_id = $1
+              ORDER BY sequence",
+            format!("{intent}/plan/plan-prod"),
+        )
+        .fetch_all(&self.f.db)
+        .await
+        .expect("load approval org events")
+    }
+
+    async fn approval_metadata(&self, intent: Uuid) -> Vec<serde_json::Value> {
+        sqlx::query_scalar!(
+            "SELECT metadata FROM org_events
+              WHERE resource_type = 'approval' AND resource_id = $1
+              ORDER BY sequence",
+            format!("{intent}/plan/plan-prod"),
+        )
+        .fetch_all(&self.f.db)
+        .await
+        .expect("load approval org event metadata")
+    }
+
+    async fn member(&self) -> (String, String) {
+        let username = format!("approver-{}", Uuid::now_v7());
+        let tokens = self
+            .f
+            .users()
+            .register(forest_grpc_interface::RegisterRequest {
+                username: username.clone(),
+                email: format!("{username}@example.com"),
+                password: "TestPassword123!".into(),
+            })
+            .await
+            .expect("register user")
+            .into_inner();
+        let user_id: Uuid = tokens.user.expect("user").user_id.parse().expect("user id");
+        sqlx::query!(
+            "INSERT INTO organisation_members (organisation_id, user_id)
+             SELECT o.id, $2 FROM organisations o
+             JOIN projects p ON p.organisation = o.name WHERE p.id = $1",
+            self.project_id,
+            user_id,
+        )
+        .execute(&self.f.db)
+        .await
+        .expect("join organisation");
+        (tokens.tokens.expect("tokens").access_token, username)
+    }
+
+    async fn decide(&self, token: &str, intent: Uuid, approve: bool) -> Result<(), tonic::Status> {
+        let mut releases = self.f.releases();
+        if approve {
+            releases
+                .approve_plan_stage(authed(
+                    token,
+                    forest_grpc_interface::ApprovePlanStageRequest {
+                        release_intent_id: intent.to_string(),
+                        stage_id: "plan-prod".into(),
+                    },
+                ))
+                .await
+                .map(|_| ())
+        } else {
+            releases
+                .reject_plan_stage(authed(
+                    token,
+                    forest_grpc_interface::RejectPlanStageRequest {
+                        release_intent_id: intent.to_string(),
+                        stage_id: "plan-prod".into(),
+                        reason: None,
+                    },
+                ))
+                .await
+                .map(|_| ())
+        }
+    }
+
+    async fn parked(&self) -> Uuid {
+        let a = self
+            .annotated_intent(stage_states(planning(), "PENDING"), "calm-otter", "main")
+            .await;
+        self.release(a, "plan-prod", "plan", "SUCCEEDED", -60).await;
+        self.evaluate(a).await;
+        a
     }
 
     async fn cleanup(&self) {
@@ -885,6 +1030,199 @@ async fn held_plans_cannot_crowd_other_releases_out_of_the_sweep() -> anyhow::Re
     Ok(())
 }
 
+async fn a_parked_plan_is_an_approval_until_it_goes_stale() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+
+    let a = s
+        .annotated_intent(stage_states(planning(), "PENDING"), "old-otter", "main")
+        .await;
+    s.release(a, "plan-prod", "plan", "SUCCEEDED", -60).await;
+    s.saved_plan(a, 0).await;
+
+    s.evaluate(a).await;
+    assert_eq!(
+        s.plan_stage(a).await["approval_status"],
+        "AWAITING_APPROVAL"
+    );
+    assert_eq!(s.approval(a).await, Some(("open".into(), None, None)));
+    s.evaluate(a).await;
+    assert_eq!(s.approval_announcements(a).await, ["requested"]);
+
+    let b = s
+        .annotated_intent(stage_states(planning(), "PENDING"), "new-heron", "main")
+        .await;
+    let b_plan = s.release(b, "plan-prod", "plan", "QUEUED", 0).await;
+    assert!(!s.waits(b_plan).await);
+
+    assert_eq!(
+        s.approval(a).await,
+        Some(("closed".into(), Some("stale".into()), None))
+    );
+    assert_eq!(s.approval_announcements(a).await, ["requested", "closed"]);
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn an_approval_names_who_approved_it() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+
+    let a = s.intent(stage_states(awaiting_approval(), "PENDING")).await;
+    s.sync_approvals(a, None).await;
+    assert_eq!(s.approval(a).await, Some(("open".into(), None, None)));
+
+    s.set_stage_states(a, stage_states(approved(), "PENDING"))
+        .await;
+    s.sync_approvals(a, Some("kjuulh")).await;
+    s.sync_approvals(a, Some("someone-else")).await;
+    assert_eq!(
+        s.approval(a).await,
+        Some(("approved".into(), None, Some("kjuulh".into())))
+    );
+    assert_eq!(s.approval_announcements(a).await, ["requested", "approved"]);
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn an_auto_approved_plan_records_no_approval() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+
+    let a = s.intent(stage_states(approved(), "PENDING")).await;
+    s.sync_approvals(a, None).await;
+    assert_eq!(s.approval(a).await, None);
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn a_parked_plan_superseded_under_the_policy_closes_as_superseded() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+    s.enable_supersede_pending().await;
+
+    let a = s
+        .annotated_intent(stage_states(planning(), "PENDING"), "old-otter", "main")
+        .await;
+    s.release(a, "plan-prod", "plan", "SUCCEEDED", -60).await;
+    s.saved_plan(a, 0).await;
+    s.evaluate(a).await;
+
+    let b = s
+        .annotated_intent(
+            stage_states(planning(), "PENDING"),
+            "new-heron",
+            "renovate/x",
+        )
+        .await;
+    let b_plan = s.release(b, "plan-prod", "plan", "QUEUED", 0).await;
+    assert!(!s.waits(b_plan).await);
+
+    assert_eq!(
+        s.approval(a).await,
+        Some(("closed".into(), Some("superseded".into()), None))
+    );
+    let metadata = s.approval_metadata(a).await;
+    assert_eq!(metadata.len(), 2);
+    assert_eq!(metadata[0]["intent_id"], serde_json::json!(a.to_string()));
+    assert_eq!(metadata[0]["stage_id"], "plan-prod");
+    assert_eq!(metadata[1]["reason"], "superseded");
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn replaying_an_approval_neither_moves_it_back_nor_announces() -> anyhow::Result<()> {
+    use forest_server::domains::approval::{ApprovalEvent, CloseReason};
+
+    let s = Scene::new().await?;
+    let a = s.intent(stage_states(awaiting_approval(), "PENDING")).await;
+    s.sync_approvals(a, None).await;
+
+    let id = format!("{a}/plan/plan-prod");
+    let closed = ApprovalEvent::Closed {
+        reason: CloseReason::Cancelled,
+        at: chrono::Utc::now(),
+    };
+    let mut conn = s.f.db.acquire().await?;
+    approvals::apply_approval(&id, 2, &closed, &mut conn).await?;
+    approvals::apply_approval(&id, 2, &closed, &mut conn).await?;
+    let requested = ApprovalEvent::Requested {
+        organisation: "ignored".into(),
+        project: "ignored".into(),
+        intent_id: a,
+        stage_id: "plan-prod".into(),
+        environment: "prod".into(),
+        release_slug: None,
+        approvers: vec![],
+        requested_at: chrono::Utc::now(),
+    };
+    approvals::apply_approval(&id, 1, &requested, &mut conn).await?;
+
+    assert_eq!(
+        s.approval(a).await,
+        Some(("closed".into(), Some("cancelled".into()), None))
+    );
+    assert_eq!(s.approval_announcements(a).await, ["requested"]);
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn approving_and_rejecting_record_who_decided() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+    let (token, username) = s.member().await;
+
+    let a = s.parked().await;
+    s.decide(&token, a, true).await?;
+    assert_eq!(
+        s.approval(a).await,
+        Some(("approved".into(), None, Some(username.clone())))
+    );
+    assert_eq!(
+        s.plan_stage(a).await["approved_by"],
+        serde_json::json!(username)
+    );
+    assert_eq!(
+        s.approval_metadata(a).await[1]["by"],
+        serde_json::json!(username)
+    );
+    let by_user_id = sqlx::query_scalar!(
+        "SELECT resolved_by_user_id FROM approvals WHERE intent_id = $1",
+        a,
+    )
+    .fetch_one(&s.f.db)
+    .await?;
+    assert!(by_user_id.is_some());
+
+    let b = s.parked().await;
+    s.decide(&token, b, false).await?;
+    assert_eq!(
+        s.approval(b).await,
+        Some(("rejected".into(), None, Some(username)))
+    );
+
+    s.cleanup().await;
+    Ok(())
+}
+
+async fn a_refused_approval_records_nothing() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+    let (token, _) = s.member().await;
+
+    let a = s.parked().await;
+    let mut stage = s.plan_stage(a).await;
+    stage["stale_by"] = serde_json::json!(Uuid::now_v7().to_string());
+    s.set_stage_states(a, stage_states(stage, "PENDING")).await;
+
+    let refused = s.decide(&token, a, true).await.expect_err("a stale plan");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(s.approval(a).await, Some(("open".into(), None, None)));
+    assert_eq!(s.approval_announcements(a).await, ["requested"]);
+
+    s.cleanup().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plan_waits_for_outstanding_plan() -> anyhow::Result<()> {
     use anyhow::Context;
@@ -952,6 +1290,34 @@ async fn plan_waits_for_outstanding_plan() -> anyhow::Result<()> {
     the_wait_names_the_release_holding_the_destination()
         .await
         .context("the wait names the release holding the destination")?;
+
+    a_parked_plan_is_an_approval_until_it_goes_stale()
+        .await
+        .context("a parked plan is an approval until it goes stale")?;
+
+    an_approval_names_who_approved_it()
+        .await
+        .context("an approval names who approved it")?;
+
+    an_auto_approved_plan_records_no_approval()
+        .await
+        .context("an auto-approved plan records no approval")?;
+
+    a_parked_plan_superseded_under_the_policy_closes_as_superseded()
+        .await
+        .context("a parked plan superseded under the policy closes as superseded")?;
+
+    replaying_an_approval_neither_moves_it_back_nor_announces()
+        .await
+        .context("replaying an approval neither moves it back nor announces")?;
+
+    approving_and_rejecting_record_who_decided()
+        .await
+        .context("approving and rejecting record who decided")?;
+
+    a_refused_approval_records_nothing()
+        .await
+        .context("a refused approval records nothing")?;
 
     Ok(())
 }

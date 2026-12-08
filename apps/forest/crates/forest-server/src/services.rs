@@ -8,6 +8,7 @@ pub mod policy;
 pub mod policy_aggregate;
 pub mod trigger_aggregate;
 
+pub mod approvals;
 pub mod artifact_registry;
 pub mod artifact_staging_registry;
 pub mod change_evidence;

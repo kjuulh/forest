@@ -51,6 +51,7 @@ struct SchedulerInner {
     runner_manager: RunnerManager,
     release_token_registry: ReleaseTokenRegistry,
     release_event_store: ReleaseEventStore,
+    event_store: mire::EventStore,
     policy_registry: PolicyRegistry,
     tf_state: TerraformStateStore,
     secret_store: SecretStore,
@@ -84,6 +85,7 @@ impl Scheduler {
                 runner_manager,
                 release_token_registry: state.release_token_registry(),
                 release_event_store: state.release_event_store(),
+                event_store: state.event_store.clone(),
                 policy_registry: state.policy_registry(),
                 tf_state: state.terraform_state_store(),
                 secret_store: state.secret_store.clone(),
@@ -290,6 +292,7 @@ impl SchedulerInner {
         if retry.is_none()
             && crate::services::plan_guard::waits_for_outstanding_plan(
                 &self.release_event_store.db,
+                &self.event_store,
                 &self.nats,
                 &self.policy_registry,
                 &release_state,

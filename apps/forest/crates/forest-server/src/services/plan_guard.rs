@@ -2,6 +2,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use mire::EventStore;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -524,7 +525,7 @@ enum Retired {
 
 #[allow(clippy::too_many_arguments)]
 async fn retire(
-    db: &PgPool,
+    events: &EventStore,
     destination_id: Uuid,
     dest: &Destination,
     own: &Own,
@@ -532,12 +533,16 @@ async fn retire(
     stage_ids: &[String],
     kind: &Retirement,
 ) -> anyhow::Result<Retired> {
-    let mut tx = db.begin().await.context("begin retire plan")?;
+    let mut scope = events
+        .begin_transaction()
+        .await
+        .context("begin retire plan")?;
+    let tx = scope.tx();
     let Some(intent) = sqlx::query!(
         "SELECT status, stages, stage_states FROM release_intents WHERE id = $1 FOR UPDATE",
         holder.intent_id,
     )
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .context("lock the older release")?
     else {
@@ -592,7 +597,7 @@ async fn retire(
         holder.intent_id,
         serde_json::to_value(&stage_states).context("serialize stage states")?,
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .context("retire the older plan")?;
     sqlx::query!(
@@ -600,10 +605,20 @@ async fn retire(
         holder.intent_id,
         destination_id,
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .context("discard the older plan")?;
-    tx.commit().await.context("commit retire plan")?;
+    crate::services::approvals::sync_plan_approvals(
+        &mut scope,
+        holder.intent_id,
+        &stages,
+        &stage_states,
+        true,
+        None,
+    )
+    .await
+    .context("record the retired approval")?;
+    scope.commit().await.context("commit retire plan")?;
     Ok(Retired::Done(Some(kind.clone())))
 }
 
@@ -622,11 +637,12 @@ fn retired_line(holder: &str, destination: &str, kind: &Retirement) -> String {
 
 pub async fn waits_for_outstanding_plan(
     db: &PgPool,
+    events: &EventStore,
     nats: &async_nats::Client,
     policies: &PolicyRegistry,
     release: &ReleaseState,
 ) -> bool {
-    match check(db, nats, policies, release).await {
+    match check(db, events, nats, policies, release).await {
         Ok(waits) => waits,
         Err(e) => {
             tracing::warn!(
@@ -640,6 +656,7 @@ pub async fn waits_for_outstanding_plan(
 
 async fn check(
     db: &PgPool,
+    events: &EventStore,
     nats: &async_nats::Client,
     policies: &PolicyRegistry,
     release: &ReleaseState,
@@ -677,7 +694,7 @@ async fn check(
             holder.branch.as_deref(),
         );
         match retire(
-            db,
+            events,
             release.destination_id,
             &dest,
             &own,

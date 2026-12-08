@@ -4,8 +4,8 @@ title: Approvals reach the approver, and pull requests show their pipeline
 description: A plan stage or approval policy waiting for a human is recorded as an approval on a mire stream with named approvers, which Forage delivers as a Slack DM and an opt-in daily digest, and a GitHub pull request carries one sticky comment showing what merging it would release and any approval its own releases are waiting for.
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/intent_coordinator.rs
 tags: [approvals, notifications, slack, github, pipelines]
-status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-04T14:45:00Z }
+status: stable
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-08T12:00:00Z }
 ---
 
 **Today Forest records nothing when a release starts waiting for a human, and names nobody to ask. This decision records each wait as an approval on a mire stream, with the people to tell. Forage delivers it in two places. Approvers get a Slack DM, plus an opt-in daily digest. The pull request gets one comment that shows what merging it would release, and any approval its own releases are waiting for.** Requested by Kasper on 4 December 2026.
@@ -114,10 +114,20 @@ All are authorised before the query (`grpc/authorize.rs`) and scoped to one org:
 
 ## Status
 
-Proposed; nothing is built.
+Accepted by Kasper on 8 December 2026.
+
+**Built:** plan-stage approvals on the `forest-approval` stream (`domains/approval.rs`, `services/approvals.rs`).
+- The coordinator, approve and reject, and the plan guard's stale and superseded paths call `sync_plan_approvals` in their own transaction.
+- Events: `Requested { organisation, project, intent_id, stage_id, environment, release_slug, approvers, requested_at }`, `Approved`/`Rejected { by, by_user_id, at }` and `Closed { reason, at }`. The kind is the `/plan/` segment of the stream id.
+- Approvals are projected to `approvals`. When an event is first saved, it is announced as an org event: `resource_type = approval`, `resource_id` = `{intent}/plan/{stage}` (the stream id without its category), and `action` = `requested`, `approved`, `rejected` or `closed`. `metadata` carries `intent_id`, `stage_id`, `environment`, and `by` or `reason`.
+- A rebuild of `approvals` replays through the projection only and announces nothing.
+- Approve now writes `approved_by`.
+- `approvers` is always empty until stages can name them.
+- Plans already parked when this shipped are requested on their next coordinator pass, with `requested_at` set to that pass, not to when they parked. Forage delivery (step 2) must not treat that first burst as new.
+- The org events get a reference entry with `GetApproval`, when Forage starts reading them.
 
 **Planned order**, each a small PR that Kasper merges:
-1. Forest: the `forest-approval` aggregate with its write sites and org events, `approvers` on plan stages and approval policies (carried through every client), and `GetApproval`.
+1. Forest: the `forest-approval` aggregate with its write sites and org events (built), approval-policy waits, `approvers` on plan stages and approval policies (carried through every client), and `GetApproval`.
 2. Forage: approval DMs, the channel thread move, and the preference.
 3. The digest: the Forest setting and scheduler, then Forage delivery.
 4. Forest `PreviewRelease`, the GitHub App permission (Kasper accepts it), the sticky comment, and the shared action's `--context-pr` and head-SHA fix.

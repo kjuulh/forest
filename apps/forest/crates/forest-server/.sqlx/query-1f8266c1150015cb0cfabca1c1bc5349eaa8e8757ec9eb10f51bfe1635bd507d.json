@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE approvals\n                   SET status = 'closed', close_reason = $3, resolved_at = $4,\n                       stream_version = $2\n                   WHERE id = $1 AND stream_version < $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1f8266c1150015cb0cfabca1c1bc5349eaa8e8757ec9eb10f51bfe1635bd507d"
+}
