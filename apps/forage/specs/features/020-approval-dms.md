@@ -1,6 +1,6 @@
 # 020 - Approval DMs
 
-**Status**: in progress (`feat/approval-dm-subscription`, `feat/approval-dm-send`); not deployed.
+**Status**: merged (forest #427-#429). Off until `FORAGE_APPROVAL_DM_USERS` is set on a running task.
 **Depends on**: 016 (org baseline notifications), 017 (Slack release messages). Forest records
 each wait for a human as an approval (`ApprovalService`, `approval` org events) and keeps DM
 delivery state (`RecordApprovalNotification`). Decision:
@@ -87,4 +87,14 @@ release; when the approval resolves, that DM is edited in place.**
   delivery stores; the Slack messenger is tested against the fake Slack server.
 - Subscription ownership and `from_latest` (R2.1, R2.2), which organisations are followed, the
   gate's parsing (R1.1, R1.2) and handler dispatch (R2.3) have unit tests in `forage-server`.
-  Repair and the stream loop are shared with the integration-event ingester and not unit tested.
+- `forage-server` `approval_flow_tests.rs` runs the subscription consumer, triage and the DM
+  together, over gRPC against an in-process Forest (`test_forest.rs`) and over HTTP against the
+  fake Slack server. Forest's member lookup and the integration store are in-memory, and the
+  reconnect loop and organisation reconcile are not run. Covered: a new subscription is created
+  `from_latest`, and one with other filters or paused is repaired in place rather than recreated
+  (R2.2); a request is matched through the Slack directory, DMed once even when a second request
+  event arrives, recorded in Forest, and edited in place when approved or rejected (R4); an author
+  off the allow-list (R1.1, R3.1) and a closed approval (R3.1) get nothing while their events are
+  acknowledged; an event of another resource type is acknowledged without being handled (R2.3); a
+  rate-limited DM leaves its event unacknowledged and is sent once when it is redelivered (R2.3,
+  R4.6).

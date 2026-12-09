@@ -626,6 +626,8 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
+mod test_forest;
+#[cfg(test)]
 mod test_providers;
 #[cfg(test)]
 mod tests;
