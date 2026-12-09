@@ -1,8 +1,10 @@
+mod approval_events;
 mod auth;
 mod build_info;
 mod checks;
 mod cli;
 mod compute_grpc;
+mod durable_subscription;
 mod email_consumer;
 mod forest_client;
 mod forest_event_sinks;
@@ -476,6 +478,14 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    let dm_users = approval_events::parse_dm_users(
+        &env_var_nonempty("FORAGE_APPROVAL_DM_USERS").unwrap_or_default(),
+    )
+    .map_err(|e| anyhow::anyhow!("FORAGE_APPROVAL_DM_USERS: {e}"))?;
+    if !dm_users.is_empty() && integration_store.is_none() {
+        tracing::warn!("FORAGE_APPROVAL_DM_USERS is set but DATABASE_URL is not — approval DMs need the integration store and stay off");
+    }
+
     if let Some(ref store) = integration_store {
         state = state.with_integration_store(store.clone());
 
@@ -495,6 +505,23 @@ async fn main() -> anyhow::Result<()> {
                 "FORAGE_EVENT_SINKS is set but DATABASE_URL is not — event sinks need the database and stay off"
             ),
             (None, _) => {}
+        }
+
+        match (dm_users.is_empty(), forest_client.service_account_key()) {
+            (true, _) => {}
+            (false, None) => tracing::warn!(
+                "FORAGE_APPROVAL_DM_USERS is set but FOREST_SERVICE_ACCOUNT_API_KEY is not — approval DMs stay off"
+            ),
+            (false, Some(token)) => {
+                tracing::info!(users = dm_users.len(), "approval DMs enabled for an allow-list");
+                mad.add(approval_events::ApprovalIngester {
+                    grpc: forest_client.clone(),
+                    service_token: token.to_string(),
+                    store: store.clone(),
+                    handler: Arc::new(approval_events::LoggedApprovals),
+                    allowed: Arc::new(dm_users.clone()),
+                });
+            }
         }
 
         if let Some(service_token) = forest_client.service_account_key().map(String::from) {

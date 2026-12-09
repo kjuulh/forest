@@ -528,7 +528,9 @@ fn resolve_errors_a_retry_cannot_fix_are_final() {
 
 #[test]
 fn only_an_active_unfiltered_integration_event_subscription_is_ours() {
-    use crate::integration_events::subscription_is_ours;
+    use crate::integration_events::INTEGRATION_SUBSCRIPTION;
+    let subscription_is_ours =
+        |s: &forage_grpc::EventSubscription| INTEGRATION_SUBSCRIPTION.is_ours(s);
 
     let ours = forage_grpc::EventSubscription {
         name: "forage-integrations".into(),

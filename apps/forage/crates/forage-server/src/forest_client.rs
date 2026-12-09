@@ -143,6 +143,12 @@ impl GrpcForestClient {
         forage_grpc::event_sink_service_client::EventSinkServiceClient::new(self.channel.clone())
     }
 
+    pub(crate) fn approval_client(
+        &self,
+    ) -> forage_grpc::approval_service_client::ApprovalServiceClient<Channel> {
+        forage_grpc::approval_service_client::ApprovalServiceClient::new(self.channel.clone())
+    }
+
     pub fn event_client(&self) -> forage_grpc::event_service_client::EventServiceClient<Channel> {
         forage_grpc::event_service_client::EventServiceClient::new(self.channel.clone())
     }

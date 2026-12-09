@@ -19,16 +19,14 @@ use notmad::{Component, ComponentInfo, MadError};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::forest_client::{
-    FOREST_CALL_DEADLINE, GrpcForestClient, bearer_request, service_request,
-};
+use crate::durable_subscription::{DurableSubscription, run_reconnecting};
+use crate::forest_client::{GrpcForestClient, service_request};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM_BATCH: usize = 10;
 const CLAIM_LEASE: Duration = Duration::from_secs(SEND_TIMEOUT.as_secs() * CLAIM_BATCH as u64 + 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
-const MAX_RECONNECT: Duration = Duration::from_secs(60);
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MIGRATION_RETRY: Duration = Duration::from_secs(30);
 
@@ -257,140 +255,42 @@ struct OrgIngest {
     organisation: String,
 }
 
-/// The durable subscription forage relies on: active, every integration
-/// event, no other filter.
-pub(crate) fn subscription_is_ours(sub: &forage_grpc::EventSubscription) -> bool {
-    sub.status == "active"
-        && sub.resource_types == [EVENT_RESOURCE_TYPE]
-        && sub.actions.is_empty()
-        && sub.projects.is_empty()
-}
+/// The durable subscription forage relies on: every integration event, no
+/// other filter. It replays from the beginning, so nothing emitted before
+/// an organisation's first sink is lost.
+pub(crate) const INTEGRATION_SUBSCRIPTION: DurableSubscription = DurableSubscription {
+    name: DURABLE_SUBSCRIPTION,
+    resource_type: EVENT_RESOURCE_TYPE,
+    from_latest: false,
+};
 
 impl OrgIngest {
     async fn run(&self, cancel: CancellationToken) {
-        let mut backoff = Duration::from_secs(1);
-        loop {
-            let started = std::time::Instant::now();
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                result = self.consume() => {
-                    if let Err(e) = result {
-                        tracing::warn!(org = %self.organisation, error = %e, backoff_secs = backoff.as_secs(), "integration event stream failed, reconnecting");
-                    }
-                }
-            }
-            if started.elapsed() > RECONCILE_INTERVAL {
-                backoff = Duration::from_secs(1);
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(MAX_RECONNECT);
-        }
-    }
-
-    async fn ensure_subscription(&self) -> Result<(), String> {
-        let mut client = self.grpc.event_subscription_client();
-        let existing = client
-            .list_event_subscriptions(service_request(
-                &self.service_token,
-                forage_grpc::ListEventSubscriptionsRequest {
-                    organisation: self.organisation.clone(),
-                },
-            )?)
-            .await
-            .map_err(|e| format!("list event subscriptions: {}", e.message()))?
-            .into_inner();
-        match existing
-            .subscriptions
-            .iter()
-            .find(|s| s.name == DURABLE_SUBSCRIPTION)
-        {
-            Some(sub) if subscription_is_ours(sub) => Ok(()),
-            Some(_) => {
-                client
-                    .update_event_subscription(service_request(
-                        &self.service_token,
-                        forage_grpc::UpdateEventSubscriptionRequest {
-                            organisation: self.organisation.clone(),
-                            name: DURABLE_SUBSCRIPTION.into(),
-                            status: Some("active".into()),
-                            update_filters: true,
-                            resource_types: vec![EVENT_RESOURCE_TYPE.into()],
-                            actions: Vec::new(),
-                            projects: Vec::new(),
-                        },
-                    )?)
-                    .await
-                    .map_err(|e| format!("repair event subscription: {}", e.message()))?;
-                tracing::warn!(org = %self.organisation, "repaired the durable integration event subscription's filters or status");
-                Ok(())
-            }
-            None => {
-                client
-                    .create_event_subscription(service_request(
-                        &self.service_token,
-                        forage_grpc::CreateEventSubscriptionRequest {
-                            organisation: self.organisation.clone(),
-                            name: DURABLE_SUBSCRIPTION.into(),
-                            resource_types: vec![EVENT_RESOURCE_TYPE.into()],
-                            actions: Vec::new(),
-                            projects: Vec::new(),
-                        },
-                    )?)
-                    .await
-                    .map_err(|e| format!("create event subscription: {}", e.message()))?;
-                tracing::info!(org = %self.organisation, "created durable integration event subscription");
-                Ok(())
-            }
-        }
+        run_reconnecting(&self.organisation, DURABLE_SUBSCRIPTION, cancel, || {
+            self.consume()
+        })
+        .await
     }
 
     async fn consume(&self) -> Result<(), String> {
-        use futures_util::StreamExt;
-
-        self.ensure_subscription().await?;
-        let mut events = self.grpc.event_client();
-        let subscribe = events.subscribe_durable(bearer_request(
-            &self.service_token,
-            forage_grpc::SubscribeDurableRequest {
-                organisation: self.organisation.clone(),
-                subscription_name: DURABLE_SUBSCRIPTION.into(),
-            },
-        )?);
-        let mut stream = tokio::time::timeout(FOREST_CALL_DEADLINE, subscribe)
+        INTEGRATION_SUBSCRIPTION
+            .consume(
+                &self.grpc,
+                &self.service_token,
+                &self.organisation,
+                |event| async move {
+                    ingest_org_event(
+                        self.sinks.as_ref(),
+                        &self.service_token,
+                        self.deliveries.as_ref(),
+                        &self.organisation,
+                        &event.metadata,
+                    )
+                    .await
+                    .map(|_| ())
+                },
+            )
             .await
-            .map_err(|_| "subscribe: timed out connecting".to_string())?
-            .map_err(|e| format!("subscribe: {}", e.message()))?
-            .into_inner();
-        tracing::info!(org = %self.organisation, "consuming integration events");
-
-        while let Some(item) = stream.next().await {
-            let event = item.map_err(|e| format!("stream: {}", e.message()))?;
-            if event.resource_type == EVENT_RESOURCE_TYPE {
-                ingest_org_event(
-                    self.sinks.as_ref(),
-                    &self.service_token,
-                    self.deliveries.as_ref(),
-                    &self.organisation,
-                    &event.metadata,
-                )
-                .await?;
-            }
-            events
-                .acknowledge_events(service_request(
-                    &self.service_token,
-                    forage_grpc::AcknowledgeEventsRequest {
-                        organisation: self.organisation.clone(),
-                        subscription_name: DURABLE_SUBSCRIPTION.into(),
-                        sequence: event.sequence,
-                    },
-                )?)
-                .await
-                .map_err(|e| format!("acknowledge: {}", e.message()))?;
-        }
-        Ok(())
     }
 }
 
