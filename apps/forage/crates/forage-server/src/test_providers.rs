@@ -31,6 +31,7 @@ pub(crate) struct ProviderState {
     pub post_error: Option<String>,
     pub posted: Vec<(String, String)>,
     pub updated: Vec<(String, String)>,
+    pub deleted: Vec<(String, String)>,
     pub post_bodies: Vec<Value>,
     pub update_bodies: Vec<Value>,
     pub rate_limit_next: u32,
@@ -56,6 +57,7 @@ impl FakeProviders {
             .route("/slack/api/users.lookupByEmail", get(lookup_by_email))
             .route("/slack/api/chat.postMessage", post(post_message))
             .route("/slack/api/chat.update", post(update_message))
+            .route("/slack/api/chat.delete", post(delete_message))
             .route(
                 "/slack/api/conversations.join",
                 post(|| async { Json(json!({"ok": true})) }),
@@ -172,6 +174,14 @@ async fn update_message(State(s): S, Json(body): Json<Value>) -> Json<Value> {
         body["ts"].as_str().unwrap_or_default().to_string(),
     ));
     st.update_bodies.push(body);
+    Json(json!({ "ok": true }))
+}
+
+async fn delete_message(State(s): S, Json(body): Json<Value>) -> Json<Value> {
+    s.lock().unwrap().deleted.push((
+        body["channel"].as_str().unwrap_or_default().to_string(),
+        body["ts"].as_str().unwrap_or_default().to_string(),
+    ));
     Json(json!({ "ok": true }))
 }
 

@@ -1,6 +1,6 @@
 # 020 - Approval DMs
 
-**Status**: in progress (`feat/approval-dm-subscription`, then the DM itself); not deployed.
+**Status**: in progress (`feat/approval-dm-subscription`, `feat/approval-dm-send`); not deployed.
 **Depends on**: 016 (org baseline notifications), 017 (Slack release messages). Forest records
 each wait for a human as an approval (`ApprovalService`, `approval` org events) and keeps DM
 delivery state (`RecordApprovalNotification`). Decision:
@@ -45,20 +45,46 @@ release; when the approval resolves, that DM is edited in place.**
   resolved, whatever its age, since it only edits DMs already sent.
 - R3.3 Other actions, other resource types and an approval of another organisation are ignored.
 
-### 4. The DM (next PR)
+### 4. The DM
 - R4.1 The recipient is the approval's `author_user_id` (already allow-listed by R3.1).
-- R4.2 Slack identity, membership and personal preferences follow the release DM path
-  (`plan_direct_messages`): a `slack_user_links` link or, where the workspace enables it, a
-  directory match.
-- R4.3 Before sending, Forage checks `ListApprovalNotifications` for a delivery to that recipient;
-  after sending it records one with `RecordApprovalNotification`. When Forest returns an earlier
-  delivery with another ts, Forage deletes its own message.
-- R4.4 On resolution, every recorded delivery for the approval is edited with `chat.update`.
-- R4.5 The release notification's "Approval needed" thread reply stays as it is for now, so the
-  author can be told twice about one plan.
+- R4.2 Slack identity, membership and preferences follow the release DM path (`route_person`,
+  shared with `plan_direct_messages`): a `slack_user_links` link or, where the workspace enables
+  it and the attribution is strong, a directory match. The preference key is
+  `release_awaiting_approval`; Forest has no such preference yet, so it follows the workspace
+  default (on). Only the first workspace that reaches the author is used, because Forest keeps one
+  delivery per approval and recipient.
+- R4.3 Before sending, Forage reads the approval's deliveries and sends nothing if the author has
+  one. After sending it records the DM with `RecordApprovalNotification`, trying a failed call
+  once more. If Forest keeps an earlier delivery (another replica won), Forage deletes its own
+  message. If recording still fails, Forage reads the deliveries back: a delivery equal to its own
+  means the record landed and the DM stays; otherwise it deletes its message and the event is
+  retried. After a kept DM, Forage re-reads the approval and edits the DM at once if it resolved
+  meanwhile.
+- R4.4 The DM says "Approval needed", what waits (plan or deploy, environment, project), and links
+  the release with a Review button. Names from Forest are escaped.
+- R4.5 On resolution, every recorded delivery is edited with `chat.update` to say how it ended
+  ("Approved by …", "Rejected by …", superseded, stale, cancelled, release ended, no longer needs
+  approval), without the button. A resolution with no recorded delivery sends nothing.
+- R4.6 Slack rate limits, transport errors and Slack's own internal errors are retried by
+  redelivering the event; any other Slack error (for example `channel_not_found`,
+  `message_not_found`) is logged and the event is acknowledged. Forest being unavailable for every
+  workspace while routing the author, or the integration store failing, is retried too. A Slack
+  directory lookup error is not retried, since it can be permanent (a revoked token, a missing
+  scope); the author is skipped, as for release DMs. A retried request
+  passes triage again, so it is dropped once it is 24 hours old.
+- R4.7 Known gaps: a post that times out after Slack sent it leaves a DM Forest never records,
+  which is never edited; a resolution keeps being retried while its error is retryable, with no
+  age limit; `Retry-After` is not honoured beyond the reconnect backoff; a failed
+  `slack_user_links` read counts as no link, so without directory mapping that DM is lost; if the
+  second record attempt and the read-back both fail although Forest kept the record, the DM is
+  deleted and the author has none.
+- R4.8 The release notification's "Approval needed" thread reply stays as it is for now, so the
+  author can be told twice about one plan: once in the release DM's thread, once by this DM.
 
 ## Tests
 - Triage (R3) is pure and tested in `forage-core` against a fake approval source.
+- The DM (R4) is tested in `forage-core` (`approval_dm_tests.rs`) against fake Forest, Slack and
+  delivery stores; the Slack messenger is tested against the fake Slack server.
 - Subscription ownership and `from_latest` (R2.1, R2.2), which organisations are followed, the
   gate's parsing (R1.1, R1.2) and handler dispatch (R2.3) have unit tests in `forage-server`.
   Repair and the stream loop are shared with the integration-event ingester and not unit tested.

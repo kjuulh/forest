@@ -518,7 +518,20 @@ async fn main() -> anyhow::Result<()> {
                     grpc: forest_client.clone(),
                     service_token: token.to_string(),
                     store: store.clone(),
-                    handler: Arc::new(approval_events::LoggedApprovals),
+                    handler: Arc::new(approval_events::ForestApprovalDms {
+                        store: store.clone(),
+                        recipients: recipients::ForestRecipients {
+                            grpc: forest_client.clone(),
+                            service_token: token.to_string(),
+                        },
+                        directory: state.slack_api.clone(),
+                        deliveries: approval_events::ForestApprovals {
+                            grpc: forest_client.clone(),
+                            service_token: token.to_string(),
+                        },
+                        slack: approval_events::SlackMessages::new(state.slack_api.clone()),
+                        forage_url: forage_host.clone(),
+                    }),
                     allowed: Arc::new(dm_users.clone()),
                 });
             }

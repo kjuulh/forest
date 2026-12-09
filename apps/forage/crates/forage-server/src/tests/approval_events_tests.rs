@@ -242,3 +242,35 @@ async fn a_failing_handler_fails_the_event_so_it_is_retried() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn the_slack_messenger_posts_edits_and_deletes_a_dm() {
+    use forage_core::integrations::approval_dm::{DmMessage, SlackMessenger};
+
+    let fake = crate::test_providers::FakeProviders::start().await;
+    let slack = SlackMessages::new(fake.slack_api());
+    let message = DmMessage {
+        text: "Approval needed".into(),
+        blocks: vec![],
+    };
+
+    let (channel, ts) = slack.post("xoxb", "UKASPER", &message).await.unwrap();
+    assert_eq!(
+        (channel.as_str(), ts.as_str()),
+        ("UKASPER", "1700000000.000001")
+    );
+    slack.update("xoxb", &channel, &ts, &message).await.unwrap();
+    slack.delete("xoxb", &channel, &ts).await.unwrap();
+    {
+        let st = fake.state.lock().unwrap();
+        assert_eq!(st.updated, [(channel.clone(), ts.clone())]);
+        assert_eq!(st.deleted, [(channel.clone(), ts.clone())]);
+    }
+
+    fake.state.lock().unwrap().rate_limit_next = 1;
+    let err = slack.post("xoxb", "UKASPER", &message).await.unwrap_err();
+    assert!(err.contains("ratelimited"), "{err}");
+    fake.state.lock().unwrap().post_error = Some("channel_not_found".into());
+    let err = slack.post("xoxb", "UKASPER", &message).await.unwrap_err();
+    assert_eq!(err, "slack chat.postMessage: channel_not_found");
+}
