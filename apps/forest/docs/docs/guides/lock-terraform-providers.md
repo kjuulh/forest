@@ -20,11 +20,14 @@ component emits its Terraform from a prepare hook).
    tofu providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
    ```
 
-   Use `tofu`, not `terraform`: forest-server runs OpenTofu, and it rewrites a lock that names
-   `registry.terraform.io` for providers it resolves from `registry.opentofu.org`.
+   Use `tofu`, not `terraform`. If OpenTofu rewrites an explicitly qualified HashiCorp provider
+   address on every init, remove the registry hostname from the root's source declaration
+   (for example, change `registry.terraform.io/hashicorp/aws` to `hashicorp/aws`) before
+   regenerating the lock.
 3. Commit `.terraform.lock.hcl`.
 4. Release to a dev destination and read the log. Without a line starting
-   `forest: warning:` about the lock file, the destination can require it.
+   `forest: warning:` about the lock file and with a successful deploy, the destination can
+   require it once the other projects releasing there pass the same check.
 
 Don't lock a root that uses the `understory-io/forest` provider bundled with forest-server: each
 server build ships its own binary, and a lock from another build refuses it.
@@ -47,14 +50,15 @@ set it there; otherwise:
 forest destination update -o <org> --name <destination> --metadata terraform_lock_file=require
 ```
 
-From then on a release fails at `init` with one of:
+If init fails or warns about the lock, use the matching fix:
 
 | Message | Fix |
 |---|---|
 | `this terraform root has no .terraform.lock.hcl, and destination '…' requires one` | commit a lock as above |
-| `the committed .terraform.lock.hcl lists other providers than this root uses` | regenerate the lock with `tofu providers lock` and commit it |
+| `the committed .terraform.lock.hcl lists other providers than this root uses` | make sure the lock covers the providers used by the root and its modules, then regenerate it as above |
+| `Provider dependency changes detected` during `terraform init with the approved plan's lock file` | check for a provider address OpenTofu rewrites on every init; fix the source as above, commit the regenerated lock and release again for a new plan |
 
-`warn`, or no value, reports both in the release log and lets `init` resolve providers.
-A checksum error is not a lock to regenerate: it means the package differs from the one locked.
-Find out why before changing the lock. The deploy stage always installs the providers recorded in
-the plan stage's lock.
+`warn`, or no value, lets planning proceed for the missing or mismatched committed locks described
+above. It does not relax read-only init when deploying an approved plan with a saved lock.
+A checksum error means the package differs from the one locked. Find out why before changing
+the lock.

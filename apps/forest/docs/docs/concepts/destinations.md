@@ -64,21 +64,23 @@ A destination with none of these gets no AWS credentials. Through v0.3.19, every
 ## Terraform lock files
 
 After v0.3.21, a `forest/terraform@1` destination holds each root to its committed
-`.terraform.lock.hcl`, as its `terraform_lock_file` metadata says:
+`.terraform.lock.hcl` during planning and when there is no separate plan stage, as its
+`terraform_lock_file` metadata says:
 
 | `terraform_lock_file` | A root without a lock file | A lock listing other providers than the root uses |
 |---|---|---|
 | `warn`, or unset | warning in the release log; `init` installs the newest versions the constraints allow | warning after `init -lockfile=readonly` fails; a plain `init` rewrites the lock |
 | `require` | the release fails before Terraform runs | `init -lockfile=readonly` fails the release |
 
-"Other providers" means one missing, one the root no longer uses, or a `registry.terraform.io`
-entry, which OpenTofu rewrites. Hashes `init` adds for another platform pass. Wrong hashes, or a
+"Other providers" means one missing, one the root no longer uses, or a provider address OpenTofu
+rewrites. Hashes `init` adds for another platform pass. Wrong hashes, or a
 locked version outside the constraints, fail `init` under either setting. Any other value of
 `terraform_lock_file` fails the release.
 
-Whatever the setting, the deploy stage restores the lock the plan stage used, so it installs exactly
-the providers of the approved plan. [Lock Terraform providers](../guides/lock-terraform-providers.md) has the steps; the decision
-is `docs/decisions/terraform-lock-files.md` in the forest repository.
+When applying an approved plan that saved a lock, Forest restores that lock and runs
+`init -lockfile=readonly` under either setting. A plan made under `warn` can still fail at deploy
+if OpenTofu needs to rewrite its saved lock on every init.
+[Lock Terraform providers](../guides/lock-terraform-providers.md) explains how to fix the root.
 
 ## Terraform state
 

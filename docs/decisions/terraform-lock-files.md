@@ -47,8 +47,9 @@ Enforcing a read-only lock everywhere at once would fail at least 11 of 16 proje
 
 - **The cache flag goes.** A cached provider is used only when the lock already lists its hash;
   otherwise `init` downloads and verifies it.
-- **The deploy stage restores the plan's lock and runs `init -lockfile=readonly`,** whatever the
-  destination's policy, so the apply installs exactly the providers the approved plan used.
+- **When an approved plan saved a lock, deploy restores it and runs `init -lockfile=readonly`**
+  under either setting. It does not resolve a different set of providers on behalf of the release.
+  An older plan without a saved lock still uses plain `init`.
 - **Destination metadata `terraform_lock_file`** sets how plans, prepare, re-plans and drift checks
   treat a root's committed lock:
   - `require`: no lock file fails the release before Terraform runs; a lock listing other providers
@@ -65,7 +66,8 @@ Enforcing a read-only lock everywhere at once would fail at least 11 of 16 proje
      component versions, which Renovate proposes.
   2. Set `require` on dev destinations whose projects all release cleanly, as the release logs show
      (no warning lines), then the matching prod destinations.
-  3. Fix the four rewritten locks with `tofu providers lock`.
+  3. Check the four roots whose locks changed with read-only init. Where OpenTofu repeatedly
+     rewrites an explicit HashiCorp provider address, fix the source before regenerating its lock.
   4. When every destination but those serving infrastructure-forest is on `require`, make
      `require` the default in a follow-up change and record it here.
 
@@ -87,7 +89,14 @@ service to run; propose it separately if wanted.
 
 # Consequences
 
-- Nothing fails on deploy of this change: every destination starts on `warn`.
+- `warn` lets planning proceed after a lock mismatch. Deploy still fails if read-only init rejects
+  the saved lock. Observed 2026-12-09: `infrastructure-dash0` release
+  `comfortingly-worthy-groundhog` planned but failed at `deploy-prod` because OpenTofu repeatedly
+  rewrote the explicit `registry.terraform.io/hashicorp/aws` address.
+  [Dash0 #88](https://github.com/understory-io/infrastructure-dash0/pull/88) changes the source to
+  `hashicorp/aws`, regenerates the lock, and records successful read-only init with OpenTofu
+  1.12.6. Pending plans still carry their original artifact; release the corrected revision for a
+  fresh plan.
 - A lock-less root logs a warning on every plan and drift check until it commits a lock.
 - Roots without a lock may install a little slower: a provider not in the cache, or in it without a
   locked hash, is downloaded per run.
