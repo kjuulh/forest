@@ -50,17 +50,14 @@ steps:
         from_secret: registry_token
       build_args:
         - CARGO_NET_GIT_FETCH_WITH_CLI=true
-        # Point rustc-wrapper at clank-sccache so cargo builds amortize
-        # across pipelines.
-        - SCCACHE_MEMCACHED_ENDPOINT=tcp://10.0.10.13:11211
+        # A TCP check cannot bound remote cache latency; pipeline 46 spent
+        # ten minutes between compiler starts with the cache enabled.
         - GIT_SHA=${CI_COMMIT_SHA}
         - BUILD_TIME=${CI_PIPELINE_CREATED}
       # Production workloads run on the amd64 homelab node.
       platforms: linux/amd64
-      # Rust compilation is already shared through sccache above. Avoid a
-      # second BuildKit registry cache: Gitea returns HTTP 500 while committing
-      # the large cache manifest, which marks otherwise-successful image pushes
-      # as failed.
+      # Gitea returns HTTP 500 while committing large BuildKit cache manifests,
+      # marking otherwise-successful image pushes as failed.
       # Publish the deployment tags directly; no multi-arch manifest stage
       # is needed for the amd64-only cluster.
       tags:
