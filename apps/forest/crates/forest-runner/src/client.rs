@@ -13,11 +13,12 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 pub struct ForestRunnerClient {
     addr: String,
+    token: String,
 }
 
 impl ForestRunnerClient {
-    pub fn new(addr: String) -> Self {
-        Self { addr }
+    pub fn new(addr: String, token: String) -> Self {
+        Self { addr, token }
     }
 
     pub async fn connect(
@@ -46,8 +47,16 @@ impl ForestRunnerClient {
 
         let outbound_stream = UnboundedReceiverStream::new(outbound_rx);
 
+        let mut request = tonic::Request::new(outbound_stream);
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.token)
+                .parse()
+                .context("runner token is not a valid header value")?,
+        );
+
         let response = client
-            .register_runner(outbound_stream)
+            .register_runner(request)
             .await
             .context("failed to register runner")?;
 

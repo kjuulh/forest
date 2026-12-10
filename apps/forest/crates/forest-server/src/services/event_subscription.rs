@@ -30,6 +30,7 @@ pub struct CreateSubscriptionParams {
     pub projects: Vec<String>,
     pub created_by_app_id: Option<Uuid>,
     pub created_by_user_id: Option<Uuid>,
+    pub from_latest: bool,
 }
 
 impl EventSubscriptionRegistry {
@@ -40,8 +41,11 @@ impl EventSubscriptionRegistry {
         let rec = sqlx::query!(
             r#"INSERT INTO event_subscriptions
                 (organisation, name, resource_types, actions, projects,
-                 created_by_app_id, created_by_user_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 created_by_app_id, created_by_user_id, cursor)
+               VALUES ($1, $2, $3, $4, $5, $6, $7,
+                       CASE WHEN $8 THEN COALESCE(
+                           (SELECT max(sequence) FROM org_events WHERE organisation = $1), 0)
+                       ELSE 0 END)
                RETURNING id, organisation, name, resource_types, actions, projects,
                          status, cursor, created_at, updated_at"#,
             params.organisation,
@@ -51,6 +55,7 @@ impl EventSubscriptionRegistry {
             &params.projects,
             params.created_by_app_id,
             params.created_by_user_id,
+            params.from_latest,
         )
         .fetch_one(&self.db)
         .await

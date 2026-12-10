@@ -603,6 +603,11 @@ impl GenericV1Destination {
             .await
             .context("failed to mint a release token for the provider")?;
 
+        let plan_release_token = if mode == ReleaseMode::Plan {
+            release_token.clone()
+        } else {
+            String::new()
+        };
         let request = ExecuteRequest {
             mode: mode as i32,
             destination: Some(ProviderDestination {
@@ -616,6 +621,10 @@ impl GenericV1Destination {
             release_token,
             forest_addr: self.external_host.clone(),
         };
+
+        if mode == ReleaseMode::Deploy {
+            crate::services::release_jobs::apply_starting().await?;
+        }
 
         let mut stream = client
             .execute(Self::authed(meta, request)?)
@@ -729,11 +738,44 @@ impl GenericV1Destination {
                 "provider at {} returned no plan output to approve",
                 meta.provider_url
             );
+            ensure_credential_free_plan(
+                &outcome.plan_output,
+                logger,
+                meta,
+                &destination.sensitive_keys,
+                &plan_release_token,
+            )?;
             Ok(Some(outcome.plan_output))
         } else {
             Ok(None)
         }
     }
+}
+
+fn ensure_credential_free_plan(
+    output: &str,
+    logger: &DestinationLogger,
+    metadata: &GenericMetadata,
+    sensitive_keys: &[String],
+    release_token: &str,
+) -> anyhow::Result<()> {
+    use crate::secret_refs::contains_credential;
+
+    // The seal is returned to plan readers and must reach apply unchanged.
+    anyhow::ensure!(
+        !logger.contains_masked_value(output)
+            && !contains_credential(output, release_token)
+            && !metadata
+                .provider_token
+                .as_deref()
+                .is_some_and(|token| contains_credential(output, token))
+            && !sensitive_keys
+                .iter()
+                .filter_map(|key| metadata.passthrough.get(key))
+                .any(|value| contains_credential(output, value)),
+        "provider returned credentials in plan output"
+    );
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -1088,6 +1130,47 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("provider_url"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_provider_plan_must_not_expose_execution_credentials() {
+        let logger = DestinationLogger::detached().with_masks(crate::secret_refs::Masks::new([
+            zeroize::Zeroizing::new("resolved\"credential".into()),
+        ]));
+        let meta = GenericMetadata {
+            provider_url: "http://provider.internal".into(),
+            provider_token: Some("provider-bearer".into()),
+            passthrough: HashMap::from([("db_password".into(), "database-password".into())]),
+        };
+        let sensitive_keys = ["db_password".into()];
+        for unsafe_output in [
+            "provider-bearer",
+            "scoped-release-token",
+            "database-password",
+            "resolved\"credential",
+            r#"{"credential":"resolved\"credential"}"#,
+        ] {
+            let error = ensure_credential_free_plan(
+                unsafe_output,
+                &logger,
+                &meta,
+                &sensitive_keys,
+                "scoped-release-token",
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "provider returned credentials in plan output"
+            );
+        }
+        ensure_credential_free_plan(
+            r#"{"changes":["create app"]}"#,
+            &logger,
+            &meta,
+            &sensitive_keys,
+            "scoped-release-token",
+        )
+        .unwrap();
     }
 
     #[test]

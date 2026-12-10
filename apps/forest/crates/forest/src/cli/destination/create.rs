@@ -55,7 +55,7 @@ impl CreateCommand {
             })
             .collect::<anyhow::Result<HashMap<_, _>>>()?;
 
-        let widened = state
+        let response = state
             .grpc_client()
             .create_destination(
                 &self.organisation,
@@ -74,8 +74,13 @@ impl CreateCommand {
             .await
             .context("create destination")?;
 
-        if let Some(warning) = widened_warning(&self.environment, &self.name, &widened) {
+        if let Some(warning) =
+            widened_warning(&self.environment, &self.name, &response.widened_projects)
+        {
             eprintln!("{warning}");
+        }
+        for warning in &response.warnings {
+            eprintln!("warning: {warning}");
         }
 
         Ok(())

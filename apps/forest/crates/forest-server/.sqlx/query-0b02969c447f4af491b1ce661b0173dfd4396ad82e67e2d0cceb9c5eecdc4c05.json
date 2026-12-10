@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO approvals\n               (id, organisation, project, intent_id, stage_id, environment, status,\n                requested_at, stream_version, kind)\n           VALUES ($1, $2, 'agent-gateway', $3, 'deploy-prod', 'prod', 'open', now(), 1, 'policy')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0b02969c447f4af491b1ce661b0173dfd4396ad82e67e2d0cceb9c5eecdc4c05"
+}

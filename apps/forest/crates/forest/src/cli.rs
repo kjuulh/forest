@@ -37,10 +37,12 @@ mod global;
 mod init;
 mod notifications;
 mod organisation;
+mod policy;
 mod project;
 mod release;
 mod run;
 mod run_output;
+mod secret;
 mod self_cmd;
 mod shell;
 mod state;
@@ -99,6 +101,12 @@ enum Commands {
     /// Manage deployment destinations
     #[command(visible_aliases = ["destinations", "dest"], aliases = ["d"])]
     Destination(DestinationCommand),
+    /// Manage organisation secrets (write-only values destinations refer to as secret://<org>/<name>)
+    #[command(visible_aliases = ["secrets"])]
+    Secret(secret::SecretCommand),
+    /// Release-decision policies: Rhai scripts stored per organisation and tested locally. Not the guardrails of `forest project policy`
+    #[command(visible_aliases = ["policies"])]
+    Policy(policy::PolicyCommand),
     /// Reach a project's terraform state outside a release (org Admin): credentials, pull, list, unlock
     State(state::StateCommand),
     /// Manage environments (dev, staging, prod)
@@ -226,6 +234,8 @@ fn is_server_mutation(command: &Commands) -> bool {
         Commands::Auth(cmd) => cmd.is_mutation(),
         Commands::Project(cmd) => cmd.is_mutation(),
         Commands::Destination(cmd) => cmd.is_mutation(),
+        Commands::Secret(cmd) => cmd.is_mutation(),
+        Commands::Policy(cmd) => cmd.is_mutation(),
         Commands::State(cmd) => cmd.is_mutation(),
         Commands::Environment(cmd) => cmd.is_mutation(),
         Commands::Organisation(cmd) => cmd.is_mutation(),
@@ -305,6 +315,7 @@ impl CommandHandler {
         let print_nag = match command {
             Commands::Self_(_) => false,
             Commands::Global(cmd) => !cmd.is_silent(),
+            Commands::Policy(cmd) => !cmd.is_local(),
             _ => true,
         };
 
@@ -319,6 +330,8 @@ impl CommandHandler {
             Commands::Release(cmd) => cmd.execute(state).await,
             Commands::Project(cmd) => cmd.execute(state).await,
             Commands::Destination(cmd) => cmd.execute(state).await,
+            Commands::Secret(cmd) => cmd.execute(state).await,
+            Commands::Policy(cmd) => cmd.execute(state).await,
             Commands::State(cmd) => cmd.execute(state).await,
             Commands::Environment(cmd) => cmd.execute(state).await,
             Commands::Organisation(cmd) => cmd.execute(state).await,

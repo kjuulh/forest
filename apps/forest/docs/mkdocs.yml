@@ -71,13 +71,22 @@ nav:
       - Pipelines: concepts/pipelines.md
       - Triggers: concepts/triggers.md
       - Policies: concepts/policies.md
+      - Presets: concepts/presets.md
+      - Integration Events: concepts/integration-events.md
+      - Organisation Secrets: concepts/organisation-secrets.md
   - Guides:
       - guides/index.md
       - Authoring Components: guides/authoring-components.md
       - Flux v2 Destination: guides/flux-destination.md
       - CUE Configuration: guides/cue-configuration.md
       - CI/CD Integration: guides/ci-cd.md
+      - Operate Organisation Secrets: guides/operate-organisation-secrets.md
+      - Manage Forest with Terraform: guides/manage-forest-with-terraform.md
       - Adopting Existing Infrastructure: guides/terraform-adoption.md
+      - Lock Terraform Providers: guides/lock-terraform-providers.md
+      - Manage Organisation Secrets: guides/organisation-secrets.md
+      - Move Destination Credentials into Secrets: guides/move-destination-secrets.md
+      - Send Deployment Events to Dash0: guides/integration-event-sinks.md
   - Productization:
       - Product Direction: product/index.md
       - Pricing: product/pricing.md
@@ -88,6 +97,10 @@ nav:
       - CLI Reference: reference/cli.md
       - CUE Schema Reference: reference/cue-schema.md
       - Configuration Files: reference/configuration-files.md
+      - Approvals: reference/approvals.md
+      - Integration Events: reference/integration-events.md
+      - Organisation Secrets: reference/organisation-secrets.md
+      - Release Decision Policies: reference/release-decision-policies.md
   - Architecture:
       - architecture/index.md
       - Mire Migration Runbook: architecture/mire-migration.md

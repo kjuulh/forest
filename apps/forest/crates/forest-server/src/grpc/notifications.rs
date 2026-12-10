@@ -7,13 +7,105 @@ use uuid::Uuid;
 use crate::{
     actor::Actor,
     grpc::artifacts::GrpcErrorExt,
-    services::notification_registry::{Audience, NotificationRecord, NotificationRegistryState},
+    grpc::authorize,
+    services::notification_registry::{
+        Audience, NotificationRecord, NotificationRegistry, NotificationRegistryState,
+    },
     state::State,
     tokens::AppClaims,
 };
 
 pub struct NotificationsServer {
     pub state: State,
+}
+
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[async_trait::async_trait]
+trait NotificationFeed: Send + Sync + 'static {
+    async fn max_sequence(&self) -> anyhow::Result<i64>;
+
+    async fn poll(
+        &self,
+        audience: &Audience,
+        after_sequence: i64,
+        organisation: Option<&str>,
+        project: Option<&str>,
+    ) -> anyhow::Result<Vec<NotificationRecord>>;
+}
+
+#[async_trait::async_trait]
+impl NotificationFeed for NotificationRegistry {
+    async fn max_sequence(&self) -> anyhow::Result<i64> {
+        self.get_max_sequence().await
+    }
+
+    async fn poll(
+        &self,
+        audience: &Audience,
+        after_sequence: i64,
+        organisation: Option<&str>,
+        project: Option<&str>,
+    ) -> anyhow::Result<Vec<NotificationRecord>> {
+        self.poll_notifications(audience, after_sequence, organisation, project, 50)
+            .await
+    }
+}
+
+/// Fails with UNAVAILABLE when the current maximum cannot be read: starting
+/// from 0 instead replays every notification ever sent to every integration.
+async fn start_listening(
+    feed: impl NotificationFeed,
+    audience: Audience,
+    organisation: Option<String>,
+    project: Option<String>,
+    poll_interval: std::time::Duration,
+) -> Result<ReceiverStream<Result<Notification, tonic::Status>>, tonic::Status> {
+    let mut last_sequence = feed.max_sequence().await.map_err(|e| {
+        tracing::warn!("reading the notification cursor failed: {e:#}");
+        tonic::Status::unavailable("notification cursor unavailable, retry")
+    })?;
+
+    let (tx, rx) = mpsc::channel(32);
+
+    tokio::spawn(async move {
+        loop {
+            match feed
+                .poll(
+                    &audience,
+                    last_sequence,
+                    organisation.as_deref(),
+                    project.as_deref(),
+                )
+                .await
+            {
+                Ok(notifications) => {
+                    for notif in notifications {
+                        if notif.sequence > last_sequence {
+                            last_sequence = notif.sequence;
+                        }
+                        let grpc_notif = notification_record_to_grpc(notif);
+                        if tx.send(Ok(grpc_notif)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("error polling notifications: {e:#}");
+                    let _ = tx
+                        .send(Err(tonic::Status::internal(format!(
+                            "error polling notifications: {e}"
+                        ))))
+                        .await;
+                    return;
+                }
+            }
+
+            tokio::time::sleep(poll_interval).await;
+        }
+    });
+
+    Ok(ReceiverStream::new(rx))
 }
 
 fn extract_audience(extensions: &http::Extensions) -> Result<Audience, tonic::Status> {
@@ -167,56 +259,24 @@ impl NotificationService for NotificationsServer {
         tracing::debug!("listen_notifications stream");
 
         let audience = extract_audience(request.extensions())?;
+        let actor = request.extensions().get::<Actor>().cloned();
 
         let req = request.into_inner();
-        let organisation = req.organisation;
+        let organisation =
+            authorize::notification_organisation(&self.state.db, actor.as_ref(), req.organisation)
+                .await?;
         let project = req.project;
 
-        let (tx, rx) = mpsc::channel(32);
-        let registry = self.state.notification_registry();
+        let stream = start_listening(
+            self.state.notification_registry(),
+            audience,
+            organisation,
+            project,
+            POLL_INTERVAL,
+        )
+        .await?;
 
-        tokio::spawn(async move {
-            let poll_interval = std::time::Duration::from_secs(2);
-            let mut last_sequence: i64 = registry.get_max_sequence().await.unwrap_or(0);
-
-            loop {
-                match registry
-                    .poll_notifications(
-                        &audience,
-                        last_sequence,
-                        organisation.as_deref(),
-                        project.as_deref(),
-                        50,
-                    )
-                    .await
-                {
-                    Ok(notifications) => {
-                        for notif in notifications {
-                            if notif.sequence > last_sequence {
-                                last_sequence = notif.sequence;
-                            }
-                            let grpc_notif = notification_record_to_grpc(notif);
-                            if tx.send(Ok(grpc_notif)).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("error polling notifications: {e:#}");
-                        let _ = tx
-                            .send(Err(tonic::Status::internal(format!(
-                                "error polling notifications: {e}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                }
-
-                tokio::time::sleep(poll_interval).await;
-            }
-        });
-
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(Response::new(stream))
     }
 
     async fn list_notifications(
@@ -224,8 +284,12 @@ impl NotificationService for NotificationsServer {
         request: tonic::Request<ListNotificationsRequest>,
     ) -> std::result::Result<tonic::Response<ListNotificationsResponse>, tonic::Status> {
         let audience = extract_audience(request.extensions())?;
+        let actor = request.extensions().get::<Actor>().cloned();
 
         let req = request.into_inner();
+        let organisation =
+            authorize::notification_organisation(&self.state.db, actor.as_ref(), req.organisation)
+                .await?;
         let limit = if req.page_size > 0 {
             req.page_size as i64
         } else {
@@ -237,7 +301,7 @@ impl NotificationService for NotificationsServer {
             .notification_registry()
             .list_recent_notifications(
                 &audience,
-                req.organisation.as_deref(),
+                organisation.as_deref(),
                 req.project.as_deref(),
                 limit,
             )
@@ -332,3 +396,7 @@ fn notification_record_to_grpc(r: NotificationRecord) -> Notification {
         created_at: r.created_at.to_rfc3339(),
     }
 }
+
+#[cfg(test)]
+#[path = "notifications_tests.rs"]
+mod tests;

@@ -38,6 +38,7 @@ impl EventSubscriptionService for EventSubscriptionsServer {
     ) -> Result<Response<CreateEventSubscriptionResponse>, tonic::Status> {
         let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
+        authorize::require_subscription_name_access(&actor, &req.name)?;
 
         authorize::require_org_access(
             &self.state.db,
@@ -54,7 +55,7 @@ impl EventSubscriptionService for EventSubscriptionsServer {
                 scopes: _,
             } => (Some(*app_id), None),
             Actor::User { user_id } => (None, Some(*user_id)),
-            Actor::ServiceAccount { service_account_id } => (Some(*service_account_id), None),
+            Actor::ServiceAccount { .. } => (None, None),
         };
 
         let rec = self
@@ -68,6 +69,7 @@ impl EventSubscriptionService for EventSubscriptionsServer {
                 projects: req.projects,
                 created_by_app_id: app_id,
                 created_by_user_id: user_id,
+                from_latest: req.from_latest,
             })
             .await
             .context("create event subscription")
@@ -84,6 +86,7 @@ impl EventSubscriptionService for EventSubscriptionsServer {
     ) -> Result<Response<UpdateEventSubscriptionResponse>, tonic::Status> {
         let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
+        authorize::require_subscription_name_access(&actor, &req.name)?;
 
         authorize::require_org_access(
             &self.state.db,
@@ -120,6 +123,7 @@ impl EventSubscriptionService for EventSubscriptionsServer {
     ) -> Result<Response<DeleteEventSubscriptionResponse>, tonic::Status> {
         let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
+        authorize::require_subscription_name_access(&actor, &req.name)?;
 
         authorize::require_org_access(
             &self.state.db,

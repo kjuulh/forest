@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE release_states SET\n                        status = $2, runner_id = NULL, assigned_at = NULL, started_at = NULL,\n                        last_heartbeat_at = NULL, error_message = NULL, updated_at = now()\n                     WHERE release_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "52be4a251a93156417a3ab600a8460c9cf4dea48702375c7c76126755e01930c"
+}

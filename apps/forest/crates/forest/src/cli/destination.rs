@@ -1,7 +1,7 @@
 use crate::{
     cli::destination::{
-        create::CreateCommand, delete::DeleteCommand, list::ListCommand, reveal::RevealCommand,
-        types::TypesCommand, update::UpdateCommand,
+        create::CreateCommand, delete::DeleteCommand, list::ListCommand, metadata::MetadataCommand,
+        reveal::RevealCommand, types::TypesCommand, update::UpdateCommand,
     },
     state::State,
 };
@@ -9,6 +9,7 @@ use crate::{
 mod create;
 mod delete;
 mod list;
+mod metadata;
 mod reveal;
 mod types;
 mod update;
@@ -31,6 +32,8 @@ enum Commands {
     List(ListCommand),
     /// Print one hidden metadata value for a destination
     Reveal(RevealCommand),
+    /// Work on one metadata key: move-to-secret
+    Metadata(MetadataCommand),
     /// List available destination types (the blessed kinds: flux, terraform, forage, …)
     Types(TypesCommand),
 }
@@ -39,7 +42,7 @@ impl DestinationCommand {
     pub fn is_mutation(&self) -> bool {
         matches!(
             self.commands,
-            Commands::Create(_) | Commands::Update(_) | Commands::Delete(_)
+            Commands::Create(_) | Commands::Update(_) | Commands::Delete(_) | Commands::Metadata(_)
         )
     }
 
@@ -50,6 +53,7 @@ impl DestinationCommand {
             Commands::Delete(cmd) => cmd.execute(state).await,
             Commands::List(cmd) => cmd.execute(state).await,
             Commands::Reveal(cmd) => cmd.execute(state).await,
+            Commands::Metadata(cmd) => cmd.execute(state).await,
             Commands::Types(cmd) => cmd.execute(state).await,
         }
     }

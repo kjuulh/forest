@@ -234,7 +234,8 @@
             if (!target || !Number.isFinite(approvals) || approvals < 1) {
                 throw new Error('Approval policies require a target environment and at least one approval.');
             }
-            return { name, enabled: true, config: { Approval: { target_environment: target, required_approvals: approvals } } };
+            const approvers = document.getElementById('org-policy-approvers').value.split(/[\s,]+/).filter(Boolean);
+            return { name, enabled: true, config: { Approval: { target_environment: target, required_approvals: approvals, approvers } } };
         }
         if (type === 'supersede_pending') {
             const target = document.getElementById('org-policy-supersede-target-env').value.trim();

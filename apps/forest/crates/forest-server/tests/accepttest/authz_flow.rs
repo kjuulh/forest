@@ -676,5 +676,111 @@ async fn check_drift_without_a_deploy_says_there_is_nothing_to_compare() {
         .expect_err("no deploy, nothing to compare");
 
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
-    assert!(status.message().contains("no successful deploy"), "{status:?}");
+    assert!(
+        status.message().contains("no successful deploy"),
+        "{status:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn user_cannot_read_or_write_event_sinks_in_other_org() {
+    use forest_grpc_interface::event_sink_service_client::EventSinkServiceClient;
+
+    let fixture = fixture().await.unwrap();
+    let token_a = register_user(&fixture).await;
+    let org_a = create_org(&fixture, &token_a).await;
+    let token_b = register_user(&fixture).await;
+    let _org_b = create_org(&fixture, &token_b).await;
+    let mut client = EventSinkServiceClient::new(fixture.channel.clone());
+    client
+        .create_event_sink(authed_request(
+            &token_a,
+            CreateEventSinkRequest {
+                organisation: org_a.clone(),
+                name: "sink".into(),
+                definition: Some(EventSinkDefinition {
+                    sink: "dash0".into(),
+                    mapping: "#{}".into(),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            },
+        ))
+        .await
+        .expect("org A's admin creates a sink");
+
+    let list = client
+        .list_event_sinks(authed_request(
+            &token_b,
+            ListEventSinksRequest {
+                organisation: org_a.clone(),
+                matching: None,
+            },
+        ))
+        .await;
+    let get = client
+        .get_event_sink(authed_request(
+            &token_b,
+            GetEventSinkRequest {
+                organisation: org_a.clone(),
+                lookup: Some(get_event_sink_request::Lookup::Name("sink".into())),
+            },
+        ))
+        .await;
+    let update = client
+        .update_event_sink(authed_request(
+            &token_b,
+            UpdateEventSinkRequest {
+                organisation: org_a.clone(),
+                name: "sink".into(),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let delete = client
+        .delete_event_sink(authed_request(
+            &token_b,
+            DeleteEventSinkRequest {
+                organisation: org_a.clone(),
+                name: "sink".into(),
+            },
+        ))
+        .await;
+    let import = client
+        .import_event_sink(authed_request(
+            &token_b,
+            ImportEventSinkRequest {
+                organisation: org_a.clone(),
+                name: "other".into(),
+                id: uuid::Uuid::new_v4().to_string(),
+                definition: None,
+                created_by: String::new(),
+            },
+        ))
+        .await;
+    let unauthenticated = client
+        .list_event_sinks(unauthed_request(ListEventSinksRequest {
+            organisation: org_a,
+            matching: None,
+        }))
+        .await;
+
+    for (what, result) in [
+        ("list", list.map(|_| ())),
+        ("get", get.map(|_| ())),
+        ("update", update.map(|_| ())),
+        ("delete", delete.map(|_| ())),
+        ("import", import.map(|_| ())),
+    ] {
+        assert_eq!(
+            result.unwrap_err().code(),
+            tonic::Code::PermissionDenied,
+            "SECURITY: user B must not {what} org A's event sinks"
+        );
+    }
+    assert_eq!(
+        unauthenticated.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
 }

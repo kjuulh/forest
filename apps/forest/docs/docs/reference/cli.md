@@ -328,6 +328,24 @@ forest release annotate --source-type ci --detect
 
 Do not also pass an environment to the release action: that can race the trigger.
 
+### `forest release show`
+
+Print a release's stages, destinations, plan output and deploy logs.
+
+```bash
+forest release show <slug|intent-id|intent-prefix> [--organisation <ORG>] [--project <PROJECT>]
+forest release show <slug> --follow
+```
+
+| Target | Lookup |
+|--------|--------|
+| slug | across organisations you belong to |
+| intent UUID | in `--organisation` (prompted for if you belong to several) |
+| intent prefix, 8 or more hex characters (after v0.3.21) | in `--organisation`, narrowed by `--project`; the `Release <prefix>` that `forest project releases` prints. An ambiguous prefix lists the matches. |
+| none | a picker of the 20 most recent releases; without a terminal on stdin (after v0.3.21), that list printed with each intent prefix and project, exit 0. With `--follow`, `--logs-only` or `--stage` it fails instead. |
+
+`forest release approve` resolves its target the same way.
+
 ---
 
 ## `forest project`
@@ -378,9 +396,21 @@ Manage release triggers. Subcommands: `create`, `list`, `update`, `delete`.
 
 Manage deployment policies. Subcommands: `create`, `list`, `update`, `delete`, `evaluate`.
 
+`--type` is `soak_time`, `branch_restriction`, `supersede_pending` or, after v0.3.21, `approval` (alias `external_approval`):
+
+| Flag (approval) | Meaning |
+| --- | --- |
+| `--target-environment <ENV>` | Required. The environment whose deploys wait for approvals |
+| `--required-approvals <N>` | Approvals needed before a deploy proceeds. Default 1 on `create`; required on `update` |
+| `--approver <NAME>` | Who is told when a release waits: an organisation member's username or `admins`. Repeatable. It does not limit who may approve; an unknown name is refused |
+
+`update --type approval` replaces the whole config, so pass `--required-approvals` and every `--approver` again; leaving approvers out clears the list. `create` and `list` print `approvers:` when a policy has any.
+
 ### `forest project pipeline`
 
 Manage release pipelines. Subcommands: `create`, `list`, `update`, `delete`.
+
+`list` prints each pipeline's stages as `<id>: <type>(...)`. A plan stage reads `plan(<env>[, destroy][, auto][, policies <names> (<mode>)][, approvers <names>])`; `destroy` and `approvers` are printed after v0.3.21, so an older CLI shows a destroy stage as plain `plan(<env>)` and leaves approvers out. Names in a list are joined with `+`.
 
 ---
 
@@ -413,6 +443,14 @@ Marking a key sensitive withholds its value from `destination list` and from
 every API client; the value itself is kept, and deploys still receive it. Read
 one back with `forest destination reveal`.
 
+A metadata value `secret://<organisation>/<name>` refers to an organisation
+secret and is resolved for each release (since v0.3.20); since v0.3.21,
+`secret://<organisation>/<name>#<key>` picks one field of a JSON secret, and
+`create`/`update` print a `warning:` for a raw value under a key named like a
+credential. It is only a name, so
+it is shown even under a sensitive key. See
+[Organisation Secrets reference](organisation-secrets.md#secret-references).
+
 ### `forest destination reveal`
 
 Print one withheld metadata value. Deliberately per-key — there is no call that
@@ -421,6 +459,22 @@ returns every credential on a destination at once.
 ```bash
 forest destination reveal --organisation <ORG> --name <NAME> --key <KEY>
 ```
+
+### `forest destination metadata move-to-secret`
+
+Since v0.3.20, org Admin. Moves one stored metadata value into an organisation
+secret on the server and replaces it with `secret://<ORG>/<SECRET>`. The value
+never reaches the CLI; the old value stays in the destination's history, so
+rotate the credential afterwards.
+
+```bash
+forest destination metadata move-to-secret --organisation <ORG> --name <NAME> --key <KEY> --secret <SECRET> [--overwrite]
+```
+
+Refused when `<SECRET>` already exists, so a live secret is never replaced by
+accident; `--overwrite` replaces it.
+
+Prints the reference on stdout. `--destination` is an alias of `--name`.
 
 ### `forest destination delete`
 
@@ -441,6 +495,54 @@ List available destination types.
 ```bash
 forest destination types
 ```
+
+---
+
+## `forest secret`
+
+Since v0.3.20. Organisation secrets: write-only values that destinations and
+integrations refer to by name. Alias `forest secrets`. Each subcommand takes
+`-o/--organisation`, prompting when omitted.
+
+| Command | Meaning |
+| --- | --- |
+| `forest secret set <NAME> [--from-file <PATH>]` | Create or replace (org Admin). The value comes from stdin or the file, never an argument; a terminal on stdin is refused; one trailing newline is dropped. |
+| `forest secret list` | Name, version, last update, who, and the `secret://` reference; since v0.3.21 also description, rotation, use policy and the destinations that use it. Honours `--format`. |
+| `forest secret show <NAME>` | One secret, as `list` shows it. Since v0.3.21. |
+| `forest secret update <NAME> [--description <TEXT>] [--rotate-after-days <N>]` | Change settings, not the value (org Admin). Since v0.3.21. |
+| `forest secret policy <NAME> [--allow <SELECTOR>]... [--allow-any]` | Show, replace or clear who may use the secret (org Admin to change). Since v0.3.21. |
+| `forest secret versions <NAME>` | Versions, who set each, which are disabled. Since v0.3.21. |
+| `forest secret disable-version <NAME> <VERSION>` | Emergency revoke of one version, permanent (org Admin). Since v0.3.21. |
+| `forest secret delete <NAME>` | Delete (org Admin). Destinations referring to it fail their next release. |
+
+Since v0.3.21, `forest secret set` also takes `--description`, `--rotate-after-days`
+and `--allow`, applied together with the value.
+
+```bash
+printf '%s' "$TOKEN" | forest secret set forest-runs-token -o acme
+```
+
+Details: [Organisation Secrets reference](organisation-secrets.md#cli).
+
+---
+
+## `forest policy`
+
+After v0.3.21 (detect: `forest --help` lists `policy`). Release-decision
+policies: Rhai scripts stored per organisation. Nothing evaluates them against
+releases yet. Not the guardrails of `forest project policy`. Alias
+`forest policies`. The server commands take `-o/--organisation`, prompting when
+omitted.
+
+| Command | Meaning |
+| --- | --- |
+| `forest policy publish --name <NAME> --file <PATH>` | Compile and store as the next version (org Admin). Identical content publishes nothing. |
+| `forest policy list` | Latest version, status, who published, and sha256 of each policy. Honours `--format`. |
+| `forest policy show --name <NAME> [--version <N>]` | One version's script on stdout, its metadata on stderr; `--format json` prints both as one object. |
+| `forest policy retire --name <NAME>` | Mark retired (org Admin). Versions stay readable. |
+| `forest policy test <SCRIPT> --fixtures <DIR>` | Run the script against each `*.json` fixture locally, never contacting a server. Exits non-zero when a fixture fails. |
+
+Details: [Release Decision Policies reference](release-decision-policies.md).
 
 ---
 
@@ -530,6 +632,7 @@ forest auth login       # Authenticate with the server (interactive picker; web 
 forest auth logout      # Log out
 forest auth status      # Show current auth status
 forest auth token       # Manage personal access tokens
+forest auth assertion --audience <aud>   # Print a short-lived signed token for one audience
 ```
 
 ### `forest auth login` modes
@@ -557,6 +660,8 @@ Listen for and manage notifications.
 ```bash
 forest notifications listen [--organisation <ORG>] [--project <PROJECT>]
 ```
+
+A user sees notifications for their own releases. An app token sees only its own organisation's notifications, and naming another organisation is refused with `app is not scoped to this organisation`.
 
 ---
 

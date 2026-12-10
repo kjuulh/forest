@@ -9,9 +9,12 @@ use tonic::Response;
 use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
+        approvers,
+        org_rules::{self, OrgRuleSetRegistryState},
         release_pipeline::{
-            CreatePipelineParams, GateTimeout, PipelineStages, ReleasePipelineRegistryState,
-            SignalRequirement, StageConfig, StageDefinition, UpdatePipelineParams,
+            ApprovalPolicyMode, CreatePipelineParams, GateTimeout, PipelineStages,
+            ReleasePipelineRegistryState, SignalRequirement, StageConfig, StageDefinition,
+            UpdatePipelineParams,
         },
         release_registry::ReleaseRegistryState,
     },
@@ -41,10 +44,19 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
+                    approvers,
                 } => Some(pipeline_stage::Config::Plan(PlanStageConfig {
                     environment: environment.clone(),
                     auto_approve: *auto_approve,
                     destroy: *destroy,
+                    approval_policies: approval_policies.clone(),
+                    approval_policy_mode: approval_policy_mode_to_proto(
+                        approval_policies,
+                        *approval_policy_mode,
+                    ),
+                    approvers: approvers.clone(),
                 })),
                 StageConfig::Gate {
                     requires,
@@ -55,6 +67,17 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
                     timeout_seconds: *timeout_seconds,
                     on_timeout: gate_timeout_to_proto(on_timeout),
                 })),
+                StageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => Some(pipeline_stage::Config::Policy(policy_to_proto(
+                    policies,
+                    routes,
+                    default_route.as_ref(),
+                    *mode,
+                ))),
             };
 
             PipelineStage {
@@ -64,6 +87,91 @@ fn stages_to_proto(stages: &PipelineStages) -> Vec<PipelineStage> {
             }
         })
         .collect()
+}
+
+pub(crate) fn plan_from_proto(stage_id: &str, c: PlanStageConfig) -> anyhow::Result<StageConfig> {
+    Ok(StageConfig::Plan {
+        environment: c.environment,
+        auto_approve: c.auto_approve,
+        destroy: c.destroy,
+        approval_policies: c.approval_policies,
+        approval_policy_mode: ApprovalPolicyMode::parse(stage_id, &c.approval_policy_mode)?,
+        approvers: c.approvers,
+    })
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn require_known_approvers(
+    db: &sqlx::PgPool,
+    organisation: &str,
+    owners: &[(String, &[String])],
+) -> Result<(), tonic::Status> {
+    for (owner, names) in owners {
+        approvers::validate(owner, names)
+            .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+    }
+    if let Some((owner, unknown)) = approvers::first_unknown(db, organisation, owners)
+        .await
+        .to_internal_error()?
+    {
+        return Err(tonic::Status::invalid_argument(approvers::unknown_message(
+            organisation,
+            &owner,
+            &unknown,
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn policy_from_proto(
+    stage_id: &str,
+    c: PolicyStageConfig,
+) -> anyhow::Result<StageConfig> {
+    Ok(StageConfig::Policy {
+        policies: c.policies,
+        routes: c
+            .routes
+            .into_iter()
+            .map(|(route, stages)| (route, stages.stages))
+            .collect(),
+        default_route: c.default_route,
+        mode: ApprovalPolicyMode::parse_field(stage_id, "mode", &c.mode)?,
+    })
+}
+
+pub(crate) fn policy_to_proto(
+    policies: &[String],
+    routes: &std::collections::BTreeMap<String, Vec<String>>,
+    default_route: Option<&String>,
+    mode: ApprovalPolicyMode,
+) -> PolicyStageConfig {
+    PolicyStageConfig {
+        policies: policies.to_vec(),
+        routes: routes
+            .iter()
+            .map(|(route, stages)| {
+                (
+                    route.clone(),
+                    PolicyRoute {
+                        stages: stages.clone(),
+                    },
+                )
+            })
+            .collect(),
+        default_route: default_route.cloned(),
+        mode: mode.as_str().to_string(),
+    }
+}
+
+pub(crate) fn approval_policy_mode_to_proto(
+    approval_policies: &[String],
+    mode: ApprovalPolicyMode,
+) -> String {
+    if approval_policies.is_empty() {
+        String::new()
+    } else {
+        mode.as_str().to_string()
+    }
 }
 
 pub(crate) fn gate_timeout_from_proto(v: i32) -> GateTimeout {
@@ -134,18 +242,15 @@ fn stages_from_proto(proto_stages: Vec<PipelineStage>) -> anyhow::Result<Pipelin
             Some(pipeline_stage::Config::Wait(c)) => StageConfig::Wait {
                 duration_seconds: c.duration_seconds,
             },
-            Some(pipeline_stage::Config::Plan(c)) => StageConfig::Plan {
-                environment: c.environment,
-                auto_approve: c.auto_approve,
-                destroy: c.destroy,
-            },
+            Some(pipeline_stage::Config::Plan(c)) => plan_from_proto(&ps.id, c)?,
             Some(pipeline_stage::Config::Gate(c)) => StageConfig::Gate {
                 requires: requirements_from_proto(c.requires),
                 timeout_seconds: c.timeout_seconds,
                 on_timeout: gate_timeout_from_proto(c.on_timeout),
             },
+            Some(pipeline_stage::Config::Policy(c)) => policy_from_proto(&ps.id, c)?,
             None => anyhow::bail!(
-                "stage '{}' is missing a config (deploy, wait, plan, or gate)",
+                "stage '{}' is missing a config (deploy, wait, plan, gate or policy)",
                 ps.id
             ),
         };
@@ -209,6 +314,12 @@ impl ReleasePipelineService for ReleasePipelinesServer {
         let stages = stages_from_proto(req.stages)
             .context("invalid stages")
             .to_internal_error()?;
+        require_known_approvers(
+            &self.state.db,
+            &project.organisation,
+            &approvers::of_stages(&stages),
+        )
+        .await?;
 
         let rec = self
             .state
@@ -264,6 +375,14 @@ impl ReleasePipelineService for ReleasePipelinesServer {
         } else {
             None
         };
+        if let Some(stages) = &stages {
+            require_known_approvers(
+                &self.state.db,
+                &project.organisation,
+                &approvers::of_stages(stages),
+            )
+            .await?;
+        }
 
         let rec = self
             .state
@@ -278,6 +397,12 @@ impl ReleasePipelineService for ReleasePipelinesServer {
             )
             .await
             .context("update release pipeline")
+            .to_internal_error()?;
+
+        self.state
+            .org_rule_set_registry()
+            .detach(org_rules::RESOURCE_RELEASE_PIPELINE, rec.id)
+            .await
             .to_internal_error()?;
 
         Ok(Response::new(UpdateReleasePipelineResponse {
@@ -318,6 +443,13 @@ impl ReleasePipelineService for ReleasePipelinesServer {
             .delete(&project_id, &req.name)
             .await
             .context("delete release pipeline")
+            .to_internal_error()?;
+
+        self.state
+            .org_rule_set_registry()
+            .reconcile_project(&project.organisation, &project.project)
+            .await
+            .context("reconcile org rule sets for project")
             .to_internal_error()?;
 
         Ok(Response::new(DeleteReleasePipelineResponse {}))

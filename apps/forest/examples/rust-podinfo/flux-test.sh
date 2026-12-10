@@ -413,6 +413,7 @@ start_test_server() {
   export FOREST_TERRAFORM_V1_HOST="127.0.0.1:${TEST_TF_PORT}"
   export EXTERNAL_HOST="http://127.0.0.1:${TEST_TF_PORT}"
   export FOREST_TERRAFORM_V1_EXTERNAL_HOST="http://127.0.0.1:${TEST_TF_PORT}"
+  export FOREST_RUNNER_TOKEN="${FOREST_RUNNER_TOKEN:-flux-test-runner-token}"
 
   local extra_args=()
   if [ "$disable_in_process" = true ]; then
@@ -457,6 +458,7 @@ start_runner() {
 
   echo "  Starting forest-runner (connecting to port $TEST_GRPC_PORT)..."
   FOREST_SERVER_ADDR="http://127.0.0.1:${TEST_GRPC_PORT}" \
+    FOREST_RUNNER_TOKEN="${FOREST_RUNNER_TOKEN:-flux-test-runner-token}" \
     FOREST_RUNNER_ID="test-runner-1" \
     FOREST_MAX_CONCURRENT=4 \
     RUST_LOG="forest_runner=debug,info" \

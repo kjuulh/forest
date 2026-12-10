@@ -8,14 +8,18 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::State;
+use crate::services::approvals::{sync_plan_approvals, sync_policy_approvals};
 use crate::services::policy::PolicyRegistryState;
+use crate::services::policy_decisions::{
+    Decided, PlanStage, PolicyDecisionsState, Site, StageToDecide,
+};
 use crate::services::release_event_store::{
     check_approval_policies, check_branch_policies, check_soak_time_policies,
 };
 use crate::services::release_pipeline::{
     ApprovalStatus, GateTimeout, PipelineStages, SignalRequirement, StageConfig, StageState,
-    StageStates, StageStatus, find_ready_stages, has_failed_dependency, has_superseded_dependency,
-    init_stage_states, is_pipeline_complete,
+    StageStates, StageStatus, find_ready_stages, has_failed_dependency, has_skipped_dependency,
+    has_superseded_dependency, init_stage_states, is_pipeline_complete,
 };
 use crate::services::stale_plan;
 
@@ -111,7 +115,8 @@ async fn sweep_active_intents(state: &State) -> anyhow::Result<()> {
 }
 
 pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
-    let mut tx = state.db.begin().await?;
+    let mut scope = state.event_store.begin_transaction().await?;
+    let tx = scope.tx();
 
     let intent = sqlx::query!(
         "SELECT id, artifact, project_id, annotation_id, stages, stage_states, status
@@ -120,7 +125,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
          FOR UPDATE SKIP LOCKED",
         intent_id,
     )
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
     let Some(intent) = intent else {
@@ -128,7 +133,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     };
 
     if intent.stages.is_none() || intent.status != "ACTIVE" {
-        tx.commit().await?;
+        scope.commit().await?;
         return Ok(());
     }
 
@@ -148,7 +153,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
          WHERE release_intent_id = $1",
         intent_id,
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
 
     let mut releases_by_stage: HashMap<String, Vec<ReleaseRow>> = HashMap::new();
@@ -235,8 +240,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 {
                     let destination_ids: Vec<Uuid> =
                         stale.iter().map(|r| r.destination_id).collect();
-                    let destinations =
-                        stale_plan::destination_names(&mut tx, &destination_ids).await?;
+                    let destinations = stale_plan::destination_names(tx, &destination_ids).await?;
                     let same_branch = match &stage_def.config {
                         StageConfig::Deploy { environment } => match state
                             .policy_registry()
@@ -252,7 +256,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         _ => false,
                     };
                     let branch = if same_branch {
-                        stale_plan::intent_branch(&mut tx, intent_id).await?
+                        stale_plan::intent_branch(tx, intent_id).await?
                     } else {
                         None
                     };
@@ -260,7 +264,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         None
                     } else {
                         stale_plan::newer_release(
-                            &mut tx,
+                            tx,
                             intent_id,
                             intent.project_id,
                             &destination_ids,
@@ -429,6 +433,13 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     }
                 }
             }
+            StageConfig::Policy { .. } => {
+                let mut updated = current.clone();
+                updated.status = StageStatus::Succeeded;
+                updated.completed_at = Some(now_str.clone());
+                stage_states.insert(stage_id.clone(), updated);
+                changed = true;
+            }
             StageConfig::Plan { auto_approve, .. } => {
                 let stage_releases = releases_by_stage.get(stage_id);
                 let releases: &[ReleaseRow] = stage_releases.map(|v| v.as_slice()).unwrap_or(&[]);
@@ -543,6 +554,17 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 );
                 propagated = true;
                 changed = true;
+            } else if has_skipped_dependency(stage_id, &stages, &stage_states) {
+                stage_states.insert(
+                    stage_id.clone(),
+                    StageState {
+                        status: StageStatus::Skipped,
+                        completed_at: Some(now_str.clone()),
+                        ..StageState::pending()
+                    },
+                );
+                propagated = true;
+                changed = true;
             }
         }
         if !propagated {
@@ -551,6 +573,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     }
 
     let ready = find_ready_stages(&stages, &stage_states);
+    let mut awaiting_policy_approval: HashSet<String> = HashSet::new();
 
     for stage_id in &ready {
         let Some(stage_def) = stages.get(stage_id) else {
@@ -560,7 +583,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         match &stage_def.config {
             StageConfig::Deploy { environment } => {
                 let branch_blocked = check_branch_policies(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -586,13 +609,9 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     continue;
                 }
 
-                let soak_blocked = check_soak_time_policies(
-                    &mut tx,
-                    &intent.project_id,
-                    &intent.artifact,
-                    environment,
-                )
-                .await?;
+                let soak_blocked =
+                    check_soak_time_policies(tx, &intent.project_id, &intent.artifact, environment)
+                        .await?;
 
                 if let Some(reason) = soak_blocked {
                     tracing::debug!(
@@ -610,15 +629,15 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 }
 
                 let approval_blocked =
-                    check_approval_policies(&mut tx, &intent.project_id, intent_id, environment)
-                        .await?;
+                    check_approval_policies(tx, &intent.project_id, intent_id, environment).await?;
                 if let Some(reason) = approval_blocked {
                     tracing::debug!(%intent_id, stage_id, environment, "coordinator: deploy stage blocked by approval — {reason}");
+                    awaiting_policy_approval.insert(stage_id.clone());
                     continue;
                 }
 
                 let resolved = resolve_stage_destinations(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -664,7 +683,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         intent.artifact,
                         stage_id.as_str(),
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     sqlx::query!(
@@ -673,7 +692,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         ) VALUES ($1, 'release.requested', '{}')",
                         rid,
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     release_ids.push(rid.to_string());
@@ -756,9 +775,28 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     "coordinator: activated gate stage (deadline {deadline})"
                 );
             }
+            StageConfig::Policy { .. } => {
+                stage_states.insert(
+                    stage_id.clone(),
+                    StageState {
+                        status: StageStatus::Succeeded,
+                        queued_at: Some(now_str.clone()),
+                        started_at: Some(now_str.clone()),
+                        completed_at: Some(now_str.clone()),
+                        ..StageState::pending()
+                    },
+                );
+                changed = true;
+
+                tracing::info!(
+                    %intent_id,
+                    stage_id,
+                    "coordinator: policy stage (shadow) passed through"
+                );
+            }
             StageConfig::Plan { environment, .. } => {
                 let branch_blocked = check_branch_policies(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -784,13 +822,9 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     continue;
                 }
 
-                let soak_blocked = check_soak_time_policies(
-                    &mut tx,
-                    &intent.project_id,
-                    &intent.artifact,
-                    environment,
-                )
-                .await?;
+                let soak_blocked =
+                    check_soak_time_policies(tx, &intent.project_id, &intent.artifact, environment)
+                        .await?;
 
                 if let Some(reason) = soak_blocked {
                     tracing::debug!(
@@ -808,7 +842,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 }
 
                 let resolved = resolve_stage_destinations(
-                    &mut tx,
+                    tx,
                     &intent.project_id,
                     &intent.annotation_id,
                     environment,
@@ -854,7 +888,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         intent.artifact,
                         stage_id.as_str(),
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     sqlx::query!(
@@ -863,7 +897,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         ) VALUES ($1, 'release.requested', '{}')",
                         rid,
                     )
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                     release_ids.push(rid.to_string());
@@ -893,11 +927,13 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         }
     }
 
+    let to_decide = stages_to_decide(intent_id, &stages, &stage_states, &releases_by_stage);
+
     let pipeline_complete = is_pipeline_complete(&stage_states);
     let intent_status = if pipeline_complete {
         if stage_states
             .values()
-            .all(|s| s.status == StageStatus::Succeeded)
+            .all(|s| matches!(s.status, StageStatus::Succeeded | StageStatus::Skipped))
         {
             "SUCCEEDED"
         } else if stage_states
@@ -933,14 +969,14 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         intent_status,
         next_eval,
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     let org_project = sqlx::query!(
         "SELECT organisation, project FROM projects WHERE id = $1",
         intent.project_id,
     )
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
     if let Some(ref op) = org_project {
@@ -959,6 +995,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 StageStatus::Failed => "FAILED",
                 StageStatus::Cancelled => "CANCELLED",
                 StageStatus::Superseded => "SUPERSEDED",
+                StageStatus::Skipped => "SKIPPED",
                 _ => continue,
             };
             let mut meta = BTreeMap::new();
@@ -967,7 +1004,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             meta.insert("stage_status".into(), status_str.into());
 
             crate::services::event_bus::EventBus::record(
-                &mut tx,
+                tx,
                 EventPayload {
                     organisation: op.organisation.clone(),
                     project: op.project.clone(),
@@ -986,7 +1023,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             meta.insert("pipeline_status".into(), intent_status.into());
 
             crate::services::event_bus::EventBus::record(
-                &mut tx,
+                tx,
                 EventPayload {
                     organisation: op.organisation.clone(),
                     project: op.project.clone(),
@@ -1000,7 +1037,25 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         }
     }
 
-    tx.commit().await?;
+    sync_plan_approvals(
+        &mut scope,
+        intent_id,
+        &stages,
+        &stage_states,
+        intent_status == "ACTIVE",
+        None,
+    )
+    .await?;
+    sync_policy_approvals(
+        &mut scope,
+        intent_id,
+        &stages,
+        &stage_states,
+        &awaiting_policy_approval,
+        intent_status == "ACTIVE",
+    )
+    .await?;
+    scope.commit().await?;
 
     for rid in &new_release_ids {
         let _ = state
@@ -1048,7 +1103,146 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         });
     }
 
+    // After the next pass is announced, so a slow decision never delays it.
+    for stage in &to_decide {
+        record_shadow_decision(state, stage).await;
+    }
+
     Ok(())
+}
+
+/// Plan stages with approval policies whose plans all succeeded, parked or
+/// already approved, and policy stages that have passed, until a decision
+/// exists. Every pass of an active intent offers them again, so a stage that
+/// moved on, or a decision that failed on an infrastructure error, is decided
+/// on a later sweep; once the intent is finished nothing sweeps it, so a
+/// decision still missing then stays missing.
+fn stages_to_decide(
+    intent_id: Uuid,
+    stages: &PipelineStages,
+    stage_states: &StageStates,
+    releases_by_stage: &HashMap<String, Vec<ReleaseRow>>,
+) -> Vec<StageToDecide> {
+    stages
+        .iter()
+        .filter_map(|(stage_id, def)| {
+            let state = stage_states.get(stage_id)?;
+            let live = matches!(state.status, StageStatus::Active | StageStatus::Succeeded)
+                && state.stale_by.is_none();
+            if !live {
+                return None;
+            }
+            match &def.config {
+                StageConfig::Plan {
+                    environment,
+                    destroy,
+                    approval_policies,
+                    ..
+                } => {
+                    let releases = releases_by_stage.get(stage_id)?;
+                    let planned =
+                        !releases.is_empty() && outcome_of(releases) == StageOutcome::Succeeded;
+                    (!approval_policies.is_empty() && planned).then(|| StageToDecide {
+                        intent_id,
+                        stage_id: stage_id.clone(),
+                        policies: approval_policies.clone(),
+                        site: Site::Approval {
+                            environment: environment.clone(),
+                            destroy: *destroy,
+                        },
+                    })
+                }
+                StageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    ..
+                } => Some(StageToDecide {
+                    intent_id,
+                    stage_id: stage_id.clone(),
+                    policies: policies.clone(),
+                    site: Site::Stage {
+                        routes: routes.keys().cloned().collect(),
+                        default_route: default_route.clone(),
+                        plan_stage: latest_plan_stage_before(stage_id, stages, stage_states),
+                    },
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The plan stage a policy stage judges: of the plan stages it transitively
+/// depends on, the one that finished last (ties broken by stage id). A plan
+/// stage on a parallel branch is not before it, so it is never chosen.
+fn latest_plan_stage_before(
+    stage_id: &str,
+    stages: &PipelineStages,
+    stage_states: &StageStates,
+) -> Option<PlanStage> {
+    let mut seen = std::collections::HashSet::new();
+    let mut queue: Vec<&str> = stages
+        .get(stage_id)?
+        .depends_on
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut latest: Option<(Option<chrono::DateTime<chrono::FixedOffset>>, &str, &str)> = None;
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(def) = stages.get(id) else {
+            continue;
+        };
+        queue.extend(def.depends_on.iter().map(String::as_str));
+        let StageConfig::Plan { environment, .. } = &def.config else {
+            continue;
+        };
+        let finished = stage_states
+            .get(id)
+            .and_then(|s| s.completed_at.as_deref())
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        let candidate = (finished, id, environment.as_str());
+        if latest
+            .as_ref()
+            .is_none_or(|l| (candidate.0, candidate.1) > (l.0, l.1))
+        {
+            latest = Some(candidate);
+        }
+    }
+    latest.map(|(_, id, environment)| PlanStage {
+        stage_id: id.to_string(),
+        environment: environment.to_string(),
+    })
+}
+
+/// Runs after the intent's transaction commits. Shadow: the result is only
+/// recorded, and a failure is logged, never returned, so it cannot hold up
+/// the pipeline.
+async fn record_shadow_decision(state: &State, stage: &StageToDecide) {
+    match state.policy_decisions().decide_once(stage).await {
+        Ok(Decided::Recorded(decision)) => tracing::info!(
+            intent_id = %stage.intent_id,
+            stage_id = stage.stage_id,
+            outcome = ?decision.outcome,
+            "coordinator: policies (shadow) would decide: {}",
+            decision.reason
+        ),
+        Ok(Decided::Already) => {}
+        Ok(Decided::NothingToJudge) => tracing::debug!(
+            intent_id = %stage.intent_id,
+            stage_id = stage.stage_id,
+            "coordinator: policies skipped, the stage's saved plans are gone"
+        ),
+        Err(e) => tracing::warn!(
+            intent_id = %stage.intent_id,
+            stage_id = stage.stage_id,
+            kind = "policy_decision_failed",
+            "coordinator: policies (shadow) not recorded: {e:#}"
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

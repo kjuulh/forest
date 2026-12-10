@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"stale!\" FROM release_jobs j\n               JOIN release_states rs ON rs.release_id = j.release_state_id\n               WHERE j.state = 'offered' AND rs.status <> 'QUEUED'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stale!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5664bfd8a1e4ed3cf0a9b97292f33b468e08e7d1ba85b920537e6e10a542f243"
+}

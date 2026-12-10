@@ -114,6 +114,8 @@ pub struct DestinationDetailPage {
     pub entries: Vec<MetadataEntry>,
     pub hidden_count: usize,
     pub declared_sensitive_json: String,
+    pub secret_references: Vec<String>,
+    pub secrets_href: String,
     pub script: String,
 }
 
@@ -122,6 +124,31 @@ pub struct MetadataEntry {
     pub value: String,
     pub sensitive: bool,
     pub type_sensitive: bool,
+    pub secret: Option<String>,
+}
+
+pub const SECRET_SCHEME: &str = "secret://";
+
+pub fn secret_reference(org: &str, name: &str) -> String {
+    format!("{SECRET_SCHEME}{org}/{name}")
+}
+
+/// The secret a metadata value names, only when it is a well-formed
+/// reference into `org`; anything else renders as a plain value.
+pub fn referenced_secret(org: &str, value: &str) -> Option<String> {
+    let rest = value.strip_prefix(SECRET_SCHEME)?;
+    let (ref_org, name) = rest.split_once('/')?;
+    let valid = (1..=128).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (ref_org == org && valid).then(|| name.to_string())
+}
+
+pub fn move_to_secret_command(org: &str, destination: &str, key: &str) -> String {
+    format!(
+        "forest destination metadata move-to-secret -o {org} --name {destination} --key {key} --secret <name>"
+    )
 }
 
 impl DestinationDetailPage {
@@ -158,12 +185,14 @@ impl DestinationDetailPage {
                 value: v.clone(),
                 sensitive: false,
                 type_sensitive: false,
+                secret: referenced_secret(&dest.organisation, v),
             })
             .chain(dest.sensitive_keys.iter().map(|k| MetadataEntry {
                 key: k.clone(),
                 value: String::new(),
                 sensitive: true,
                 type_sensitive: type_sensitive.contains(k.as_str()),
+                secret: None,
             }))
             .collect();
         entries.sort_by(|a, b| a.key.cmp(&b.key));

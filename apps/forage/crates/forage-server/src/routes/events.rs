@@ -274,7 +274,7 @@ async fn stream_release_logs(
                         });
                         Some(Event::default().event("stage").data(data.to_string()))
                     }
-                    None => None,
+                    Some(forage_grpc::wait_release_event::Event::ReplayComplete(_)) | None => None,
                 };
                 if let Some(sse_event) = sse_event {
                     if tx.send(Ok(sse_event)).await.is_err() {

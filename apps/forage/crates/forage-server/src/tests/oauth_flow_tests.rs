@@ -542,6 +542,7 @@ async fn discovery_document_advertises_endpoints_and_oidc() {
     assert!(doc["authorization_endpoint"].as_str().unwrap().ends_with("/oauth/authorize"));
     assert!(doc["token_endpoint"].as_str().unwrap().ends_with("/oauth/token"));
     assert!(doc["userinfo_endpoint"].as_str().unwrap().ends_with("/oauth/userinfo"));
+    assert!(doc["jwks_uri"].as_str().unwrap().ends_with("/.well-known/jwks.json"));
     assert_eq!(doc["id_token_signing_alg_values_supported"][0], "HS256");
     let scopes = doc["scopes_supported"].as_array().unwrap();
     assert!(scopes.iter().any(|s| s == "openid"));
@@ -941,4 +942,25 @@ async fn discovery_advertises_public_clients_and_s256() {
     assert!(auth_methods.iter().any(|m| m == "none"));
     let pkce = doc["code_challenge_methods_supported"].as_array().unwrap();
     assert!(pkce.iter().any(|m| m == "S256"));
+}
+
+#[tokio::test]
+async fn jwks_serves_forests_public_assertion_keys() {
+    let (state, _sessions) = test_state_with_oauth_apps(seeded());
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/jwks.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "public, max-age=300");
+    let jwks: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(jwks["keys"][0]["kty"], "OKP");
+    assert!(jwks["keys"][0].get("d").is_none());
 }

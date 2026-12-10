@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS \"held!\" FROM release_jobs\n               WHERE id = $1 AND fence = $2 AND state = 'claimed' AND leased_until >= now()\n               FOR SHARE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b383dc04a0a85b8dd77acff5cbd9c1e0878100d106338f73f5cd5d902edeab14"
+}

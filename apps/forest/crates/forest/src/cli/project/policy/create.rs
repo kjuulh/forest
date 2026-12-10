@@ -1,6 +1,7 @@
 use anyhow::Context;
 use forest_grpc_interface::{
-    BranchRestrictionConfig, SoakTimeConfig, SupersedePendingConfig, create_policy_request,
+    BranchRestrictionConfig, ExternalApprovalConfig, SoakTimeConfig, SupersedePendingConfig,
+    create_policy_request,
 };
 
 use crate::{cli::prompts, grpc::GrpcClientState, state::State};
@@ -17,7 +18,7 @@ pub struct CreateCommand {
     #[arg(long)]
     name: Option<String>,
 
-    /// Policy type: soak_time, branch_restriction, or supersede_pending
+    /// Policy type: soak_time, branch_restriction, approval, or supersede_pending
     #[arg(long = "type", short = 't')]
     policy_type: String,
 
@@ -42,6 +43,16 @@ pub struct CreateCommand {
     /// for the target collapses to the newest, whatever branch it came from.
     #[arg(long)]
     same_branch_only: bool,
+
+    /// Approvals needed before a deploy proceeds (for approval)
+    #[arg(long, default_value_t = 1)]
+    required_approvals: i32,
+
+    /// Who is told when a release waits on this policy (for approval): an
+    /// organisation member's username or `admins`. Repeat for more. It does
+    /// not limit who may approve.
+    #[arg(long = "approver")]
+    approvers: Vec<String>,
 }
 
 impl CreateCommand {
@@ -104,6 +115,23 @@ impl CreateCommand {
                     )),
                 )
             }
+            "approval" | "external_approval" => {
+                let target = self
+                    .target_environment
+                    .as_ref()
+                    .context("--target-environment is required for approval")?;
+
+                (
+                    3,
+                    Some(create_policy_request::Config::ExternalApproval(
+                        ExternalApprovalConfig {
+                            target_environment: target.clone(),
+                            required_approvals: self.required_approvals,
+                            approvers: self.approvers.clone(),
+                        },
+                    )),
+                )
+            }
             "supersede_pending" => {
                 let target = self
                     .target_environment
@@ -123,7 +151,7 @@ impl CreateCommand {
             }
             other => anyhow::bail!(
                 "unknown policy type: {other} \
-                 (expected: soak_time, branch_restriction, supersede_pending)"
+                 (expected: soak_time, branch_restriction, approval, supersede_pending)"
             ),
         };
 
@@ -163,6 +191,9 @@ fn print_policy_details(policy: &forest_grpc_interface::Policy) {
         Some(forest_grpc_interface::policy::Config::ExternalApproval(ea)) => {
             println!("  target env:          {}", ea.target_environment);
             println!("  required approvals:  {}", ea.required_approvals);
+            if !ea.approvers.is_empty() {
+                println!("  approvers:           {}", ea.approvers.join(", "));
+            }
         }
         Some(forest_grpc_interface::policy::Config::SupersedePending(sp)) => {
             println!("  target env:       {}", sp.target_environment);

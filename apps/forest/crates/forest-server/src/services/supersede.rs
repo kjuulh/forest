@@ -226,6 +226,10 @@ async fn pending_for_target(
             AND rs.destination_id = $2
             AND rs.status = 'QUEUED'
             AND rs.mode = (SELECT c.mode FROM release_states c WHERE c.release_id = $3)
+            AND NOT EXISTS (
+                  SELECT 1 FROM release_jobs j
+                   WHERE j.release_state_id = rs.release_id
+                     AND j.state = 'offered' AND j.attempt > 1)
           ORDER BY rs.queued_at ASC, rs.release_id ASC"#,
         project_id,
         destination_id,

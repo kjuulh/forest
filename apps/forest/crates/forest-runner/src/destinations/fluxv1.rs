@@ -110,28 +110,49 @@ impl FluxMetadata {
         self.local_path.is_some()
     }
 
-    fn effective_git_url(&self) -> anyhow::Result<String> {
-        let url = self
-            .git_url
-            .as_ref()
-            .context("git_url required for git mode")?;
-
-        if let (Some(username), Some(token)) = (&self.git_username, &self.git_token)
-            && let Some(rest) = url.strip_prefix("https://")
-        {
-            return Ok(format!("https://{}:{}@{}", username, token, rest));
-        }
-
-        Ok(url.clone())
+    fn clone_url(&self) -> anyhow::Result<&str> {
+        self.git_url
+            .as_deref()
+            .context("git_url required for git mode")
     }
 
+    /// An HTTPS token reaches git as an `Authorization` header set through
+    /// `GIT_CONFIG_*` variables, so it is never in the clone URL (which git
+    /// writes to `.git/config` and prints in errors), in process arguments
+    /// other users can list, or in logs. `http.followRedirects=initial` keeps
+    /// git from following a redirect on later requests; curl drops custom
+    /// auth headers on a redirect to another host.
     fn git_env(&self) -> HashMap<String, String> {
+        use base64::Engine;
+
         let mut env = HashMap::new();
         if let Some(ssh_key) = &self.git_ssh_key_path {
             env.insert(
                 "GIT_SSH_COMMAND".to_string(),
                 format!("ssh -i {} -o StrictHostKeyChecking=accept-new", ssh_key),
             );
+        }
+        if let (Some(url), Some(username), Some(token)) =
+            (&self.git_url, &self.git_username, &self.git_token)
+            && url.starts_with("https://")
+        {
+            let basic =
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{token}"));
+            env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+            env.insert("GIT_CONFIG_COUNT".to_string(), "2".to_string());
+            env.insert(
+                "GIT_CONFIG_KEY_0".to_string(),
+                format!("http.{url}.extraHeader"),
+            );
+            env.insert(
+                "GIT_CONFIG_VALUE_0".to_string(),
+                format!("Authorization: Basic {basic}"),
+            );
+            env.insert(
+                "GIT_CONFIG_KEY_1".to_string(),
+                "http.followRedirects".to_string(),
+            );
+            env.insert("GIT_CONFIG_VALUE_1".to_string(), "initial".to_string());
         }
         env
     }
@@ -688,7 +709,7 @@ async fn run_git(
 ) -> anyhow::Result<ReconcileOutcome> {
     let clone_dir = backend.create_temp_dir().await?;
     let git_env = meta.git_env();
-    let effective_url = meta.effective_git_url()?;
+    let clone_url = meta.clone_url()?;
 
     backend.log_stdout(&format!(
         "[flux@1] cloning gitops repo (branch: {})",
@@ -704,7 +725,7 @@ async fn run_git(
             "--branch",
             &meta.git_branch,
             "--single-branch",
-            &effective_url,
+            clone_url,
             "repo",
         ],
         &git_env,
@@ -1505,41 +1526,94 @@ mod tests {
     }
 
     #[test]
-    fn test_effective_git_url_ssh_passthrough() {
+    fn test_clone_url_ssh_passthrough() {
         let meta = FluxMetadata::from_metadata(&valid_git_metadata()).unwrap();
+        assert_eq!(meta.clone_url().unwrap(), "git@github.com:org/gitops.git");
+    }
+
+    fn https_with_token() -> FluxMetadata {
+        FluxMetadata::from_metadata(&make_metadata(&[
+            ("cluster_name", "prod"),
+            ("namespace", "ns"),
+            ("git_url", "https://github.com/org/repo.git"),
+            ("git_username", "bot"),
+            ("git_token", "fake-token-abc123"),
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_token_never_goes_into_the_clone_url() {
+        let meta = https_with_token();
+        assert_eq!(meta.clone_url().unwrap(), "https://github.com/org/repo.git");
+    }
+
+    #[test]
+    fn a_token_reaches_git_as_a_header_scoped_to_the_repository() {
+        use base64::Engine;
+        let env = https_with_token().git_env();
+        assert_eq!(env["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(env["GIT_CONFIG_KEY_1"], "http.followRedirects");
+        assert_eq!(env["GIT_CONFIG_VALUE_1"], "initial");
         assert_eq!(
-            meta.effective_git_url().unwrap(),
-            "git@github.com:org/gitops.git"
+            env["GIT_CONFIG_KEY_0"],
+            "http.https://github.com/org/repo.git.extraHeader"
+        );
+        let value = env["GIT_CONFIG_VALUE_0"]
+            .strip_prefix("Authorization: Basic ")
+            .unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .unwrap();
+        assert_eq!(decoded, b"bot:fake-token-abc123");
+        assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
+    }
+
+    #[test]
+    fn git_reads_the_header_for_the_repository() {
+        let env = https_with_token().git_env();
+        let Ok(out) = std::process::Command::new("git")
+            .args([
+                "config",
+                "--get-urlmatch",
+                "http.extraHeader",
+                "https://github.com/org/repo.git",
+            ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", "/nonexistent")
+            .envs(&env)
+            .output()
+        else {
+            eprintln!("git is not on PATH; skipping");
+            return;
+        };
+        let header = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            header
+                .to_ascii_lowercase()
+                .starts_with("authorization: basic"),
+            "{header}"
         );
     }
 
     #[test]
-    fn test_effective_git_url_https_with_token() {
+    fn no_header_without_a_token_or_over_ssh() {
         let m = make_metadata(&[
             ("cluster_name", "prod"),
             ("namespace", "ns"),
             ("git_url", "https://github.com/org/repo.git"),
             ("git_username", "bot"),
-            ("git_token", "ghp_abc123"),
         ]);
-        let meta = FluxMetadata::from_metadata(&m).unwrap();
-        assert_eq!(
-            meta.effective_git_url().unwrap(),
-            "https://bot:ghp_abc123@github.com/org/repo.git"
-        );
-    }
+        let env = FluxMetadata::from_metadata(&m).unwrap().git_env();
+        assert!(!env.contains_key("GIT_CONFIG_COUNT"));
 
-    #[test]
-    fn test_effective_git_url_https_without_token() {
-        let m = make_metadata(&[
-            ("cluster_name", "prod"),
-            ("namespace", "ns"),
-            ("git_url", "https://github.com/org/repo.git"),
-        ]);
-        let meta = FluxMetadata::from_metadata(&m).unwrap();
-        assert_eq!(
-            meta.effective_git_url().unwrap(),
-            "https://github.com/org/repo.git"
+        let mut m = valid_git_metadata();
+        m.insert("git_username".into(), "bot".into());
+        m.insert("git_token".into(), "fake-token".into());
+        let env = FluxMetadata::from_metadata(&m).unwrap().git_env();
+        assert!(
+            !env.contains_key("GIT_CONFIG_COUNT"),
+            "an ssh url never gets the header"
         );
     }
 
@@ -2388,31 +2462,6 @@ mod credential_scrubbing_tests {
             scrubbed,
             "remote set-url https://a:***@h1/r.git --push https://b:***@h2/r.git"
         );
-    }
-
-    #[test]
-    fn the_effective_git_url_never_survives_scrubbing() {
-        let meta = FluxMetadata::from_metadata(
-            &[
-                ("cluster_name", "c"),
-                ("namespace", "n"),
-                ("git_url", "https://github.com/org/repo.git"),
-                ("git_username", "bot"),
-                ("git_token", "ghp_supersecret"),
-            ]
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-        )
-        .unwrap();
-
-        let url = meta.effective_git_url().unwrap();
-        assert!(
-            url.contains("ghp_supersecret"),
-            "precondition: token is embedded"
-        );
-
-        assert!(!scrub_url_credentials(&url).contains("ghp_supersecret"));
     }
 }
 

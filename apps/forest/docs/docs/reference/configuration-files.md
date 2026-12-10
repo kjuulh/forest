@@ -129,6 +129,10 @@ It configures local PostgreSQL, NATS, MinIO, public callback hosts, and
 development-only signing secrets. Never reuse those example secrets outside
 localhost and never commit a populated `.env`.
 
+The `FOREST_SECRETS_*` variables configure the [organisation secret store](organisation-secrets.md#server-configuration). See [Operate organisation secrets](../guides/operate-organisation-secrets.md) for key providers and rotation.
+
+A remote `forest-runner` must present `FOREST_RUNNER_TOKEN` to register. Without it, releases run in-process unless `FOREST_DISABLE_IN_PROCESS=true`, in which case they wait. Give the runner the token through its environment, not `--runner-token`, and use a TLS `FOREST_SERVER_ADDR` because the runner sends it as a bearer token.
+
 ### `docker-compose.yaml`
 
 Located at `templates/docker-compose.yaml`. Starts PostgreSQL and NATS for local development:

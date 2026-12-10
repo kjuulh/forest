@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE release_jobs SET state = 'interrupted', updated_at = clock_timestamp()\n               WHERE id = $1 AND fence = $2 AND state = 'claimed'\n                 AND leased_until < now() - make_interval(secs => $3::double precision)\n               RETURNING release_state_id, now() AS \"now!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "release_state_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "release_state_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "now!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "8cc88783b4b2b3d36d002321f6691e5cd8813462b0a3fa0db0ddfd722f240b2e"
+}

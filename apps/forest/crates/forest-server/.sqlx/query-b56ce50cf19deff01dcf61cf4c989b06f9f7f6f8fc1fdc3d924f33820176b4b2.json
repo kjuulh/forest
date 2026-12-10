@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE release_jobs SET\n               state = $3, stream_version = $2, updated_at = clock_timestamp()\n           WHERE id = $1 AND stream_version < $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b56ce50cf19deff01dcf61cf4c989b06f9f7f6f8fc1fdc3d924f33820176b4b2"
+}

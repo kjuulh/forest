@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM terraform_plans tp\n         USING release_states rs\n         WHERE rs.release_id = $1\n           AND tp.release_intent_id = rs.release_intent_id\n           AND tp.destination_id = rs.destination_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "da2923986dde73b966755f3225d5704d8d17e4eeae9fc7e05c58c5c00f33c990"
+}

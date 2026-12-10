@@ -47,6 +47,21 @@ async fn create_org(fixture: &Fixture, token: &str) -> (String, String) {
 }
 
 async fn machine_app(fixture: &Fixture, token: &str, org_id: &str) -> (String, String) {
+    machine_app_with_scopes(
+        fixture,
+        token,
+        org_id,
+        &["components:publish", "directory:read"],
+    )
+    .await
+}
+
+async fn machine_app_with_scopes(
+    fixture: &Fixture,
+    token: &str,
+    org_id: &str,
+    scopes: &[&str],
+) -> (String, String) {
     let resp = fixture
         .oauth_apps()
         .create_o_auth_app(authed(
@@ -57,7 +72,7 @@ async fn machine_app(fixture: &Fixture, token: &str, org_id: &str) -> (String, S
                 description: String::new(),
                 homepage_url: String::new(),
                 redirect_uris: vec!["https://app.example/callback".into()],
-                scopes: vec!["components:publish".into(), "directory:read".into()],
+                scopes: scopes.iter().map(|s| s.to_string()).collect(),
                 grant_types: vec!["client_credentials".into()],
                 public: false,
             },
@@ -190,4 +205,149 @@ async fn an_unknown_token_is_still_unauthenticated() {
         .await
         .expect_err("garbage must not authenticate");
     assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err:?}");
+}
+
+async fn releases_read_setup() -> (Setup, String) {
+    let fx = fixture().await.unwrap();
+    let owner = registered_user(&fx).await;
+    let (org_id, org_name) = create_org(&fx, &owner).await;
+    let (client_id, client_secret) =
+        machine_app_with_scopes(&fx, &owner, &org_id, &["releases:read"]).await;
+    let token = client_token(&client_id, &client_secret, &["releases:read"]).await;
+    (
+        Setup {
+            fx,
+            org_name,
+            client_id,
+            client_secret,
+        },
+        token,
+    )
+}
+
+fn assert_scope_denied(err: &tonic::Status) {
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    assert!(
+        err.message().contains("scopes do not cover"),
+        "the auth layer, not the handler, must refuse: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_releases_read_token_can_read_release_state_in_its_own_organisation() {
+    let (s, token) = releases_read_setup().await;
+
+    s.fx.releases()
+        .get_projects(authed(
+            &token,
+            GetProjectsRequest {
+                query: Some(get_projects_request::Query::Organisation(OrganisationRef {
+                    organisation: s.org_name.clone(),
+                })),
+            },
+        ))
+        .await
+        .expect("releases:read may list its org's projects");
+
+    s.fx.releases()
+        .get_destination_states(authed(
+            &token,
+            GetDestinationStatesRequest {
+                organisation: s.org_name.clone(),
+                project: None,
+            },
+        ))
+        .await
+        .expect("releases:read may read its org's destination states");
+
+    s.fx.destinations()
+        .get_destinations(authed(
+            &token,
+            GetDestinationsRequest {
+                organisation: s.org_name.clone(),
+            },
+        ))
+        .await
+        .expect("releases:read may list its org's destinations");
+
+    s.fx.environments()
+        .list_environments(authed(
+            &token,
+            ListEnvironmentsRequest {
+                organisation: s.org_name.clone(),
+            },
+        ))
+        .await
+        .expect("releases:read may list its org's environments");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_releases_read_token_cannot_read_another_organisation() {
+    let (s, token) = releases_read_setup().await;
+    let other_owner = registered_user(&s.fx).await;
+    let (_, other_org) = create_org(&s.fx, &other_owner).await;
+
+    let err =
+        s.fx.releases()
+            .get_destination_states(authed(
+                &token,
+                GetDestinationStatesRequest {
+                    organisation: other_org.clone(),
+                    project: None,
+                },
+            ))
+            .await
+            .expect_err("reading another org's destination states must be refused");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+
+    let err =
+        s.fx.destinations()
+            .get_destinations(authed(
+                &token,
+                GetDestinationsRequest {
+                    organisation: other_org,
+                },
+            ))
+            .await
+            .expect_err("reading another org's destinations must be refused");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_releases_read_token_cannot_approve_or_create() {
+    let (s, token) = releases_read_setup().await;
+
+    let err =
+        s.fx.releases()
+            .approve_plan_stage(authed(
+                &token,
+                ApprovePlanStageRequest {
+                    release_intent_id: uuid::Uuid::now_v7().to_string(),
+                    stage_id: "plan".into(),
+                },
+            ))
+            .await
+            .expect_err("releases:read must not approve a plan");
+    assert_scope_denied(&err);
+
+    let err =
+        s.fx.destinations()
+            .create_destination(authed(
+                &token,
+                CreateDestinationRequest {
+                    organisation: s.org_name.clone(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect_err("releases:read must not create a destination");
+    assert_scope_denied(&err);
+
+    let err = s
+        .fx
+        .destinations()
+        .reveal_destination_metadata(authed(&token, RevealDestinationMetadataRequest::default()))
+        .await
+        .expect_err("releases:read must not reveal destination secrets");
+    assert_scope_denied(&err);
 }

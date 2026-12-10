@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::io::IsTerminal;
 
 use anyhow::Context;
 use serde::Serialize;
@@ -25,7 +26,9 @@ use crate::{
 /// then run that line. `--follow` streams until the release is terminal.
 #[derive(clap::Parser)]
 pub struct ShowCommand {
-    /// Release slug or release-intent UUID. Omit for an interactive picker.
+    /// Release slug, release-intent UUID, or the start of one (at least 8
+    /// characters, as `forest project releases` prints). Omit for an
+    /// interactive picker, or a list of recent releases without a terminal.
     #[arg()]
     target: Option<String>,
 
@@ -56,7 +59,28 @@ impl ShowCommand {
         let grpc = state.grpc_client();
 
         let resolved = match self.target.as_deref() {
-            Some(target) => resolve_target(state, target, self.organisation.as_deref()).await?,
+            Some(target) => {
+                resolve_target(
+                    state,
+                    target,
+                    self.organisation.as_deref(),
+                    self.project.as_deref(),
+                )
+                .await?
+            }
+            None if !std::io::stdin().is_terminal() => {
+                if self.follow || self.logs_only || self.stage.is_some() {
+                    anyhow::bail!(
+                        "--follow, --logs-only and --stage need a release: pass a slug or intent id"
+                    );
+                }
+                return list_recent_releases(
+                    state,
+                    self.organisation.as_deref(),
+                    self.project.as_deref(),
+                )
+                .await;
+            }
             None => {
                 pick_release_interactive(
                     state,
@@ -85,6 +109,7 @@ impl ShowCommand {
         };
 
         let mut output = ShowOutput::new(&annotation, &project, &intent_id, &intent_state);
+        output.verbose = state.config.verbose > 0;
 
         let format = state.config.format;
         let json_mode = matches!(format, OutputFormat::Json);
@@ -180,7 +205,7 @@ impl ShowCommand {
             .iter()
             .filter(|s| stages_filter.map(|sf| s.stage_id == sf).unwrap_or(true))
         {
-            if !is_plan_stage(stage.stage_type) {
+            if !is_plan_stage(stage.stage_type) && !is_policy_stage(stage.stage_type) {
                 continue;
             }
             match grpc.get_plan_output(intent_id, &stage.stage_id).await {
@@ -281,23 +306,40 @@ pub(crate) async fn resolve_target(
     state: &State,
     target: &str,
     organisation_hint: Option<&str>,
+    project_hint: Option<&str>,
 ) -> anyhow::Result<ResolvedRelease> {
     let grpc = state.grpc_client();
 
-    if let Ok(intent_id) = target.parse::<Uuid>() {
+    let intent_lookup = if let Ok(intent_id) = target.parse::<Uuid>() {
+        Some(IntentLookup::Exact(intent_id.to_string()))
+    } else if is_intent_prefix(target) {
+        Some(IntentLookup::Prefix(target.to_ascii_lowercase()))
+    } else {
+        None
+    };
+
+    if let Some(lookup) = intent_lookup {
         let organisation = match organisation_hint {
             Some(o) => o.to_string(),
             None => prompt_org_select(state).await?,
         };
+        let project_hint = match lookup {
+            IntentLookup::Exact(_) => None,
+            IntentLookup::Prefix(_) => project_hint,
+        };
         let states = grpc
-            .get_release_intent_states(&organisation, None, true)
+            .get_release_intent_states(&organisation, project_hint, true)
             .await
             .context("get release intent states")?;
-        let intent_state = states
-            .release_intents
-            .into_iter()
-            .find(|i| i.release_intent_id == intent_id.to_string())
-            .with_context(|| format!("release-intent {intent_id} not found in {organisation}"))?;
+        let scope = match project_hint {
+            Some(p) => format!("{organisation}/{p}"),
+            None => organisation.clone(),
+        };
+        let intent_state = find_intent(states.release_intents, &lookup, &scope)?;
+        let intent_id: Uuid = intent_state
+            .release_intent_id
+            .parse()
+            .context("release_intent_id")?;
         let artifact_id: Uuid = intent_state.artifact_id.parse().context("artifact_id")?;
 
         let annotations = grpc
@@ -386,31 +428,12 @@ pub(crate) async fn pick_release_interactive(
         }
     };
 
-    if intent_states.release_intents.is_empty() {
-        anyhow::bail!(
-            "no releases found for {organisation}{}",
-            project_name
-                .as_deref()
-                .map(|p| format!("/{p}"))
-                .unwrap_or_default()
-        );
-    }
-
-    let annotation_by_artifact: std::collections::HashMap<String, ReleaseAnnotation> = annotations
-        .into_iter()
-        .map(|a| (a.artifact_id.to_string(), a))
-        .collect();
-
-    let mut choices: Vec<IntentPickItem> = intent_states
-        .release_intents
-        .into_iter()
-        .map(|intent| IntentPickItem {
-            annotation: annotation_by_artifact.get(&intent.artifact_id).cloned(),
-            intent,
-        })
-        .collect();
-    choices.sort_by(|a, b| b.intent.created_at.cmp(&a.intent.created_at));
-    choices.truncate(20);
+    let choices = recent_releases(
+        &organisation,
+        project_name.as_deref(),
+        annotations,
+        intent_states.release_intents,
+    )?;
 
     let picked = inquire::Select::new("Select a release:", choices).prompt()?;
 
@@ -435,6 +458,164 @@ pub(crate) async fn pick_release_interactive(
         intent_id,
         intent_state: picked.intent,
     })
+}
+
+async fn list_recent_releases(
+    state: &State,
+    organisation_hint: Option<&str>,
+    project_hint: Option<&str>,
+) -> anyhow::Result<()> {
+    let grpc = state.grpc_client();
+
+    let organisation = match organisation_hint {
+        Some(o) => o.to_string(),
+        None => {
+            let resp = grpc
+                .list_my_organisations("")
+                .await
+                .context("list organisations")?;
+            match resp.organisations.as_slice() {
+                [only] => only.name.clone(),
+                [] => anyhow::bail!("no organisations available"),
+                _ => anyhow::bail!(
+                    "no terminal to pick a release; pass a release slug or intent id, or --organisation (and --project) to list recent releases"
+                ),
+            }
+        }
+    };
+
+    let (annotations, intent_states) = match project_hint {
+        Some(p) => tokio::try_join!(
+            grpc.get_release_annotations_by_project(&organisation, p),
+            grpc.get_release_intent_states(&organisation, Some(p), true)
+        )
+        .context("fetch releases")?,
+        None => {
+            let mut intents = grpc
+                .get_release_intent_states(&organisation, None, true)
+                .await
+                .context("fetch release intents")?;
+            intents
+                .release_intents
+                .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            intents.release_intents.truncate(20);
+            let projects: std::collections::BTreeSet<String> = intents
+                .release_intents
+                .iter()
+                .map(|i| i.project.clone())
+                .collect();
+            let mut annotations = Vec::new();
+            for project in &projects {
+                annotations.extend(
+                    grpc.get_release_annotations_by_project(&organisation, project)
+                        .await
+                        .with_context(|| format!("fetch releases of {project}"))?,
+                );
+            }
+            (annotations, intents)
+        }
+    };
+
+    let releases = recent_releases(
+        &organisation,
+        project_hint,
+        annotations,
+        intent_states.release_intents,
+    )?;
+    for release in &releases {
+        println!(
+            "{}  {}  {release}",
+            short_intent_id(&release.intent.release_intent_id),
+            release.intent.project
+        );
+    }
+    eprintln!("no terminal to pick a release; show one with: forest release show <slug|intent-id>");
+    Ok(())
+}
+
+fn recent_releases(
+    organisation: &str,
+    project: Option<&str>,
+    annotations: Vec<ReleaseAnnotation>,
+    intents: Vec<forest_grpc_interface::ReleaseIntentState>,
+) -> anyhow::Result<Vec<IntentPickItem>> {
+    if intents.is_empty() {
+        anyhow::bail!(
+            "no releases found for {organisation}{}",
+            project.map(|p| format!("/{p}")).unwrap_or_default()
+        );
+    }
+
+    let annotation_by_artifact: std::collections::HashMap<String, ReleaseAnnotation> = annotations
+        .into_iter()
+        .map(|a| (a.artifact_id.to_string(), a))
+        .collect();
+
+    let mut choices: Vec<IntentPickItem> = intents
+        .into_iter()
+        .map(|intent| IntentPickItem {
+            annotation: annotation_by_artifact.get(&intent.artifact_id).cloned(),
+            intent,
+        })
+        .collect();
+    choices.sort_by(|a, b| b.intent.created_at.cmp(&a.intent.created_at));
+    choices.truncate(20);
+    Ok(choices)
+}
+
+enum IntentLookup {
+    Exact(String),
+    Prefix(String),
+}
+
+fn is_intent_prefix(target: &str) -> bool {
+    target.len() >= 8
+        && target.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && target.chars().filter(char::is_ascii_hexdigit).count() >= 8
+}
+
+fn short_intent_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn find_intent(
+    intents: Vec<forest_grpc_interface::ReleaseIntentState>,
+    lookup: &IntentLookup,
+    scope: &str,
+) -> anyhow::Result<forest_grpc_interface::ReleaseIntentState> {
+    let mut matches: Vec<_> = intents
+        .into_iter()
+        .filter(|i| match lookup {
+            IntentLookup::Exact(id) => i.release_intent_id == *id,
+            IntentLookup::Prefix(prefix) => i.release_intent_id.starts_with(prefix.as_str()),
+        })
+        .collect();
+    match (matches.len(), lookup) {
+        (1, _) => Ok(matches.remove(0)),
+        (0, IntentLookup::Exact(id)) => anyhow::bail!("release-intent {id} not found in {scope}"),
+        (0, IntentLookup::Prefix(prefix)) => {
+            anyhow::bail!("no release intent in {scope} starts with '{prefix}'")
+        }
+        (_, IntentLookup::Exact(id)) => {
+            anyhow::bail!("release-intent {id} matched more than once in {scope}")
+        }
+        (_, IntentLookup::Prefix(prefix)) => {
+            let ids: Vec<_> = matches
+                .iter()
+                .map(|i| {
+                    format!(
+                        "  {} ({}, {})",
+                        i.release_intent_id, i.project, i.created_at
+                    )
+                })
+                .collect();
+            anyhow::bail!(
+                "'{prefix}' matches {} release intents in {scope}; give more characters:\n{}",
+                matches.len(),
+                ids.join("\n")
+            )
+        }
+    }
 }
 
 struct IntentPickItem {
@@ -492,6 +673,8 @@ struct ShowOutput {
     logs: Vec<DestLogView>,
     awaiting_approval: Vec<String>,
     in_progress: bool,
+    #[serde(skip)]
+    verbose: bool,
 }
 
 #[derive(Serialize)]
@@ -519,6 +702,59 @@ struct StageView {
     completed_at: Option<String>,
     error_message: Option<String>,
     approval_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<PolicyDecisionView>,
+}
+
+#[derive(Serialize, Clone)]
+struct PolicyDecisionView {
+    outcome: String,
+    route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_route: Option<String>,
+    reason: String,
+    mode: String,
+    enforced: bool,
+    evaluations: Vec<PolicyEvaluationView>,
+}
+
+#[derive(Serialize, Clone)]
+struct PolicyEvaluationView {
+    destination: String,
+    policy: String,
+    version: Option<u32>,
+    hash: Option<String>,
+    outcome: String,
+    reason: String,
+    error: Option<String>,
+    duration_ms: u64,
+}
+
+impl From<&forest_grpc_interface::ApprovalPolicyDecision> for PolicyDecisionView {
+    fn from(d: &forest_grpc_interface::ApprovalPolicyDecision) -> Self {
+        Self {
+            outcome: d.outcome.clone(),
+            route: d.route.clone(),
+            stage_route: d.stage_route.clone(),
+            reason: d.reason.clone(),
+            mode: d.mode.clone(),
+            enforced: d.enforced,
+            evaluations: d
+                .evaluations
+                .iter()
+                .map(|e| PolicyEvaluationView {
+                    destination: e.destination_name.clone(),
+                    policy: e.policy.clone(),
+                    version: e.version,
+                    hash: e.hash.clone(),
+                    outcome: e.outcome.clone(),
+                    reason: e.reason.clone(),
+                    error: e.error.clone(),
+                    duration_ms: e.duration_ms,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -528,6 +764,10 @@ struct DestView {
     status: String,
     error_message: Option<String>,
     stage_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    interruptions: Vec<String>,
     signals: Vec<SignalView>,
 }
 
@@ -615,6 +855,7 @@ impl ShowOutput {
             logs: Vec::new(),
             awaiting_approval: Vec::new(),
             in_progress: false,
+            verbose: false,
         }
     }
 
@@ -636,6 +877,10 @@ impl ShowOutput {
                 completed_at: s.completed_at.clone(),
                 error_message: s.error_message.clone(),
                 approval_status: s.approval_status.clone(),
+                policy: plan_outputs
+                    .get(&s.stage_id)
+                    .and_then(|p| p.policy_decision.as_ref())
+                    .map(PolicyDecisionView::from),
             })
             .collect();
 
@@ -653,12 +898,21 @@ impl ShowOutput {
                 status: s.status.clone(),
                 error_message: s.error_message.clone(),
                 stage_id: s.stage_id.clone(),
+                attempt: s.attempt,
+                interruptions: s.interruptions.clone(),
                 signals: Vec::new(),
             })
             .collect();
 
+        let policy_stages: Vec<&str> = intent_state
+            .stages
+            .iter()
+            .filter(|s| is_policy_stage(s.stage_type))
+            .map(|s| s.stage_id.as_str())
+            .collect();
         let plan_views: Vec<PlanView> = plan_outputs
             .iter()
+            .filter(|(stage_id, _)| !policy_stages.contains(&stage_id.as_str()))
             .map(|(stage_id, resp)| PlanView {
                 stage_id: stage_id.clone(),
                 status: resp.status.clone(),
@@ -757,6 +1011,13 @@ impl ShowOutput {
             let _ = writeln!(out, "stages:");
             for s in &self.stages {
                 render_stage(&mut out, s);
+                if let Some(policy) = &s.policy {
+                    if s.stage_type == "policy" {
+                        render_policy_stage(&mut out, policy, self.verbose);
+                    } else {
+                        render_policy(&mut out, policy, self.verbose);
+                    }
+                }
             }
             out.push('\n');
         }
@@ -842,6 +1103,12 @@ fn render_destination(out: &mut String, d: &DestView) {
         dest = d.destination,
         status = d.status,
     );
+    if let Some(attempt) = d.attempt {
+        let _ = writeln!(out, "    attempt {attempt}");
+    }
+    for reason in &d.interruptions {
+        let _ = writeln!(out, "    ↻ {reason}");
+    }
     if let Some(err) = &d.error_message {
         let label = if d.status == "QUEUED" {
             "blocked"
@@ -927,6 +1194,107 @@ fn render_stage(out: &mut String, s: &StageView) {
         let _ = writeln!(out, "    {label}: {err}");
     }
 }
+
+fn render_policy(out: &mut String, p: &PolicyDecisionView, verbose: bool) {
+    use std::fmt::Write;
+    let verdict = match (p.outcome.as_str(), &p.route) {
+        ("approve", _) => "approve".to_string(),
+        ("require_human", _) => "require a person".to_string(),
+        ("deny", _) => "deny".to_string(),
+        ("route", Some(route)) => format!("route to {route}"),
+        (other, _) => other.to_string(),
+    };
+    let verdict = if p.enforced {
+        format!("decided: {verdict}")
+    } else {
+        format!("would {verdict}")
+    };
+    let _ = writeln!(
+        out,
+        "    policy ({mode}): {verdict} — {reason}{used}",
+        mode = p.mode,
+        reason = p.reason,
+        used = policies_used(p),
+    );
+    if verbose {
+        render_evaluations(out, p);
+    }
+}
+
+/// A policy stage says which route it took, or in shadow would have taken.
+fn render_policy_stage(out: &mut String, p: &PolicyDecisionView, verbose: bool) {
+    use std::fmt::Write;
+    let verdict = match (&p.stage_route, p.outcome.as_str()) {
+        (Some(route), _) => format!("route {route}"),
+        (None, "require_human") => "wait for a person".to_string(),
+        (None, "deny") => "deny".to_string(),
+        (None, "approve") => "continue".to_string(),
+        (None, other) => other.to_string(),
+    };
+    let verdict = if p.enforced {
+        format!("decided: {verdict}")
+    } else {
+        format!("would {verdict}")
+    };
+    let _ = writeln!(
+        out,
+        "    policy stage ({mode}): {verdict} — {reason}{used}",
+        mode = p.mode,
+        reason = p.reason,
+        used = policies_used(p),
+    );
+    if verbose {
+        render_evaluations(out, p);
+    }
+}
+
+fn policies_used(p: &PolicyDecisionView) -> String {
+    let mut used: Vec<String> = Vec::new();
+    for e in &p.evaluations {
+        let id = policy_id(e);
+        if !used.contains(&id) {
+            used.push(id);
+        }
+    }
+    if used.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", used.join(", "))
+    }
+}
+
+fn render_evaluations(out: &mut String, p: &PolicyDecisionView) {
+    use std::fmt::Write;
+    for e in &p.evaluations {
+        let on = if e.destination.is_empty() {
+            String::new()
+        } else {
+            format!(" on {}", e.destination)
+        };
+        let _ = writeln!(
+            out,
+            "      {id}{on}: {outcome} — {reason} ({ms} ms)",
+            id = policy_id(e),
+            outcome = e.outcome,
+            reason = e.reason,
+            ms = e.duration_ms,
+        );
+        if let Some(err) = &e.error {
+            let _ = writeln!(out, "        error: {err}");
+        }
+    }
+}
+
+fn policy_id(e: &PolicyEvaluationView) -> String {
+    let version = e.version.map(|v| format!("@v{v}")).unwrap_or_default();
+    let hash = e
+        .hash
+        .as_deref()
+        .map(|h| format!(" sha256:{}", &h[..h.len().min(8)]))
+        .unwrap_or_default();
+    format!("{}{version}{hash}", e.policy)
+}
+
 fn stage_icon(status: &str) -> &'static str {
     match status {
         "SUCCEEDED" => "✓",
@@ -942,11 +1310,16 @@ fn is_plan_stage(stage_type: i32) -> bool {
     stage_type == forest_grpc_interface::PipelineRunStageType::Plan as i32
 }
 
+fn is_policy_stage(stage_type: i32) -> bool {
+    stage_type == forest_grpc_interface::PipelineRunStageType::Policy as i32
+}
+
 fn stage_type_name(stage_type: i32) -> &'static str {
     match forest_grpc_interface::PipelineRunStageType::try_from(stage_type) {
         Ok(forest_grpc_interface::PipelineRunStageType::Deploy) => "deploy",
         Ok(forest_grpc_interface::PipelineRunStageType::Wait) => "wait",
         Ok(forest_grpc_interface::PipelineRunStageType::Plan) => "plan",
+        Ok(forest_grpc_interface::PipelineRunStageType::Policy) => "policy",
         _ => "unknown",
     }
 }
@@ -959,6 +1332,7 @@ fn stage_status_name(status: i32) -> &'static str {
         Ok(forest_grpc_interface::PipelineRunStageStatus::Failed) => "FAILED",
         Ok(forest_grpc_interface::PipelineRunStageStatus::Cancelled) => "CANCELLED",
         Ok(forest_grpc_interface::PipelineRunStageStatus::Superseded) => "SUPERSEDED",
+        Ok(forest_grpc_interface::PipelineRunStageStatus::Skipped) => "SKIPPED",
         Ok(forest_grpc_interface::PipelineRunStageStatus::AwaitingApproval) => "AWAITING_APPROVAL",
         _ => "UNSPECIFIED",
     }
@@ -1011,6 +1385,74 @@ async fn prompt_project_select_opt(
 mod tests {
     use super::*;
 
+    fn intent(id: &str) -> forest_grpc_interface::ReleaseIntentState {
+        forest_grpc_interface::ReleaseIntentState {
+            release_intent_id: id.into(),
+            project: "crowdin-sync".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_eight_characters_project_releases_prints_are_an_intent_prefix() {
+        assert!(is_intent_prefix("3f2a9c1b"));
+        assert!(is_intent_prefix("3F2A9C1B-77"));
+        assert!(!is_intent_prefix("3f2a9c1"));
+        assert!(!is_intent_prefix("drowsily-liberated-markhor"));
+        assert!(!is_intent_prefix("deadbeef-cafe-x"));
+    }
+
+    #[test]
+    fn a_unique_prefix_resolves_to_its_intent() {
+        let found = find_intent(
+            vec![
+                intent("3f2a9c1b-0000-4000-8000-000000000001"),
+                intent("7e11aa02-0000-4000-8000-000000000002"),
+            ],
+            &IntentLookup::Prefix("7e11aa02".into()),
+            "understory/crowdin-sync",
+        )
+        .unwrap();
+        assert_eq!(
+            found.release_intent_id,
+            "7e11aa02-0000-4000-8000-000000000002"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_prefix_lists_the_candidates() {
+        let err = find_intent(
+            vec![
+                intent("3f2a9c1b-0000-4000-8000-000000000001"),
+                intent("3f2a9c1b-0000-4000-8000-000000000002"),
+            ],
+            &IntentLookup::Prefix("3f2a9c1b".into()),
+            "understory",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("matches 2 release intents"), "{err}");
+        assert!(
+            err.contains("3f2a9c1b-0000-4000-8000-000000000002"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_prefix_says_where_it_looked() {
+        let err = find_intent(
+            vec![intent("3f2a9c1b-0000-4000-8000-000000000001")],
+            &IntentLookup::Prefix("00000000".into()),
+            "understory/crowdin-sync",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "no release intent in understory/crowdin-sync starts with '00000000'"
+        );
+    }
+
     fn succeeded_destination(signals: Vec<SignalView>) -> DestView {
         DestView {
             destination: "flux-prod".into(),
@@ -1018,8 +1460,37 @@ mod tests {
             status: "SUCCEEDED".into(),
             error_message: None,
             stage_id: None,
+            attempt: None,
+            interruptions: Vec::new(),
             signals,
         }
+    }
+
+    #[test]
+    fn a_retried_destination_shows_its_attempt_and_each_interruption() {
+        let mut out = String::new();
+        render_destination(
+            &mut out,
+            &DestView {
+                status: "RUNNING".into(),
+                attempt: Some(2),
+                interruptions: vec![
+                    "attempt 1 interrupted: apply step: its forest-server replica stopped renewing \
+                     its lease (terraform exit: unknown); attempt 2 re-plans to check what the \
+                     interrupted apply left"
+                        .into(),
+                ],
+                ..succeeded_destination(Vec::new())
+            },
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "  ▶ [prod] flux-prod [RUNNING]");
+        assert_eq!(lines[1], "    attempt 2");
+        assert!(
+            lines[2].starts_with("    ↻ attempt 1 interrupted: apply"),
+            "{}",
+            lines[2]
+        );
     }
 
     #[test]
@@ -1052,7 +1523,97 @@ mod tests {
             completed_at: None,
             error_message: None,
             approval_status: approval_status.map(Into::into),
+            policy: None,
         }
+    }
+
+    fn shadow_decision() -> PolicyDecisionView {
+        PolicyDecisionView {
+            outcome: "approve".into(),
+            route: None,
+            stage_route: None,
+            reason: "only images move".into(),
+            mode: "shadow".into(),
+            enforced: false,
+            evaluations: vec![PolicyEvaluationView {
+                destination: "prod-eu".into(),
+                policy: "image-only".into(),
+                version: Some(3),
+                hash: Some("abcd1234ef".into()),
+                outcome: "approve".into(),
+                reason: "only images move".into(),
+                error: None,
+                duration_ms: 2,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_shadow_decision_says_what_the_policies_would_have_done() {
+        let mut out = String::new();
+        render_policy(&mut out, &shadow_decision(), false);
+        assert_eq!(
+            out,
+            "    policy (shadow): would approve — only images move \
+             [image-only@v3 sha256:abcd1234]\n"
+        );
+    }
+
+    #[test]
+    fn a_shadow_policy_stage_says_which_route_it_would_take() {
+        let mut out = String::new();
+        let mut decision = shadow_decision();
+        decision.stage_route = Some("via-staging".into());
+        render_policy_stage(&mut out, &decision, false);
+        assert_eq!(
+            out,
+            "    policy stage (shadow): would route via-staging — only images move \
+             [image-only@v3 sha256:abcd1234]\n"
+        );
+
+        let mut out = String::new();
+        decision.stage_route = None;
+        decision.outcome = "deny".into();
+        decision.reason = "not today".into();
+        render_policy_stage(&mut out, &decision, false);
+        assert!(
+            out.starts_with("    policy stage (shadow): would deny — not today"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn verbose_lists_each_policy_on_each_destination() {
+        let mut out = String::new();
+        let mut decision = shadow_decision();
+        decision.outcome = "require_human".into();
+        decision.reason = "policy `gone` does not exist".into();
+        decision.evaluations.push(PolicyEvaluationView {
+            destination: "prod-eu".into(),
+            policy: "gone".into(),
+            version: None,
+            hash: None,
+            outcome: "require_human".into(),
+            reason: "policy `gone` does not exist".into(),
+            error: Some("policy `gone` does not exist".into()),
+            duration_ms: 0,
+        });
+        render_policy(&mut out, &decision, true);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "    policy (shadow): would require a person — policy `gone` does not exist \
+             [image-only@v3 sha256:abcd1234, gone]"
+        );
+        assert_eq!(
+            lines[1],
+            "      image-only@v3 sha256:abcd1234 on prod-eu: approve — only images move (2 ms)"
+        );
+        assert_eq!(
+            lines[2],
+            "      gone on prod-eu: require_human — policy `gone` does not exist (0 ms)"
+        );
+        assert_eq!(lines[3], "        error: policy `gone` does not exist");
     }
 
     #[test]

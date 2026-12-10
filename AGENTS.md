@@ -55,3 +55,39 @@ behind it — read the `components/` one.
 
 `cue` and `gh` must be on `PATH`. Deploying forest and forage is CI's job on push
 to `main`; see `README.md`.
+
+## Knowledge bundle
+
+[`docs/`](docs/index.md) at the repository root is an [OKF v0.2](https://okf.md/spec/) bundle of decisions taken and how forest and forage work. It is for maintainers and agents; the user documentation site is separate (see Documentation site). The `okf-open-knowledge-format` skill in `.claude/skills/okf` has the format. These are this repo's rules on top of it:
+
+1. **Frontmatter**: `type`, `title`, `description`, `resource` (the code it describes, as a GitHub URL on `main`), `tags`, `status`, and `generated: { by: claude-code/<model id>, at: <UTC timestamp> }`. Only a human sets `verified`, as `{ by: human:<github login>, at: <UTC timestamp> }`.
+2. **Types**: `Decision`, `Flow`, `Architecture`, `Glossary`, `Service`, `API`, `Integration`.
+3. **Index, no log**: list each doc in its directory's `index.md` with its exact title and description. Git keeps the history.
+4. **Links** are bundle-absolute (`/decisions/integration-events.md`). Outside sources go in `sources`, with a footnote named by the source's `id`.
+5. **Decisions change in place**: `draft` while proposed, `stable` once accepted, `deprecated` with `superseded_by` when replaced.
+6. Change a doc in the same change as the code it describes. When code and doc disagree, the code wins: fix the doc.
+
+`mise run docs:check` checks OKF conformance; the rules above are reviewed, not enforced by a script. Bundle-absolute links resolve in OKF tools, not in GitHub's file view.
+
+## Documentation site
+
+[`apps/forest/docs/docs/`](apps/forest/docs/docs/) is the user documentation, organised by [Diataxis](https://diataxis.fr/). The `diataxis` skill in `.claude/skills/diataxis` has the four types and how to write each. Each top-level directory holds one type:
+
+| Directory | Type | For a reader who… |
+|---|---|---|
+| `getting-started/` (and `quickstart.md`) | Tutorial | is new and learning by doing |
+| `guides/` | How-to guide | has a goal and needs the steps |
+| `reference/` | Reference | needs exact facts: commands, schema, files, APIs |
+| `concepts/` | Explanation | wants to understand how Forest works and why |
+| `architecture/` | Explanation | maintains or operates Forest itself |
+
+1. A page is one type and sits in that type's directory. Split a page that mixes types.
+2. List every page in its directory's `index.md` and in the `nav` of `apps/forest/docs/mkdocs.yml`.
+3. Decisions go to the knowledge bundle, not the site; a concept page can link the decision.
+4. A user-visible change updates the site in the same change: reference always, plus the guide or concept it alters.
+
+`mise run docs:check` enforces rule 2 and the directory layout; CI runs it as `docs structure`. Types and splits are reviewed.
+
+## Persistence
+
+All new state is event-sourced with mire, and secret material never enters an event. Read [docs/architecture/persistence.md](docs/architecture/persistence.md) before adding a table, a migration or a write path.

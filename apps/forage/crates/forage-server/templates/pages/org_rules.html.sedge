@@ -163,6 +163,7 @@ props crate::views::org_pages::OrgRulesPage { chrome, org, csrf_token, is_admin,
                 <div id="org-policy-approval-fields" class="hidden space-y-3">
                   <input id="org-policy-approval-target-env" disabled class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm" placeholder="Target environment, e.g. prod">
                   <input id="org-policy-approvals" type="number" min="1" value="1" disabled class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm" placeholder="Required approvals">
+                  <input id="org-policy-approvers" disabled class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm font-mono" placeholder="Approvers to tell, e.g. kjuulh, admins (optional)">
                 </div>
                 <div id="org-policy-supersede-fields" class="hidden space-y-3">
                   <input id="org-policy-supersede-target-env" disabled class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm" placeholder="Target environment, e.g. prod">

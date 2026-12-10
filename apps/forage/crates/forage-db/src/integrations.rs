@@ -8,34 +8,105 @@ use forage_core::integrations::SlackReleaseLock;
 use forage_core::integrations::slack_release::SlackEmojiSet;
 use sqlx::PgPool;
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::config_crypto::{IntegrationKeys, RowContext, StoredFormat};
 
 pub struct PgIntegrationStore {
     pool: PgPool,
-    encryption_key: Vec<u8>,
+    keys: IntegrationKeys,
 }
 
 impl PgIntegrationStore {
-    pub fn new(pool: PgPool, encryption_key: Vec<u8>) -> Self {
-        Self {
-            pool,
-            encryption_key,
-        }
+    pub fn new(pool: PgPool, keys: IntegrationKeys) -> Self {
+        Self { pool, keys }
     }
 
-    fn encrypt_config(&self, config: &IntegrationConfig) -> Result<Vec<u8>, IntegrationError> {
-        let json = serde_json::to_vec(config)
+    async fn encrypt_config(
+        &self,
+        organisation: &str,
+        id: &Uuid,
+        config: &IntegrationConfig,
+    ) -> Result<Vec<u8>, IntegrationError> {
+        let json = Zeroizing::new(
+            serde_json::to_vec(config).map_err(|e| IntegrationError::Encryption(e.to_string()))?,
+        );
+        let id = id.to_string();
+        self.keys
+            .seal(&RowContext { organisation, integration: &id }, &json)
+            .await
+            .map_err(|e| IntegrationError::Encryption(e.to_string()))
+    }
+
+    /// Never includes the config in an error: serde's messages can quote it.
+    async fn decrypt_config(
+        &self,
+        organisation: &str,
+        id: &Uuid,
+        encrypted: &[u8],
+    ) -> Result<IntegrationConfig, IntegrationError> {
+        let id = id.to_string();
+        let json = self
+            .keys
+            .open(&RowContext { organisation, integration: &id }, encrypted)
+            .await
             .map_err(|e| IntegrationError::Encryption(e.to_string()))?;
-        Ok(xor_bytes(&json, &self.encryption_key))
+        serde_json::from_slice(&json).map_err(|_| {
+            IntegrationError::Encryption("integration config is not readable with the configured key".into())
+        })
     }
 
-    fn decrypt_config(&self, encrypted: &[u8]) -> Result<IntegrationConfig, IntegrationError> {
-        let json = xor_bytes(encrypted, &self.encryption_key);
-        serde_json::from_slice(&json)
-            .map_err(|e| IntegrationError::Encryption(format!("decrypt failed: {e}")))
+    /// Re-seals every config not in the current sealing format (the retired
+    /// XOR rows, or rows a previous key provider sealed), once at startup. A
+    /// row changed meanwhile is left for the next start; one that does not
+    /// open is counted and left untouched.
+    pub async fn reseal_configs(&self) -> Result<ResealReport, IntegrationError> {
+        let rows: Vec<(Uuid, String, Vec<u8>)> =
+            sqlx::query_as("SELECT id, organisation, config_encrypted FROM integrations")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| IntegrationError::Store(e.to_string()))?;
+
+        let target = self.keys.sealing_format();
+        let mut report = ResealReport::default();
+        for (id, organisation, stored) in rows {
+            let format = IntegrationKeys::format_of(&stored);
+            if format == target {
+                continue;
+            }
+            let config = match self.decrypt_config(&organisation, &id, &stored).await {
+                Ok(config) => config,
+                Err(e) => {
+                    tracing::warn!(integration = %id, error = %e, "integration config could not be re-sealed");
+                    report.failed += 1;
+                    if format == StoredFormat::Legacy {
+                        report.legacy_remaining += 1;
+                    }
+                    continue;
+                }
+            };
+            let sealed = self.encrypt_config(&organisation, &id, &config).await?;
+            let updated = sqlx::query(
+                "UPDATE integrations SET config_encrypted = $1
+                 WHERE id = $2 AND config_encrypted = $3",
+            )
+            .bind(&sealed)
+            .bind(id)
+            .bind(&stored)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| IntegrationError::Store(e.to_string()))?;
+            if updated.rows_affected() > 0 {
+                report.resealed += 1;
+            } else if format == StoredFormat::Legacy {
+                report.legacy_remaining += 1;
+            }
+        }
+        Ok(report)
     }
 
-    fn row_to_integration(&self, row: IntegrationRow) -> Result<Integration, IntegrationError> {
-        let config = self.decrypt_config(&row.config_encrypted)?;
+    async fn row_to_integration(&self, row: IntegrationRow) -> Result<Integration, IntegrationError> {
+        let config = self.decrypt_config(&row.organisation, &row.id, &row.config_encrypted).await?;
         let integration_type = IntegrationType::parse(&row.integration_type)
             .ok_or_else(|| IntegrationError::Store(format!("unknown type: {}", row.integration_type)))?;
         Ok(Integration {
@@ -51,20 +122,59 @@ impl PgIntegrationStore {
             api_token: None,
         })
     }
+
+    /// One unreadable row (moved, tampered, or sealed with a key this server
+    /// lacks) must not hide every other integration, so it is skipped.
+    async fn rows_to_integrations(&self, rows: Vec<IntegrationRow>) -> Vec<Integration> {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.id;
+            match self.row_to_integration(row).await {
+                Ok(integration) => out.push(integration),
+                Err(e) => tracing::warn!(integration = %id, error = %e, "skipping unreadable integration"),
+            }
+        }
+        out
+    }
 }
 
-fn xor_bytes(data: &[u8], key: &[u8]) -> Vec<u8> {
-    if key.is_empty() {
-        return data.to_vec();
-    }
-    data.iter()
-        .enumerate()
-        .map(|(i, b)| b ^ key[i % key.len()])
-        .collect()
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResealReport {
+    pub resealed: usize,
+    pub failed: usize,
+    /// Rows still in the XOR format. Once this is 0 on every start, the legacy
+    /// INTEGRATION_ENCRYPTION_KEY can be unset.
+    pub legacy_remaining: usize,
 }
 
 #[async_trait::async_trait]
 impl IntegrationStore for PgIntegrationStore {
+    async fn list_unmoved_event_sinks(&self) -> Result<Vec<Integration>, IntegrationError> {
+        let rows: Vec<IntegrationRow> = sqlx::query_as(
+            "SELECT id, organisation, integration_type, name, config_encrypted, enabled, created_by, created_at, updated_at
+             FROM integrations
+             WHERE integration_type = 'event_sink' AND moved_to_forest_at IS NULL
+             ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| IntegrationError::Store(e.to_string()))?;
+        Ok(self.rows_to_integrations(rows).await)
+    }
+
+    async fn mark_event_sink_moved(&self, id: &str) -> Result<(), IntegrationError> {
+        let iid = Uuid::parse_str(id).map_err(|_| IntegrationError::NotFound(id.to_string()))?;
+        sqlx::query(
+            "UPDATE integrations SET moved_to_forest_at = now()
+             WHERE id = $1 AND integration_type = 'event_sink' AND moved_to_forest_at IS NULL",
+        )
+        .bind(iid)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| IntegrationError::Store(e.to_string()))?;
+        Ok(())
+    }
+
     async fn list_integrations(
         &self,
         organisation: &str,
@@ -78,7 +188,7 @@ impl IntegrationStore for PgIntegrationStore {
         .await
         .map_err(|e| IntegrationError::Store(e.to_string()))?;
 
-        rows.into_iter().map(|r| self.row_to_integration(r)).collect()
+        Ok(self.rows_to_integrations(rows).await)
     }
 
     async fn get_integration(
@@ -101,7 +211,7 @@ impl IntegrationStore for PgIntegrationStore {
         .map_err(|e| IntegrationError::Store(e.to_string()))?
         .ok_or_else(|| IntegrationError::NotFound(id.to_string()))?;
 
-        self.row_to_integration(row)
+        self.row_to_integration(row).await
     }
 
     async fn create_integration(
@@ -111,7 +221,7 @@ impl IntegrationStore for PgIntegrationStore {
         use forage_core::integrations::{generate_api_token, hash_api_token};
 
         let id = Uuid::new_v4();
-        let encrypted = self.encrypt_config(&input.config)?;
+        let encrypted = self.encrypt_config(&input.organisation, &id, &input.config).await?;
         let now = chrono::Utc::now();
         let raw_token = generate_api_token();
         let token_hash = hash_api_token(&raw_token);
@@ -141,7 +251,12 @@ impl IntegrationStore for PgIntegrationStore {
             }
         })?;
 
-        for nt in NOTIFICATION_TYPES {
+        let types = if input.integration_type.uses_notification_rules() {
+            NOTIFICATION_TYPES
+        } else {
+            &[]
+        };
+        for nt in types {
             sqlx::query(
                 "INSERT INTO notification_rules (id, integration_id, notification_type, enabled)
                  VALUES ($1, $2, $3, true)",
@@ -226,7 +341,7 @@ impl IntegrationStore for PgIntegrationStore {
         let uuid: Uuid = id
             .parse()
             .map_err(|_| IntegrationError::NotFound(id.to_string()))?;
-        let encrypted = self.encrypt_config(config)?;
+        let encrypted = self.encrypt_config(organisation, &uuid, config).await?;
 
         let result = sqlx::query(
             "UPDATE integrations SET name = $1, config_encrypted = $2, updated_at = NOW()
@@ -397,7 +512,7 @@ impl IntegrationStore for PgIntegrationStore {
         .await
         .map_err(|e| IntegrationError::Store(e.to_string()))?;
 
-        rows.into_iter().map(|r| self.row_to_integration(r)).collect()
+        Ok(self.rows_to_integrations(rows).await)
     }
 
     async fn get_integration_by_token_hash(
@@ -414,7 +529,7 @@ impl IntegrationStore for PgIntegrationStore {
         .map_err(|e| IntegrationError::Store(e.to_string()))?
         .ok_or_else(|| IntegrationError::NotFound("invalid token".to_string()))?;
 
-        self.row_to_integration(row)
+        self.row_to_integration(row).await
     }
 
     async fn get_slack_user_link(
@@ -808,7 +923,7 @@ impl IntegrationStore for PgIntegrationStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| IntegrationError::Store(e.to_string()))?;
-        rows.into_iter().map(|r| self.row_to_integration(r)).collect()
+        Ok(self.rows_to_integrations(rows).await)
     }
 
     async fn bind_github_installation(

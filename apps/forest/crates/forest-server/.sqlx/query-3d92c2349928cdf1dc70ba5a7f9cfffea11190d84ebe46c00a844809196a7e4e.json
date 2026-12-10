@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE organisation_members SET role = 'admin'\n          WHERE user_id = (SELECT id FROM users WHERE username = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3d92c2349928cdf1dc70ba5a7f9cfffea11190d84ebe46c00a844809196a7e4e"
+}

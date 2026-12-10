@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id FROM release_jobs j\n               JOIN release_states rs ON rs.release_id = j.release_state_id\n               WHERE j.state = 'offered' AND rs.status <> 'QUEUED'\n               ORDER BY j.created_at\n               LIMIT 100",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "11cd60952dfe059a49f4ffa89af3223b91f89889931888d5eeb7914294b4a10e"
+}

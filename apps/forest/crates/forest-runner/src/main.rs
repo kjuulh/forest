@@ -14,6 +14,11 @@ struct Cli {
     #[arg(long, env = "FOREST_SERVER_ADDR")]
     server_addr: String,
 
+    /// Token the server requires to register (its FOREST_RUNNER_TOKEN). Prefer
+    /// the environment variable: a flag value is visible in the process list.
+    #[arg(long, env = "FOREST_RUNNER_TOKEN", hide_env_values = true)]
+    runner_token: String,
+
     /// Unique identifier for this runner instance
     #[arg(long, env = "FOREST_RUNNER_ID", default_value_t = default_runner_id())]
     runner_id: String,
@@ -77,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let executor = Arc::new(Executor::new(destinations));
-    let client = ForestRunnerClient::new(cli.server_addr.clone());
+    let client = ForestRunnerClient::new(cli.server_addr.clone(), cli.runner_token.clone());
 
     let runner_service = RunnerService::new(
         client,

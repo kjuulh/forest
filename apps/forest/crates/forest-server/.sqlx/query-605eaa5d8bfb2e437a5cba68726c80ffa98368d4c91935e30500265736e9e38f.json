@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE organisation_members SET role = 'member'\n          WHERE user_id = (SELECT id FROM users WHERE username = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "605eaa5d8bfb2e437a5cba68726c80ffa98368d4c91935e30500265736e9e38f"
+}

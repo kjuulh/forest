@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO policy_script_versions\n                       (organisation, name, version, hash, script, published_at, published_by,\n                        stream_version)\n                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n                   ON CONFLICT (organisation, name, version) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d97f159f0b614eb2cc96e87de502dd327bf2b9f6442d0c219ce9e031b38a7f15"
+}

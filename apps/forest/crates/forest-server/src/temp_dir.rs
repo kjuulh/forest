@@ -7,21 +7,22 @@ use std::{
 };
 
 use anyhow::Context;
-use drop_queue::DropQueue;
+use notmad::{Component, ComponentInfo, MadError};
 use rand::RngExt;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::state::State;
 
 #[derive(Clone)]
 pub struct TempDirectories {
-    drop_queue: DropQueue,
+    cleanup: TaskTracker,
 }
 
 impl TempDirectories {
     pub async fn create_emphemeral_temp(&self) -> anyhow::Result<GuardedTempDirectory> {
         let temp = self.create_temp().await?;
 
-        Ok(GuardedTempDirectory::new(self.drop_queue.clone(), temp))
+        Ok(GuardedTempDirectory::new(self.cleanup.clone(), temp))
     }
 
     pub fn inherit_temp(&self, path: &Path) -> TempDirectory {
@@ -111,7 +112,7 @@ pub trait TempDirectoriesState {
 impl TempDirectoriesState for State {
     fn temp_directories(&self) -> TempDirectories {
         TempDirectories {
-            drop_queue: self.drop_queue.clone(),
+            cleanup: self.temp_cleanup.clone(),
         }
     }
 }
@@ -206,9 +207,9 @@ pub struct GuardedTempDirectory {
     inner: Arc<InnerGuardedTempDirectory>,
 }
 impl GuardedTempDirectory {
-    fn new(drop_queue: DropQueue, temp: TempDirectory) -> Self {
+    fn new(cleanup: TaskTracker, temp: TempDirectory) -> Self {
         Self {
-            inner: Arc::new(InnerGuardedTempDirectory { drop_queue, temp }),
+            inner: Arc::new(InnerGuardedTempDirectory { cleanup, temp }),
         }
     }
 }
@@ -223,16 +224,55 @@ impl Deref for GuardedTempDirectory {
 }
 
 struct InnerGuardedTempDirectory {
-    drop_queue: DropQueue,
+    cleanup: TaskTracker,
     temp: TempDirectory,
 }
 
 impl Drop for InnerGuardedTempDirectory {
     fn drop(&mut self) {
         let temp = self.temp.clone();
-        self.drop_queue
-            .assign(move || async move { temp.remove().await })
-            .expect("to be able to put item on the drop queue");
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            if let Err(e) = std::fs::remove_dir_all(temp.path())
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %temp.to_string(), "failed to remove temp dir: {e}");
+            }
+            return;
+        };
+        self.cleanup.spawn_on(
+            async move {
+                if let Err(e) = temp.remove().await {
+                    tracing::warn!(path = %temp.to_string(), "failed to remove temp dir: {e:#}");
+                }
+            },
+            &runtime,
+        );
+    }
+}
+
+/// Waits, after the release drain, for the temp directories dropped so far
+/// to be removed; they can hold plans and rendered secret variables.
+/// `garbage_collect` removes what a killed process leaves behind.
+pub struct TempDirCleanup {
+    cleanup: TaskTracker,
+}
+
+impl TempDirCleanup {
+    pub fn new(cleanup: TaskTracker) -> Self {
+        Self { cleanup }
+    }
+}
+
+impl Component for TempDirCleanup {
+    fn info(&self) -> ComponentInfo {
+        "forest-server/temp-dir-cleanup".into()
+    }
+
+    async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
+        cancellation_token.cancelled().await;
+        self.cleanup.close();
+        self.cleanup.wait().await;
+        Ok(())
     }
 }
 
@@ -246,4 +286,61 @@ fn generate_id(len: usize) -> String {
             ALPHABET[idx] as char
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_directories() -> (TempDirectories, TaskTracker) {
+        let cleanup = TaskTracker::new();
+        (
+            TempDirectories {
+                cleanup: cleanup.clone(),
+            },
+            cleanup,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_guarded_temp_dir_is_removed_once_dropped() {
+        let (temp, cleanup) = temp_directories();
+        let dir = temp.create_emphemeral_temp().await.unwrap();
+        let path = dir.to_path_buf();
+        tokio::fs::write(path.join("plan"), "secret").await.unwrap();
+        assert!(path.exists());
+
+        drop(dir);
+        cleanup.close();
+        cleanup.wait().await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_dropped_temp_dirs_to_be_removed() {
+        let (temp, cleanup) = temp_directories();
+        let component = TempDirCleanup::new(cleanup);
+        let shutdown = CancellationToken::new();
+        let dir = temp.create_emphemeral_temp().await.unwrap();
+        let path = dir.to_path_buf();
+        tokio::fs::write(path.join("plan"), "secret").await.unwrap();
+
+        drop(dir);
+        assert!(path.exists(), "removal runs in the background");
+        shutdown.cancel();
+        component.run(shutdown).await.unwrap();
+        assert!(!path.exists(), "removed before the server exits");
+    }
+
+    #[test]
+    fn a_guarded_temp_dir_dropped_outside_a_runtime_is_removed_at_once() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (temp, _cleanup) = temp_directories();
+        let dir = runtime.block_on(temp.create_emphemeral_temp()).unwrap();
+        let path = dir.to_path_buf();
+        drop(runtime);
+
+        drop(dir);
+        assert!(!path.exists());
+    }
 }

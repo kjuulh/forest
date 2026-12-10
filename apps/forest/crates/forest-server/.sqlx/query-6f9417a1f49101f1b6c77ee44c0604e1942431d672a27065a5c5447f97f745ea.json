@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT metadata->>'kind' AS \"kind!\" FROM org_events\n            WHERE resource_type = 'approval' AND resource_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6f9417a1f49101f1b6c77ee44c0604e1942431d672a27065a5c5447f97f745ea"
+}

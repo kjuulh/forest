@@ -91,17 +91,34 @@ fn base_test_config() -> forest_server::Config {
             forest_server::destinations::terraform_locks::DEFAULT_STALE_LOCK_AFTER,
         replica_gone_after: forest_server::replicas::DEFAULT_GONE_AFTER,
         service_account_token_hash: None,
+        runner_token_hash: Some(
+            <sha2::Sha256 as sha2::Digest>::digest(RUNNER_TOKEN.as_bytes()).to_vec(),
+        ),
         registration_email_domain_regex: None,
         require_email_verification: false,
         web_app_url: Some("http://forage.test.invalid".into()),
+        assertions: Default::default(),
         password_hashing: forest_server::PasswordHashing::InsecureFastForTests,
+        secret_keys: Some(forest_server::secrets::KeyConfig::Local {
+            master_key: zeroize::Zeroizing::new(vec![42u8; 32]),
+        }),
     }
 }
 
-fn bring_up(config: forest_server::Config) -> Fixture {
+fn bring_up(mut config: forest_server::Config) -> Fixture {
     tokio::task::block_in_place(|| {
         FIXTURE_RUNTIME.block_on(async move {
             dotenvy::dotenv().ok();
+
+            let terraform_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the terraform state backend");
+            config.terraform_external_host = format!(
+                "http://{}",
+                terraform_listener
+                    .local_addr()
+                    .expect("terraform backend addr")
+            );
 
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -114,6 +131,15 @@ fn bring_up(config: forest_server::Config) -> Fixture {
                 .expect("failed to create state (is DATABASE_URL or TEST_DATABASE_URL set?)");
 
             let db = state.db.clone();
+
+            {
+                let router = forest_server::destinations::terraformv1::TerraformV1Server::router(
+                    state.clone(),
+                );
+                FIXTURE_RUNTIME.spawn(async move {
+                    axum::serve(terraform_listener, router).await.ok();
+                });
+            }
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -198,6 +224,8 @@ fn scoped_to_this_test(base: &Fixture) -> Fixture {
         state,
     }
 }
+
+pub const RUNNER_TOKEN: &str = "test-runner-token";
 
 pub const RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY: &str = "test-service-account-key";
 

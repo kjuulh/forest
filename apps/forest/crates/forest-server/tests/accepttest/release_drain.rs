@@ -6,7 +6,13 @@ use forest_grpc_interface::provider::{
     execute_event::Event,
 };
 use forest_grpc_interface::{CreateDestinationRequest, DestinationType};
-use forest_server::release_drain::{DrainOutcome, INTERRUPTED, ReleaseDrain};
+use std::sync::Arc;
+
+use forest_ecs_task::{EcsLifecycle, Timing, fake::FakeTask};
+use forest_lifecycle::Admission;
+use forest_server::release_drain::{
+    DrainOutcome, EXIT_MARGIN, HANDOVER_GRACE, INTERRUPT_GRACE, INTERRUPTED, ReleaseDrain,
+};
 use forest_server::runner_manager::RunnerManager;
 use forest_server::scheduler::Scheduler;
 use futures::Stream;
@@ -132,16 +138,20 @@ impl Hold {
     }
 }
 
-struct Queued {
-    fixture: Fixture,
+pub(super) struct Queued {
+    pub(super) fixture: Fixture,
     project_id: Uuid,
     destination_id: Uuid,
-    release_id: Uuid,
+    pub(super) release_id: Uuid,
     hold: Option<Hold>,
 }
 
 impl Queued {
-    async fn new(behaviour: &str) -> anyhow::Result<Self> {
+    pub(super) async fn new(behaviour: &str) -> anyhow::Result<Self> {
+        Self::with_mode(behaviour, "deploy").await
+    }
+
+    pub(super) async fn with_mode(behaviour: &str, mode: &str) -> anyhow::Result<Self> {
         let provider_url = start_stub_provider().await;
         let (given, _, _) = testcase::<ReleaseFlowData>().await?;
         let suffix = Uuid::now_v7();
@@ -208,6 +218,7 @@ impl Queued {
             destination_id,
             annotation_id,
             artifact_id,
+            mode,
         )
         .await?;
         let hold = Hold::take(&fixture, release_id).await?;
@@ -221,11 +232,27 @@ impl Queued {
         })
     }
 
-    async fn let_the_claim_through(&mut self) -> anyhow::Result<()> {
+    pub(super) async fn let_the_claim_through(&mut self) -> anyhow::Result<()> {
         let hold = self.hold.take().expect("the release is held until claimed");
         hold.wait_for_a_claim(&self.fixture).await?;
         hold.tx.commit().await?;
         Ok(())
+    }
+
+    async fn release_the_hold(&mut self) -> anyhow::Result<()> {
+        let hold = self.hold.take().expect("the release is still held");
+        hold.tx.commit().await?;
+        Ok(())
+    }
+
+    async fn wait_for_a_refused_claim(&self, task: &FakeTask, scheduler: &Scheduler) {
+        for _ in 0..200 {
+            if task.protection_attempts() > 0 && scheduler.drain().held() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the scheduler never tried to claim the release");
     }
 
     async fn cancel_while_held(mut self) -> anyhow::Result<()> {
@@ -247,7 +274,7 @@ impl Queued {
         Scheduler::new(&self.fixture.state, RunnerManager::new(), false, drain)
     }
 
-    async fn status(&self) -> (String, Option<String>) {
+    pub(super) async fn status(&self) -> (String, Option<String>) {
         sqlx::query_as("SELECT status, error_message FROM release_states WHERE release_id = $1")
             .bind(self.release_id)
             .fetch_one(&self.fixture.db)
@@ -266,7 +293,7 @@ impl Queued {
         .expect("event count")
     }
 
-    async fn wait_until_running(&self) {
+    pub(super) async fn wait_until_running(&self) {
         for _ in 0..100 {
             if self.status().await.0 == "RUNNING" {
                 return;
@@ -303,7 +330,7 @@ impl Queued {
         )
     }
 
-    async fn cleanup(&self) {
+    pub(super) async fn cleanup(&self) {
         let _ = sqlx::query(
             "UPDATE release_states
                 SET status = 'CANCELLED', error_message = 'acceptance test cleanup',
@@ -324,6 +351,7 @@ async fn insert_queued_release(
     destination_id: Uuid,
     annotation_id: Uuid,
     artifact_id: Uuid,
+    mode: &str,
 ) -> anyhow::Result<Uuid> {
     let intent_id = Uuid::now_v7();
     sqlx::query(
@@ -340,14 +368,15 @@ async fn insert_queued_release(
     let release_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO release_states (
-             release_id, release_intent_id, project_id, destination_id, artifact_id, status
-         ) VALUES ($1, $2, $3, $4, $5, 'QUEUED')",
+             release_id, release_intent_id, project_id, destination_id, artifact_id, status, mode
+         ) VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6)",
     )
     .bind(release_id)
     .bind(intent_id)
     .bind(project_id)
     .bind(destination_id)
     .bind(artifact_id)
+    .bind(mode)
     .execute(&fixture.db)
     .await?;
 
@@ -475,4 +504,173 @@ async fn a_draining_scheduler_claims_no_new_release() -> anyhow::Result<()> {
     assert_eq!(queued.assigned_events().await, 0);
 
     queued.cancel_while_held().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_scheduler_claims_no_new_release() -> anyhow::Result<()> {
+    let queued = Queued::new("finish").await?;
+    let drain = ReleaseDrain::new(Duration::from_secs(5));
+    drain.set_admission(&Admission::Paused("a newer deployment took over".into()));
+    let scheduler = queued.scheduler(drain);
+
+    scheduler.dispatch(queued.release_id);
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+
+    assert_eq!(
+        queued.status().await.0,
+        "QUEUED",
+        "a paused replica leaves the release for the current deployment"
+    );
+    assert_eq!(queued.assigned_events().await, 0);
+
+    queued.cancel_while_held().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_ecs_stops_while_its_claim_is_protected_leaves_the_release_queued()
+-> anyhow::Result<()> {
+    let mut queued = Queued::new("finish").await?;
+    let task = Arc::new(FakeTask::running());
+    task.stop_on_protect();
+    let scheduler = queued.scheduler(ReleaseDrain::with_lifecycle(
+        Duration::from_secs(5),
+        INTERRUPT_GRACE,
+        HANDOVER_GRACE,
+        Arc::new(EcsLifecycle::new(task.clone(), Timing::default())),
+    ));
+
+    queued.release_the_hold().await?;
+    scheduler.dispatch(queued.release_id);
+    queued.wait_for_a_refused_claim(&task, &scheduler).await;
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+
+    assert_eq!(task.protection_calls(), vec![true]);
+    assert_eq!(
+        queued.status().await.0,
+        "QUEUED",
+        "the re-check after protection saw STOPPED, so nothing was claimed"
+    );
+    assert_eq!(queued.assigned_events().await, 0);
+
+    queued.cleanup().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_that_cannot_be_protected_on_ecs_leaves_the_release_queued() -> anyhow::Result<()> {
+    let mut queued = Queued::new("finish").await?;
+    let task = Arc::new(FakeTask::running());
+    task.fail_protection(true);
+    let scheduler = queued.scheduler(ReleaseDrain::with_lifecycle(
+        Duration::from_secs(5),
+        INTERRUPT_GRACE,
+        HANDOVER_GRACE,
+        Arc::new(EcsLifecycle::new(task.clone(), Timing::default())),
+    ));
+
+    queued.release_the_hold().await?;
+    scheduler.dispatch(queued.release_id);
+    queued.wait_for_a_refused_claim(&task, &scheduler).await;
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+
+    assert_eq!(task.protection_calls(), Vec::<bool>::new());
+    assert_eq!(queued.status().await.0, "QUEUED");
+    assert_eq!(queued.assigned_events().await, 0);
+
+    queued.cleanup().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_process_release_stays_protected_until_it_finishes() -> anyhow::Result<()> {
+    let mut queued = Queued::new("finish").await?;
+    let task = Arc::new(FakeTask::running());
+    let scheduler = queued.scheduler(ReleaseDrain::with_lifecycle(
+        Duration::from_secs(20),
+        INTERRUPT_GRACE,
+        HANDOVER_GRACE,
+        Arc::new(EcsLifecycle::new(task.clone(), Timing::default())),
+    ));
+
+    scheduler.dispatch(queued.release_id);
+    queued.let_the_claim_through().await?;
+    queued.wait_until_running().await;
+    scheduler.drain().go_idle().await?;
+    assert_eq!(scheduler.drain().held(), 1, "the running release is held");
+    assert!(
+        task.protected(),
+        "an idle check while it runs keeps protection"
+    );
+
+    assert_eq!(scheduler.drain().drain().await, DrainOutcome::Finished);
+    assert_eq!(queued.status().await, ("SUCCEEDED".to_string(), None));
+    assert_eq!(scheduler.drain().held(), 0);
+    scheduler.drain().go_idle().await?;
+    assert_eq!(task.protection_calls(), vec![true, false]);
+
+    queued.cleanup().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_stops_the_reapers_at_once_and_what_releases_use_only_after_the_drain()
+-> anyhow::Result<()> {
+    use clap::Parser;
+
+    let fixture = crate::accepttest::fixtures::fixture().await?;
+    let serve = forest_server::cli::serve::ServeCommand::try_parse_from(["serve"])?;
+    let drain = ReleaseDrain::new(Duration::from_secs(60));
+    let ecs = EcsLifecycle::new(Arc::new(FakeTask::running()), Timing::default());
+    let topology = serve.server(&fixture.state, &drain, Some(ecs)).topology();
+
+    let names = |stage: usize| {
+        let mut names = topology.stages[stage].components.clone();
+        names.retain(|name| name != "forest-server/secret-rotator");
+        names.sort();
+        names
+    };
+    assert_eq!(topology.stages.len(), 2);
+    assert_eq!(
+        topology.stages[0].pre_stop, None,
+        "the first stage stops at SIGTERM"
+    );
+    assert_eq!(topology.stages[0].grace, Some(drain.at_sigterm_grace()));
+    assert_eq!(topology.stages[1].grace, Some(EXIT_MARGIN));
+    assert_eq!(
+        names(0),
+        [
+            "forest-server/integration-event-recorder",
+            "forest-server/intent-coordinator",
+            "forest-server/oauth-reaper",
+            "forest-server/release-drain",
+            "forest-server/release-reaper",
+            "forest-server/scheduler",
+        ]
+    );
+    assert_eq!(
+        topology.stages[1].pre_stop.as_deref(),
+        Some("after the release drain")
+    );
+    assert_eq!(
+        names(1),
+        [
+            "forest-server/checks",
+            "forest-server/grpc",
+            "forest-server/http",
+            "forest-server/lifecycle",
+            "forest-server/release-job-watchdog",
+            "forest-server/replica-heartbeat",
+            "forest-server/temp-dir-cleanup",
+            "forest-server/terraform-v1-server",
+            "forest/ecs-lifecycle",
+        ]
+    );
+    assert!(
+        !topology.stages[1]
+            .components
+            .iter()
+            .any(|name| name == "forest-server/secret-rotator"),
+        "the secret rotator stops at SIGTERM when it runs"
+    );
+    Ok(())
 }

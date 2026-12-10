@@ -25,9 +25,12 @@ version = "0.1.0"
 
 [workspace.dependencies]
 forest-models = { path = "crates/forest-models" }
+forest-policy = { path = "crates/forest-policy" }
 forest-build-core = { path = "crates/forest-build-core" }
 forest-grpc-interface = { path = "crates/forest-grpc-interface" }
 forest-manifest = { path = "crates/forest-manifest" }
+forest-ecs-task = { path = "crates/forest-ecs-task" }
+forest-lifecycle = { path = "crates/forest-lifecycle" }
 forest-runner = { path = "crates/forest-runner" }
 forest-sdk = { path = "crates/forest-sdk" }
 forest-sdk-codegen = { path = "crates/forest-sdk-codegen" }
@@ -57,7 +60,7 @@ dotenvy = { version = "0.15" }
 async-trait = "0.1.88"
 semver = "1.0.26"
 futures = "0.3.31"
-notmad = "0.11.0"
+notmad = "0.15.0"
 drop-queue = { version = "0.0.9", features = ["notmad"] }
 rand = "0.10"
 noworkers = "0.1.0"

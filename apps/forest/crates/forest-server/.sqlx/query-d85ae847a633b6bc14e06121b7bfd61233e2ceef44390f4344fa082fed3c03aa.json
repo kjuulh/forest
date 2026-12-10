@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ri.release_id\n               FROM release_integrations ri\n               JOIN release_states rs ON rs.release_id = ri.release_id\n               WHERE ri.evidence_kind = 'rollout' AND ri.recorded_event IS NULL\n                 AND rs.status IN ('SUCCEEDED', 'FAILED')\n               LIMIT 500",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "release_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "release_integrations",
+            "name": "release_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d85ae847a633b6bc14e06121b7bfd61233e2ceef44390f4344fa082fed3c03aa"
+}

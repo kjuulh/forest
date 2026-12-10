@@ -203,6 +203,24 @@ pub async fn require_visibility_admin(
     Ok(())
 }
 
+/// Who may publish or retire an organisation's release-decision policies: a
+/// human admin or a service account, never an app token. Any member can mint
+/// one, and these policies may decide whether that member's release is
+/// approved.
+pub async fn require_policy_admin(
+    db: &PgPool,
+    actor: &Actor,
+    organisation: &str,
+) -> Result<(), tonic::Status> {
+    if let Actor::App { .. } = actor {
+        return Err(tonic::Status::permission_denied(
+            "changing release-decision policies needs an organisation admin, not an app token",
+        ));
+    }
+    require_org_access(db, actor, organisation, OrgRole::Admin).await?;
+    Ok(())
+}
+
 pub async fn can_change_visibility(
     db: &PgPool,
     actor: &Actor,
@@ -314,6 +332,75 @@ async fn check_org_access(
     }
 }
 
+/// The organisation filter a notification read may use. An app token reads
+/// only its own organisation's notifications, whatever it asks for; naming
+/// another organisation is PERMISSION_DENIED. Users are already limited to
+/// their own releases and service accounts read every organisation, so their
+/// filter passes through.
+pub async fn notification_organisation(
+    db: &PgPool,
+    actor: Option<&Actor>,
+    requested: Option<String>,
+) -> Result<Option<String>, tonic::Status> {
+    let Some(Actor::App {
+        organisation_id, ..
+    }) = actor
+    else {
+        return Ok(requested);
+    };
+    let own: String = sqlx::query_scalar("SELECT name FROM organisations WHERE id = $1")
+        .bind(organisation_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| {
+            tracing::error!("authz: resolve app organisation failed: {e}");
+            tonic::Status::internal("authorization lookup failed")
+        })?
+        .ok_or_else(|| {
+            tonic::Status::permission_denied("app is not scoped to this organisation")
+        })?;
+    match requested {
+        Some(other) if other != own => Err(tonic::Status::permission_denied(
+            "app is not scoped to this organisation",
+        )),
+        _ => Ok(Some(own)),
+    }
+}
+
+/// A remote runner is handed release tokens and destination credentials for
+/// every organisation, so registering one needs the configured runner token
+/// (`FOREST_RUNNER_TOKEN`). Without one configured, every registration is
+/// refused and releases stay with the in-process executor.
+pub fn require_runner_token(
+    expected_hash: Option<&[u8]>,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<(), tonic::Status> {
+    use sha2::Digest;
+
+    let Some(expected) = expected_hash else {
+        return Err(tonic::Status::permission_denied(
+            "runner registration is disabled on this server",
+        ));
+    };
+    let presented = metadata
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| tonic::Status::unauthenticated("missing runner token"))?;
+    let digest = sha2::Sha256::digest(presented.as_bytes());
+    let matches = digest.len() == expected.len()
+        && digest
+            .iter()
+            .zip(expected)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    if matches {
+        Ok(())
+    } else {
+        Err(tonic::Status::unauthenticated("invalid runner token"))
+    }
+}
+
 pub async fn require_intent_access(
     db: &sqlx::PgPool,
     actor: &crate::actor::Actor,
@@ -335,6 +422,118 @@ pub async fn require_intent_access(
 
     require_org_access(db, actor, &org, OrgRole::Member).await?;
     Ok(())
+}
+
+/// Requires the intent to belong to the named project. Access to a project
+/// says nothing about an intent id the caller supplied: an intent elsewhere
+/// is PERMISSION_DENIED, an unknown one NOT_FOUND.
+pub async fn require_intent_in_project(
+    db: &sqlx::PgPool,
+    release_intent_id: Uuid,
+    organisation: &str,
+    project: &str,
+) -> Result<(), tonic::Status> {
+    let owner: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.organisation, p.project FROM release_intents ri
+         JOIN projects p ON p.id = ri.project_id
+         WHERE ri.id = $1",
+    )
+    .bind(release_intent_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| {
+        tracing::error!("authz: resolve intent project failed: {e}");
+        tonic::Status::internal("authorization lookup failed")
+    })?;
+    match owner {
+        None => Err(tonic::Status::not_found("release intent not found")),
+        Some((org, proj)) if org == organisation && proj == project => Ok(()),
+        Some(_) => Err(tonic::Status::permission_denied(
+            "release intent belongs to another project",
+        )),
+    }
+}
+
+/// An artifact belongs to the organisations whose projects annotated it. One
+/// that was never annotated has no owner yet, so only a service account may
+/// read it.
+pub async fn require_artifact_access(
+    db: &sqlx::PgPool,
+    actor: &crate::actor::Actor,
+    artifact_id: Uuid,
+) -> Result<(), tonic::Status> {
+    if matches!(actor, crate::actor::Actor::ServiceAccount { .. }) {
+        return Ok(());
+    }
+
+    let orgs = artifact_organisations(db, artifact_id).await?;
+
+    let mut denied = tonic::Status::not_found("artifact not found");
+    for org in orgs {
+        match require_org_access(db, actor, &org, OrgRole::Member).await {
+            Ok(_) => return Ok(()),
+            Err(e) => denied = e,
+        }
+    }
+    Err(denied)
+}
+
+pub async fn require_artifact_annotatable(
+    db: &sqlx::PgPool,
+    artifact_id: Uuid,
+    organisation: &str,
+) -> Result<(), tonic::Status> {
+    let owners = artifact_organisations(db, artifact_id).await?;
+    if owners.is_empty() || owners.iter().any(|owner| owner == organisation) {
+        return Ok(());
+    }
+    Err(tonic::Status::permission_denied(
+        "artifact belongs to another organisation",
+    ))
+}
+
+/// Requires Member access to every organisation that annotated the artifact,
+/// not just one: the release path picks any of its annotations. An artifact
+/// nobody annotated is NOT_FOUND.
+pub async fn require_artifact_release(
+    db: &sqlx::PgPool,
+    actor: &crate::actor::Actor,
+    artifact_id: Uuid,
+) -> Result<(), tonic::Status> {
+    let owners = artifact_organisations(db, artifact_id).await?;
+    if owners.is_empty() {
+        return Err(tonic::Status::not_found("artifact not found"));
+    }
+    for owner in owners {
+        match require_org_access(db, actor, &owner, OrgRole::Member).await {
+            Ok(_) => {}
+            Err(e) if e.code() == tonic::Code::PermissionDenied => {
+                return Err(tonic::Status::permission_denied(
+                    "artifact belongs to another organisation",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn artifact_organisations(
+    db: &sqlx::PgPool,
+    artifact_id: Uuid,
+) -> Result<Vec<String>, tonic::Status> {
+    sqlx::query_scalar!(
+        "SELECT DISTINCT p.organisation FROM annotations a
+         JOIN projects p ON p.id = a.project_id
+         WHERE a.artifact_id = $1",
+        artifact_id,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::error!("authz: resolve artifact org failed: {e}");
+        tonic::Status::internal("authorization lookup failed")
+    })
 }
 
 #[cfg(test)]
@@ -449,4 +648,63 @@ mod typed_gate_tests {
             .expect("app token must not get operator access");
         assert_eq!(error.code(), tonic::Code::PermissionDenied);
     }
+}
+
+#[cfg(test)]
+mod runner_token_tests {
+    use sha2::Digest;
+
+    use super::require_runner_token;
+
+    fn presenting(token: Option<&str>) -> tonic::metadata::MetadataMap {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        if let Some(token) = token {
+            metadata.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        metadata
+    }
+
+    fn hash(token: &str) -> Vec<u8> {
+        sha2::Sha256::digest(token.as_bytes()).to_vec()
+    }
+
+    #[test]
+    fn a_server_without_a_runner_token_refuses_every_runner() {
+        let err = require_runner_token(None, &presenting(Some("anything"))).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[test]
+    fn a_runner_without_a_token_is_unauthenticated() {
+        let err = require_runner_token(Some(&hash("secret")), &presenting(None)).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn a_wrong_runner_token_is_unauthenticated() {
+        let err =
+            require_runner_token(Some(&hash("secret")), &presenting(Some("guess"))).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn the_configured_runner_token_registers() {
+        require_runner_token(Some(&hash("secret")), &presenting(Some("secret"))).unwrap();
+    }
+}
+
+/// Subscription names Forest's own services own. Only the service account may
+/// create, change, read or acknowledge them, so an organisation member cannot
+/// pre-create, pause or drain the feed Forage delivers integrations from.
+pub const RESERVED_SUBSCRIPTION_PREFIX: &str = "forage-";
+
+pub fn require_subscription_name_access(actor: &Actor, name: &str) -> Result<(), tonic::Status> {
+    if name.starts_with(RESERVED_SUBSCRIPTION_PREFIX)
+        && !matches!(actor, Actor::ServiceAccount { .. })
+    {
+        return Err(tonic::Status::permission_denied(format!(
+            "subscription names starting with '{RESERVED_SUBSCRIPTION_PREFIX}' are reserved for Forest"
+        )));
+    }
+    Ok(())
 }

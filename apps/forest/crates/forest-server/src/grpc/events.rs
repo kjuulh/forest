@@ -6,10 +6,13 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use crate::grpc::authorize;
+
 use crate::{
     services::{
         event_bus::{EventBusState, OrgEventRow},
         event_subscription::EventSubscriptionRegistryState,
+        integration_events,
     },
     state::State,
 };
@@ -132,12 +135,21 @@ impl EventService for EventsServer {
         &self,
         request: Request<SubscribeEventsRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
         let organisation = req.organisation.clone();
 
         if organisation.is_empty() {
             return Err(Status::invalid_argument("organisation is required"));
         }
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Member,
+        )
+        .await?;
 
         let event_bus = self.state.event_bus();
         let nats = self.state.nats.clone();
@@ -180,11 +192,22 @@ impl EventService for EventsServer {
         &self,
         request: Request<SubscribeDurableRequest>,
     ) -> Result<Response<Self::SubscribeDurableStream>, Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
+        authorize::require_subscription_name_access(&actor, &req.subscription_name)?;
 
         if req.organisation.is_empty() {
             return Err(Status::invalid_argument("organisation is required"));
         }
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Member,
+        )
+        .await?;
+
         if req.subscription_name.is_empty() {
             return Err(Status::invalid_argument("subscription_name is required"));
         }
@@ -234,11 +257,22 @@ impl EventService for EventsServer {
         &self,
         request: Request<AcknowledgeEventsRequest>,
     ) -> Result<Response<AcknowledgeEventsResponse>, Status> {
+        let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
+        authorize::require_subscription_name_access(&actor, &req.subscription_name)?;
 
         if req.organisation.is_empty() {
             return Err(Status::invalid_argument("organisation is required"));
         }
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Member,
+        )
+        .await?;
+
         if req.subscription_name.is_empty() {
             return Err(Status::invalid_argument("subscription_name is required"));
         }
@@ -254,5 +288,58 @@ impl EventService for EventsServer {
             .map_err(|e| Status::internal(format!("failed to acknowledge: {e:#}")))?;
 
         Ok(Response::new(AcknowledgeEventsResponse { cursor }))
+    }
+
+    async fn list_integration_events(
+        &self,
+        request: Request<ListIntegrationEventsRequest>,
+    ) -> Result<Response<ListIntegrationEventsResponse>, Status> {
+        let actor = authorize::extract_actor(&request)?;
+        let req = request.into_inner();
+
+        if req.organisation.is_empty() {
+            return Err(Status::invalid_argument("organisation is required"));
+        }
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &req.organisation,
+            authorize::OrgRole::Member,
+        )
+        .await?;
+
+        let limit = match req.limit {
+            n if n <= 0 => 20,
+            n => n.min(100),
+        };
+        let project = (!req.project.is_empty()).then_some(req.project.as_str());
+
+        let events = integration_events::list_recent(
+            &self.state.db,
+            &req.organisation,
+            project,
+            i64::from(limit),
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!("list integration events: {e:#}");
+            Status::internal("failed to list integration events")
+        })?;
+
+        Ok(Response::new(ListIntegrationEventsResponse {
+            events: events
+                .into_iter()
+                .map(|e| IntegrationEvent {
+                    id: e.id.to_string(),
+                    r#type: e.event_type,
+                    schema: e.schema,
+                    organisation: e.organisation,
+                    project: e.project,
+                    occurred_at: e.occurred_at.to_rfc3339(),
+                    payload: e.payload.to_string(),
+                })
+                .collect(),
+        }))
     }
 }

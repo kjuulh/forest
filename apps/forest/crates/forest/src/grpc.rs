@@ -10,9 +10,10 @@ use forest_grpc_interface::{
     notification_service_client::NotificationServiceClient,
     o_auth_apps_service_client::OAuthAppsServiceClient,
     organisation_service_client::OrganisationServiceClient,
+    policy_script_service_client::PolicyScriptServiceClient,
     policy_service_client::PolicyServiceClient, registry_service_client::RegistryServiceClient,
     release_pipeline_service_client::ReleasePipelineServiceClient,
-    release_service_client::ReleaseServiceClient,
+    release_service_client::ReleaseServiceClient, secret_service_client::SecretServiceClient,
     terraform_state_service_client::TerraformStateServiceClient,
     trigger_service_client::TriggerServiceClient, users_service_client::UsersServiceClient, *,
 };
@@ -101,6 +102,8 @@ pub struct GrpcClient {
     artifact_client: OnceCell<ArtifactServiceClient<AuthMiddleware<Channel>>>,
     release_client: OnceCell<ReleaseServiceClient<AuthMiddleware<Channel>>>,
     destination_client: OnceCell<DestinationServiceClient<AuthMiddleware<Channel>>>,
+    secret_client: OnceCell<SecretServiceClient<AuthMiddleware<Channel>>>,
+    policy_script_client: OnceCell<PolicyScriptServiceClient<AuthMiddleware<Channel>>>,
     organisation_client: OnceCell<OrganisationServiceClient<AuthMiddleware<Channel>>>,
     oauth_apps_client: OnceCell<OAuthAppsServiceClient<AuthMiddleware<Channel>>>,
     users_client: OnceCell<UsersServiceClient<Channel>>,
@@ -694,6 +697,282 @@ impl GrpcClient {
         Ok(client.clone())
     }
 
+    async fn policy_script_client(
+        &self,
+    ) -> anyhow::Result<PolicyScriptServiceClient<AuthMiddleware<Channel>>> {
+        let client = self
+            .policy_script_client
+            .get_or_try_init(move || async move {
+                let channel = self.auth_channel(self.channel().await?);
+                Ok::<_, anyhow::Error>(PolicyScriptServiceClient::new(channel))
+            })
+            .await?;
+
+        Ok(client.clone())
+    }
+
+    pub async fn publish_policy_script(
+        &self,
+        organisation: &str,
+        name: &str,
+        script: &str,
+    ) -> anyhow::Result<PublishPolicyScriptResponse> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .publish_policy_script(PublishPolicyScriptRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                script: script.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("publish policy script (grpc)")?;
+
+        Ok(response.into_inner())
+    }
+
+    pub async fn retire_policy_script(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> anyhow::Result<PolicyScript> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .retire_policy_script(RetirePolicyScriptRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("retire policy script (grpc)")?;
+
+        response
+            .into_inner()
+            .policy_script
+            .context("the server returned no policy script")
+    }
+
+    pub async fn list_policy_scripts(
+        &self,
+        organisation: &str,
+    ) -> anyhow::Result<Vec<PolicyScript>> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .list_policy_scripts(ListPolicyScriptsRequest {
+                organisation: organisation.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("list policy scripts (grpc)")?;
+
+        Ok(response.into_inner().policy_scripts)
+    }
+
+    pub async fn get_policy_script(
+        &self,
+        organisation: &str,
+        name: &str,
+        version: Option<u32>,
+    ) -> anyhow::Result<GetPolicyScriptResponse> {
+        let response = self
+            .policy_script_client()
+            .await?
+            .get_policy_script(GetPolicyScriptRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                version,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("get policy script (grpc)")?;
+
+        Ok(response.into_inner())
+    }
+
+    async fn secret_client(&self) -> anyhow::Result<SecretServiceClient<AuthMiddleware<Channel>>> {
+        let client = self
+            .secret_client
+            .get_or_try_init(move || async move {
+                let channel = self.auth_channel(self.channel().await?);
+                Ok::<_, anyhow::Error>(SecretServiceClient::new(channel))
+            })
+            .await?;
+
+        Ok(client.clone())
+    }
+
+    pub async fn set_secret(
+        &self,
+        organisation: &str,
+        name: &str,
+        value: &str,
+        settings: SecretSettingsRequest,
+    ) -> anyhow::Result<OrgSecret> {
+        let response = self
+            .secret_client()
+            .await?
+            .set_secret(SetSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                value: value.to_string(),
+                description: settings.description,
+                rotate_after_days: settings.rotate_after_days,
+                use_policy: settings
+                    .use_policy
+                    .map(|selectors| SecretUsePolicy { selectors }),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("set secret (grpc)")?;
+
+        response
+            .into_inner()
+            .secret
+            .context("the server returned no secret")
+    }
+
+    pub async fn list_secrets(&self, organisation: &str) -> anyhow::Result<Vec<OrgSecret>> {
+        let response = self
+            .secret_client()
+            .await?
+            .list_secrets(ListSecretsRequest {
+                organisation: organisation.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("list secrets (grpc)")?;
+
+        Ok(response.into_inner().secrets)
+    }
+
+    pub async fn get_secret(&self, organisation: &str, name: &str) -> anyhow::Result<OrgSecret> {
+        let response = self
+            .secret_client()
+            .await?
+            .get_secret(GetSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("get secret (grpc)")?;
+
+        response
+            .into_inner()
+            .secret
+            .context("the server returned no secret")
+    }
+
+    pub async fn update_secret(
+        &self,
+        organisation: &str,
+        name: &str,
+        settings: SecretSettingsRequest,
+    ) -> anyhow::Result<OrgSecret> {
+        let response = self
+            .secret_client()
+            .await?
+            .update_secret(UpdateSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                description: settings.description,
+                rotate_after_days: settings.rotate_after_days,
+                use_policy: settings
+                    .use_policy
+                    .map(|selectors| SecretUsePolicy { selectors }),
+                expected_use_policy: None,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("update secret (grpc)")?;
+
+        response
+            .into_inner()
+            .secret
+            .context("the server returned no secret")
+    }
+
+    pub async fn list_secret_versions(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> anyhow::Result<Vec<SecretVersion>> {
+        let response = self
+            .secret_client()
+            .await?
+            .list_secret_versions(ListSecretVersionsRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("list secret versions (grpc)")?;
+
+        Ok(response.into_inner().versions)
+    }
+
+    pub async fn disable_secret_version(
+        &self,
+        organisation: &str,
+        name: &str,
+        version: i64,
+    ) -> anyhow::Result<()> {
+        self.secret_client()
+            .await?
+            .disable_secret_version(DisableSecretVersionRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+                version,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("disable secret version (grpc)")?;
+
+        Ok(())
+    }
+
+    pub async fn delete_secret(&self, organisation: &str, name: &str) -> anyhow::Result<()> {
+        self.secret_client()
+            .await?
+            .delete_secret(DeleteSecretRequest {
+                organisation: organisation.to_string(),
+                name: name.to_string(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("delete secret (grpc)")?;
+
+        Ok(())
+    }
+
+    pub async fn move_destination_metadata_to_secret(
+        &self,
+        organisation: &str,
+        destination: &str,
+        key: &str,
+        secret: &str,
+        overwrite: bool,
+    ) -> anyhow::Result<MoveDestinationMetadataToSecretResponse> {
+        let response = self
+            .destination_client()
+            .await?
+            .move_destination_metadata_to_secret(MoveDestinationMetadataToSecretRequest {
+                organisation: organisation.to_string(),
+                name: destination.to_string(),
+                key: key.to_string(),
+                secret: secret.to_string(),
+                overwrite,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("move destination metadata to secret (grpc)")?;
+
+        Ok(response.into_inner())
+    }
+
     async fn destination_client(
         &self,
     ) -> anyhow::Result<DestinationServiceClient<AuthMiddleware<Channel>>> {
@@ -1240,6 +1519,23 @@ impl GrpcClient {
             .map_err(grpc_err)
             .context("get user")?;
         Ok(resp.into_inner().user)
+    }
+
+    pub async fn issue_assertion(
+        &self,
+        audience: &str,
+        ttl_seconds: u32,
+    ) -> anyhow::Result<IssueAssertionResponse> {
+        let mut client = self.auth_users_client().await?;
+        let resp = client
+            .issue_assertion(IssueAssertionRequest {
+                audience: audience.into(),
+                ttl_seconds,
+            })
+            .await
+            .map_err(grpc_err)
+            .context("issue assertion")?;
+        Ok(resp.into_inner())
     }
 
     pub async fn update_user(
@@ -1867,7 +2163,7 @@ impl GrpcClient {
         metadata: HashMap<String, String>,
         sensitive_keys: Vec<String>,
         destination_type: DestinationType,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<CreateDestinationResponse> {
         let response = self
             .destination_client()
             .await?
@@ -1883,7 +2179,7 @@ impl GrpcClient {
             .map_err(grpc_err)
             .context("create destination (grpc)")?;
 
-        Ok(response.into_inner().widened_projects)
+        Ok(response.into_inner())
     }
 
     pub async fn update_destination(
@@ -1893,8 +2189,9 @@ impl GrpcClient {
         metadata: HashMap<String, String>,
         sensitive_keys: Option<Vec<String>>,
         merge_metadata: bool,
-    ) -> anyhow::Result<()> {
-        self.destination_client()
+    ) -> anyhow::Result<Vec<String>> {
+        let response = self
+            .destination_client()
             .await?
             .update_destination(UpdateDestinationRequest {
                 name: name.to_string(),
@@ -1908,7 +2205,7 @@ impl GrpcClient {
             .map_err(grpc_err)
             .context("update destination (grpc)")?;
 
-        Ok(())
+        Ok(response.into_inner().warnings)
     }
 
     pub async fn reveal_destination_metadata(
@@ -2855,6 +3152,7 @@ impl GrpcClient {
                 resource_types,
                 actions,
                 projects,
+                from_latest: false,
             })
             .await
             .map_err(grpc_err)
@@ -2997,6 +3295,8 @@ impl GrpcClientState for State {
                 artifact_client: OnceCell::const_new(),
                 release_client: OnceCell::const_new(),
                 destination_client: OnceCell::const_new(),
+                secret_client: OnceCell::const_new(),
+                policy_script_client: OnceCell::const_new(),
                 organisation_client: OnceCell::const_new(),
                 oauth_apps_client: OnceCell::const_new(),
                 users_client: OnceCell::const_new(),
@@ -3145,4 +3445,14 @@ impl From<crate::models::reference::Reference> for forest_grpc_interface::Ref {
             repo_url: value.repo_url,
         }
     }
+}
+
+/// Secret settings to send; `None` leaves one as it is on the server.
+#[derive(Debug, Default, Clone)]
+pub struct SecretSettingsRequest {
+    pub description: Option<String>,
+    /// 0 clears the interval.
+    pub rotate_after_days: Option<u32>,
+    /// An empty list allows any use within the organisation.
+    pub use_policy: Option<Vec<String>>,
 }

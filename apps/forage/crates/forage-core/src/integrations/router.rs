@@ -116,7 +116,7 @@ pub fn route_notification(
                     message,
                 })
             }
-            IntegrationConfig::GitHub { .. } => None,
+            IntegrationConfig::GitHub { .. } | IntegrationConfig::EventSink { .. } => None,
         })
         .collect()
 }

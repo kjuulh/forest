@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT 1 FROM release_jobs\n                   WHERE release_state_id = $1 AND attempt < $2\n                     AND apply_started_at IS NOT NULL\n               ) AS \"started!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "started!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8dd20b369bca31d1f5e1e0214faf9f03a40800496ca76ee92f137bf941adef59"
+}

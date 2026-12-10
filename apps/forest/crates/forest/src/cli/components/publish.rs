@@ -1167,7 +1167,7 @@ async fn sync_project_fields(
     Ok(())
 }
 
-fn extract_project_metadata(meta: &serde_json::Value) -> ProjectMetadata {
+pub(crate) fn extract_project_metadata(meta: &serde_json::Value) -> ProjectMetadata {
     let s = |key: &str| -> String {
         meta.get(key)
             .and_then(|v| v.as_str())

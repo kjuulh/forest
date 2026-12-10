@@ -189,6 +189,12 @@ pub fn validate_policy_config(policy_type: &str, config: &serde_json::Value) -> 
             if required < 1 {
                 bail!("required_approvals must be >= 1 for approval policy");
             }
+            let approvers: Vec<String> = match config.get("approvers") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| anyhow::anyhow!("approvers must be a list of names: {e}"))?,
+            };
+            crate::services::approvers::validate("approval policy", &approvers)?;
         }
         other => bail!("unknown policy type: {other}"),
     }
@@ -214,8 +220,7 @@ impl PolicyAggregate {
     ) -> anyhow::Result<Uuid> {
         match root.state.status {
             PolicyStatus::Active => bail!("policy '{}' already exists", params.name),
-            PolicyStatus::Deleted => bail!("policy '{}' has been deleted", params.name),
-            PolicyStatus::NonExistent => {}
+            PolicyStatus::Deleted | PolicyStatus::NonExistent => {}
         }
 
         validate_policy_config(&params.policy_type, &params.config)?;
@@ -447,6 +452,17 @@ mod tests {
     }
 
     #[test]
+    fn create_after_delete_starts_a_new_policy() {
+        let mut root = new_root();
+        let first = PolicyAggregate::create(&mut root, default_params()).unwrap();
+        PolicyAggregate::delete(&mut root).unwrap();
+
+        let second = PolicyAggregate::create(&mut root, default_params()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(root.state.status, PolicyStatus::Active);
+    }
+
+    #[test]
     fn delete_rejects_non_existent() {
         let mut root = new_root();
         assert!(PolicyAggregate::delete(&mut root).is_err());
@@ -552,5 +568,33 @@ mod tests {
     fn validate_approval_requires_min_one() {
         let cfg = serde_json::json!({"target_environment": "prod", "required_approvals": 0});
         assert!(validate_policy_config("approval", &cfg).is_err());
+    }
+
+    #[test]
+    fn an_approval_policy_keeps_its_approvers_and_refuses_a_duplicate() {
+        let cfg = serde_json::json!({
+            "target_environment": "prod",
+            "required_approvals": 1,
+            "approvers": ["kjuulh", "admins"]
+        });
+        validate_policy_config("approval", &cfg).expect("valid");
+        let parsed: crate::services::policy::ApprovalConfig = serde_json::from_value(cfg).unwrap();
+        assert_eq!(parsed.approvers, ["kjuulh", "admins"]);
+
+        let dup = serde_json::json!({
+            "target_environment": "prod",
+            "required_approvals": 1,
+            "approvers": ["kjuulh", "kjuulh"]
+        });
+        assert!(validate_policy_config("approval", &dup).is_err());
+    }
+
+    #[test]
+    fn an_approval_policy_saved_before_approvers_reads_unchanged() {
+        let cfg = serde_json::json!({"target_environment": "prod", "required_approvals": 2});
+        let parsed: crate::services::policy::ApprovalConfig =
+            serde_json::from_value(cfg.clone()).unwrap();
+        assert!(parsed.approvers.is_empty());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), cfg);
     }
 }

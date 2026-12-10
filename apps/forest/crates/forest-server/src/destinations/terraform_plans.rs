@@ -2,6 +2,8 @@ use anyhow::Context;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::services::release_jobs::JobScope;
+
 pub const PLAN_RETENTION_DAYS: i32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +30,21 @@ impl TerraformPlanStore {
         destination_id: Uuid,
         plans: &[SavedPlan],
     ) -> anyhow::Result<()> {
+        self.save_fenced(release_intent_id, destination_id, plans, None)
+            .await
+    }
+
+    pub async fn save_fenced(
+        &self,
+        release_intent_id: Uuid,
+        destination_id: Uuid,
+        plans: &[SavedPlan],
+        job: Option<&JobScope>,
+    ) -> anyhow::Result<()> {
         let mut tx = self.db.begin().await.context("begin save plans")?;
+        if let Some(job) = job {
+            job.check(&mut tx).await?;
+        }
 
         sqlx::query!(
             "DELETE FROM terraform_plans WHERE release_intent_id = $1 AND destination_id = $2",
@@ -105,15 +121,54 @@ impl TerraformPlanStore {
         release_intent_id: Uuid,
         destination_id: Uuid,
     ) -> anyhow::Result<()> {
+        self.discard_fenced(release_intent_id, destination_id, None)
+            .await
+    }
+
+    /// Refused once `job` no longer holds its lease: the attempt that takes
+    /// over may still need the plan.
+    pub async fn discard_fenced(
+        &self,
+        release_intent_id: Uuid,
+        destination_id: Uuid,
+        job: Option<&JobScope>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.db.begin().await.context("begin discard plans")?;
+        if let Some(job) = job {
+            job.check_leased(&mut tx).await?;
+        }
         sqlx::query!(
             "DELETE FROM terraform_plans WHERE release_intent_id = $1 AND destination_id = $2",
             release_intent_id,
             destination_id,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .context("discard plans")?;
+        tx.commit().await.context("commit discard plans")?;
         Ok(())
+    }
+
+    pub async fn intent_destroys(
+        &self,
+        release_intent_id: Uuid,
+        destination_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let plan_release = sqlx::query_scalar!(
+            "SELECT release_id FROM release_states
+             WHERE release_intent_id = $1 AND destination_id = $2 AND mode = 'plan'
+             ORDER BY queued_at DESC
+             LIMIT 1",
+            release_intent_id,
+            destination_id,
+        )
+        .fetch_optional(&self.db)
+        .await
+        .context("look up the intent's plan stage release")?;
+        match plan_release {
+            Some(release_id) => self.is_destroy_plan(release_id).await,
+            None => Ok(false),
+        }
     }
 
     pub async fn is_destroy_plan(&self, release_id: Uuid) -> anyhow::Result<bool> {

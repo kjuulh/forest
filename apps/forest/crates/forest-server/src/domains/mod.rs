@@ -1,6 +1,15 @@
 pub mod app;
+pub mod approval;
+pub mod approval_notification;
 pub mod component;
 pub mod destination;
 pub mod device_login;
+pub mod event_sink;
+pub mod org_secret;
 pub mod policy;
+pub mod policy_decision;
+pub mod policy_script;
+pub mod release_integration;
+pub mod release_job;
+pub mod release_policy;
 pub mod trigger;

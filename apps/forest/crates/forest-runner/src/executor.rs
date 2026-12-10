@@ -9,7 +9,7 @@ use crate::backend::remote::RemoteBackend;
 use crate::backend::{ProjectInfo, ReleaseAnnotation};
 use crate::client::RunnerSession;
 use crate::destinations::{RunnerContext, RunnerDestination};
-use crate::logger::RemoteLogger;
+use crate::logger::{Masks, RemoteLogger};
 
 pub struct Executor {
     destinations: Vec<Box<dyn RunnerDestination>>,
@@ -63,7 +63,14 @@ impl Executor {
             .open_log_stream()
             .await
             .context("failed to open log stream")?;
-        let logger = RemoteLogger::new(release_token.clone(), log_sender);
+        let masks = Masks::new(
+            destination_info
+                .masked_keys
+                .iter()
+                .filter_map(|k| destination_info.metadata.get(k))
+                .map(String::as_str),
+        );
+        let logger = RemoteLogger::new(release_token.clone(), log_sender).with_masks(masks.clone());
 
         tracing::info!(
             release_token,
@@ -153,6 +160,7 @@ impl Executor {
         match &result {
             Ok(plan_output) => {
                 tracing::info!(release_token, "release completed successfully");
+                let plan_output = plan_output.as_deref().map(|p| masks.apply(p));
                 session
                     .complete_release(
                         release_token,
@@ -163,7 +171,7 @@ impl Executor {
                     .await?;
             }
             Err(e) => {
-                let error_msg = format!("{e:#}");
+                let error_msg = masks.apply(&format!("{e:#}"));
                 tracing::error!(release_token, error = %error_msg, "release failed");
                 logger.log_stderr(&format!("ERROR: {error_msg}"));
                 session

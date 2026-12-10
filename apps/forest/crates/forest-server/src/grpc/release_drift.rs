@@ -72,7 +72,7 @@ pub(crate) async fn check_drift(
     let mut destinations = Vec::new();
     for row in deployed {
         let result = async {
-            let dest = registry
+            let mut dest = registry
                 .get(&row.destination_id)
                 .await?
                 .context("destination no longer exists")?;
@@ -93,8 +93,23 @@ pub(crate) async fn check_drift(
                 status: "SUCCEEDED".into(),
                 project: project.project.clone(),
             };
-            svc.drift(&DestinationLogger::detached(), &deployed, &dest)
-                .await
+            let purpose = format!(
+                "drift:{}/{}/destination:{}",
+                project.organisation, project.project, dest.name
+            );
+            let resolved = crate::secret_refs::resolve_destination(
+                &state.secret_store,
+                &mut dest,
+                Some(&project.project),
+                &purpose,
+            )
+            .await?;
+            svc.drift(
+                &DestinationLogger::detached().with_masks(resolved.masks),
+                &deployed,
+                &dest,
+            )
+            .await
         }
         .await;
 

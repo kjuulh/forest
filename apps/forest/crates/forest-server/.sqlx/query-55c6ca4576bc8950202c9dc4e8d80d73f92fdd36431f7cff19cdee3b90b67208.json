@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO integration_events\n                       (id, organisation, project, release_id, event_type, schema, payload, occurred_at)\n                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n                   ON CONFLICT DO NOTHING\n                   RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "integration_events",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "55c6ca4576bc8950202c9dc4e8d80d73f92fdd36431f7cff19cdee3b90b67208"
+}

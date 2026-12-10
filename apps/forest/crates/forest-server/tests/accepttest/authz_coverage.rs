@@ -17,6 +17,7 @@ const EXEMPT: &[(&str, &str)] = &[
         "self-scoped via the refresh token in the request",
     ),
     ("users.rs::token_info", "introspects the caller's own token"),
+    ("users.rs::get_assertion_keys", "public verification keys"),
     (
         "users.rs::get_user",
         "public lookup by id/username/email — also used by login flows",
@@ -120,14 +121,6 @@ const EXEMPT: &[(&str, &str)] = &[
         "self-scoped via AppClaims.user_id; service re-checks eligibility",
     ),
     (
-        "notifications.rs::list_notifications",
-        "self-scoped via extract_actor_id",
-    ),
-    (
-        "notifications.rs::listen_notifications",
-        "self-scoped via extract_actor_id",
-    ),
-    (
         "notifications.rs::get_notification_preferences",
         "self-scoped",
     ),
@@ -138,10 +131,6 @@ const EXEMPT: &[(&str, &str)] = &[
     (
         "notifications.rs::reset_notification_preference",
         "self-scoped — deletes only the caller's own preference",
-    ),
-    (
-        "runner.rs::register_runner",
-        "release-scoped runner token, validated upstream",
     ),
     (
         "runner.rs::get_release_files",
@@ -275,6 +264,16 @@ fn parse_handlers(source: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Matches `tonic::Request<` and a `Request<` imported from tonic alike: a
+/// handler written against the unqualified import was skipped before, which
+/// hid EventService's unauthorised handlers.
+fn takes_a_grpc_request(text: &str) -> bool {
+    text.contains("tonic::Request<")
+        || text.contains("tonic::Streaming<")
+        || text.contains(": Request<")
+        || text.contains(": Streaming<")
+}
+
 fn handler_is_authorized(body: &str) -> bool {
     body.contains("authorize::")
         || body.contains("authorize_upload")
@@ -301,14 +300,12 @@ fn every_grpc_handler_either_authorizes_or_is_explicitly_exempt() {
         let source = fs::read_to_string(&path).expect("read service file");
 
         for (method, body) in parse_handlers(&source) {
-            if !body.contains("tonic::Request<") && !body.contains("tonic::Streaming<") {
+            if !takes_a_grpc_request(&body) {
                 let sig_pattern = format!("async fn {method}(");
                 let sig_idx = source.find(&sig_pattern);
                 let sig_has_request = sig_idx
                     .and_then(|i| source.get(i..i + 600))
-                    .map(|chunk| {
-                        chunk.contains("tonic::Request<") || chunk.contains("tonic::Streaming<")
-                    })
+                    .map(takes_a_grpc_request)
                     .unwrap_or(false);
                 if !sig_has_request {
                     continue;

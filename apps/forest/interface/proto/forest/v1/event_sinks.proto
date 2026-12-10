@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package forest.v1;
+
+// Organisation event sinks: where Forest integration events (for example
+// deployment.succeeded) are delivered, which of them, and how each is mapped
+// to the sink's payload. Forest owns the definitions; Forage delivers them.
+// A definition holds no secret material: the credential is the name of an
+// organisation secret, resolved at send time.
+service EventSinkService {
+  // Organisation admins only. Creating a sink that already exists with the
+  // same definition returns it unchanged; a different definition is
+  // ALREADY_EXISTS.
+  rpc CreateEventSink(CreateEventSinkRequest) returns (CreateEventSinkResponse);
+  // Organisation admins only. Absent fields stay as they are.
+  rpc UpdateEventSink(UpdateEventSinkRequest) returns (UpdateEventSinkResponse);
+  // Organisation admins only.
+  rpc DeleteEventSink(DeleteEventSinkRequest) returns (DeleteEventSinkResponse);
+  // Organisation members.
+  rpc GetEventSink(GetEventSinkRequest) returns (GetEventSinkResponse);
+  // Organisation members. A service account may leave organisation empty to
+  // list every organisation's sinks.
+  rpc ListEventSinks(ListEventSinksRequest) returns (ListEventSinksResponse);
+  // Copies a sink defined before Forest owned them, keeping its id so its
+  // delivery history stays attached. Service account only. Importing an id
+  // this sink has already had records nothing, even after a later delete.
+  rpc ImportEventSink(ImportEventSinkRequest) returns (ImportEventSinkResponse);
+}
+
+message EventSink {
+  // Stable across updates. A sink deleted and created again gets a new id.
+  string id = 1;
+  string organisation = 2;
+  string name = 3;
+  // A sink kind the operator offers the organisation, such as "dash0".
+  string sink = 4;
+  // Name of an organisation secret; empty when the sink sends none.
+  string credential = 5;
+  EventSinkFilters filters = 6;
+  // Rhai script turning one integration event into the sink's payload.
+  string mapping = 7;
+  bool enabled = 8;
+  // Increments on every change; pass it as expected_revision to refuse a
+  // stale update.
+  int64 revision = 9;
+  string created_at = 10;
+  string created_by = 11;
+  string updated_at = 12;
+  string updated_by = 13;
+}
+
+// Empty lists match everything. An event_types entry ending in ".*" matches
+// by prefix; no other wildcard exists.
+message EventSinkFilters {
+  repeated string projects = 1;
+  repeated string environments = 2;
+  repeated string event_types = 3;
+}
+
+message EventSinkDefinition {
+  string sink = 1;
+  string credential = 2;
+  EventSinkFilters filters = 3;
+  string mapping = 4;
+  bool enabled = 5;
+}
+
+message CreateEventSinkRequest {
+  string organisation = 1;
+  // 1-64 characters of A-Z, a-z, 0-9, '-', '_' and '.'.
+  string name = 2;
+  EventSinkDefinition definition = 3;
+}
+
+message CreateEventSinkResponse {
+  EventSink event_sink = 1;
+}
+
+message UpdateEventSinkRequest {
+  string organisation = 1;
+  string name = 2;
+  optional string sink = 3;
+  // An empty credential clears it.
+  optional string credential = 4;
+  EventSinkFilters filters = 5;
+  optional string mapping = 6;
+  optional bool enabled = 7;
+  // When set, the update is refused with ABORTED unless the sink is still at
+  // this revision.
+  optional int64 expected_revision = 8;
+}
+
+message UpdateEventSinkResponse {
+  EventSink event_sink = 1;
+}
+
+message DeleteEventSinkRequest {
+  string organisation = 1;
+  string name = 2;
+}
+
+message DeleteEventSinkResponse {}
+
+message GetEventSinkRequest {
+  string organisation = 1;
+  oneof lookup {
+    string name = 2;
+    string id = 3;
+  }
+}
+
+message GetEventSinkResponse {
+  EventSink event_sink = 1;
+}
+
+message ListEventSinksRequest {
+  string organisation = 1;
+  // When set, only enabled sinks whose filters match this event.
+  EventSinkMatch matching = 2;
+}
+
+message EventSinkMatch {
+  string project = 1;
+  string environment = 2;
+  string event_type = 3;
+}
+
+message ListEventSinksResponse {
+  repeated EventSink event_sinks = 1;
+}
+
+message ImportEventSinkRequest {
+  string organisation = 1;
+  string name = 2;
+  // The sink's existing id, a UUID.
+  string id = 3;
+  EventSinkDefinition definition = 4;
+  // Who created it originally, recorded as the creator.
+  string created_by = 5;
+}
+
+message ImportEventSinkResponse {
+  EventSink event_sink = 1;
+  // False when the id was already imported and nothing was recorded.
+  bool imported = 2;
+}

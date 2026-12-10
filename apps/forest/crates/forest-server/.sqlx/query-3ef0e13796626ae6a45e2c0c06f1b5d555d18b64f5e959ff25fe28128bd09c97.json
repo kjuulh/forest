@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM terraform_state_locks WHERE principal = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3ef0e13796626ae6a45e2c0c06f1b5d555d18b64f5e959ff25fe28128bd09c97"
+}

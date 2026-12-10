@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT FROM release_states rs,\n               pg_advisory_xact_lock(hashtextextended(\n                   rs.project_id::text || '/' || rs.destination_id::text, 0))\n           WHERE rs.release_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0d27578adce34d3094f760083a61b5bb8e78318f77837992e8e50dfb2129517c"
+}

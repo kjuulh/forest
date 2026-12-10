@@ -64,13 +64,24 @@ pub struct SlackTeam {
 /// One sending integration per Slack team, oldest first: two integrations on
 /// the same workspace must not DM the same person twice.
 pub async fn slack_teams(store: &dyn IntegrationStore, organisation: &str) -> Vec<SlackTeam> {
-    let mut integrations = match store.list_integrations(organisation).await {
-        Ok(i) => i,
+    match try_slack_teams(store, organisation).await {
+        Ok(teams) => teams,
         Err(e) => {
             tracing::error!(org = %organisation, error = %e, "failed to list integrations for DM routing");
-            return vec![];
+            vec![]
         }
-    };
+    }
+}
+
+/// [`slack_teams`], telling a store failure apart from having no teams.
+pub async fn try_slack_teams(
+    store: &dyn IntegrationStore,
+    organisation: &str,
+) -> Result<Vec<SlackTeam>, String> {
+    let mut integrations = store
+        .list_integrations(organisation)
+        .await
+        .map_err(|e| format!("list integrations: {e}"))?;
     integrations.sort_by(|a, b| a.created_at.cmp(&b.created_at));
 
     let mut seen = HashSet::new();
@@ -95,7 +106,7 @@ pub async fn slack_teams(store: &dyn IntegrationStore, organisation: &str) -> Ve
             integration,
         });
     }
-    teams
+    Ok(teams)
 }
 
 /// The integration whose baseline governs DMs for `team_id`, as chosen by
@@ -184,10 +195,78 @@ pub async fn plan_direct_messages(
     else {
         return plan;
     };
-    let user_id = release.source_user_id.as_str();
+    let person = Person {
+        organisation: &event.organisation,
+        user_id: &release.source_user_id,
+        username: &release.source_username,
+        attribution: &release.source_attribution,
+    };
+    let routed = route_person(
+        store,
+        recipients,
+        slack,
+        &person,
+        &event.notification_type,
+        is_stale(&event.timestamp, now),
+        now,
+    )
+    .await;
+    plan.skips = routed.skips;
+    for target in routed.targets {
+        plan.tasks.push(DispatchTask::SlackDm {
+            integration_id: target.integration_id,
+            access_token: target.access_token,
+            slack_user_id: target.slack_user_id,
+            release_id: release.slug.clone(),
+            notification_id: event.id.clone(),
+            event_type: event.notification_type.clone(),
+            event: event.clone(),
+            message: format_slack_message(event, &HashMap::new(), ""),
+        });
+    }
+    plan
+}
+
+/// Who a personal DM is for: a Forest user, and how Forest attributed them.
+pub struct Person<'a> {
+    pub organisation: &'a str,
+    pub user_id: &'a str,
+    pub username: &'a str,
+    pub attribution: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmTarget {
+    pub integration_id: String,
+    pub team_id: String,
+    pub access_token: String,
+    pub slack_user_id: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Routed {
+    pub targets: Vec<DmTarget>,
+    pub skips: Vec<DmSkipRecord>,
+}
+
+/// The Slack accounts `person` should get a `notification_type` DM at, one per
+/// workspace, after membership, preferences, the workspace baseline and the
+/// person's link or directory match. `stale` skips every candidate, recording
+/// why.
+pub async fn route_person(
+    store: &dyn IntegrationStore,
+    recipients: Option<&dyn RecipientDirectory>,
+    slack: Option<&dyn SlackDirectory>,
+    person: &Person<'_>,
+    notification_type: &str,
+    stale: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Routed {
+    let mut routed = Routed::default();
+    let user_id = person.user_id;
 
     let mut candidates = Vec::new();
-    for team in slack_teams(store, &event.organisation).await {
+    for team in slack_teams(store, person.organisation).await {
         let link = match store.get_slack_user_link(user_id, &team.team_id).await {
             Ok(link) => link.map(|l| l.slack_user_id),
             Err(e) => {
@@ -200,69 +279,70 @@ pub async fn plan_direct_messages(
         }
     }
     if candidates.is_empty() {
-        return plan;
+        return routed;
     }
 
     let skip_all =
-        |plan: &mut DmPlan, candidates: &[(SlackTeam, Option<String>)], reason: DmSkip| {
+        |routed: &mut Routed, candidates: &[(SlackTeam, Option<String>)], reason: DmSkip| {
             for (team, _) in candidates {
-                plan.skips.push(DmSkipRecord {
+                routed.skips.push(DmSkipRecord {
                     integration_id: team.integration.id.clone(),
                     user_id: user_id.to_string(),
-                    username: release.source_username.clone(),
+                    username: person.username.to_string(),
                     reason: reason.clone(),
                 });
             }
         };
 
-    if is_stale(&event.timestamp, now) {
-        skip_all(&mut plan, &candidates, DmSkip::Stale);
-        return plan;
+    if stale {
+        skip_all(&mut routed, &candidates, DmSkip::Stale);
+        return routed;
     }
     let Some(recipients) = recipients else {
-        skip_all(&mut plan, &candidates, DmSkip::ForestUnavailable);
-        return plan;
+        skip_all(&mut routed, &candidates, DmSkip::ForestUnavailable);
+        return routed;
     };
-    let profile = match recipients.member(&event.organisation, user_id).await {
+    let profile = match recipients.member(person.organisation, user_id).await {
         Ok(Some(p)) => p,
         Ok(None) => {
-            skip_all(&mut plan, &candidates, DmSkip::NotOrgMember);
-            return plan;
+            skip_all(&mut routed, &candidates, DmSkip::NotOrgMember);
+            return routed;
         }
         Err(e) => {
             tracing::warn!(user_id, error = %e, "membership check failed; not sending DMs");
-            skip_all(&mut plan, &candidates, DmSkip::ForestUnavailable);
-            return plan;
+            skip_all(&mut routed, &candidates, DmSkip::ForestUnavailable);
+            return routed;
         }
     };
     let prefs = match recipients.slack_preferences(user_id).await {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(user_id, error = %e, "preference read failed; not sending DMs");
-            skip_all(&mut plan, &candidates, DmSkip::ForestUnavailable);
-            return plan;
+            skip_all(&mut routed, &candidates, DmSkip::ForestUnavailable);
+            return routed;
         }
     };
-    let personal = PersonalPreference::from_explicit(prefs.get(&event.notification_type).copied());
+    let personal = PersonalPreference::from_explicit(prefs.get(notification_type).copied());
 
     for (team, link) in &candidates {
         let decision = decide_team(
             personal,
             &team.baseline,
-            &event.notification_type,
+            notification_type,
             link.as_deref(),
-            &release.source_attribution,
+            person.attribution,
         );
         let route = match decision {
             TeamDecision::Send(route) => route,
             TeamDecision::NoRoute => continue,
             TeamDecision::Skip(reason) => {
-                plan.skips.push(skip(team, &profile, reason));
+                routed.skips.push(skip(team, &profile, reason));
                 continue;
             }
             TeamDecision::NeedsDirectory => {
                 let Some(slack) = slack else {
-                    plan.skips
+                    routed
+                        .skips
                         .push(skip(team, &profile, DmSkip::SlackUnavailable));
                     continue;
                 };
@@ -271,13 +351,15 @@ pub async fn plan_direct_messages(
                         DmRoute::Baseline { slack_user_id }
                     }
                     Ok(other) => {
-                        plan.skips
+                        routed
+                            .skips
                             .push(skip(team, &profile, DmSkip::Unmapped(other)));
                         continue;
                     }
                     Err(e) => {
                         tracing::warn!(team_id = %team.team_id, error = %e, "slack directory lookup failed");
-                        plan.skips
+                        routed
+                            .skips
                             .push(skip(team, &profile, DmSkip::SlackUnavailable));
                         continue;
                     }
@@ -290,18 +372,14 @@ pub async fn plan_direct_messages(
             route = match route { DmRoute::Personal { .. } => "personal", DmRoute::Baseline { .. } => "baseline" },
             "DM routing: sending individual notification"
         );
-        plan.tasks.push(DispatchTask::SlackDm {
+        routed.targets.push(DmTarget {
             integration_id: team.integration.id.clone(),
+            team_id: team.team_id.clone(),
             access_token: team.access_token.clone(),
             slack_user_id: route.slack_user_id().to_string(),
-            release_id: release.slug.clone(),
-            notification_id: event.id.clone(),
-            event_type: event.notification_type.clone(),
-            event: event.clone(),
-            message: format_slack_message(event, &HashMap::new(), ""),
         });
     }
-    plan
+    routed
 }
 
 fn skip(team: &SlackTeam, profile: &RecipientProfile, reason: DmSkip) -> DmSkipRecord {

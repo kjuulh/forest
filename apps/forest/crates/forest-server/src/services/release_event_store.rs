@@ -1,6 +1,6 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{State, actor::Actor};
@@ -15,6 +15,7 @@ pub enum ReleaseEventType {
     Cancelled,
     TimedOut,
     Superseded,
+    Requeued,
 }
 
 impl ReleaseEventType {
@@ -28,6 +29,7 @@ impl ReleaseEventType {
             Self::Cancelled => "release.cancelled",
             Self::TimedOut => "release.timed_out",
             Self::Superseded => "release.superseded",
+            Self::Requeued => "release.requeued",
         }
     }
 
@@ -41,6 +43,7 @@ impl ReleaseEventType {
             Self::Cancelled => "CANCELLED",
             Self::TimedOut => "TIMED_OUT",
             Self::Superseded => "SUPERSEDED",
+            Self::Requeued => "QUEUED",
         }
     }
 
@@ -54,8 +57,28 @@ impl ReleaseEventType {
             Self::Cancelled => &["QUEUED", "ASSIGNED", "RUNNING"],
             Self::TimedOut => &["ASSIGNED", "RUNNING"],
             Self::Superseded => &["QUEUED"],
+            Self::Requeued => &["ASSIGNED", "RUNNING"],
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid transition: cannot go from {from} to {to} (event: {event})")]
+pub struct InvalidTransition {
+    pub from: String,
+    pub to: &'static str,
+    pub event: &'static str,
+}
+
+#[must_use]
+pub struct PostCommit {
+    release_id: Uuid,
+    release_intent_id: Uuid,
+    project_id: Uuid,
+    destination_id: Uuid,
+    stage_id: Option<String>,
+    event_type: ReleaseEventType,
+    organisation: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -259,11 +282,29 @@ impl ReleaseEventStore {
         payload: EventPayload,
         actor: Option<&Actor>,
     ) -> anyhow::Result<()> {
+        let mut tx = self.db.begin().await?;
+        let post = self
+            .emit_event_in(&mut tx, release_id, event_type, payload, actor)
+            .await?;
+        tx.commit().await?;
+        self.publish(post).await;
+        Ok(())
+    }
+
+    /// Records the transition in the caller's transaction. Nothing is
+    /// announced: pass the result to [`Self::publish`] once the transaction
+    /// has committed. A refused transition is an [`InvalidTransition`].
+    pub async fn emit_event_in(
+        &self,
+        conn: &mut PgConnection,
+        release_id: Uuid,
+        event_type: ReleaseEventType,
+        payload: EventPayload,
+        actor: Option<&Actor>,
+    ) -> anyhow::Result<PostCommit> {
         let target_status = event_type.target_status();
         let valid_from = event_type.valid_from_statuses();
         let payload_json = serde_json::to_value(&payload)?;
-
-        let mut tx = self.db.begin().await?;
 
         let row = sqlx::query!(
             "SELECT status, release_intent_id, project_id, destination_id, stage_id
@@ -272,17 +313,17 @@ impl ReleaseEventStore {
              FOR UPDATE",
             release_id
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?
         .context("release not found")?;
 
         if !valid_from.contains(&row.status.as_str()) {
-            anyhow::bail!(
-                "invalid transition: cannot go from {} to {} (event: {})",
-                row.status,
-                target_status,
-                event_type.as_str()
-            );
+            return Err(InvalidTransition {
+                from: row.status,
+                to: target_status,
+                event: event_type.as_str(),
+            }
+            .into());
         }
 
         let release_intent_id = row.release_intent_id;
@@ -303,7 +344,7 @@ impl ReleaseEventStore {
             actor_id,
             actor_type,
         )
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         match event_type {
@@ -317,7 +358,7 @@ impl ReleaseEventStore {
                     target_status,
                     payload.runner_id,
                 )
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             }
             ReleaseEventType::Started => {
@@ -329,7 +370,7 @@ impl ReleaseEventStore {
                     release_id,
                     target_status,
                 )
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             }
             ReleaseEventType::Superseded => {
@@ -342,7 +383,7 @@ impl ReleaseEventStore {
                     target_status,
                     payload.reason,
                 )
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             }
             ReleaseEventType::Succeeded
@@ -358,7 +399,19 @@ impl ReleaseEventStore {
                     target_status,
                     payload.error_message,
                 )
-                .execute(&mut *tx)
+                .execute(&mut *conn)
+                .await?;
+            }
+            ReleaseEventType::Requeued => {
+                sqlx::query!(
+                    "UPDATE release_states SET
+                        status = $2, runner_id = NULL, assigned_at = NULL, started_at = NULL,
+                        last_heartbeat_at = NULL, error_message = NULL, updated_at = now()
+                     WHERE release_id = $1",
+                    release_id,
+                    target_status,
+                )
+                .execute(&mut *conn)
                 .await?;
             }
             ReleaseEventType::Requested => {
@@ -370,7 +423,7 @@ impl ReleaseEventStore {
             "SELECT organisation, project FROM projects WHERE id = $1",
             project_id,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
 
         if let Some(ref op) = org_project {
@@ -387,11 +440,32 @@ impl ReleaseEventStore {
                 release_id.to_string(),
                 event_metadata,
             )
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
-        tx.commit().await?;
+        Ok(PostCommit {
+            release_id,
+            release_intent_id,
+            project_id,
+            destination_id,
+            stage_id,
+            event_type,
+            organisation: org_project.map(|op| op.organisation),
+        })
+    }
+
+    pub async fn publish(&self, post: PostCommit) {
+        let PostCommit {
+            release_id,
+            release_intent_id,
+            project_id,
+            destination_id,
+            stage_id,
+            event_type,
+            organisation,
+        } = post;
+        let target_status = event_type.target_status();
 
         let nats_subject = format!("forest.release.status.{}", release_intent_id);
         let nats_payload = serde_json::json!({
@@ -406,9 +480,16 @@ impl ReleaseEventStore {
             tracing::warn!("failed to publish release status to NATS: {e}");
         }
 
-        if let Some(ref op) = org_project {
-            let org_subject = format!("forest.events.{}", op.organisation);
+        if let Some(organisation) = organisation {
+            let org_subject = format!("forest.events.{organisation}");
             let _ = self.nats.publish(org_subject, "".into()).await;
+        }
+
+        if event_type == ReleaseEventType::Requeued {
+            let _ = self
+                .nats
+                .publish("forest.release.queued", release_id.to_string().into())
+                .await;
         }
 
         if matches!(
@@ -445,8 +526,6 @@ impl ReleaseEventStore {
                 self.try_finalize_direct_intent(&release_intent_id).await;
             }
         }
-
-        Ok(())
     }
 
     pub async fn find_orphaned_active_intents(
@@ -558,6 +637,19 @@ impl ReleaseEventStore {
                      AND active.destination_id = rs.destination_id
                      AND active.status IN ('ASSIGNED', 'RUNNING')
                )
+               AND (EXISTS (
+                   SELECT 1 FROM release_jobs own
+                   WHERE own.release_state_id = rs.release_id
+                     AND own.state = 'offered' AND own.attempt > 1
+               ) OR NOT EXISTS (
+                   SELECT 1 FROM release_states retry
+                   JOIN release_jobs j ON j.release_state_id = retry.release_id
+                   WHERE retry.project_id = rs.project_id
+                     AND retry.destination_id = rs.destination_id
+                     AND retry.release_id <> rs.release_id
+                     AND retry.status = 'QUEUED'
+                     AND j.state = 'offered' AND j.attempt > 1
+               ))
              ORDER BY rs.updated_at, rs.queued_at, rs.release_id
              LIMIT $1
              FOR UPDATE SKIP LOCKED",
@@ -567,6 +659,33 @@ impl ReleaseEventStore {
         .await?;
 
         Ok(rows)
+    }
+
+    /// Each release's requeues, oldest first, as the reason each attempt was
+    /// interrupted. Reads only `release.requeued`, so event types it does not
+    /// know are left alone.
+    pub async fn requeues(
+        &self,
+        release_ids: &[Uuid],
+    ) -> anyhow::Result<std::collections::HashMap<Uuid, Vec<String>>> {
+        let rows = sqlx::query!(
+            r#"SELECT release_id, payload->>'reason' AS "reason"
+               FROM release_events
+               WHERE release_id = ANY($1) AND event_type = 'release.requeued'
+               ORDER BY sequence"#,
+            release_ids,
+        )
+        .fetch_all(&self.db)
+        .await
+        .context("read the releases' requeues")?;
+        let mut requeues: std::collections::HashMap<Uuid, Vec<String>> = Default::default();
+        for row in rows {
+            requeues
+                .entry(row.release_id)
+                .or_default()
+                .push(row.reason.unwrap_or_default());
+        }
+        Ok(requeues)
     }
 
     pub async fn next_queued_for_destination(
@@ -898,8 +1017,13 @@ impl ReleaseEventStore {
             r#"SELECT release_id, release_intent_id, status, runner_id
              FROM release_states
              WHERE
-               (status = 'ASSIGNED' AND assigned_at < now() - make_interval(secs => $1::double precision))
-               OR (status = 'RUNNING' AND started_at < now() - make_interval(secs => $2::double precision))
+               ((status = 'ASSIGNED' AND assigned_at < now() - make_interval(secs => $1::double precision))
+               OR (status = 'RUNNING' AND started_at < now() - make_interval(secs => $2::double precision)))
+               AND NOT EXISTS (
+                   SELECT 1 FROM release_jobs j
+                   WHERE j.release_state_id = release_states.release_id
+                     AND j.state = 'claimed'
+               )
              FOR UPDATE SKIP LOCKED"#,
             assigned_timeout_secs as f64,
             running_timeout_secs as f64,
@@ -943,6 +1067,11 @@ impl ReleaseEventStore {
              WHERE status IN ('ASSIGNED', 'RUNNING')
                AND last_heartbeat_at IS NOT NULL
                AND last_heartbeat_at < now() - make_interval(secs => $1::double precision)
+               AND NOT EXISTS (
+                   SELECT 1 FROM release_jobs j
+                   WHERE j.release_state_id = release_states.release_id
+                     AND j.state = 'claimed'
+               )
              FOR UPDATE SKIP LOCKED"#,
             threshold_secs as f64,
         )

@@ -15,9 +15,8 @@
 # amd64 homelab runner the two legs queue against each other, so the wasted
 # leg is not just idle capacity — it is the other leg waiting.
 #
-# `apps/<app>` is also the Docker build context below, so a file outside it
-# cannot change the image. `.woodpecker/ci.yaml` opens both legs, so a change
-# to this file is exercised on both.
+# Forest also embeds the Terraform provider from its sibling workspace.
+# `.woodpecker/ci.yaml` opens both legs, so a change to the build runs on both.
 #
 # Woodpecker evaluates `path` against the push's changed files and runs the
 # pipeline when it cannot work them out (too many files, or an event with no
@@ -30,6 +29,7 @@ when:
     path:
       include:
         - "apps/${APP}/**"
+        - "apps/terraform-provider-${APP}/**"
         - ".woodpecker/ci.yaml"
 
 matrix:
@@ -47,7 +47,7 @@ steps:
       registry: git.kjuulh.io
       repo: git.kjuulh.io/kjuulh/${APP}
       dockerfile: apps/${APP}/Dockerfile
-      context: apps/${APP}
+      context: .
       username: kjuulh
       password:
         from_secret: registry_token

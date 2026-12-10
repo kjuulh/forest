@@ -1,0 +1,9 @@
+[package]
+name = "forest-lifecycle"
+edition = "2024"
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true

@@ -1,6 +1,7 @@
 mod account_link_tests;
 mod account_pages_tests;
 mod account_tests;
+mod approval_flow_tests;
 mod auth_pages_tests;
 mod auth_tests;
 mod auto_join_tests;
@@ -46,3 +47,6 @@ mod slack_tests;
 mod token_tests;
 mod visibility_tests;
 mod webhook_delivery_tests;
+mod event_sink_pages_tests;
+mod secrets_pages_tests;
+mod event_sink_delivery_tests;
