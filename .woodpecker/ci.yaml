@@ -16,13 +16,7 @@
 # leg is not just idle capacity — it is the other leg waiting.
 #
 # Forest also embeds the Terraform provider from its sibling workspace.
-# `.woodpecker/ci.yaml` opens both legs, so a change to the build runs on both.
-#
-# Woodpecker evaluates `path` against the push's changed files and runs the
-# pipeline when it cannot work them out (too many files, or an event with no
-# diff), which is the right way round: building too much costs a runner slot,
-# building too little ships the previous image under a `latest` tag that
-# deploy.yaml then rolls out.
+# Match deploy.yaml's paths so each annotation names a tag this run publishes.
 when:
   - event: push
     branch: kjuulh/gitea-fork
@@ -30,7 +24,10 @@ when:
       include:
         - "apps/${APP}/**"
         - "apps/terraform-provider-${APP}/**"
+        - "deployment/projects/${APP}/**"
+        - "deployment/components/**"
         - ".woodpecker/ci.yaml"
+        - ".woodpecker/deploy.yaml"
 
 matrix:
   APP:

@@ -8,7 +8,6 @@
 
 FROM debian:trixie-slim
 
-ARG FOREST_VERSION=v0.3.14
 ARG CUE_VERSION=v0.15.4
 ARG DENO_VERSION=v2.7.14
 ARG TARGETARCH
@@ -18,18 +17,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN case "$TARGETARCH" in \
-      amd64) FOREST_TARGET=x86_64-unknown-linux-gnu ; CUE_ARCH=amd64 ; DENO_TARGET=x86_64-unknown-linux-gnu ;; \
-      arm64) FOREST_TARGET=aarch64-unknown-linux-gnu ; CUE_ARCH=arm64 ; DENO_TARGET=aarch64-unknown-linux-gnu ;; \
+      amd64) CUE_ARCH=amd64 ; DENO_TARGET=x86_64-unknown-linux-gnu ;; \
+      arm64) CUE_ARCH=arm64 ; DENO_TARGET=aarch64-unknown-linux-gnu ;; \
       *) echo "unsupported TARGETARCH: $TARGETARCH" && exit 1 ;; \
     esac && \
-    curl -fsSL "https://src.rawpotion.io/rawpotion/forest/releases/download/${FOREST_VERSION}/forest-${FOREST_VERSION}-${FOREST_TARGET}.tar.gz" \
-      | tar xz -C /usr/local/bin forest && \
     curl -fsSL "https://github.com/cue-lang/cue/releases/download/${CUE_VERSION}/cue_${CUE_VERSION}_linux_${CUE_ARCH}.tar.gz" \
       | tar xz -C /usr/local/bin cue && \
     curl -fsSL "https://github.com/denoland/deno/releases/download/${DENO_VERSION}/deno-${DENO_TARGET}.zip" -o /tmp/deno.zip && \
     unzip -o -j /tmp/deno.zip -d /usr/local/bin && rm /tmp/deno.zip && \
-    chmod +x /usr/local/bin/forest /usr/local/bin/cue /usr/local/bin/deno && \
-    forest --version && cue version && deno --version | head -1
+    chmod +x /usr/local/bin/cue /usr/local/bin/deno && \
+    cue version && deno --version | head -1
+
+COPY --chmod=0755 forest /usr/local/bin/forest
+RUN forest --version
 
 COPY entrypoint.sh /usr/local/bin/forest-ci
 RUN chmod +x /usr/local/bin/forest-ci
