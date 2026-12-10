@@ -26,6 +26,9 @@ message BranchRestrictionConfig {
 message ExternalApprovalConfig {
     string target_environment = 1;
     int32 required_approvals = 2;
+    // Who is told when a release waits on this policy: Forest usernames of
+    // organisation members, or "admins". It never limits who may approve.
+    repeated string approvers = 3;
 }
 
 message SupersedePendingConfig {

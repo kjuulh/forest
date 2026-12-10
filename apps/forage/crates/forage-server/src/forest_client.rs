@@ -35,7 +35,17 @@ use tonic::Request;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 
-fn bearer_request<T>(access_token: &str, msg: T) -> Result<Request<T>, String> {
+/// Deadline for unary calls forage makes to forest on behalf of background
+/// work, so one slow call cannot outlast a delivery lease.
+pub(crate) const FOREST_CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) fn service_request<T>(token: &str, msg: T) -> Result<Request<T>, String> {
+    let mut req = bearer_request(token, msg)?;
+    req.set_timeout(FOREST_CALL_DEADLINE);
+    Ok(req)
+}
+
+pub(crate) fn bearer_request<T>(access_token: &str, msg: T) -> Result<Request<T>, String> {
     let mut req = Request::new(msg);
     let bearer: MetadataValue<_> = format!("Bearer {access_token}")
         .parse()
@@ -126,8 +136,35 @@ impl GrpcForestClient {
         OrgRuleSetServiceClient::new(self.channel.clone())
     }
 
+    pub(crate) fn secret_client(
+        &self,
+    ) -> forage_grpc::secret_service_client::SecretServiceClient<Channel> {
+        forage_grpc::secret_service_client::SecretServiceClient::new(self.channel.clone())
+    }
+
+    pub(crate) fn event_sink_client(
+        &self,
+    ) -> forage_grpc::event_sink_service_client::EventSinkServiceClient<Channel> {
+        forage_grpc::event_sink_service_client::EventSinkServiceClient::new(self.channel.clone())
+    }
+
+    pub(crate) fn approval_client(
+        &self,
+    ) -> forage_grpc::approval_service_client::ApprovalServiceClient<Channel> {
+        forage_grpc::approval_service_client::ApprovalServiceClient::new(self.channel.clone())
+    }
+
     pub fn event_client(&self) -> forage_grpc::event_service_client::EventServiceClient<Channel> {
         forage_grpc::event_service_client::EventServiceClient::new(self.channel.clone())
+    }
+
+    pub(crate) fn event_subscription_client(
+        &self,
+    ) -> forage_grpc::event_subscription_service_client::EventSubscriptionServiceClient<Channel>
+    {
+        forage_grpc::event_subscription_service_client::EventSubscriptionServiceClient::new(
+            self.channel.clone(),
+        )
     }
 
     fn registry_client(&self) -> RegistryServiceClient<Channel> {
@@ -188,7 +225,9 @@ impl GrpcForestClient {
         organisation: &str,
         project: Option<&str>,
         include_completed: bool,
-        convert_stage: fn(forage_grpc::PipelineStageState) -> forage_core::platform::PipelineRunStageState,
+        convert_stage: fn(
+            forage_grpc::PipelineStageState,
+        ) -> forage_core::platform::PipelineRunStageState,
     ) -> Result<Vec<forage_core::platform::ReleaseIntentState>, String> {
         let req = bearer_request(
             service_token,
@@ -215,11 +254,7 @@ impl GrpcForestClient {
                 artifact_id: ri.artifact_id,
                 project: ri.project,
                 created_at: ri.created_at,
-                stages: ri
-                    .stages
-                    .into_iter()
-                    .map(convert_stage)
-                    .collect(),
+                stages: ri.stages.into_iter().map(convert_stage).collect(),
                 steps: ri
                     .steps
                     .into_iter()
@@ -344,7 +379,9 @@ impl GrpcForestClient {
     }
 }
 
-fn convert_notification_preference(p: forage_grpc::NotificationPreference) -> NotificationPreference {
+fn convert_notification_preference(
+    p: forage_grpc::NotificationPreference,
+) -> NotificationPreference {
     let nt = forage_grpc::NotificationType::try_from(p.notification_type)
         .unwrap_or(forage_grpc::NotificationType::Unspecified);
     let ch = forage_grpc::NotificationChannel::try_from(p.channel)
@@ -1356,6 +1393,19 @@ fn convert_pipeline_stage(s: forage_grpc::PipelineStage) -> PipelineStage {
             environment: p.environment,
             auto_approve: p.auto_approve,
             destroy: p.destroy,
+            approval_policies: p.approval_policies,
+            approval_policy_mode: p.approval_policy_mode,
+            approvers: p.approvers,
+        },
+        Some(forage_grpc::pipeline_stage::Config::Policy(p)) => PipelineStageConfig::Policy {
+            policies: p.policies,
+            routes: p
+                .routes
+                .into_iter()
+                .map(|(route, r)| (route, r.stages))
+                .collect(),
+            default_route: p.default_route,
+            mode: p.mode,
         },
         Some(forage_grpc::pipeline_stage::Config::Gate(g)) => PipelineStageConfig::Gate {
             requires: g
@@ -1476,10 +1526,37 @@ fn convert_stages_to_grpc(stages: &[PipelineStage]) -> Vec<forage_grpc::Pipeline
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
+                    approvers,
                 } => forage_grpc::pipeline_stage::Config::Plan(forage_grpc::PlanStageConfig {
                     environment: environment.clone(),
                     auto_approve: *auto_approve,
                     destroy: *destroy,
+                    approval_policies: approval_policies.clone(),
+                    approval_policy_mode: approval_policy_mode.clone(),
+                    approvers: approvers.clone(),
+                }),
+                PipelineStageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => forage_grpc::pipeline_stage::Config::Policy(forage_grpc::PolicyStageConfig {
+                    policies: policies.clone(),
+                    routes: routes
+                        .iter()
+                        .map(|(route, stages)| {
+                            (
+                                route.clone(),
+                                forage_grpc::PolicyRoute {
+                                    stages: stages.clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    default_route: default_route.clone(),
+                    mode: mode.clone(),
                 }),
                 PipelineStageConfig::Gate {
                     requires,
@@ -1554,6 +1631,7 @@ fn convert_policy(p: forage_grpc::Policy) -> Policy {
         Some(forage_grpc::policy::Config::ExternalApproval(c)) => PolicyConfig::Approval {
             target_environment: c.target_environment,
             required_approvals: c.required_approvals,
+            approvers: c.approvers,
         },
         Some(forage_grpc::policy::Config::SupersedePending(c)) => PolicyConfig::SupersedePending {
             target_environment: c.target_environment,
@@ -1610,6 +1688,7 @@ fn policy_config_to_grpc(
         PolicyConfig::Approval {
             target_environment,
             required_approvals,
+            approvers,
         } => (
             forage_grpc::PolicyType::ExternalApproval as i32,
             Some(
@@ -1617,6 +1696,7 @@ fn policy_config_to_grpc(
                     forage_grpc::ExternalApprovalConfig {
                         target_environment: target_environment.clone(),
                         required_approvals: *required_approvals,
+                        approvers: approvers.clone(),
                     },
                 ),
             ),
@@ -1672,12 +1752,14 @@ fn policy_config_to_org_rule_grpc(
         PolicyConfig::Approval {
             target_environment,
             required_approvals,
+            approvers,
         } => (
             forage_grpc::PolicyType::ExternalApproval as i32,
             Some(forage_grpc::org_policy_rule::Config::ExternalApproval(
                 forage_grpc::ExternalApprovalConfig {
                     target_environment: target_environment.clone(),
                     required_approvals: *required_approvals,
+                    approvers: approvers.clone(),
                 },
             )),
         ),
@@ -1713,6 +1795,7 @@ fn org_policy_rule_from_grpc(rule: forage_grpc::OrgPolicyRule) -> OrgPolicyRule 
         Some(forage_grpc::org_policy_rule::Config::ExternalApproval(c)) => PolicyConfig::Approval {
             target_environment: c.target_environment,
             required_approvals: c.required_approvals,
+            approvers: c.approvers,
         },
         Some(forage_grpc::org_policy_rule::Config::SupersedePending(c)) => {
             PolicyConfig::SupersedePending {
@@ -1881,7 +1964,7 @@ fn convert_member(m: forage_grpc::OrganisationMember) -> OrgMember {
     }
 }
 
-fn map_platform_status(status: tonic::Status) -> PlatformError {
+pub(crate) fn map_platform_status(status: tonic::Status) -> PlatformError {
     match status.code() {
         tonic::Code::Unauthenticated => PlatformError::NotAuthenticated,
         tonic::Code::PermissionDenied => PlatformError::PermissionDenied(status.message().into()),
@@ -1894,7 +1977,10 @@ fn map_platform_status(status: tonic::Status) -> PlatformError {
     }
 }
 
-fn platform_authed_request<T>(access_token: &str, msg: T) -> Result<Request<T>, PlatformError> {
+pub(crate) fn platform_authed_request<T>(
+    access_token: &str,
+    msg: T,
+) -> Result<Request<T>, PlatformError> {
     if access_token.is_empty() {
         return Ok(Request::new(msg));
     }
@@ -4810,6 +4896,15 @@ impl ForestOAuthApps for GrpcForestClient {
             }
         })
     }
+
+    async fn assertion_keys(&self) -> Result<String, PlatformError> {
+        let resp = self
+            .user_service_client()
+            .get_assertion_keys(forage_grpc::GetAssertionKeysRequest {})
+            .await
+            .map_err(map_platform_status)?;
+        Ok(resp.into_inner().jwks_json)
+    }
 }
 
 fn opt(s: String) -> Option<String> {
@@ -4831,6 +4926,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pipeline_read_and_saved_keeps_approvers_approval_policies_and_policy_stages() {
+        let plan = forage_grpc::PipelineStage {
+            id: "plan-prod".into(),
+            depends_on: vec![],
+            config: Some(forage_grpc::pipeline_stage::Config::Plan(
+                forage_grpc::PlanStageConfig {
+                    environment: "prod".into(),
+                    approval_policies: vec!["image-only".into()],
+                    approval_policy_mode: "shadow".into(),
+                    approvers: vec!["kjuulh".into(), "admins".into()],
+                    ..Default::default()
+                },
+            )),
+        };
+        let decide = forage_grpc::PipelineStage {
+            id: "decide".into(),
+            depends_on: vec!["plan-prod".into()],
+            config: Some(forage_grpc::pipeline_stage::Config::Policy(
+                forage_grpc::PolicyStageConfig {
+                    policies: vec!["route-by-change".into()],
+                    routes: [(
+                        "fast".to_string(),
+                        forage_grpc::PolicyRoute {
+                            stages: vec!["deploy-prod".into()],
+                        },
+                    )]
+                    .into(),
+                    default_route: Some("fast".into()),
+                    mode: "shadow".into(),
+                },
+            )),
+        };
+        let read: Vec<PipelineStage> = vec![plan.clone(), decide.clone()]
+            .into_iter()
+            .map(convert_pipeline_stage)
+            .collect();
+        assert_eq!(convert_stages_to_grpc(&read), vec![plan, decide]);
+    }
+
+    #[test]
     fn notification_stage_states_keep_superseded_and_awaiting_signal() {
         let stage = |status: forage_grpc::PipelineRunStageStatus| forage_grpc::PipelineStageState {
             stage_id: "prod".into(),
@@ -4839,7 +4974,10 @@ mod tests {
             ..Default::default()
         };
         let superseded = stage(forage_grpc::PipelineRunStageStatus::Superseded);
-        assert_eq!(convert_pipeline_stage_state(superseded.clone()).status, "PENDING");
+        assert_eq!(
+            convert_pipeline_stage_state(superseded.clone()).status,
+            "PENDING"
+        );
         let s = convert_pipeline_stage_state_for_notifications(superseded);
         assert_eq!(s.status, "SUPERSEDED");
         assert_eq!(s.stage_type, "gate");

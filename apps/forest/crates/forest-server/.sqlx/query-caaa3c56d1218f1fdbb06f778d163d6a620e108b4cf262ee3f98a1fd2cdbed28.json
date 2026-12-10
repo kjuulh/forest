@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO policies (project_id, name, policy_type, config, enabled)\n               VALUES ($1, $2, 'approval', $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "caaa3c56d1218f1fdbb06f778d163d6a620e108b4cf262ee3f98a1fd2cdbed28"
+}

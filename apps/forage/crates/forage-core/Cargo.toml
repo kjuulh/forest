@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+zeroize.workspace = true
+mire.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -15,6 +17,7 @@ hmac.workspace = true
 sha2.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+rhai.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

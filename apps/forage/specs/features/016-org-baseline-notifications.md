@@ -150,8 +150,9 @@ member's Forest username.
 - No change to Forest's commit-email attribution (it can match an unverified
   Forest email); baseline delivery refuses it instead.
 - Slack bot scopes beyond the three needed predate this change and are not
-  reduced here; integration configs keep the existing at-rest encoding
-  (`PgIntegrationStore::encrypt_config`), which is a repeating-key XOR.
+  reduced here. Integration configs are sealed at rest with KMS envelope
+  encryption (`forage_db::config_crypto`; see the decision "Forage
+  integration configs are sealed with KMS envelope encryption").
 - Coverage lists the first 100 members (one page of `ListMembers`).
 
 ## Configuration

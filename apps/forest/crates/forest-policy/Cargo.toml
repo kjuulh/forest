@@ -1,0 +1,13 @@
+[package]
+name = "forest-policy"
+edition = "2024"
+version.workspace = true
+description = "Rhai policy decisions for releases: redacted plan input, sandboxed evaluation, outcomes"
+
+[dependencies]
+hex = "0.4"
+rhai = { version = "1.27", features = ["sync", "serde", "no_module", "no_time"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true

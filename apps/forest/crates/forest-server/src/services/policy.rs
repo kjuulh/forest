@@ -72,6 +72,9 @@ pub struct BranchRestrictionConfig {
 pub struct ApprovalConfig {
     pub target_environment: String,
     pub required_approvals: i32,
+    /// Who is told about the wait; it never limits who may approve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,6 +424,7 @@ impl PolicyRegistry {
                 if c.required_approvals < 1 {
                     anyhow::bail!("required_approvals must be >= 1 for approval policy");
                 }
+                crate::services::approvers::validate("approval policy", &c.approvers)?;
             }
             PolicyConfig::SupersedePending(c) => {
                 if c.target_environment.is_empty() {

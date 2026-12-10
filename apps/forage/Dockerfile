@@ -42,7 +42,7 @@ RUN RUSTC_WRAPPER= SCCACHE_MEMCACHED_ENDPOINT= cargo install cargo-chef --locked
 # Cargo.toml or Cargo.lock does.
 FROM chef AS planner
 
-COPY . .
+COPY apps/forage/ .
 
 RUN --mount=type=ssh cargo chef prepare --recipe-path recipe.json
 
@@ -52,7 +52,7 @@ COPY --from=planner /mnt/src/recipe.json recipe.json
 
 RUN --mount=type=ssh RUSTC_WRAPPER= SCCACHE_MEMCACHED_ENDPOINT= cargo chef cook --release -p forage-server --recipe-path recipe.json
 
-COPY . .
+COPY apps/forage/ .
 
 # Build frontend assets inside the image instead of relying on checked-in
 # generated files. The package locks make Woodpecker's Docker image match the

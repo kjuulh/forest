@@ -1,6 +1,7 @@
 #![allow(dead_code, clippy::too_many_arguments)]
 
 pub mod actor;
+pub mod assertions;
 pub mod build_info;
 pub mod cli;
 pub mod domains;
@@ -21,15 +22,19 @@ pub use state::*;
 
 pub mod destination_services;
 pub mod destinations;
+pub mod event_sinks;
 
 pub mod grpc;
 pub mod intent_coordinator;
+pub mod lifecycle;
 pub mod oauth_reaper;
 pub mod release_drain;
 pub mod release_reaper;
 pub mod replicas;
 pub mod runner_manager;
 pub mod scheduler;
+pub mod secret_refs;
+pub mod secrets;
 mod temp_dir;
 
 pub mod object_store;

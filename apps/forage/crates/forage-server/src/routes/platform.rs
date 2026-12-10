@@ -14,7 +14,7 @@ use forage_core::platform::{
 use forage_core::session::CachedOrg;
 use serde::{Deserialize, Serialize};
 
-use super::{error_page, internal_error, report_error, warn_default};
+use super::{error_page, internal_error, record_error, report_error, warn_default};
 use crate::auth::{self, Session};
 use crate::state::AppState;
 
@@ -2943,6 +2943,11 @@ async fn destination_detail(
 
     let (entries, declared_sensitive_json) =
         crate::views::destinations::DestinationDetailPage::entries(dest, &dest_types);
+    let secret_references = if is_admin {
+        org_secret_references(&state, &session, &org).await
+    } else {
+        Vec::new()
+    };
 
     let page = crate::views::destinations::DestinationDetailPage {
         chrome: crate::views::chrome::signed_in(
@@ -2966,11 +2971,29 @@ async fn destination_detail(
         entries,
         hidden_count: dest.sensitive_keys.len(),
         declared_sensitive_json,
+        secret_references,
+        secrets_href: crate::views::secrets::secrets_href(&org),
         script: state.templates.asset_href("js/destinations.js"),
     };
     let html = crate::views::pages::destination_detail::render(&page);
 
     Ok(Html(html).into_response())
+}
+
+async fn org_secret_references(state: &AppState, session: &Session, org: &str) -> Vec<String> {
+    let Some(client) = &state.secrets_client else {
+        return Vec::new();
+    };
+    match client.list_secrets(&session.access_token, org).await {
+        Ok(secrets) => secrets
+            .into_iter()
+            .map(|s| crate::views::destinations::secret_reference(org, &s.name))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(org = %org, error = %e, "listing organisation secrets for destination metadata failed");
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -3439,7 +3462,7 @@ async fn create_org_rule_submit(
         .platform_client
         .create_org_rule_set(&session.access_token, &org, &input)
         .await
-        .map_err(|e| internal_error(&state, "failed to create org rule set", &e))?;
+        .map_err(|e| approvers_refused_or_internal(&state, "failed to create org rule set", &e))?;
 
     Ok(Redirect::to(&format!("/orgs/{org}/settings/rules")).into_response())
 }
@@ -4323,7 +4346,39 @@ struct CreatePolicyForm {
     #[serde(default)]
     required_approvals: Option<i32>,
     #[serde(default)]
+    approvers: String,
+    #[serde(default)]
     same_branch_only: Option<String>,
+}
+
+/// Forest answers InvalidArgument on these saves when an approver is not a
+/// member. Its message is not echoed (backend text never reaches a page), so
+/// the page says what to fix in Forage's own words.
+fn approvers_refused_or_internal(state: &AppState, context: &str, err: &PlatformError) -> Response {
+    match err {
+        PlatformError::InvalidArgument(_) => {
+            let reference = record_error(context, err);
+            error_page(
+                state,
+                StatusCode::BAD_REQUEST,
+                "Approvers not accepted",
+                &format!(
+                    "Every approver must be the username of a member of this organisation, or \
+                     admins. Remove anyone who has left the organisation, then save again. \
+                     Reference: {reference}"
+                ),
+            )
+        }
+        _ => internal_error(state, context, err),
+    }
+}
+
+fn parse_approvers(input: &str) -> Vec<String> {
+    input
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 async fn create_policy_submit(
@@ -4403,6 +4458,7 @@ async fn create_policy_submit(
             PolicyConfig::Approval {
                 target_environment: target.to_string(),
                 required_approvals: required,
+                approvers: parse_approvers(&form.approvers),
             }
         }
         "supersede_pending" => {
@@ -4439,7 +4495,7 @@ async fn create_policy_submit(
         .platform_client
         .create_policy(&session.access_token, &org, &project, &input)
         .await
-        .map_err(|e| internal_error(&state, "failed to create policy", &e))?;
+        .map_err(|e| approvers_refused_or_internal(&state, "failed to create policy", &e))?;
 
     Ok(Redirect::to(&format!("/orgs/{org}/projects/{project}/settings/policies")).into_response())
 }
@@ -4607,6 +4663,8 @@ struct EditPolicyForm {
     #[serde(default)]
     required_approvals: Option<i32>,
     #[serde(default)]
+    approvers: String,
+    #[serde(default)]
     same_branch_only: Option<String>,
 }
 
@@ -4680,6 +4738,7 @@ async fn edit_policy_submit(
             PolicyConfig::Approval {
                 target_environment: target.to_string(),
                 required_approvals: required,
+                approvers: parse_approvers(&form.approvers),
             }
         }
         "supersede_pending" => {
@@ -4716,7 +4775,7 @@ async fn edit_policy_submit(
         .platform_client
         .update_policy(&session.access_token, &org, &project, &name, &input)
         .await
-        .map_err(|e| internal_error(&state, "failed to update policy", &e))?;
+        .map_err(|e| approvers_refused_or_internal(&state, "failed to update policy", &e))?;
 
     Ok(Redirect::to(&format!("/orgs/{org}/projects/{project}/settings/policies")).into_response())
 }
@@ -4836,7 +4895,7 @@ async fn create_pipeline_submit(
         .platform_client
         .create_release_pipeline(&session.access_token, &org, &project, &input)
         .await
-        .map_err(|e| internal_error(&state, "failed to create pipeline", &e))?;
+        .map_err(|e| approvers_refused_or_internal(&state, "failed to create pipeline", &e))?;
 
     Ok(Redirect::to(&format!(
         "/orgs/{org}/projects/{project}/settings/pipelines"
@@ -4941,7 +5000,7 @@ async fn update_pipeline_submit(
         .platform_client
         .update_release_pipeline(&session.access_token, &org, &project, &name, &input)
         .await
-        .map_err(|e| internal_error(&state, "failed to update pipeline", &e))?;
+        .map_err(|e| approvers_refused_or_internal(&state, "failed to update pipeline", &e))?;
 
     Ok(Redirect::to(&format!(
         "/orgs/{org}/projects/{project}/settings/pipelines"

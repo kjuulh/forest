@@ -1,5 +1,7 @@
 use anyhow::Context;
-use forest_grpc_interface::{BranchRestrictionConfig, SoakTimeConfig, update_policy_request};
+use forest_grpc_interface::{
+    BranchRestrictionConfig, ExternalApprovalConfig, SoakTimeConfig, update_policy_request,
+};
 
 use crate::{cli::prompts, grpc::GrpcClientState, state::State};
 
@@ -19,7 +21,8 @@ pub struct UpdateCommand {
     #[arg(long)]
     enabled: Option<bool>,
 
-    /// Policy type (required to update config): soak_time or branch_restriction
+    /// Policy type (required to update config): soak_time, branch_restriction
+    /// or approval. The new config replaces the old one whole.
     #[arg(long = "type", short = 't')]
     policy_type: Option<String>,
 
@@ -34,6 +37,18 @@ pub struct UpdateCommand {
 
     #[arg(long)]
     branch_pattern: Option<String>,
+
+    /// Approvals needed before a deploy proceeds (for approval). Required:
+    /// the new config replaces the old one, so a default would silently
+    /// lower a stricter policy.
+    #[arg(long)]
+    required_approvals: Option<i32>,
+
+    /// Who is told when a release waits on this policy (for approval): an
+    /// organisation member's username or `admins`. Repeat for more; leaving
+    /// it out clears the list.
+    #[arg(long = "approver")]
+    approvers: Vec<String>,
 }
 
 impl UpdateCommand {
@@ -87,6 +102,24 @@ impl UpdateCommand {
                     BranchRestrictionConfig {
                         target_environment: target.clone(),
                         branch_pattern: pattern.clone(),
+                    },
+                ))
+            }
+            Some("approval" | "external_approval") => {
+                let target = self
+                    .target_environment
+                    .as_ref()
+                    .context("--target-environment is required for approval")?;
+                let required_approvals = self.required_approvals.context(
+                    "--required-approvals is required for approval: the update replaces the \
+                     whole config",
+                )?;
+
+                Some(update_policy_request::Config::ExternalApproval(
+                    ExternalApprovalConfig {
+                        target_environment: target.clone(),
+                        required_approvals,
+                        approvers: self.approvers.clone(),
                     },
                 ))
             }

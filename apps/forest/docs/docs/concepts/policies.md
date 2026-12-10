@@ -53,7 +53,17 @@ forest project policy create -o my-org -p my-service \
 
 ### Approval
 
-The server also has an approval policy, which gates pipeline stages until enough approvals are recorded. The CLI cannot create one. Plan stages with `auto_approve: false` are the CLI-managed approval gate ([pipelines](pipelines.md)).
+The server also has an approval policy, which gates pipeline stages until enough approvals are recorded. Plan stages with `auto_approve: false` are the usual approval gate ([pipelines](pipelines.md)). After v0.3.21 the CLI can create and update an approval policy, and it can name `approvers`, the people to tell when a release waits on it:
+
+```bash
+forest project policy create -o my-org -p my-service \
+  --name prod-approval --type approval --target-environment prod \
+  --required-approvals 1 --approver kjuulh --approver admins
+```
+
+Approvers follow the same rules as on a [plan stage](pipelines.md#approvers): members' usernames or `admins`, checked when the policy is saved (so a name whose owner has left blocks later saves until removed), and they decide who is told, not who may approve. `policy update --type approval` replaces the whole config, so it needs `--required-approvals` and every `--approver` again. Older CLIs cannot create an approval policy.
+
+An approval, rejection, approval-state read or `policy evaluate` with a release intent names a project and the intent, and the intent must belong to that project: the server refuses one in another project with `release intent belongs to another project` (since 2026-12-01). Release signals and health reports are checked the same way.
 
 ## Evaluating before you release
 
@@ -79,6 +89,16 @@ This command has no artifact selector: soak is reported against the most recent 
 ## If a policy can't be evaluated
 
 When the server cannot evaluate policies, for example on a database error, it fails closed. An explicit release is refused, a trigger does not fire, and a queued release stays queued.
+
+## Release decision policies
+
+After v0.3.21 an organisation can also store **release decision policies**: Rhai scripts that judge a release's facts and its redacted Terraform plan, and return approve, require a human, deny, or a route. They are meant to replace a human click where the answer is mechanical, such as approving a prod plan that only moves container images.
+
+`forest policy publish` keeps each version and its sha256, and `forest policy test` runs a script against fixture files on your machine.
+
+A plan stage can name policies in `approval_policies` (see [Pipelines](pipelines.md#approval-policies-shadow-mode)). They run in **shadow mode** only: when the stage's plans finish, Forest evaluates each named policy against each destination's release and records what they would have decided, and the stage then parks for approval or auto-approves exactly as it would without them. A pipeline can also have a `policy` stage ([Policy stages](pipelines.md#policy-stages-shadow-mode)) that chooses between declared routes, such as through staging or straight to the prod plan. It is shadow only too: it records the route it would take and lets every stage after it run. Nothing approves, parks, routes or denies a stage because of a policy yet. Comparing the recorded "would have" decisions with what people actually approve is how a policy earns enforcement, which needs a separate sign-off.
+
+They are separate from the guardrails on this page, which stay as they are. Commands and fixture format: [Release Decision Policies reference](../reference/release-decision-policies.md).
 
 ## CLI commands
 

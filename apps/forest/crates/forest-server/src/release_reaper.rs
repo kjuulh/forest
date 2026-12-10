@@ -47,42 +47,16 @@ impl ReleaseReaper {
         }
     }
 
-    /// A reaped release ends without its runner reporting back, so nothing
-    /// else announces the failure: without this, Slack and webhooks keep
-    /// showing it as running.
     async fn notify_failed(&self, release_id: Uuid, message: &str) {
-        let state = match self
-            .release_event_store
-            .get_release_state(&release_id)
-            .await
-        {
-            Ok(state) => state,
-            Err(e) => {
-                tracing::warn!(%release_id, "reaped release has no state to notify about: {e:#}");
-                return;
-            }
-        };
-        let item = ReleaseItem {
-            id: release_id,
-            release_intent_id: state.release_intent_id,
-            artifact: state.artifact_id,
-            project_id: state.project_id,
-            destination_id: state.destination_id,
-            status: state.status,
-            project: String::new(),
-        };
-        if let Err(e) = release_finalizer::send_notification(
+        notify(
+            &self.release_event_store,
             &self.release_registry,
             &self.notification_registry,
             &self.destination_registry,
-            &item,
-            ReleaseStatus::Failed,
-            Some(message),
+            release_id,
+            message,
         )
         .await
-        {
-            tracing::warn!(%release_id, "failed to notify about reaped release: {e:#}");
-        }
     }
 
     pub async fn reap(&self) -> anyhow::Result<()> {
@@ -180,6 +154,59 @@ impl ReleaseReaper {
         self.runner_manager.reap_stale(self.assigned_timeout).await;
 
         Ok(())
+    }
+}
+
+/// A reaped release ends without its runner reporting back, so nothing
+/// else announces the failure: without this, Slack and webhooks keep
+/// showing it as running.
+pub async fn notify_failed(state: &State, release_id: Uuid, message: &str) {
+    notify(
+        &state.release_event_store(),
+        &state.release_registry(),
+        &state.notification_registry(),
+        &state.destination_registry(),
+        release_id,
+        message,
+    )
+    .await
+}
+
+async fn notify(
+    release_event_store: &ReleaseEventStore,
+    release_registry: &ReleaseRegistry,
+    notification_registry: &NotificationRegistry,
+    destination_registry: &DestinationRegistry,
+    release_id: Uuid,
+    message: &str,
+) {
+    let state = match release_event_store.get_release_state(&release_id).await {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::warn!(%release_id, "reaped release has no state to notify about: {e:#}");
+            return;
+        }
+    };
+    let item = ReleaseItem {
+        id: release_id,
+        release_intent_id: state.release_intent_id,
+        artifact: state.artifact_id,
+        project_id: state.project_id,
+        destination_id: state.destination_id,
+        status: state.status,
+        project: String::new(),
+    };
+    if let Err(e) = release_finalizer::send_notification(
+        release_registry,
+        notification_registry,
+        destination_registry,
+        &item,
+        ReleaseStatus::Failed,
+        Some(message),
+    )
+    .await
+    {
+        tracing::warn!(%release_id, "failed to notify about reaped release: {e:#}");
     }
 }
 

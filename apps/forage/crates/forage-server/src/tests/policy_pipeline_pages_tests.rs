@@ -57,6 +57,7 @@ fn policies() -> Vec<Policy> {
             PolicyConfig::Approval {
                 target_environment: "prod".into(),
                 required_approvals: 2,
+                approvers: vec!["kjuulh".into(), "admins".into()],
             },
         ),
         policy(
@@ -333,7 +334,7 @@ async fn the_create_policy_form_submits_only_the_selected_type() {
         ),
         (
             "approval-fields",
-            vec!["target_environment", "required_approvals"],
+            vec!["target_environment", "required_approvals", "approvers"],
         ),
         (
             "supersede-pending-fields",
@@ -464,6 +465,7 @@ async fn the_policy_edit_page_renders_each_type_as_itself() {
     assert!(html.contains("name=\"policy_type\" value=\"approval\""));
     assert!(html.contains("name=\"required_approvals\" min=\"1\" value=\"2\""));
     assert!(html.contains("name=\"target_environment\""));
+    assert!(html.contains("name=\"approvers\" value=\"kjuulh, admins\""));
 }
 
 #[tokio::test]
@@ -472,7 +474,7 @@ async fn saving_an_approval_policy_updates_its_approvals() {
     let (status, location) = app
         .post(
             &format!("{PROJECT}/settings/policies/{APPROVAL_ID}"),
-            "csrf_token=test-csrf&policy_type=approval&target_environment=prod&required_approvals=3",
+            "csrf_token=test-csrf&policy_type=approval&target_environment=prod&required_approvals=3&approvers=kjuulh%2C+admins",
         )
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -481,7 +483,8 @@ async fn saving_an_approval_policy_updates_its_approvals() {
     assert_eq!(updated[0].0, "prod-approval");
     assert!(matches!(
         &updated[0].1.config,
-        Some(PolicyConfig::Approval { target_environment, required_approvals: 3 }) if target_environment == "prod"
+        Some(PolicyConfig::Approval { target_environment, required_approvals: 3, approvers })
+            if target_environment == "prod" && approvers == &["kjuulh", "admins"]
     ));
     assert_eq!(updated[0].1.enabled, None);
 }
@@ -595,3 +598,64 @@ async fn saving_a_pipeline_posts_its_stages_with_the_underscore_csrf_field() {
     assert_eq!(updates[0].1.stages.as_ref().unwrap().len(), 1);
     assert_eq!(updates[0].1.enabled, None);
 }
+
+#[tokio::test]
+async fn saving_a_pipeline_keeps_a_plan_stages_approvers_and_approval_policies() {
+    let app = app(true).await;
+    let stages = urlencoding::encode(
+        r#"[{"id":"plan-prod","depends_on":[],"config":{"Plan":{"environment":"prod",
+            "auto_approve":false,"destroy":false,"approval_policies":["image-only"],
+            "approval_policy_mode":"shadow","approvers":["kjuulh","admins"]}}}]"#,
+    );
+    let (status, _) = app
+        .post(
+            &format!("{PROJECT}/settings/pipelines/p1/update"),
+            &format!("_csrf=test-csrf&stages_json={stages}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let updates = app.pipeline_updates.lock().unwrap();
+    let stages = updates[0].1.stages.as_ref().unwrap();
+    assert!(matches!(
+        &stages[0].config,
+        PipelineStageConfig::Plan { approval_policies, approvers, .. }
+            if approval_policies == &["image-only"] && approvers == &["kjuulh", "admins"]
+    ));
+}
+
+#[tokio::test]
+async fn a_pipeline_naming_a_non_member_is_refused_with_a_page_saying_what_to_fix() {
+    let detail = "stage 'plan-prod' names approver 'ghost', secret-backend-detail";
+    let platform = MockPlatformClient::with_behavior(MockPlatformBehavior {
+        list_release_pipelines_result: Some(Ok(pipelines())),
+        update_release_pipeline_result: Some(Err(
+            forage_core::platform::PlatformError::InvalidArgument(detail.into()),
+        )),
+        ..Default::default()
+    });
+    let (state, sessions) = test_state_with(MockForestClient::new(), platform);
+    let cookie = create_test_session(&sessions).await;
+    let stages = urlencoding::encode(
+        r#"[{"id":"plan-prod","depends_on":[],"config":{"Plan":{"environment":"prod","auto_approve":false,"approvers":["ghost"]}}}]"#,
+    );
+    let response = build_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{PROJECT}/settings/pipelines/p1/update"))
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf=test-csrf&stages_json={stages}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("member of this organisation"), "{html}");
+    assert!(!html.contains("secret-backend-detail"));
+}
+

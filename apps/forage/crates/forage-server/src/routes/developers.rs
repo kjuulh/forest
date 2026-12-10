@@ -129,6 +129,8 @@ struct AppForm {
     #[serde(default)]
     scope_datagateway_read: Option<String>,
     #[serde(default)]
+    scope_releases_read: Option<String>,
+    #[serde(default)]
     grant_authorization_code: Option<String>,
     #[serde(default)]
     grant_client_credentials: Option<String>,
@@ -183,6 +185,9 @@ impl AppForm {
         }
         if self.scope_datagateway_read.is_some() {
             scopes.push("datagateway:read".to_string());
+        }
+        if self.scope_releases_read.is_some() {
+            scopes.push("releases:read".to_string());
         }
         scopes
     }
@@ -452,6 +457,7 @@ mod tests {
             scope_tokens_introspect: None,
             scope_datagateway_apply: None,
             scope_datagateway_read: None,
+            scope_releases_read: None,
             grant_authorization_code: auth_code.then(|| "on".to_string()),
             grant_client_credentials: client_creds.then(|| "on".to_string()),
             grant_device_code: None,
@@ -504,5 +510,12 @@ mod tests {
         let mut form = form(false, true);
         form.scope_components_publish = Some("on".to_string());
         assert_eq!(form.scope_list(), vec!["components:publish".to_string()]);
+    }
+
+    #[test]
+    fn the_releases_read_box_requests_that_scope() {
+        let mut form = form(false, true);
+        form.scope_releases_read = Some("on".to_string());
+        assert_eq!(form.scope_list(), vec!["releases:read".to_string()]);
     }
 }

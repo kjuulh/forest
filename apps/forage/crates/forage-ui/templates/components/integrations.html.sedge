@@ -83,3 +83,15 @@ component BackToIntegrations(org: &str) {
   <a href="/orgs/{urlencode(org)}/settings/integrations" class="text-sm text-gray-500 hover:text-gray-700">← All integrations</a>
 </div>
 }
+component CredentialSelect(names: &[String], selected: &str, secrets_href: &str) {
+<div>
+  <label for="credential" class="block text-sm font-medium text-gray-700 mb-1">Credential</label>
+  <select id="credential" name="credential" class="w-full px-3 py-2 text-sm font-mono border border-gray-300 rounded-md bg-white">
+    <option value="" selected={selected.is_empty()}>None</option>
+    {for name in names.iter() {
+      <option value={name} selected={name.as_str() == *selected}>{name}</option>
+    }}
+  </select>
+  <p class="text-xs text-gray-500 mt-1">One of the organisation's <a href={*secrets_href} class="underline">secrets</a>, sent with the sink's auth. Required when the sink sends a credential; the mapping never sees it.</p>
+</div>
+}

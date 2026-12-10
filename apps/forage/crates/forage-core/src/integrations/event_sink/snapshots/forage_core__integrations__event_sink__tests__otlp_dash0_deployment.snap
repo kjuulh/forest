@@ -1,0 +1,113 @@
+---
+source: crates/forage-core/src/integrations/event_sink/tests.rs
+expression: body
+---
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "dev"
+            }
+          },
+          {
+            "key": "deployment.id",
+            "value": {
+              "stringValue": "rel-1"
+            }
+          },
+          {
+            "key": "deployment.name",
+            "value": {
+              "stringValue": "understory-agent@main-1a2b3c4"
+            }
+          },
+          {
+            "key": "forest.organisation",
+            "value": {
+              "stringValue": "understory"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "understory-agent"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "stringValue": "main-1a2b3c4"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "logRecords": [
+            {
+              "attributes": [
+                {
+                  "key": "deployment.status",
+                  "value": {
+                    "stringValue": "succeeded"
+                  }
+                },
+                {
+                  "key": "event.name",
+                  "value": {
+                    "stringValue": "dash0.deployment"
+                  }
+                },
+                {
+                  "key": "forest.environment",
+                  "value": {
+                    "stringValue": "dev"
+                  }
+                },
+                {
+                  "key": "forest.release.slug",
+                  "value": {
+                    "stringValue": "brave-otter"
+                  }
+                },
+                {
+                  "key": "vcs.ref.head.name",
+                  "value": {
+                    "stringValue": "main"
+                  }
+                },
+                {
+                  "key": "vcs.ref.head.revision",
+                  "value": {
+                    "stringValue": "1a2b3c4d"
+                  }
+                },
+                {
+                  "key": "vcs.repository.url.full",
+                  "value": {
+                    "stringValue": "https://github.com/understory-io/understory-agent"
+                  }
+                }
+              ],
+              "body": {
+                "stringValue": "understory-agent main-1a2b3c4 succeeded in dev"
+              },
+              "eventName": "dash0.deployment",
+              "observedTimeUnixNano": "1796208000000000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "timeUnixNano": "1796207973000000000"
+            }
+          ],
+          "scope": {
+            "name": "forest.integrations"
+          }
+        }
+      ]
+    }
+  ]
+}

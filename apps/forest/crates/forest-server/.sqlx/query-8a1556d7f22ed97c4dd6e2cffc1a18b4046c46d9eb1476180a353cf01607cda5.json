@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.kind, j.attempt, j.organisation, j.destination_id,\n                          j.apply_started_at IS NOT NULL AS \"apply_started!\",\n                          EXISTS (\n                              SELECT 1 FROM release_jobs prior\n                              WHERE prior.release_state_id = j.release_state_id\n                                AND prior.attempt < j.attempt\n                                AND prior.apply_started_at IS NOT NULL\n                          ) AS \"prior_apply_started!\"\n                   FROM release_jobs j WHERE j.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "organisation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "organisation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "destination_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "destination_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "apply_started!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "prior_apply_started!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "8a1556d7f22ed97c4dd6e2cffc1a18b4046c46d9eb1476180a353cf01607cda5"
+}

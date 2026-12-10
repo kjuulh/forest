@@ -142,6 +142,42 @@ exchange. Never commit cloud credentials to `forest.cue`.
 
 ## Mapping destinations in a project
 
+## Terraform environment and AWS identity
+
+Since v0.3.20, a `forest/terraform@1` run sees only system plumbing from forest-server's environment: `PATH`, `HOME`, temp directories, locale, time zone, CA bundle and proxies. It does not see the server's database URL, keys, `AWS_*` settings or `TF_*` settings. A project's Terraform is code its authors control.
+
+AWS access comes from the destination's metadata:
+
+| Metadata | Effect |
+|---|---|
+| `aws_region` | Sets `AWS_REGION` and `AWS_DEFAULT_REGION` for the run |
+| `aws_role_arn` | Terraform assumes this role. Without keys, it assumes it with forest-server's task role (the container credentials are passed for this) |
+| `aws_role_arn` + `aws_access_key_id` + `aws_secret_access_key` | Assumes the role starting from those keys; the task role is not passed |
+| `aws_credentials = "server"` | Opt-in: the run uses forest-server's own AWS identity directly. Use only for destinations that truly need it, since it lends every project on that destination the server's permissions |
+
+A destination with none of these gets no AWS credentials. Through v0.3.19, every run inherited the server's whole environment, including its AWS identity. A destination that relied on that now needs `aws_role_arn`, or `aws_credentials = "server"`.
+
+## Terraform lock files
+
+After v0.3.21, a `forest/terraform@1` destination holds each root to its committed
+`.terraform.lock.hcl` during planning and when there is no separate plan stage, as its
+`terraform_lock_file` metadata says:
+
+| `terraform_lock_file` | A root without a lock file | A lock listing other providers than the root uses |
+|---|---|---|
+| `warn`, or unset | warning in the release log; `init` installs the newest versions the constraints allow | warning after `init -lockfile=readonly` fails; a plain `init` rewrites the lock |
+| `require` | the release fails before Terraform runs | `init -lockfile=readonly` fails the release |
+
+"Other providers" means one missing, one the root no longer uses, or a provider address OpenTofu
+rewrites. Hashes `init` adds for another platform pass. Wrong hashes, or a
+locked version outside the constraints, fail `init` under either setting. Any other value of
+`terraform_lock_file` fails the release.
+
+When applying an approved plan that saved a lock, Forest restores that lock and runs
+`init -lockfile=readonly` under either setting. A plan made under `warn` can still fail at deploy
+if OpenTofu needs to rewrite its saved lock on every init.
+[Lock Terraform providers](../guides/lock-terraform-providers.md) explains how to fix the root.
+
 ## Terraform state
 
 A `forest/terraform@1` destination keeps state in forest-server, behind an
@@ -155,7 +191,7 @@ automatically.
 | `FOREST_TERRAFORM_STALE_LOCK_MINUTES` | Default 15 (flag `--terraform-stale-lock-minutes`). How long a lock with no recorded holder must have been held before a release may clear it; never less than 60 minutes; see [State locks](#state-locks). Forest-server after v0.3.18. |
 | `FOREST_REPLICA_GONE_SECS` | Default 1200, minimum 120 (flag `--replica-gone-secs`). Seconds without a heartbeat after which a server replica that did not shut down cleanly (crash, kill, stall) counts as gone, so the locks its ended releases left can be cleared. `FOREST_REPLICA_NAME` (else `HOSTNAME`) names the replica. Forest-server after v0.3.18. |
 
-| `FOREST_TERRAFORM_PLUGIN_CACHE_DIR` | Provider plugin cache shared by every run, so `init` installs a provider once per server process instead of on every plan and apply. Default `<tmp>/forest/terraform-plugin-cache`; an empty value turns it off. A run's lock file records the cached package's hash, and the deploy stage verifies against it. Nothing prunes old provider versions; the cache is cleared when the server's disk is. |
+| `FOREST_TERRAFORM_PLUGIN_CACHE_DIR` | Provider plugin cache shared by every run, so `init` installs a provider once per server process instead of on every plan and apply. Default `<tmp>/forest/terraform-plugin-cache`; an empty value turns it off. After v0.3.21 a cached provider is used only when the root's lock file already lists its hash; otherwise `init` downloads and verifies it (before, `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE` let any cached package in). Nothing prunes old provider versions; the cache is cleared when the server's disk is. |
 
 Generate one with `openssl rand -base64 32`.
 
@@ -295,6 +331,10 @@ forest release drift -e prod -d prod/eu-west-1/core # one destination
 ```
 
 For each destination the server takes the artifact of that destination's last successful deploy and runs `terraform plan -refresh-only -detailed-exitcode -lock=false` against it. It changes nothing: no state write, no lock, so it can't block or be blocked by a release.
+
+An apply can move attributes it did not set: changing an IAM role's inline policy changes what the role itself reports. On servers up to v0.3.21, state kept the old value, so the first drift check after such a release reported the release's own change as drift. On later servers, after each root's apply succeeds, the deploy step plans a refresh-only change for that root in the same job and applies it, recording what the provider reports. If the refresh would remove a resource from state (an eventually consistent API can briefly report a just-created object as missing), it records nothing and the log names the addresses. The deploy log shows it as `forest: recording refreshed state for <root>` and how long it took. It is best effort: if it fails or the step is interrupted, the log says so, the deploy still succeeds, and the next drift check may report that release's own changes.
+
+This narrows what drift can see. A change someone makes by hand is reported only until the next release, because every deploy apply records the refreshed state, with or without this step. To keep an extra grant from being absorbed, the configuration has to own the whole set, for example with `aws_iam_role_policies_exclusive`.
 
 The exit status is `0` only when at least one destination was checked and every
 result is in sync. It is `2` when drift was found and no check failed (the

@@ -1,6 +1,6 @@
 # Architecture
 
-An overview of Forest's internal architecture for contributors and operators.
+Explanation for contributors and operators: how Forest is built inside.
 
 ## System Overview
 
@@ -29,7 +29,7 @@ An overview of Forest's internal architecture for contributors and operators.
 |-------|---------|
 | `forest` | User-facing CLI tool |
 | `forest-server` | Central backend (gRPC server, scheduler, coordinator) |
-| `forest-runner` | Distributed execution agent |
+| `forest-runner` | Distributed execution agent; registers with the server's `FOREST_RUNNER_TOKEN` |
 | `forest-sdk` | Component SDK (traits, protocol) |
 | `forest-sdk-codegen` | CUE → Rust/TS code generation |
 | `forest-models` | Shared types (users, organisations) |
@@ -117,7 +117,7 @@ Organisation-scoped event streaming using the outbox pattern:
 
 - `org_events` table (append-only) with BIGSERIAL sequence
 - NATS `forest.events.{organisation}` for wake signals
-- gRPC `EventService.Subscribe` for server-streaming to clients
+- gRPC `EventService.Subscribe` for server-streaming to clients; `Subscribe`, `SubscribeDurable` and `AcknowledgeEvents` require membership of the named organisation (an app token: its own organisation)
 - Transactional: release state changes write events in the same DB transaction
 
 ## Communication
@@ -129,3 +129,7 @@ Organisation-scoped event streaming using the outbox pattern:
 | PostgreSQL | Persistent state, event store, projections |
 
 NATS is used as a signal layer only — all state is in PostgreSQL. If NATS is unavailable, fallback polling (5s intervals) ensures progress.
+
+## Runbooks
+
+- [Mire migration runbook](mire-migration.md) — Replace the old event store with Mire without losing state

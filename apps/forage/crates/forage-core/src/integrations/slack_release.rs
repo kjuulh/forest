@@ -324,7 +324,7 @@ fn link(url: &str, label: &str) -> String {
     }
 }
 
-fn is_linkable(url: &str) -> bool {
+pub(crate) fn is_linkable(url: &str) -> bool {
     url.len() <= 3000
         && url.starts_with("https://")
         && !url.contains(['|', '<', '>', ' '])
@@ -355,7 +355,7 @@ pub fn anchor_id(name: &str) -> String {
         .collect()
 }
 
-fn pct(segment: &str) -> String {
+pub(crate) fn pct(segment: &str) -> String {
     segment
         .bytes()
         .map(|b| match b {

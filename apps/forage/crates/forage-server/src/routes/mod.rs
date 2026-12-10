@@ -2,6 +2,7 @@ mod auth;
 mod developers;
 mod directory;
 mod device;
+mod event_sinks;
 mod events;
 mod integrations;
 mod introspect;
@@ -10,6 +11,7 @@ pub(crate) mod oauth;
 mod pages;
 mod platform;
 mod registry;
+mod secrets;
 mod visibility;
 
 use axum::Router;
@@ -28,6 +30,8 @@ pub fn router() -> Router<AppState> {
         .merge(platform::router())
         .merge(events::router())
         .merge(integrations::router())
+        .merge(event_sinks::router())
+        .merge(secrets::router())
         .merge(org_connections::router())
         .merge(developers::router())
         .merge(visibility::router())

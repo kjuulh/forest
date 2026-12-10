@@ -72,6 +72,9 @@ impl ReleaseService for ReleaseServer {
             .context("artifact id")
             .to_internal_error()?;
 
+        authorize::require_artifact_annotatable(&self.state.db, artifact_id, &proj.organisation)
+            .await?;
+
         let mut source: release_registry::Source = req
             .source
             .map(|s| s.into())
@@ -237,6 +240,19 @@ impl ReleaseService for ReleaseServer {
 
         if req.annotation_only {
             tracing::debug!("annotation_only=true, skipping trigger evaluation");
+            return Ok(Response::new(AnnotateReleaseResponse {
+                artifact: Some(artifact.into()),
+            }));
+        }
+
+        if let Err(refused) =
+            authorize::require_artifact_release(&self.state.db, &actor, artifact_id).await
+        {
+            tracing::warn!(
+                %artifact_id,
+                "skipping trigger evaluation, the caller may not release this artifact: {}",
+                refused.message()
+            );
             return Ok(Response::new(AnnotateReleaseResponse {
                 artifact: Some(artifact.into()),
             }));
@@ -470,13 +486,7 @@ impl ReleaseService for ReleaseServer {
             .context("get release annotation by slug")
             .to_internal_error()?;
 
-        authorize::require_org_access(
-            &self.state.db,
-            &actor,
-            &annotation.project.organisation,
-            authorize::OrgRole::Member,
-        )
-        .await?;
+        authorize::require_artifact_release(&self.state.db, &actor, annotation.artifact_id).await?;
 
         let created = self
             .state
@@ -596,27 +606,7 @@ impl ReleaseService for ReleaseServer {
             .context("artifact id")
             .to_internal_error()?;
 
-        let release_org = sqlx::query_scalar!(
-            r#"SELECT p.organisation FROM annotations a
-             JOIN projects p ON a.project_id = p.id
-             WHERE a.artifact_id = $1
-             LIMIT 1"#,
-            artifact_id,
-        )
-        .fetch_optional(&self.state.db)
-        .await
-        .context("resolve artifact org")
-        .to_internal_error()?;
-
-        if let Some(ref org_name) = release_org {
-            authorize::require_org_access(
-                &self.state.db,
-                &actor,
-                org_name,
-                authorize::OrgRole::Member,
-            )
-            .await?;
-        }
+        authorize::require_artifact_release(&self.state.db, &actor, artifact_id).await?;
 
         let ann_ctx_for_policy = self
             .state
@@ -853,6 +843,7 @@ impl ReleaseService for ReleaseServer {
                                         StageConfig::Wait { .. } => "wait",
                                         StageConfig::Plan { .. } => "plan",
                                         StageConfig::Gate { .. } => "gate",
+                                        StageConfig::Policy { .. } => "policy",
                                     })
                                     .unwrap_or("unknown");
 
@@ -1436,8 +1427,16 @@ impl ReleaseService for ReleaseServer {
         for (intent, steps) in results {
             let mut stages =
                 intent_to_stage_states(&self.state, &intent, &mut policy_blockers).await;
+            let release_ids: Vec<Uuid> = steps.iter().map(|s| s.release_id).collect();
+            let mut requeues = self
+                .state
+                .release_event_store()
+                .requeues(&release_ids)
+                .await
+                .to_internal_error()?;
             let mut proto_steps = Vec::with_capacity(steps.len());
             for s in steps {
+                let interruptions = requeues.remove(&s.release_id).unwrap_or_default();
                 let error_message = if s.status == "QUEUED" {
                     match release_policy_blocker(
                         &self.state,
@@ -1470,6 +1469,8 @@ impl ReleaseService for ReleaseServer {
                     started_at: s.started_at.map(|t| t.to_rfc3339()),
                     completed_at: s.completed_at.map(|t| t.to_rfc3339()),
                     error_message,
+                    attempt: (!interruptions.is_empty()).then(|| interruptions.len() as i32 + 1),
+                    interruptions,
                 });
             }
 
@@ -1518,19 +1519,27 @@ impl ReleaseService for ReleaseServer {
 
         authorize::require_operator_access(&self.state.db, &actor, &intent_org).await?;
 
-        let mut tx = self
+        let by = crate::services::approvals::Decider {
+            username: crate::grpc::secrets::actor_label(&self.state.db, &actor).await,
+            user_id: match actor {
+                crate::actor::Actor::User { user_id } => Some(user_id),
+                _ => None,
+            },
+        };
+        let mut scope = self
             .state
-            .db
-            .begin()
+            .event_store
+            .begin_transaction()
             .await
             .context("begin tx")
             .to_internal_error()?;
+        let tx = scope.tx();
 
         let intent = sqlx::query!(
             "SELECT stages, stage_states, status FROM release_intents WHERE id = $1 FOR UPDATE",
             intent_id,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .context("fetch intent")
         .to_internal_error()?
@@ -1588,6 +1597,7 @@ impl ReleaseService for ReleaseServer {
 
         state.approval_status = Some(ApprovalStatus::Approved);
         state.approval_at = Some(chrono::Utc::now().to_rfc3339());
+        state.approved_by = Some(by.username.clone());
 
         let stage_states_json = serde_json::to_value(&stage_states)
             .context("serialize stage_states")
@@ -1598,12 +1608,23 @@ impl ReleaseService for ReleaseServer {
             intent_id,
             stage_states_json,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("update intent")
         .to_internal_error()?;
 
-        tx.commit().await.context("commit").to_internal_error()?;
+        crate::services::approvals::sync_plan_approvals(
+            &mut scope,
+            intent_id,
+            &stages,
+            &stage_states,
+            true,
+            Some(&by),
+        )
+        .await
+        .context("record the approval")
+        .to_internal_error()?;
+        scope.commit().await.context("commit").to_internal_error()?;
 
         let _ = self
             .state
@@ -1644,19 +1665,27 @@ impl ReleaseService for ReleaseServer {
 
         authorize::require_operator_access(&self.state.db, &actor, &intent_org).await?;
 
-        let mut tx = self
+        let by = crate::services::approvals::Decider {
+            username: crate::grpc::secrets::actor_label(&self.state.db, &actor).await,
+            user_id: match actor {
+                crate::actor::Actor::User { user_id } => Some(user_id),
+                _ => None,
+            },
+        };
+        let mut scope = self
             .state
-            .db
-            .begin()
+            .event_store
+            .begin_transaction()
             .await
             .context("begin tx")
             .to_internal_error()?;
+        let tx = scope.tx();
 
         let intent = sqlx::query!(
             "SELECT stages, stage_states, status FROM release_intents WHERE id = $1 FOR UPDATE",
             intent_id,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .context("fetch intent")
         .to_internal_error()?
@@ -1717,12 +1746,23 @@ impl ReleaseService for ReleaseServer {
             intent_id,
             stage_states_json,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("update intent")
         .to_internal_error()?;
 
-        tx.commit().await.context("commit").to_internal_error()?;
+        crate::services::approvals::sync_plan_approvals(
+            &mut scope,
+            intent_id,
+            &stages,
+            &stage_states,
+            true,
+            Some(&by),
+        )
+        .await
+        .context("record the approval")
+        .to_internal_error()?;
+        scope.commit().await.context("commit").to_internal_error()?;
 
         let _ = self
             .state
@@ -1817,9 +1857,12 @@ impl ReleaseService for ReleaseServer {
             tonic::Status::not_found(format!("stage '{}' not found", req.stage_id))
         })?;
 
-        if !matches!(stage_def.config, StageConfig::Plan { .. }) {
+        if !matches!(
+            stage_def.config,
+            StageConfig::Plan { .. } | StageConfig::Policy { .. }
+        ) {
             return Err(tonic::Status::failed_precondition(
-                "stage is not a plan stage",
+                "stage is not a plan or policy stage",
             ));
         }
 
@@ -1875,12 +1918,73 @@ impl ReleaseService for ReleaseServer {
             "PENDING".to_string()
         };
 
+        let policy_decision = if matches!(
+            &stage_def.config,
+            StageConfig::Plan { approval_policies, .. } if !approval_policies.is_empty()
+        ) || matches!(stage_def.config, StageConfig::Policy { .. })
+        {
+            use crate::services::policy_decisions::PolicyDecisionsState;
+            match self
+                .state
+                .policy_decisions()
+                .decision(intent_id, &req.stage_id)
+                .await
+            {
+                Ok(decision) => policy_decision_to_proto(decision),
+                Err(e) => {
+                    tracing::warn!(
+                        %intent_id,
+                        stage_id = req.stage_id,
+                        kind = "policy_decision_unreadable",
+                        "plan output without its approval policy decision: {e:#}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Response::new(GetPlanOutputResponse {
             plan_output,
             status,
             outputs,
+            policy_decision,
         }))
     }
+}
+
+fn policy_decision_to_proto(
+    decision: crate::domains::policy_decision::PolicyDecision,
+) -> Option<ApprovalPolicyDecision> {
+    let decided = decision.decided?;
+    Some(ApprovalPolicyDecision {
+        outcome: decided.outcome.as_str().into(),
+        route: decided.route,
+        reason: decided.reason,
+        mode: decided.mode.as_str().into(),
+        enforced: decided.enforced,
+        decided_at: decided.at.to_rfc3339(),
+        stage_route: decided.stage_route,
+        evaluations: decision
+            .evaluations
+            .into_iter()
+            .map(|e| ApprovalPolicyEvaluation {
+                release_id: e.release_id.map(|id| id.to_string()).unwrap_or_default(),
+                destination_name: e.destination,
+                policy: e.policy,
+                version: e.version,
+                hash: e.hash,
+                input_digest: e.input_digest,
+                outcome: e.outcome.as_str().into(),
+                route: e.route,
+                reason: e.reason,
+                error: e.error,
+                duration_ms: e.duration_ms,
+                log: e.log,
+            })
+            .collect(),
+    })
 }
 
 fn project_record_to_proto(rec: crate::services::release_registry::ProjectRecord) -> Project {
@@ -1932,6 +2036,7 @@ fn stage_status_to_proto(
         StageStatus::Failed => forest_grpc_interface::PipelineRunStageStatus::Failed,
         StageStatus::Cancelled => forest_grpc_interface::PipelineRunStageStatus::Cancelled,
         StageStatus::Superseded => forest_grpc_interface::PipelineRunStageStatus::Superseded,
+        StageStatus::Skipped => forest_grpc_interface::PipelineRunStageStatus::Skipped,
     }
 }
 
@@ -1964,6 +2069,12 @@ fn stage_def_to_type_fields(
         ),
         StageConfig::Gate { .. } => (
             forest_grpc_interface::PipelineRunStageType::Gate as i32,
+            None,
+            None,
+            None,
+        ),
+        StageConfig::Policy { .. } => (
+            forest_grpc_interface::PipelineRunStageType::Policy as i32,
             None,
             None,
             None,

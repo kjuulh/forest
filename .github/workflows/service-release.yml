@@ -10,13 +10,14 @@ on:
           one place where "which forest CLI deploys our services" is decided.
           Bump it in the same change that moves `stable`.
 
-          The floor is v0.3.8: services onboarded this way declare destinations
-          without a component, which every earlier CLI refused to prepare, and
-          0.3.8 is the first release whose tag actually contains that fix —
-          v0.3.7 was cut by hand on an older commit and ships code predating it.
+          The floor is v0.3.20: `forest release annotate` syncs the project's
+          preset tags (`project.metadata.tags`) from v0.3.20, so with an older
+          CLI a project never receives the trigger and pipeline its preset
+          gives it. An explicit `forest-version` below that still works for
+          everything else.
         type: string
         required: false
-        default: v0.3.8
+        default: v0.3.21
       cue-version:
         description: >-
           `forest release prepare` evaluates forest.cue by shelling out to
@@ -69,6 +70,26 @@ on:
         type: string
         required: false
         default: understory/service
+      image-exists:
+        description: >-
+          Full image reference to look up before releasing, e.g.
+          `763173895271.dkr.ecr.eu-west-1.amazonaws.com/my-function:<commit sha>`.
+          The release fails if the registry cannot resolve it.
+
+          `image-tag` only rewrites a tag string, so without this check a
+          release can point a Lambda or an ECS service at an image that was
+          never pushed, and nothing notices until the function fails to
+          update or the task fails to pull.
+
+          An ECR reference logs in to the registry it names with the
+          AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY secrets (pass
+          `secrets: inherit`); only that step sees them. Any other registry
+          must be readable without logging in. The runner needs the AWS CLI
+          and docker with buildx, as `ubuntu-latest` has. Empty skips the
+          check.
+        type: string
+        required: false
+        default: ""
       set:
         description: >-
           Extra `forest release prepare --set` values, one per line. Each
@@ -129,6 +150,33 @@ jobs:
             echo "::error::FOREST_TOKEN is not set. It is an org-level secret with private visibility — if this repo is public it will not receive it. Pass \`secrets: inherit\` from the calling workflow." >&2
             exit 1
           fi
+
+      - name: Log in to the image's ECR registry
+        if: inputs.image-exists != ''
+        env:
+          IMAGE: ${{ inputs.image-exists }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          host="${IMAGE%%/*}"
+          if ! [[ $host =~ ^[0-9]{12}\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com$ ]]; then
+            echo "$host is not an ECR registry; looking the image up without logging in"
+            exit 0
+          fi
+          region="${BASH_REMATCH[1]}"
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+            echo "::error::image-exists names an ECR image, but AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY is not set. Pass \`secrets: inherit\` from the calling workflow." >&2
+            exit 1
+          fi
+          aws ecr get-login-password --region "$region" \
+            | docker login --username AWS --password-stdin "$host"
+
+      - name: Refuse to release an image that was never pushed
+        if: inputs.image-exists != ''
+        uses: understory-io/workflows/.github/actions/image-exists@28b8e2dc2bb20f0fb42c650cc07f3616a3ca69cc # main
+        with:
+          image: ${{ inputs.image-exists }}
 
       - name: Install forest CLI
         uses: understory-io/forest/.github/actions/setup-forest@v0.3.8

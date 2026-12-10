@@ -226,6 +226,7 @@ impl Scene {
             .expect("release state");
         plan_guard::waits_for_outstanding_plan(
             &self.f.db,
+            &self.f.state.event_store,
             &self.f.state.nats,
             &self.f.state.policy_registry(),
             &state,

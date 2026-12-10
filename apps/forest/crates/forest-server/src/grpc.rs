@@ -1,19 +1,23 @@
 use std::net::SocketAddr;
 
 use forest_grpc_interface::{
-    app_service_server::AppServiceServer, artifact_service_server::ArtifactServiceServer,
+    app_service_server::AppServiceServer, approval_service_server::ApprovalServiceServer,
+    artifact_service_server::ArtifactServiceServer,
     destination_service_server::DestinationServiceServer,
     environment_service_server::EnvironmentServiceServer, event_service_server::EventServiceServer,
+    event_sink_service_server::EventSinkServiceServer,
     event_subscription_service_server::EventSubscriptionServiceServer,
     notification_service_server::NotificationServiceServer,
     o_auth_apps_service_server::OAuthAppsServiceServer,
     org_rule_set_service_server::OrgRuleSetServiceServer,
     organisation_service_server::OrganisationServiceServer,
+    policy_script_service_server::PolicyScriptServiceServer,
     policy_service_server::PolicyServiceServer, registry_service_server::RegistryServiceServer,
     release_health_service_server::ReleaseHealthServiceServer,
     release_pipeline_service_server::ReleasePipelineServiceServer,
     release_service_server::ReleaseServiceServer, runner_service_server::RunnerServiceServer,
-    signal_service_server::SignalServiceServer, status_service_server::StatusServiceServer,
+    secret_service_server::SecretServiceServer, signal_service_server::SignalServiceServer,
+    status_service_server::StatusServiceServer,
     terraform_state_service_server::TerraformStateServiceServer,
     trigger_service_server::TriggerServiceServer, users_service_server::UsersServiceServer,
 };
@@ -32,12 +36,14 @@ use crate::{
     state::State,
 };
 
+mod approvals;
 mod apps;
 mod artifacts;
 pub(crate) mod authorize;
 mod destinations;
 mod environments;
 mod error;
+mod event_sinks;
 mod event_subscriptions;
 mod events;
 mod notifications;
@@ -45,6 +51,7 @@ mod oauth_apps;
 mod org_rules;
 mod organisations;
 mod policies;
+mod policy_scripts;
 mod registry;
 mod release;
 mod release_drift;
@@ -52,6 +59,7 @@ mod release_health;
 pub(crate) mod release_pipelines;
 mod release_signals;
 pub mod runner;
+mod secrets;
 mod status;
 mod terraform_state;
 mod triggers;
@@ -121,6 +129,11 @@ impl GrpcServer {
             .add_service(PolicyServiceServer::new(policies::PoliciesServer {
                 state: self.state.clone(),
             }))
+            .add_service(PolicyScriptServiceServer::new(
+                policy_scripts::PolicyScriptsServer {
+                    state: self.state.clone(),
+                },
+            ))
             .add_service(ReleasePipelineServiceServer::new(
                 release_pipelines::ReleasePipelinesServer {
                     state: self.state.clone(),
@@ -130,6 +143,15 @@ impl GrpcServer {
                 state: self.state.clone(),
             }))
             .add_service(EventServiceServer::new(events::EventsServer {
+                state: self.state.clone(),
+            }))
+            .add_service(SecretServiceServer::new(secrets::SecretsServer {
+                state: self.state.clone(),
+            }))
+            .add_service(EventSinkServiceServer::new(event_sinks::EventSinksServer {
+                state: self.state.clone(),
+            }))
+            .add_service(ApprovalServiceServer::new(approvals::ApprovalsServer {
                 state: self.state.clone(),
             }))
             .add_service(EventSubscriptionServiceServer::new(

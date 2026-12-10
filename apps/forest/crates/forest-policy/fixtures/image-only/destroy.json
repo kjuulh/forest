@@ -1,0 +1,45 @@
+{
+  "release": {
+    "organisation": "understory",
+    "project": "shiitake",
+    "environment": "prod",
+    "destinations": [
+      "prod/eu-west-1/ecs"
+    ],
+    "branch": "main",
+    "commit": "abc1234",
+    "source_type": "ci",
+    "annotator": "ci",
+    "images": [],
+    "plan": null,
+    "stage": {
+      "id": "plan-prod",
+      "kind": "approval"
+    },
+    "routes": []
+  },
+  "terraform_plan": {
+    "format_version": "1.2",
+    "resource_changes": [
+      {
+        "address": "aws_s3_bucket.b",
+        "type": "aws_s3_bucket",
+        "change": {
+          "actions": [
+            "delete"
+          ],
+          "before": {
+            "bucket": "b"
+          },
+          "after": null,
+          "after_unknown": {},
+          "before_sensitive": {},
+          "after_sensitive": false
+        }
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "require_human"
+  }
+}

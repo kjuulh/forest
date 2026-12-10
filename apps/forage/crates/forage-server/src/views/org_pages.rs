@@ -110,7 +110,7 @@ pub struct OAuthOption {
     pub help: &'static str,
 }
 
-pub const SCOPES: [OAuthOption; 7] = [
+pub const SCOPES: [OAuthOption; 8] = [
     OAuthOption {
         field: "scope_openid",
         value: "openid",
@@ -152,6 +152,12 @@ pub const SCOPES: [OAuthOption; 7] = [
         value: "datagateway:read",
         label: "datagateway:read",
         help: "query data gateway project metrics",
+    },
+    OAuthOption {
+        field: "scope_releases_read",
+        value: "releases:read",
+        label: "releases:read",
+        help: "read releases, destinations and deploy state",
     },
 ];
 

@@ -61,7 +61,7 @@ impl UpdateCommand {
             );
         }
 
-        state
+        let warnings = state
             .grpc_client()
             .update_destination(
                 &self.organisation,
@@ -72,6 +72,9 @@ impl UpdateCommand {
             )
             .await
             .context("update destination")?;
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
 
         Ok(())
     }

@@ -1,0 +1,68 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.organisation, p.project,\n                      a.ref->>'commit_branch' AS \"branch?\",\n                      a.ref->>'commit_sha' AS \"commit?\",\n                      a.source->>'source_type' AS \"source_type?\",\n                      COALESCE(a.source->>'username', a.source->>'email') AS \"annotator?\"\n               FROM release_intents ri\n               JOIN projects p ON p.id = ri.project_id\n               LEFT JOIN annotations a ON a.id = ri.annotation_id\n               WHERE ri.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organisation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "organisation"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "project"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "branch?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "commit?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "source_type?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "annotator?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "62154ffbe4c0e20746cab947ed5caa81baa237c19490e2ed201b82e2f174f5fe"
+}

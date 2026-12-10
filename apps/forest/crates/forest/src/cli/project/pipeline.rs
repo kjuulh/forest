@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use anyhow::Context;
 use forest_grpc_interface::{
     DeployStageConfig, GateStageConfig, GateTimeoutBehaviour, HealthStatus, PipelineStage,
-    PlanStageConfig, SignalRequirement, WaitStageConfig, pipeline_stage,
+    PlanStageConfig, PolicyRoute, PolicyStageConfig, SignalRequirement, WaitStageConfig,
+    pipeline_stage,
 };
 use serde::Deserialize;
 
@@ -62,12 +63,27 @@ enum JsonStageConfig {
         auto_approve: bool,
         #[serde(default)]
         destroy: bool,
+        #[serde(default)]
+        approval_policies: Vec<String>,
+        #[serde(default)]
+        approval_policy_mode: String,
+        #[serde(default)]
+        approvers: Vec<String>,
     },
     Gate {
         requires: Vec<JsonSignalRequirement>,
         timeout_seconds: i64,
         #[serde(default)]
         on_timeout: JsonGateTimeout,
+    },
+    Policy {
+        policies: Vec<String>,
+        #[serde(default)]
+        routes: HashMap<String, Vec<String>>,
+        #[serde(default)]
+        default_route: Option<String>,
+        #[serde(default)]
+        mode: String,
     },
 }
 
@@ -134,10 +150,16 @@ pub fn parse_stages_from_json(json: &str) -> anyhow::Result<Vec<PipelineStage>> 
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
+                    approvers,
                 } => pipeline_stage::Config::Plan(PlanStageConfig {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
+                    approvers,
                 }),
                 JsonStageConfig::Gate {
                     requires,
@@ -156,6 +178,20 @@ pub fn parse_stages_from_json(json: &str) -> anyhow::Result<Vec<PipelineStage>> 
                         JsonGateTimeout::Fail => GateTimeoutBehaviour::Fail as i32,
                         JsonGateTimeout::Proceed => GateTimeoutBehaviour::Proceed as i32,
                     },
+                }),
+                JsonStageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => pipeline_stage::Config::Policy(PolicyStageConfig {
+                    policies,
+                    routes: routes
+                        .into_iter()
+                        .map(|(route, stages)| (route, PolicyRoute { stages }))
+                        .collect(),
+                    default_route,
+                    mode,
                 }),
             };
 
@@ -186,7 +222,26 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
             }
             Some(pipeline_stage::Config::Plan(c)) => {
                 let auto = if c.auto_approve { ", auto" } else { "" };
-                format!("plan({}{})", c.environment, auto)
+                let destroy = if c.destroy { ", destroy" } else { "" };
+                let policies = if c.approval_policies.is_empty() {
+                    String::new()
+                } else {
+                    let mode = if c.approval_policy_mode.is_empty() {
+                        "shadow"
+                    } else {
+                        c.approval_policy_mode.as_str()
+                    };
+                    format!(", policies {} ({mode})", c.approval_policies.join("+"))
+                };
+                let approvers = if c.approvers.is_empty() {
+                    String::new()
+                } else {
+                    format!(", approvers {}", c.approvers.join("+"))
+                };
+                format!(
+                    "plan({}{}{}{}{})",
+                    c.environment, destroy, auto, policies, approvers
+                )
             }
             Some(pipeline_stage::Config::Gate(c)) => {
                 let reqs: Vec<String> = c
@@ -205,6 +260,32 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
                     .collect();
                 format!("gate({}, {}s)", reqs.join(" "), c.timeout_seconds)
             }
+            Some(pipeline_stage::Config::Policy(c)) => {
+                let mode = if c.mode.is_empty() {
+                    "shadow"
+                } else {
+                    c.mode.as_str()
+                };
+                let mut routes: Vec<String> = c
+                    .routes
+                    .iter()
+                    .map(|(route, r)| {
+                        let default = if c.default_route.as_deref() == Some(route.as_str()) {
+                            "*"
+                        } else {
+                            ""
+                        };
+                        format!("{route}{default}={}", r.stages.join("+"))
+                    })
+                    .collect();
+                routes.sort();
+                let routes = if routes.is_empty() {
+                    String::new()
+                } else {
+                    format!(", routes {}", routes.join(" "))
+                };
+                format!("policy({}{routes} ({mode}))", c.policies.join("+"))
+            }
             None => "unknown".to_string(),
         };
 
@@ -217,4 +298,86 @@ pub fn format_stages(stages: &[PipelineStage]) -> String {
         parts.push(format!("{}: {}{}", s.id, type_str, deps));
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_stage_carries_its_approval_policies_to_the_server() {
+        let stages = parse_stages_from_json(
+            r#"{"plan-prod": {"type": "plan", "environment": "prod",
+                "approval_policies": ["image-only"], "approval_policy_mode": "shadow"}}"#,
+        )
+        .unwrap();
+        let Some(pipeline_stage::Config::Plan(plan)) = &stages[0].config else {
+            panic!("expected a plan stage");
+        };
+        assert_eq!(plan.approval_policies, vec!["image-only".to_string()]);
+        assert_eq!(plan.approval_policy_mode, "shadow");
+        assert_eq!(
+            format_stages(&stages),
+            "plan-prod: plan(prod, policies image-only (shadow))"
+        );
+    }
+
+    #[test]
+    fn a_policy_stage_carries_its_routes_to_the_server() {
+        let stages = parse_stages_from_json(
+            r#"{"decide": {"type": "policy", "policies": ["route-by-change"],
+                "routes": {"via-staging": ["deploy-staging"], "skip-staging": ["plan-prod"]},
+                "default_route": "via-staging", "mode": "shadow"}}"#,
+        )
+        .unwrap();
+        let Some(pipeline_stage::Config::Policy(policy)) = &stages[0].config else {
+            panic!("expected a policy stage");
+        };
+        assert_eq!(policy.policies, vec!["route-by-change".to_string()]);
+        assert_eq!(policy.routes["skip-staging"].stages, vec!["plan-prod"]);
+        assert_eq!(policy.default_route.as_deref(), Some("via-staging"));
+        assert_eq!(
+            format_stages(&stages),
+            "decide: policy(route-by-change, routes skip-staging=plan-prod \
+             via-staging*=deploy-staging (shadow))"
+        );
+    }
+
+    #[test]
+    fn a_plan_stage_without_policies_reads_as_before() {
+        let stages =
+            parse_stages_from_json(r#"{"plan-prod": {"type": "plan", "environment": "prod"}}"#)
+                .unwrap();
+        let Some(pipeline_stage::Config::Plan(plan)) = &stages[0].config else {
+            panic!("expected a plan stage");
+        };
+        assert!(plan.approval_policies.is_empty());
+        assert_eq!(format_stages(&stages), "plan-prod: plan(prod)");
+    }
+
+    #[test]
+    fn a_plan_stage_carries_its_approvers_to_the_server() {
+        let stages = parse_stages_from_json(
+            r#"{"plan-prod": {"type": "plan", "environment": "prod",
+                "approvers": ["kjuulh", "admins"]}}"#,
+        )
+        .unwrap();
+        let Some(pipeline_stage::Config::Plan(plan)) = &stages[0].config else {
+            panic!("expected a plan stage");
+        };
+        assert_eq!(plan.approvers, vec!["kjuulh", "admins"]);
+        assert_eq!(
+            format_stages(&stages),
+            "plan-prod: plan(prod, approvers kjuulh+admins)"
+        );
+    }
+
+    #[test]
+    fn a_destroy_plan_stage_says_so() {
+        let stages = parse_stages_from_json(
+            r#"{"plan-destroy": {"type": "plan", "environment": "dev", "destroy": true}}"#,
+        )
+        .unwrap();
+        assert_eq!(format_stages(&stages), "plan-destroy: plan(dev, destroy)");
+    }
 }

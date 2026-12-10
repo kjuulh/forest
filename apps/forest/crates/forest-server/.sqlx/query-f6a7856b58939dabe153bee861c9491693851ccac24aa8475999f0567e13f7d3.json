@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT stage_id FROM approvals\n          WHERE intent_id = $1 AND status = 'open' AND kind = 'policy'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stage_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approvals",
+            "name": "stage_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f6a7856b58939dabe153bee861c9491693851ccac24aa8475999f0567e13f7d3"
+}

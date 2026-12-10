@@ -7,6 +7,7 @@ use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
         event_bus::{EventBusState, EventPayload},
+        org_rules::{self, OrgRuleSetRegistryState},
         release_registry::ReleaseRegistryState,
         trigger_aggregate::{TriggerAggregateServiceState, TriggerRecord},
     },
@@ -179,6 +180,12 @@ impl TriggerService for TriggersServer {
             .to_internal_error()?;
 
         self.state
+            .org_rule_set_registry()
+            .detach(org_rules::RESOURCE_TRIGGER, rec.id)
+            .await
+            .to_internal_error()?;
+
+        self.state
             .event_bus()
             .emit(EventPayload {
                 organisation: project.organisation.clone(),
@@ -228,6 +235,13 @@ impl TriggerService for TriggersServer {
             .delete(&project_id, &req.name)
             .await
             .context("delete trigger")
+            .to_internal_error()?;
+
+        self.state
+            .org_rule_set_registry()
+            .reconcile_project(&project.organisation, &project.project)
+            .await
+            .context("reconcile org rule sets for project")
             .to_internal_error()?;
 
         self.state

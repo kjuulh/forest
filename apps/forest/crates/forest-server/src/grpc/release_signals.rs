@@ -54,6 +54,14 @@ impl SignalService for SignalServer {
         let release_intent_id = Uuid::parse_str(&req.release_intent_id).map_err(|e| {
             tonic::Status::invalid_argument(format!("invalid release_intent_id: {e}"))
         })?;
+
+        authorize::require_intent_in_project(
+            &self.state.db,
+            release_intent_id,
+            &req.organisation,
+            &req.project,
+        )
+        .await?;
         let release_id = Uuid::parse_str(&req.release_id)
             .map_err(|e| tonic::Status::invalid_argument(format!("invalid release_id: {e}")))?;
 

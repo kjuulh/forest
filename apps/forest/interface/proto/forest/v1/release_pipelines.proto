@@ -11,6 +11,7 @@ enum StageType {
     STAGE_TYPE_WAIT = 2;
     STAGE_TYPE_PLAN = 3;
     STAGE_TYPE_GATE = 4;
+    STAGE_TYPE_POLICY = 5;
 }
 
 message DeployStageConfig {
@@ -26,6 +27,33 @@ message PlanStageConfig {
     bool auto_approve = 2;
     // A destroy plan stage can never auto-approve.
     bool destroy = 3;
+    // Organisation policy scripts evaluated once the stage's plans finish.
+    repeated string approval_policies = 4;
+    // Empty or "shadow": the decision is recorded and the stage parks or
+    // auto-approves as it would without it. "enforce" is refused for now.
+    string approval_policy_mode = 5;
+    // Who is told when the stage waits for approval: Forest usernames of
+    // organisation members, or "admins". It never limits who may approve.
+    repeated string approvers = 6;
+}
+
+// A decision point in the pipeline. Shadow only for now: the policies are
+// evaluated and the route they would take recorded, and the stage succeeds
+// at once, so every stage after it runs.
+message PolicyStageConfig {
+    // Organisation policy scripts, 1 to 16.
+    repeated string policies = 1;
+    // Route name to the stages it enables. Each listed stage depends on this
+    // stage, and every stage that depends on it is on exactly one route.
+    map<string, PolicyRoute> routes = 2;
+    // The route an approve takes. Required when routes is set.
+    optional string default_route = 3;
+    // Empty or "shadow". "enforce" is refused for now.
+    string mode = 4;
+}
+
+message PolicyRoute {
+    repeated string stages = 1;
 }
 
 message SignalRequirement {
@@ -60,7 +88,13 @@ message PipelineStage {
         WaitStageConfig wait = 11;
         PlanStageConfig plan = 12;
         GateStageConfig gate = 13;
+        PolicyStageConfig policy = 14;
     }
+
+    // Kept for `join` ("all" or "any") on a stage downstream of several
+    // policy routes, when routing is enforced.
+    reserved 3;
+    reserved "join";
 }
 
 enum PipelineStageStatus {
@@ -73,6 +107,9 @@ enum PipelineStageStatus {
     PIPELINE_STAGE_STATUS_AWAITING_APPROVAL = 6;
     PIPELINE_STAGE_STATUS_AWAITING_SIGNAL = 7;
     PIPELINE_STAGE_STATUS_SUPERSEDED = 8;
+    // A stage on a policy route not taken. Not produced until routing is
+    // enforced.
+    PIPELINE_STAGE_STATUS_SKIPPED = 9;
 }
 
 message ReleasePipeline {

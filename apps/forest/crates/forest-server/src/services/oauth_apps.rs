@@ -21,6 +21,7 @@ pub const ALLOWED_SCOPES: &[&str] = &[
     SCOPE_TOKENS_INTROSPECT,
     SCOPE_DATAGATEWAY_APPLY,
     SCOPE_DATAGATEWAY_READ,
+    SCOPE_RELEASES_READ,
 ];
 
 pub const SCOPE_TOKENS_INTROSPECT: &str = "tokens:introspect";
@@ -31,6 +32,8 @@ pub const SCOPE_DATAGATEWAY_READ: &str = "datagateway:read";
 pub const SCOPE_DIRECTORY_READ: &str = "directory:read";
 
 pub const SCOPE_COMPONENTS_PUBLISH: &str = "components:publish";
+
+pub const SCOPE_RELEASES_READ: &str = "releases:read";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum OAuthAppError {

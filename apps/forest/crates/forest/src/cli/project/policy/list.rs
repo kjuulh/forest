@@ -64,6 +64,9 @@ impl ListCommand {
                 Some(forest_grpc_interface::policy::Config::ExternalApproval(ea)) => {
                     println!("  target env:          {}", ea.target_environment);
                     println!("  required approvals:  {}", ea.required_approvals);
+                    if !ea.approvers.is_empty() {
+                        println!("  approvers:           {}", ea.approvers.join(", "));
+                    }
                 }
                 Some(forest_grpc_interface::policy::Config::SupersedePending(sp)) => {
                     println!("  target env:       {}", sp.target_environment);

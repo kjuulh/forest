@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(\n                   (SELECT max(attempt) FROM release_jobs\n                    WHERE release_state_id = $1 AND state = 'offered'),\n                   (SELECT max(attempt) + 1 FROM release_jobs WHERE release_state_id = $1),\n                   1\n               ) AS \"attempt!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0eeb07803cb39dcf93292445cdb656a9e80e28a3cc75b9e7764dfa76294d7633"
+}

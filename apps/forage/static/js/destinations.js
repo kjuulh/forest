@@ -7,7 +7,7 @@
 
     function rowHtml(inputClass, secretTitle) {
         return '<input type="text" name="metadata_keys" placeholder="key" class="' + inputClass + '">'
-            + '<input type="text" name="metadata_values" placeholder="value" class="' + inputClass + '">'
+            + '<input type="text" name="metadata_values" placeholder="value" list="org-secret-references" class="' + inputClass + '">'
             + '<label class="shrink-0 flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 cursor-pointer" title="' + secretTitle + '">'
             + '<input type="checkbox" class="meta-sensitive accent-green-600">secret'
             + '</label>'

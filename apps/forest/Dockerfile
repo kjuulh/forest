@@ -48,7 +48,7 @@ RUN RUSTC_WRAPPER= SCCACHE_MEMCACHED_ENDPOINT= cargo install cargo-chef --locked
 
 FROM chef AS planner
 
-COPY . .
+COPY apps/forest/ .
 
 RUN --mount=type=ssh cargo chef prepare --recipe-path recipe.json
 
@@ -67,7 +67,7 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN --mount=type=ssh RUSTC_WRAPPER= SCCACHE_MEMCACHED_ENDPOINT= cargo chef cook --release \
     --bin forest-server --bin forest-event-migration --recipe-path recipe.json
 
-COPY . .
+COPY apps/forest/ .
 
 # Probe the sccache backend before building. If SCCACHE_MEMCACHED_ENDPOINT
 # is empty, remove it so sccache uses its default disk cache. If it is set but
@@ -88,6 +88,21 @@ RUN --mount=type=ssh set -e; \
     fi; \
     cargo build --release --locked --bin forest-server --bin forest-event-migration; \
     if [ -n "${RUSTC_WRAPPER:-}" ]; then sccache --show-stats; fi
+
+# The repository-root context includes the bundled provider without a separate checkout.
+FROM golang:1.26-trixie AS terraform-provider
+
+ARG TERRAFORM_PROVIDER_VERSION=0.1.0
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+WORKDIR /src
+COPY apps/terraform-provider-forest/ .
+RUN mirror="/out/registry.terraform.io/understory-io/forest/${TERRAFORM_PROVIDER_VERSION}/${TARGETOS}_${TARGETARCH}" \
+    && mkdir -p "$mirror" \
+    && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -buildvcs=false \
+        -ldflags "-s -w -X main.version=${TERRAFORM_PROVIDER_VERSION}" \
+        -o "$mirror/terraform-provider-forest_v${TERRAFORM_PROVIDER_VERSION}" .
 
 FROM debian:13-slim AS production
 
@@ -115,6 +130,8 @@ WORKDIR /app
 
 COPY --from=builder /app/target/release/forest-server /usr/local/bin/forest-server
 COPY --from=builder /app/target/release/forest-event-migration /usr/local/bin/forest-event-migration
+COPY --from=terraform-provider /out /usr/local/share/forest/terraform-providers
+ENV FOREST_TERRAFORM_BUNDLED_PROVIDERS=/usr/local/share/forest/terraform-providers
 
 RUN groupadd -r appuser && useradd -r -g appuser appuser \
     && chown -R appuser:appuser /app \

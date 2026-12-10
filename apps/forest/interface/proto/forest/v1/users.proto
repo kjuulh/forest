@@ -43,6 +43,9 @@ service UsersService {
   rpc PollDeviceLogin(PollDeviceLoginRequest) returns (PollDeviceLoginResponse);
   rpc ApproveDeviceLogin(ApproveDeviceLoginRequest) returns (ApproveDeviceLoginResponse);
   rpc DenyDeviceLogin(DenyDeviceLoginRequest) returns (DenyDeviceLoginResponse);
+
+  rpc IssueAssertion(IssueAssertionRequest) returns (IssueAssertionResponse);
+  rpc GetAssertionKeys(GetAssertionKeysRequest) returns (GetAssertionKeysResponse);
 }
 
 message User {
@@ -125,6 +128,22 @@ message AuthTokens {
   string access_token = 1;
   string refresh_token = 2;
   int64 expires_in_seconds = 3;
+}
+
+message IssueAssertionRequest {
+  string audience = 1;
+  uint32 ttl_seconds = 2;
+}
+
+message IssueAssertionResponse {
+  string token = 1;
+  int64 expires_at = 2;
+}
+
+message GetAssertionKeysRequest {}
+
+message GetAssertionKeysResponse {
+  string jwks_json = 1;
 }
 
 message TokenInfoRequest {}

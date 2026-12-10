@@ -8,7 +8,7 @@ use crate::{
     state::{State, validate_config},
 };
 
-mod serve;
+pub mod serve;
 use serve::*;
 
 mod admin;
@@ -65,6 +65,37 @@ struct Command {
                 left can be cleared (minimum 120)"
     )]
     replica_gone_secs: u64,
+
+    /// Base64 secret (at least 32 bytes) that seeds the Ed25519 key signing
+    /// assertions. Optional: unset derives it from ACCESS_TOKEN_SECRET_KEY.
+    #[arg(long, env = "FOREST_ASSERTION_SIGNING_KEY", hide_env_values = true)]
+    assertion_signing_key: Option<String>,
+
+    /// AWS KMS key (id, ARN or alias) that wraps organisation secrets' data
+    /// keys. Preferred over FOREST_SECRETS_MASTER_KEY; set at most one.
+    #[arg(long, env = "FOREST_SECRETS_KMS_KEY_ID")]
+    secrets_kms_key_id: Option<String>,
+
+    /// Base64 of exactly 32 random bytes that wraps organisation secrets'
+    /// data keys, for servers without KMS. Losing it loses every secret.
+    #[arg(long, env = "FOREST_SECRETS_MASTER_KEY", hide_env_values = true)]
+    secrets_master_key: Option<String>,
+
+    #[arg(
+        long,
+        env = "FOREST_ASSERTION_ISSUER",
+        help = "The iss claim of issued assertions; defaults to FOREST_WEB_APP_URL"
+    )]
+    assertion_issuer: Option<String>,
+
+    #[arg(
+        long,
+        env = "FOREST_ASSERTION_AUDIENCE_PREFIXES",
+        value_delimiter = ',',
+        default_values_t = crate::assertions::DEFAULT_AUDIENCE_PREFIXES.iter().map(|p| p.to_string()),
+        help = "Audiences forest issues assertions for must start with one of these"
+    )]
+    assertion_audience_prefixes: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -161,6 +192,14 @@ pub async fn execute() -> anyhow::Result<()> {
                 sha2::Sha256::digest(key.as_bytes()).to_vec()
             }),
 
+        runner_token_hash: std::env::var("FOREST_RUNNER_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|token| {
+                tracing::info!("runner token configured; remote runners may register");
+                sha2::Sha256::digest(token.as_bytes()).to_vec()
+            }),
+
         registration_email_domain_regex,
         require_email_verification,
 
@@ -169,7 +208,21 @@ pub async fn execute() -> anyhow::Result<()> {
             .filter(|v| !v.is_empty())
             .map(|v| v.trim_end_matches('/').to_string()),
 
+        assertions: crate::assertions::AssertionSettings {
+            signing_key: decode_assertion_signing_key(cli.assertion_signing_key.as_deref())?,
+            issuer: cli
+                .assertion_issuer
+                .filter(|v| !v.is_empty())
+                .map(|v| v.trim_end_matches('/').to_string()),
+            audience_prefixes: audience_prefixes(cli.assertion_audience_prefixes)?,
+        },
+
         password_hashing: crate::state::PasswordHashing::Production,
+
+        secret_keys: secret_keys(
+            cli.secrets_kms_key_id.as_deref(),
+            cli.secrets_master_key.as_deref(),
+        )?,
     };
 
     validate_config(&config)?;
@@ -180,3 +233,86 @@ pub async fn execute() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+fn secret_keys(
+    kms_key_id: Option<&str>,
+    master_key: Option<&str>,
+) -> anyhow::Result<Option<crate::secrets::KeyConfig>> {
+    use crate::secrets::KeyConfig;
+    let kms_key_id = kms_key_id.filter(|v| !v.is_empty());
+    let master_key = master_key.filter(|v| !v.is_empty());
+    match (kms_key_id, master_key) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("set FOREST_SECRETS_KMS_KEY_ID or FOREST_SECRETS_MASTER_KEY, not both")
+        }
+        (Some(key_id), None) => {
+            tracing::info!("organisation secrets are wrapped with KMS key {key_id}");
+            Ok(Some(KeyConfig::Kms {
+                key_id: key_id.to_string(),
+            }))
+        }
+        (None, Some(key)) => {
+            let key = zeroize::Zeroizing::new(
+                BASE64_STANDARD
+                    .decode(key)
+                    .context("FOREST_SECRETS_MASTER_KEY was not base64")?,
+            );
+            anyhow::ensure!(
+                key.len() == 32,
+                "FOREST_SECRETS_MASTER_KEY must decode to exactly 32 bytes, got {}",
+                key.len()
+            );
+            tracing::info!("organisation secrets are wrapped with a local master key");
+            Ok(Some(KeyConfig::Local { master_key: key }))
+        }
+        (None, None) => {
+            tracing::warn!(
+                "neither FOREST_SECRETS_KMS_KEY_ID nor FOREST_SECRETS_MASTER_KEY is set; \
+                 the organisation secret store is off"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn decode_assertion_signing_key(key: Option<&str>) -> anyhow::Result<Option<Vec<u8>>> {
+    match key {
+        Some(key) if !key.is_empty() => {
+            let key = BASE64_STANDARD
+                .decode(key)
+                .context("FOREST_ASSERTION_SIGNING_KEY was not base64")?;
+            anyhow::ensure!(
+                key.len() >= 32,
+                "FOREST_ASSERTION_SIGNING_KEY must decode to at least 32 bytes, got {}",
+                key.len()
+            );
+            Ok(Some(key))
+        }
+        _ => {
+            tracing::warn!(
+                "FOREST_ASSERTION_SIGNING_KEY is not set; assertions are signed with a key \
+                 derived from ACCESS_TOKEN_SECRET_KEY, so rotating that secret also rotates \
+                 the assertion key. Set a dedicated key."
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn audience_prefixes(prefixes: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let prefixes: Vec<String> = prefixes.into_iter().filter(|p| !p.is_empty()).collect();
+    if let Some(bad) = prefixes
+        .iter()
+        .find(|p| !crate::assertions::is_valid_audience_prefix(p))
+    {
+        anyhow::bail!(
+            "FOREST_ASSERTION_AUDIENCE_PREFIXES entry {bad:?} must end in '.', ':' or '/', \
+             or it would also match unrelated audiences"
+        );
+    }
+    Ok(prefixes)
+}
+
+#[cfg(test)]
+#[path = "cli_secret_keys_tests.rs"]
+mod secret_keys_tests;

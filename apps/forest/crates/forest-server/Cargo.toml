@@ -7,6 +7,9 @@ version.workspace = true
 forest-grpc-interface.workspace = true
 forest-manifest.workspace = true
 forest-models.workspace = true
+forest-policy.workspace = true
+forest-ecs-task.workspace = true
+forest-lifecycle.workspace = true
 forest-runner.workspace = true
 rustls.workspace = true
 mire.workspace = true
@@ -23,7 +26,6 @@ async-trait.workspace = true
 semver.workspace = true
 futures.workspace = true
 notmad.workspace = true
-drop-queue.workspace = true
 rand.workspace = true
 noworkers.workspace = true
 
@@ -37,7 +39,7 @@ http.workspace = true
 thiserror.workspace = true
 
 serde = { version = "1.0.197", features = ["derive"] }
-uuid = { version = "1.7.0", features = ["v4", "v7", "serde"] }
+uuid = { version = "1.7.0", features = ["v4", "v5", "v7", "serde"] }
 inquire = "0.9.0"
 tokio-util = { version = "0.7.15", features = ["rt"] }
 libc = "0.2"
@@ -54,10 +56,15 @@ tower-http = { version = "0.6.8", features = ["trace"] }
 argon2 = "0.5.3"
 jwt = "0.16.0"
 hmac = "0.12.1"
+ed25519-dalek = "2.2.0"
 sha2 = "0.10.9"
 base64 = "0.22.1"
 nostatus = "0.1.0"
 aes-gcm = "0.10.3"
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+zeroize = "1.8"
+rhai = { version = "1.27", features = ["sync", "no_module"] }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 serde_yaml = "0.9"
 hex = "0.4"
@@ -76,6 +83,8 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
+forest-ecs-task = { workspace = true, features = ["fake"] }
+forest-lifecycle.workspace = true
 tower = { workspace = true, features = ["util"] }
 tokio-stream = "0.1"
 proptest = "1.11"

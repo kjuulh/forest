@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO org_events (organisation, project, resource_type, action, resource_id, metadata)\n           VALUES ($1, '', 'secret', $2, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "11c4fbe03668aa516f94f05de9351dfa5c7c4478c3dbe535bbefb5110bdd0520"
+}

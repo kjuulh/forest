@@ -1,10 +1,14 @@
+mod approval_events;
 mod auth;
 mod build_info;
 mod checks;
 mod cli;
 mod compute_grpc;
+mod durable_subscription;
 mod email_consumer;
 mod forest_client;
+mod forest_event_sinks;
+mod forest_secrets;
 mod oidc;
 mod notification_consumer;
 mod notification_ingester;
@@ -15,6 +19,7 @@ mod page_timing;
 mod pretty_json;
 mod providers;
 mod recipients;
+mod integration_events;
 mod routes;
 mod security_headers;
 mod serve_grpc;
@@ -30,6 +35,78 @@ use std::time::Duration;
 
 fn env_var_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn delivery_retention() -> anyhow::Result<std::time::Duration> {
+    let days = match env_var_nonempty("FORAGE_EVENT_DELIVERY_RETENTION_DAYS") {
+        None => return Ok(forage_core::integrations::event_sink::delivery::DEFAULT_RETENTION),
+        Some(v) => v.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!("FORAGE_EVENT_DELIVERY_RETENTION_DAYS must be a whole number of days")
+        })?,
+    };
+    anyhow::ensure!(
+        days >= 1,
+        "FORAGE_EVENT_DELIVERY_RETENTION_DAYS must be at least 1"
+    );
+    Ok(std::time::Duration::from_secs(days * 24 * 60 * 60))
+}
+
+async fn start_event_sinks(
+    mad: &mut notmad::Mad,
+    state: state::AppState,
+    sinks_json: &str,
+    store: Arc<dyn forage_core::integrations::IntegrationStore>,
+    pool: sqlx::PgPool,
+    forest_client: Arc<forest_client::GrpcForestClient>,
+) -> anyhow::Result<state::AppState> {
+    use forage_core::integrations::event_sink::SinkRegistry;
+
+    let sinks = Arc::new(
+        SinkRegistry::parse(sinks_json).map_err(|e| anyhow::anyhow!("FORAGE_EVENT_SINKS: {e}"))?,
+    );
+    let retention = delivery_retention()?;
+    let events = forage_db::event_store(&pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("migrate the event store: {e}"))?;
+    let deliveries: Arc<dyn forage_core::integrations::event_sink::delivery::EventDeliveryStore> =
+        Arc::new(forage_db::PgEventDeliveryStore::new(pool, events));
+    mad.add(integration_events::EventDeliveryRetention {
+        deliveries: deliveries.clone(),
+        retention,
+    });
+
+    let Some(token) = forest_client.service_account_key().map(str::to_string) else {
+        tracing::warn!(
+            "FOREST_SERVICE_ACCOUNT_API_KEY not set — integration events are neither ingested nor delivered"
+        );
+        return Ok(state.with_event_delivery(sinks, deliveries, None));
+    };
+    let source = Arc::new(integration_events::ForestIntegrationEvents {
+        grpc: forest_client.clone(),
+        service_token: token.clone(),
+    }) as Arc<dyn forage_core::integrations::event_sink::IntegrationEventSource>;
+    let definitions: Arc<dyn forage_core::integrations::event_sink::definitions::ForestEventSinks> =
+        forest_client.clone();
+    mad.add(integration_events::IntegrationEventIngester {
+        grpc: forest_client.clone(),
+        service_token: token.clone(),
+        store,
+        sinks: definitions.clone(),
+        deliveries: deliveries.clone(),
+    });
+    mad.add(integration_events::EventDeliveryWorker {
+        sinks: definitions,
+        service_token: token.clone(),
+        deliveries: deliveries.clone(),
+        kinds: sinks.clone(),
+        secrets: Arc::new(forest_secrets::ForestSecretResolver {
+            grpc: forest_client.clone(),
+            service_token: token,
+        }),
+        http: integration_events::delivery_http_client(),
+    });
+    tracing::info!("event sink delivery enabled");
+    Ok(state.with_event_delivery(sinks, deliveries, Some(source)))
 }
 
 use forage_core::session::{FileSessionStore, SessionStore};
@@ -201,16 +278,46 @@ async fn main() -> anyhow::Result<()> {
 
         let pg_store = Arc::new(PgSessionStore::new(pool.clone()));
 
-        let encryption_key = std::env::var("INTEGRATION_ENCRYPTION_KEY").unwrap_or_else(|_| {
+        let (integration_keys, provider) = cli::integration_keys(
+            cli::IntegrationKeyEnv::from_env(config.insecure_dev_integration_key),
+        )?;
+        if provider == "insecure-dev" {
             tracing::warn!(
-                "INTEGRATION_ENCRYPTION_KEY not set — using default key (not safe for production)"
+                "FORAGE_INSECURE_DEV_INTEGRATION_KEY is set: integration credentials are sealed with a public development key"
             );
-            "forage-dev-key-not-for-production!!".to_string()
-        });
+        } else {
+            tracing::info!(provider, "sealing integration configs");
+        }
         let pg_integrations = Arc::new(forage_db::PgIntegrationStore::new(
             pool.clone(),
-            encryption_key.into_bytes(),
+            integration_keys,
         ));
+        match pg_integrations.reseal_configs().await {
+            Ok(report) => {
+                if report.resealed > 0 || report.failed > 0 {
+                    tracing::info!(
+                        resealed = report.resealed,
+                        failed = report.failed,
+                        "re-sealed integration configs"
+                    );
+                }
+                if report.legacy_remaining > 0 {
+                    tracing::warn!(
+                        legacy_remaining = report.legacy_remaining,
+                        "integration configs still in the retired XOR encoding; keep INTEGRATION_ENCRYPTION_KEY set until this reaches 0"
+                    );
+                } else {
+                    tracing::info!(
+                        legacy_remaining = 0,
+                        "no XOR-encoded integration configs remain; INTEGRATION_ENCRYPTION_KEY can be unset"
+                    );
+                }
+            }
+            Err(e) => tracing::error!(
+                error = %e,
+                "re-sealing integration configs failed; they stay readable and are retried next start"
+            ),
+        }
         let pg_magic_link =
             Arc::new(forage_db::PgMagicLinkStore::new(pool.clone()));
         let pg_oauth_state =
@@ -254,7 +361,7 @@ async fn main() -> anyhow::Result<()> {
         health_db = None;
     };
 
-    mad.add(checks::Checks { db: health_db });
+    mad.add(checks::Checks { db: health_db.clone() });
 
     let forest_client = Arc::new(forest_client);
 
@@ -270,6 +377,8 @@ async fn main() -> anyhow::Result<()> {
     .with_grpc_client(forest_client.clone())
     .with_registry_client(forest_client.clone())
     .with_oauth_apps_client(forest_client.clone())
+    .with_secrets_client(forest_client.clone())
+    .with_event_sinks_client(forest_client.clone())
     .with_forage_host(forage_host.clone());
 
     if let Some(key) = forest_client.service_account_key() {
@@ -391,8 +500,64 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    let dm_users = approval_events::parse_dm_users(
+        &env_var_nonempty("FORAGE_APPROVAL_DM_USERS").unwrap_or_default(),
+    )
+    .map_err(|e| anyhow::anyhow!("FORAGE_APPROVAL_DM_USERS: {e}"))?;
+    if !dm_users.is_empty() && integration_store.is_none() {
+        tracing::warn!("FORAGE_APPROVAL_DM_USERS is set but DATABASE_URL is not — approval DMs need the integration store and stay off");
+    }
+
     if let Some(ref store) = integration_store {
         state = state.with_integration_store(store.clone());
+
+        match (env_var_nonempty("FORAGE_EVENT_SINKS"), health_db.clone()) {
+            (Some(sinks_json), Some(pool)) => {
+                state = start_event_sinks(
+                    &mut mad,
+                    state,
+                    &sinks_json,
+                    store.clone(),
+                    pool,
+                    forest_client.clone(),
+                )
+                .await?;
+            }
+            (Some(_), None) => tracing::warn!(
+                "FORAGE_EVENT_SINKS is set but DATABASE_URL is not — event sinks need the database and stay off"
+            ),
+            (None, _) => {}
+        }
+
+        match (dm_users.is_empty(), forest_client.service_account_key()) {
+            (true, _) => {}
+            (false, None) => tracing::warn!(
+                "FORAGE_APPROVAL_DM_USERS is set but FOREST_SERVICE_ACCOUNT_API_KEY is not — approval DMs stay off"
+            ),
+            (false, Some(token)) => {
+                tracing::info!(users = dm_users.len(), "approval DMs enabled for an allow-list");
+                mad.add(approval_events::ApprovalIngester {
+                    grpc: forest_client.clone(),
+                    service_token: token.to_string(),
+                    store: store.clone(),
+                    handler: Arc::new(approval_events::ForestApprovalDms {
+                        store: store.clone(),
+                        recipients: recipients::ForestRecipients {
+                            grpc: forest_client.clone(),
+                            service_token: token.to_string(),
+                        },
+                        directory: state.slack_api.clone(),
+                        deliveries: approval_events::ForestApprovals {
+                            grpc: forest_client.clone(),
+                            service_token: token.to_string(),
+                        },
+                        slack: approval_events::SlackMessages::new(state.slack_api.clone()),
+                        forage_url: forage_host.clone(),
+                    }),
+                    allowed: Arc::new(dm_users.clone()),
+                });
+            }
+        }
 
         if let Some(service_token) = forest_client.service_account_key().map(String::from) {
             let forage_url = forage_host.clone();
@@ -482,6 +647,8 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod test_forest;
 #[cfg(test)]
 mod test_providers;
 #[cfg(test)]

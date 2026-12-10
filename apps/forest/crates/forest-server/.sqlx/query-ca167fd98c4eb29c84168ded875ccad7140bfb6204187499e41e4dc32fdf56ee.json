@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT max(attempt) FROM release_jobs\n           WHERE release_state_id = $1 AND state = 'offered' AND attempt > 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "max",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ca167fd98c4eb29c84168ded875ccad7140bfb6204187499e41e4dc32fdf56ee"
+}

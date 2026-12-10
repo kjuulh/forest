@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT approvers FROM approvals WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approvers",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "approvals",
+            "name": "approvers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b5cb7d6157d852dece4fd19c35eacce6f384340d8f2b894b4ae59bf390e7a45f"
+}

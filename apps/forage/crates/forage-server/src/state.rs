@@ -7,8 +7,11 @@ use forage_core::auth::oauth_state::OAuthStateStore;
 use forage_core::auth::{ForestAuth, OidcExchange};
 use forage_core::compute::ComputeScheduler;
 use forage_core::integrations::IntegrationStore;
+use forage_core::integrations::event_sink::delivery::EventDeliveryStore;
+use forage_core::integrations::event_sink::definitions::ForestEventSinks;
+use forage_core::integrations::event_sink::{IntegrationEventSource, SinkRegistry};
 use forage_core::integrations::direct::{RecipientDirectory, SlackDirectory};
-use forage_core::platform::{ForestOAuthApps, ForestPlatform};
+use forage_core::platform::{ForestOAuthApps, ForestPlatform, ForestSecrets};
 use forage_core::registry::ForestRegistry;
 use forage_core::session::SessionStore;
 use forage_db::PgProfilePictureStore;
@@ -55,6 +58,7 @@ pub struct AppState {
     pub profile_picture_store: Option<Arc<PgProfilePictureStore>>,
     pub registry_client: Option<Arc<dyn ForestRegistry>>,
     pub oauth_apps_client: Option<Arc<dyn ForestOAuthApps>>,
+    pub secrets_client: Option<Arc<dyn ForestSecrets>>,
     pub service_account_key: Option<String>,
     pub slack_api: crate::providers::SlackApi,
     pub slack_authorize_url: String,
@@ -62,6 +66,10 @@ pub struct AppState {
     pub slack_directory: Option<Arc<dyn SlackDirectory>>,
     pub recipient_directory: Option<Arc<dyn RecipientDirectory>>,
     pub github_app: Option<Arc<crate::providers::GitHubApp>>,
+    pub sink_kinds: Arc<SinkRegistry>,
+    pub event_sinks: Option<Arc<dyn ForestEventSinks>>,
+    pub event_deliveries: Option<Arc<dyn EventDeliveryStore>>,
+    pub integration_events: Option<Arc<dyn IntegrationEventSource>>,
 }
 
 impl AppState {
@@ -91,6 +99,7 @@ impl AppState {
             profile_picture_store: None,
             registry_client: None,
             oauth_apps_client: None,
+            secrets_client: None,
             service_account_key: None,
             slack_api: crate::providers::SlackApi::default(),
             slack_authorize_url: crate::providers::SLACK_AUTHORIZE_URL.to_string(),
@@ -98,6 +107,10 @@ impl AppState {
             slack_directory: None,
             recipient_directory: None,
             github_app: None,
+            sink_kinds: Arc::new(SinkRegistry::default()),
+            event_sinks: None,
+            event_deliveries: None,
+            integration_events: None,
         }
     }
 
@@ -108,6 +121,23 @@ impl AppState {
 
     pub fn with_integration_store(mut self, store: Arc<dyn IntegrationStore>) -> Self {
         self.integration_store = Some(store);
+        self
+    }
+
+    pub fn with_event_sinks_client(mut self, client: Arc<dyn ForestEventSinks>) -> Self {
+        self.event_sinks = Some(client);
+        self
+    }
+
+    pub fn with_event_delivery(
+        mut self,
+        kinds: Arc<SinkRegistry>,
+        deliveries: Arc<dyn EventDeliveryStore>,
+        events: Option<Arc<dyn IntegrationEventSource>>,
+    ) -> Self {
+        self.sink_kinds = kinds;
+        self.event_deliveries = Some(deliveries);
+        self.integration_events = events;
         self
     }
 
@@ -168,6 +198,11 @@ impl AppState {
 
     pub fn with_registry_client(mut self, client: Arc<dyn ForestRegistry>) -> Self {
         self.registry_client = Some(client);
+        self
+    }
+
+    pub fn with_secrets_client(mut self, client: Arc<dyn ForestSecrets>) -> Self {
+        self.secrets_client = Some(client);
         self
     }
 

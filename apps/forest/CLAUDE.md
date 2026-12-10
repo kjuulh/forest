@@ -28,6 +28,8 @@ The authz acceptance tests in `tests/accepttest/authz_flow.rs` verify cross-org 
 
 ## Event-Sourced Aggregates
 
+All new persistence uses mire; the rules, the write path and the allowed raw-table exceptions are in [`docs/architecture/persistence.md`](../../docs/architecture/persistence.md). New aggregates use `mire::Command` and one `TransactionScope` per write (see `secrets.rs`, `services/integration_events.rs`); the older aggregates below use associated functions and `save_with`.
+
 Domain aggregates live in `crates/forest-server/src/domains/`. Write operations go through aggregate commands + `save_with()` for atomic event + projection updates. Read operations query projections directly.
 
 When adding a new aggregate:

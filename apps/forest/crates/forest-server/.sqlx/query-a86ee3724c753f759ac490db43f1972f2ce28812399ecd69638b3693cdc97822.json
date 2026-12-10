@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, fence,\n                              COALESCE(leased_until, '-infinity')\n                                  + make_interval(secs => $2::double precision) < now()\n                                  AS \"lease_over!\"\n                       FROM release_jobs WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "fence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "release_jobs",
+            "name": "fence"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_over!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "a86ee3724c753f759ac490db43f1972f2ce28812399ecd69638b3693cdc97822"
+}

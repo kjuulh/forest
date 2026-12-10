@@ -16,6 +16,7 @@ version = "0.3.15"
 forest-grpc-interface.workspace = true
 forest-manifest.workspace = true
 forest-models.workspace = true
+forest-policy.workspace = true
 forest-sdk.workspace = true
 forest-sdk-codegen.workspace = true
 
@@ -29,7 +30,8 @@ dotenvy.workspace = true
 async-trait.workspace = true
 semver = { workspace = true, features = ["serde"] }
 futures.workspace = true
-notmad.workspace = true
+# drop-queue's notmad feature implements Component for notmad 0.11.
+notmad = "0.11.0"
 drop-queue.workspace = true
 rand.workspace = true
 noworkers.workspace = true

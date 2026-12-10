@@ -28,11 +28,19 @@ use crate::{
         logger::DestinationLogger,
         terraform_credentials::{self, CredentialKey, Rejection, Scope, Verified},
         terraform_locks::{
-            self, Holder, LockInfo, OwnerState, StaleLockCheck, StaleLockDecision, StateLock,
+            self, Holder, JobRecord, LockInfo, OwnerState, StaleLockCheck, StaleLockDecision,
+            StateLock,
         },
         terraform_plans::{SavedPlan, TerraformPlanStore},
     },
-    services::{artifact_staging_registry::ArtifactStagingRegistry, release_registry::ReleaseItem},
+    services::{
+        artifact_staging_registry::ArtifactStagingRegistry,
+        change_evidence,
+        integration_events::IntegrationEvents,
+        release_jobs::{self, JobScope},
+        release_policy::ReleasePolicies,
+        release_registry::ReleaseItem,
+    },
     temp_dir::TempDirectories,
 };
 
@@ -86,13 +94,28 @@ impl TerraformStateStore {
         Ok(row)
     }
 
-    pub async fn add(&self, project_id: &str, lock_id: &str, state: &str) -> anyhow::Result<()> {
-        if let Some(lock) = self.get_lock(project_id).await?
-            && lock == lock_id
-        {
-        } else {
+    pub async fn add(
+        &self,
+        project_id: &str,
+        lock_id: &str,
+        state: &str,
+        principal: &str,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.db.begin().await.context("begin state write")?;
+        if let Some(job) = job_scope(principal) {
+            job.check(&mut tx).await?;
+        }
+
+        let lock = sqlx::query_scalar!(
+            r#"SELECT lock_id FROM terraform_state_locks WHERE state_id = $1 FOR SHARE"#,
+            project_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("read terraform state lock")?;
+        if lock.as_deref() != Some(lock_id) {
             anyhow::bail!("lock id doesn't match the currently held lock for project");
-        };
+        }
 
         tracing::debug!(project_id, "saving state");
 
@@ -104,10 +127,11 @@ impl TerraformStateStore {
             project_id,
             state,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .context("write terraform state")?;
 
+        tx.commit().await.context("commit state write")?;
         Ok(())
     }
 
@@ -367,6 +391,17 @@ impl TerraformStateStore {
         )
     }
 
+    /// Valid for the run like the in-process credential; the fence, not the
+    /// expiry, is what stops a holder that lost its lease.
+    pub fn job_credential(&self, state_id: &str, job: &JobScope) -> String {
+        self.key.issue(
+            state_id,
+            Scope::ReadWrite,
+            &job.principal(),
+            terraform_credentials::RUNNER_TTL,
+        )
+    }
+
     pub fn runner_credential(
         &self,
         state_id: &str,
@@ -523,6 +558,26 @@ impl TerraformStateStore {
                 }
             }
             Holder::RunnerRelease { .. } => OwnerState::RunnerRelease,
+            Holder::Job { job_id, fence, .. } => {
+                let job = sqlx::query!(
+                    r#"SELECT state, fence,
+                              COALESCE(leased_until, '-infinity')
+                                  + make_interval(secs => $2::double precision) < now()
+                                  AS "lease_over!"
+                       FROM release_jobs WHERE id = $1"#,
+                    job_id,
+                    release_jobs::EXPIRY_GRACE.as_secs_f64(),
+                )
+                .fetch_optional(&self.db)
+                .await
+                .context("read the release job holding the lock")?
+                .map(|r| JobRecord {
+                    state: r.state,
+                    fence: r.fence,
+                    lease_over: r.lease_over,
+                });
+                OwnerState::Job { job_id, fence, job }
+            }
             Holder::Operator { .. } => OwnerState::Operator,
             Holder::Legacy => {
                 let other_release_active = sqlx::query_scalar!(
@@ -603,6 +658,13 @@ impl TerraformStateStore {
         let release_id = holder.release_id();
         let replica = holder.replica().map(str::to_string);
         let mut tx = self.db.begin().await.context("begin lock tx")?;
+        if let Some(job) = job_scope(principal) {
+            match job.check(&mut tx).await {
+                Ok(()) => {}
+                Err(e) if release_jobs::is_fenced(&e) => return Ok(LockState::Fenced),
+                Err(e) => return Err(e),
+            }
+        }
 
         let existing: Option<String> = sqlx::query_scalar!(
             r#"
@@ -656,7 +718,17 @@ impl TerraformStateStore {
         &self,
         project_id: String,
         lock_id: &str,
+        principal: &str,
     ) -> anyhow::Result<UnlockState> {
+        let mut tx = self.db.begin().await.context("begin unlock tx")?;
+        if let Some(job) = job_scope(principal) {
+            match job.check(&mut tx).await {
+                Ok(()) => {}
+                Err(e) if release_jobs::is_fenced(&e) => return Ok(UnlockState::Fenced),
+                Err(e) => return Err(e),
+            }
+        }
+
         let deleted = sqlx::query!(
             r#"
                 DELETE FROM terraform_state_locks
@@ -665,23 +737,21 @@ impl TerraformStateStore {
             project_id,
             lock_id,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .context("delete state lock")?
         .rows_affected();
 
-        if deleted > 0 {
-            return Ok(UnlockState::Available);
-        }
-
-        let held_by_other = sqlx::query_scalar!(
-            r#"SELECT 1 FROM terraform_state_locks WHERE state_id = $1"#,
-            project_id,
-        )
-        .fetch_optional(&self.db)
-        .await
-        .context("check state lock holder")?
-        .is_some();
+        let held_by_other = deleted == 0
+            && sqlx::query_scalar!(
+                r#"SELECT 1 FROM terraform_state_locks WHERE state_id = $1"#,
+                project_id,
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .context("check state lock holder")?
+            .is_some();
+        tx.commit().await.context("commit unlock tx")?;
 
         if held_by_other {
             Ok(UnlockState::NotOwnedLock)
@@ -709,10 +779,21 @@ fn list_or_none(names: &[String]) -> String {
 enum LockState {
     Held,
     Wait,
+    Fenced,
 }
 enum UnlockState {
     Available,
     NotOwnedLock,
+    Fenced,
+}
+
+/// Only a job's principal is fenced; every older principal keeps working
+/// unchecked, so replicas on either side of a deploy accept each other's runs.
+fn job_scope(principal: &str) -> Option<JobScope> {
+    match Holder::parse(Some(principal)) {
+        Holder::Job { job_id, fence, .. } => Some(JobScope { job_id, fence }),
+        _ => None,
+    }
 }
 
 pub trait TerraformStateStoreState {
@@ -841,13 +922,17 @@ impl TerraformV1Server {
         headers: http::HeaderMap,
         body: String,
     ) -> Result<impl IntoResponse, ApiError> {
-        Self::authorise(&state, &state_id, &headers, "write", true)?;
+        let verified = Self::authorise(&state, &state_id, &headers, "write", true)?;
 
         if let Err(e) = state
             .terraform_state_store()
-            .add(&state_id, &req.lock_id, &body)
+            .add(&state_id, &req.lock_id, &body, &verified.principal)
             .await
         {
+            if release_jobs::is_fenced(&e) {
+                tracing::warn!(state_id, principal = %verified.principal, "terraform state write refused: {e}");
+                return Err(ApiError::Conflict);
+            }
             tracing::error!("failed to save state: {e:#}");
             return Err(ApiError::InternalServerError);
         }
@@ -889,6 +974,14 @@ impl TerraformV1Server {
 
         match lock {
             LockState::Held => Ok(StatusCode::OK.into_response()),
+            LockState::Fenced => {
+                tracing::warn!(
+                    state_id,
+                    principal = %verified.principal,
+                    "terraform state lock refused: the release job no longer holds its lease"
+                );
+                Err(ApiError::Locked)
+            }
             LockState::Wait => {
                 let holder = store.current_lock(&state_id).await.ok().flatten();
                 let body = match holder {
@@ -917,13 +1010,13 @@ impl TerraformV1Server {
         headers: http::HeaderMap,
         body: axum::body::Bytes,
     ) -> Result<impl IntoResponse, ApiError> {
-        Self::authorise(&state, &state_id, &headers, "unlock", true)?;
+        let verified = Self::authorise(&state, &state_id, &headers, "unlock", true)?;
         let req = LockRequest::parse(&body)?;
         tracing::info!(lock_id = req.lock_id, state_id, "unlocking state");
 
         let Ok(lock) = state
             .terraform_state_store()
-            .attempt_unlock(state_id, &req.lock_id)
+            .attempt_unlock(state_id, &req.lock_id, &verified.principal)
             .await
         else {
             tracing::warn!("failed to unlock state");
@@ -933,6 +1026,7 @@ impl TerraformV1Server {
         match lock {
             UnlockState::Available => Ok(()),
             UnlockState::NotOwnedLock => Err(ApiError::BadRequest),
+            UnlockState::Fenced => Err(ApiError::Conflict),
         }
     }
 }
@@ -957,6 +1051,8 @@ pub enum ApiError {
     InternalServerError,
     Unauthorized,
     Forbidden,
+    Conflict,
+    Locked,
 }
 
 impl IntoResponse for ApiError {
@@ -979,6 +1075,14 @@ impl IntoResponse for ApiError {
                     .into_response();
             }
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "this credential is read-only"),
+            ApiError::Conflict => (
+                StatusCode::CONFLICT,
+                "this credential's release job no longer holds its lease",
+            ),
+            ApiError::Locked => (
+                StatusCode::LOCKED,
+                "this credential's release job no longer holds its lease",
+            ),
         }
         .into_response()
     }
@@ -1014,6 +1118,8 @@ pub struct TerraformV1Destination {
     pub artifact_files: ArtifactStagingRegistry,
     pub tf_state: TerraformStateStore,
     pub plans: TerraformPlanStore,
+    pub integration_events: IntegrationEvents,
+    pub release_policies: ReleasePolicies,
 }
 
 async fn work_dirs(
@@ -1204,9 +1310,12 @@ impl TerraformV1Destination {
         destination: &Destination,
         release: &ReleaseItem,
     ) -> Vec<(&'static str, String)> {
-        let password = self
-            .tf_state
-            .in_process_credential(state_id, destination, release.id);
+        let password = match release_jobs::current() {
+            Some(current) => self.tf_state.job_credential(state_id, &current.job),
+            None => self
+                .tf_state
+                .in_process_credential(state_id, destination, release.id),
+        };
         let (base, lock, unlock) = self.tf_state.addresses(state_id);
         vec![
             ("TF_HTTP_LOCK_ADDRESS", lock),
@@ -1258,6 +1367,39 @@ impl TerraformV1Destination {
         })
     }
 
+    async fn refuse_without_approved_plan(&self, release: &ReleaseItem) -> anyhow::Result<()> {
+        if self
+            .plans
+            .plan_stage_ran(release.release_intent_id, release.destination_id)
+            .await?
+        {
+            anyhow::bail!(
+                "this release's plan stage ran against this destination, but there is no saved \
+                 plan to apply (already applied, pruned, discarded after an apply that was \
+                 interrupted once it had started, or made before forest#284). Refusing to re-plan \
+                 and apply something nobody approved — re-run the release"
+            );
+        }
+        Ok(())
+    }
+
+    /// Only a job interrupted before `ApplyStarted` may apply the plan again;
+    /// once apply started, the interruption's transaction discards it.
+    async fn keeps_plan_for_retry(&self, result: &anyhow::Result<()>) -> bool {
+        if result
+            .as_ref()
+            .err()
+            .and_then(crate::release_drain::interruption)
+            .is_none()
+        {
+            return false;
+        }
+        match release_jobs::current() {
+            Some(current) => matches!(current.jobs.apply_started(&current.job).await, Ok(false)),
+            None => false,
+        }
+    }
+
     async fn plan_and_save(
         &self,
         logger: &DestinationLogger,
@@ -1280,9 +1422,24 @@ impl TerraformV1Destination {
         .await?;
 
         self.plans
-            .save(release.release_intent_id, release.destination_id, &saved)
+            .save_fenced(
+                release.release_intent_id,
+                release.destination_id,
+                &saved,
+                release_jobs::current().map(|c| c.job).as_ref(),
+            )
             .await
             .context("save plans")?;
+        self.record_policy_plan(
+            logger,
+            release,
+            destination,
+            &env,
+            &staged.dirs,
+            &saved,
+            destroy,
+        )
+        .await;
 
         let output = join_plan_outputs(outputs);
         if destroy {
@@ -1305,7 +1462,7 @@ impl TerraformV1Destination {
             .backend_env_clearing_stale_lock(logger, release, destination)
             .await?;
         let staged = self.stage(release, destination).await?;
-        apply_roots(
+        let plans = stage_saved_roots(
             logger,
             destination,
             &env,
@@ -1313,7 +1470,88 @@ impl TerraformV1Destination {
             &staged.dirs,
             &saved,
         )
-        .await
+        .await?;
+        self.record_evidence(logger, release, &plans).await;
+        release_jobs::apply_starting().await?;
+        apply_staged_roots(logger, destination, &env, &staged.root, &staged.dirs).await
+    }
+
+    /// Best effort: without a recorded plan for the saved one, a policy
+    /// requires a human. Errors are logged by kind only: `terraform show`
+    /// stderr can quote configuration.
+    async fn record_policy_plan(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+        env: &[(&str, String)],
+        dirs: &[std::path::PathBuf],
+        saved: &[SavedPlan],
+        destroy: bool,
+    ) {
+        let saved_digest = saved_plans_digest(saved);
+        let reduced = if destroy {
+            Err("destroy plan")
+        } else {
+            match tokio::time::timeout(
+                POLICY_SHOW_TIMEOUT,
+                reduce_saved_roots(destination, env, dirs, saved),
+            )
+            .await
+            {
+                Ok(Ok(plan)) => Ok(plan),
+                Ok(Err(_))
+                    if crate::release_drain::interrupt_signal()
+                        .is_some_and(|interrupt| interrupt.is_cancelled()) =>
+                {
+                    Err("the server is draining")
+                }
+                Ok(Err(_)) => Err("the plan could not be read as JSON"),
+                Err(_) => Err("reading the plan timed out"),
+            }
+        };
+        let recorded = match reduced {
+            Ok(plan) => {
+                logger.log_stdout(&format!(
+                    "forest: policy input recorded ({} changed resources, image-only: {})",
+                    plan.changes.len(),
+                    plan.image_only
+                ));
+                self.release_policies
+                    .record_plan(release.id, plan, dirs.len() as u32, saved_digest)
+                    .await
+            }
+            Err(reason) => {
+                logger.log_stdout(&format!("forest: no policy input for this plan: {reason}"));
+                self.release_policies
+                    .record_unavailable(release.id, saved_digest, reason)
+                    .await
+            }
+        };
+        if recorded.is_err() {
+            tracing::warn!(release_id = %release.id, "could not record the policy input for this plan");
+        }
+    }
+
+    async fn record_evidence(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        plans: &[serde_json::Value],
+    ) {
+        let evidence = change_evidence::classify(plans);
+        logger.log_stdout(&format!(
+            "forest: this apply is classified as {} ({} changed resources)",
+            evidence.kind.as_str(),
+            evidence.resources.len()
+        ));
+        if let Err(e) = self
+            .integration_events
+            .record_evidence(release.id, evidence)
+            .await
+        {
+            tracing::warn!(release_id = %release.id, "could not record change evidence: {e:#}");
+        }
     }
 
     async fn run_unplanned(
@@ -1329,7 +1567,7 @@ impl TerraformV1Destination {
         let staged = self.stage(release, destination).await?;
 
         for dir in &staged.dirs {
-            run_command(logger, destination, dir, &env, &["init", "-input=false"])
+            init(logger, destination, dir, &env)
                 .await
                 .context("terraform init")?;
 
@@ -1341,22 +1579,104 @@ impl TerraformV1Destination {
                         .context("terraform plan")?;
                 }
                 Mode::Apply => {
-                    tracing::info!("running terraform apply");
+                    tracing::info!("running terraform plan and apply");
                     run_command(
                         logger,
                         destination,
                         dir,
                         &env,
-                        &["apply", "-input=false", "-auto-approve"],
+                        &["plan", "-input=false", "-out", PLAN_FILE],
+                    )
+                    .await
+                    .context("terraform plan")?;
+                    let plan = show_plan(destination, dir, &env).await?;
+                    self.record_evidence(logger, release, std::slice::from_ref(&plan))
+                        .await;
+                    release_jobs::apply_starting().await?;
+                    run_command(
+                        logger,
+                        destination,
+                        dir,
+                        &env,
+                        &["apply", "-input=false", PLAN_FILE],
                     )
                     .await
                     .context("terraform apply")?;
+                    refresh_state(logger, destination, dir, &env, &root_key(&staged.root, dir))
+                        .await;
                 }
             }
         }
 
         Ok(())
     }
+}
+
+async fn replan_roots(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    env: &[(&str, String)],
+    dirs: &[std::path::PathBuf],
+    destroy: bool,
+) -> anyhow::Result<usize> {
+    let mut plan_args = vec![
+        "plan",
+        "-input=false",
+        "-detailed-exitcode",
+        "-out",
+        PLAN_FILE,
+    ];
+    if destroy {
+        plan_args.push("-destroy");
+    }
+
+    let mut remaining = 0;
+    for dir in dirs {
+        init(logger, destination, dir, env)
+            .await
+            .context("terraform init")?;
+        let (code, _) = run_command_status(logger, destination, dir, env, &plan_args)
+            .await
+            .context("terraform plan")?;
+        match code {
+            0 => {}
+            2 => {
+                let plan = show_plan(destination, dir, env).await?;
+                remaining += pending_changes(&plan).max(1);
+            }
+            other => anyhow::bail!("terraform plan failed: {other}"),
+        }
+    }
+    Ok(remaining)
+}
+
+/// Resource and output changes in a `terraform show -json` plan, leaving out
+/// no-ops and reads.
+fn pending_changes(plan: &serde_json::Value) -> usize {
+    let acts = |change: &serde_json::Value| {
+        change
+            .get("actions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|actions| {
+                actions
+                    .iter()
+                    .any(|a| !matches!(a.as_str(), Some("no-op" | "read")))
+            })
+    };
+    let resources = plan
+        .get("resource_changes")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |changes| {
+            changes
+                .iter()
+                .filter(|c| c.get("change").is_some_and(acts))
+                .count()
+        });
+    let outputs = plan
+        .get("output_changes")
+        .and_then(serde_json::Value::as_object)
+        .map_or(0, |changes| changes.values().filter(|c| acts(c)).count());
+    resources + outputs
 }
 
 async fn plan_roots(
@@ -1381,7 +1701,7 @@ async fn plan_roots(
     let mut outputs = Vec::new();
     let mut saved = Vec::new();
     for dir in dirs {
-        run_command(logger, destination, dir, env, &["init", "-input=false"])
+        init(logger, destination, dir, env)
             .await
             .context("terraform init")?;
 
@@ -1420,6 +1740,20 @@ async fn apply_roots(
     dirs: &[std::path::PathBuf],
     saved: &[SavedPlan],
 ) -> anyhow::Result<()> {
+    stage_saved_roots(logger, destination, env, root, dirs, saved).await?;
+    apply_staged_roots(logger, destination, env, root, dirs).await
+}
+
+/// Restores each root's approved plan and initialises it, returning the plans
+/// as `terraform show -json` documents. Nothing is applied yet.
+async fn stage_saved_roots(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    env: &[(&str, String)],
+    root: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+    saved: &[SavedPlan],
+) -> anyhow::Result<Vec<serde_json::Value>> {
     let missing: Vec<String> = dirs
         .iter()
         .map(|dir| root_key(root, dir))
@@ -1433,6 +1767,7 @@ async fn apply_roots(
         );
     }
 
+    let mut plans = Vec::new();
     for dir in dirs {
         let key = root_key(root, dir);
         let plan = saved
@@ -1449,10 +1784,30 @@ async fn apply_roots(
             .await
             .context("restore saved plan")?;
 
-        run_command(logger, destination, dir, env, &["init", "-input=false"])
+        let args: &[&str] = if plan.lock_file.is_some() {
+            &["init", "-input=false", "-lockfile=readonly"]
+        } else {
+            &["init", "-input=false"]
+        };
+        run_command(logger, destination, dir, env, args)
             .await
-            .context("terraform init")?;
+            .context("terraform init with the approved plan's lock file")?;
 
+        plans.push(show_plan(destination, dir, env).await?);
+    }
+
+    Ok(plans)
+}
+
+async fn apply_staged_roots(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    env: &[(&str, String)],
+    root: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+) -> anyhow::Result<()> {
+    for dir in dirs {
+        let key = root_key(root, dir);
         run_command(
             logger,
             destination,
@@ -1468,9 +1823,204 @@ async fn apply_roots(
                      review the new plan"
             )
         })?;
+        refresh_state(logger, destination, dir, env, &key).await;
     }
 
     Ok(())
+}
+
+/// Records what the provider reports right after a root's apply succeeded,
+/// so attributes that apply moved (an IAM role's `inline_policy` after its
+/// policy changes) do not show up as drift. Never fails the release.
+async fn refresh_state(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+    key: &str,
+) {
+    if crate::release_drain::ensure_not_interrupted().is_err() {
+        logger.log_stderr(&format!(
+            "forest: not recording refreshed state for {key}: the step is being interrupted; \
+             the next drift check may report this apply's own changes"
+        ));
+        return;
+    }
+    logger.log_stdout(&format!(
+        "forest: recording refreshed state for {key} (plan -refresh-only, then apply it)"
+    ));
+    let started = std::time::Instant::now();
+    let refreshed = record_refreshed_state(logger, destination, dir, env).await;
+    let elapsed = started.elapsed();
+    tracing::info!(
+        root = key,
+        elapsed_ms = elapsed.as_millis() as u64,
+        ok = refreshed.is_ok(),
+        "refresh-only apply after apply"
+    );
+    logger.log_stdout(&format!(
+        "forest: refresh-only step for {key} took {:.1}s",
+        elapsed.as_secs_f64()
+    ));
+    match refreshed {
+        Ok(Refreshed::Recorded) => {}
+        Ok(Refreshed::NothingToRecord) => {
+            logger.log_stdout(&format!("forest: state for {key} already matches"));
+        }
+        Ok(Refreshed::WouldDrop(addresses)) => {
+            tracing::warn!(
+                root = key,
+                ?addresses,
+                "refresh would drop resources from state; not recording"
+            );
+            logger.log_stderr(&format!(
+                "forest: warning: not recording refreshed state for {key}: {} read as missing \
+                 right after the apply ({}), which an eventually consistent API can do just \
+                 after a create. State keeps them; the next drift check shows whether they \
+                 are really gone",
+                addresses.len(),
+                addresses.join(", ")
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(
+                root = key,
+                "refresh-only apply after a successful apply failed: {e:#}"
+            );
+            logger.log_stderr(&format!(
+                "forest: warning: could not record refreshed state for {key} ({e:#}); the apply \
+                 succeeded, but the next drift check may report its own changes"
+            ));
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Refreshed {
+    Recorded,
+    NothingToRecord,
+    WouldDrop(Vec<String>),
+}
+
+async fn record_refreshed_state(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<Refreshed> {
+    let (code, _) = run_command_status(
+        logger,
+        destination,
+        dir,
+        env,
+        &[
+            "plan",
+            "-refresh-only",
+            "-detailed-exitcode",
+            "-input=false",
+            "-out",
+            PLAN_FILE,
+        ],
+    )
+    .await
+    .context("terraform plan -refresh-only")?;
+    match code {
+        0 => return Ok(Refreshed::NothingToRecord),
+        2 => {}
+        other => anyhow::bail!("terraform plan -refresh-only failed: {other}"),
+    }
+    let dropped = dropped_by_refresh(&show_plan(destination, dir, env).await?);
+    if !dropped.is_empty() {
+        return Ok(Refreshed::WouldDrop(dropped));
+    }
+    run_command(
+        logger,
+        destination,
+        dir,
+        env,
+        &["apply", "-input=false", PLAN_FILE],
+    )
+    .await
+    .context("terraform apply of the refresh-only plan")?;
+    Ok(Refreshed::Recorded)
+}
+
+/// Addresses a refresh-only plan would remove from state because their
+/// object read as missing.
+fn dropped_by_refresh(plan: &serde_json::Value) -> Vec<String> {
+    plan.get("resource_drift")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|drift| {
+            drift["change"]["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a == "delete"))
+        })
+        .filter_map(|drift| drift["address"].as_str().map(str::to_string))
+        .collect()
+}
+
+const POLICY_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Identifies the saved plans a reduced plan describes. Order-independent:
+/// the plan stage hashes them in staging order, a reader in the store's.
+pub fn saved_plans_digest(saved: &[SavedPlan]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&SavedPlan> = saved.iter().collect();
+    sorted.sort_by(|a, b| a.work_dir.as_bytes().cmp(b.work_dir.as_bytes()));
+    let mut hash = Sha256::new();
+    for plan in sorted {
+        hash.update(plan.work_dir.as_bytes());
+        hash.update([0]);
+        hash.update(&plan.plan);
+        hash.update([0]);
+        hash.update(plan.lock_file.as_deref().unwrap_or_default().as_bytes());
+        hash.update([0]);
+    }
+    hex::encode(hash.finalize())
+}
+
+async fn reduce_saved_roots(
+    destination: &Destination,
+    env: &[(&str, String)],
+    dirs: &[std::path::PathBuf],
+    saved: &[SavedPlan],
+) -> anyhow::Result<forest_policy::Plan> {
+    let mut plans = Vec::new();
+    for (dir, saved) in dirs.iter().zip(saved) {
+        if !saved.has_changes {
+            continue;
+        }
+        let raw = show_plan(destination, dir, env).await?;
+        plans.push(forest_policy::reduce(&raw)?);
+    }
+    Ok(forest_policy::Plan::merge(plans))
+}
+
+/// The saved plan in `dir` as JSON. Read without logging: plans carry secrets.
+async fn show_plan(
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<serde_json::Value> {
+    crate::release_drain::ensure_not_interrupted()?;
+
+    let output = command(destination, dir, env)
+        .await
+        .args(["show", "-json", "-no-color", PLAN_FILE])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("terraform show -json")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "terraform show -json failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("parse terraform show -json")
 }
 
 async fn run_command_capture(
@@ -1493,6 +2043,17 @@ async fn run_command_status(
     path: &std::path::Path,
     tf_envs: &[(&str, String)],
     args: &[&str],
+) -> anyhow::Result<(i32, String)> {
+    run_command_captured(logger, destination, path, tf_envs, args, false).await
+}
+
+async fn run_command_captured(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    path: &std::path::Path,
+    tf_envs: &[(&str, String)],
+    args: &[&str],
+    capture_stderr: bool,
 ) -> anyhow::Result<(i32, String)> {
     tracing::debug!(path =% path.display(), "running terraform {} (capture)", args.join(" "));
 
@@ -1517,31 +2078,42 @@ async fn run_command_status(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stdout(&line);
                 let mut buf = captured.lock().await;
                 if !buf.is_empty() {
                     buf.push('\n');
                 }
-                buf.push_str(&line);
+                buf.push_str(&logger.mask(&line));
             }
         })
     });
-    if let Some(stderr) = proc.stderr.take() {
+    let stderr_task = proc.stderr.take().map(|stderr| {
         let logger = logger.clone();
+        let captured = captured.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stderr(&line);
+                if capture_stderr {
+                    let mut buf = captured.lock().await;
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&logger.mask(&line));
+                }
             }
-        });
-    }
+        })
+    });
 
     let exit = crate::release_drain::wait_interruptible(&mut proc)
         .await
         .context("terraform failed")?;
     if let Some(task) = stdout_task {
+        let _ = task.await;
+    }
+    if capture_stderr && let Some(task) = stderr_task {
         let _ = task.await;
     }
 
@@ -1566,7 +2138,7 @@ async fn drift_roots(
 
     let mut reports = Vec::new();
     for dir in dirs {
-        run_command(logger, destination, dir, env, &["init", "-input=false"])
+        init(logger, destination, dir, env)
             .await
             .context("terraform init")?;
 
@@ -1589,6 +2161,121 @@ async fn drift_roots(
         });
     }
     Ok(reports)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockFilePolicy {
+    Require,
+    Warn,
+}
+
+const LOCK_FILE_POLICY_KEY: &str = "terraform_lock_file";
+
+fn lock_file_policy(destination: &Destination) -> anyhow::Result<LockFilePolicy> {
+    match destination
+        .metadata
+        .get(LOCK_FILE_POLICY_KEY)
+        .map(|v| v.trim())
+        .unwrap_or_default()
+    {
+        "require" => Ok(LockFilePolicy::Require),
+        "" | "warn" => Ok(LockFilePolicy::Warn),
+        other => anyhow::bail!(
+            "destination '{}' sets {LOCK_FILE_POLICY_KEY} = \"{other}\"; use \"require\" or \"warn\"",
+            destination.name
+        ),
+    }
+}
+
+const LOCK_FILE_HOW_TO: &str = "commit one generated with `tofu providers lock \
+     -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64` next to the root's \
+     `terraform` block (Forest docs: guides/lock-terraform-providers)";
+
+/// The error OpenTofu gives under `-lockfile=readonly` when the lock lists
+/// other providers than the root needs. Hash additions pass; wrong hashes and
+/// versions outside the constraints fail plain `init` as well.
+const LOCK_DIFFERS: &str = "Provider dependency changes detected";
+
+enum ReadonlyInit {
+    Done,
+    LockDiffers,
+    Failed(i32),
+}
+
+async fn init_readonly(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<ReadonlyInit> {
+    let (code, output) = run_command_captured(
+        logger,
+        destination,
+        dir,
+        env,
+        &["init", "-input=false", "-lockfile=readonly"],
+        true,
+    )
+    .await?;
+    Ok(match code {
+        0 => ReadonlyInit::Done,
+        _ if output.contains(LOCK_DIFFERS) => ReadonlyInit::LockDiffers,
+        code => ReadonlyInit::Failed(code),
+    })
+}
+
+/// Fails under `require` when the root has no lock file or the lock lists
+/// other providers than the root needs; under `warn` both are only logged.
+/// Any other init failure fails under either setting.
+async fn init(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+) -> anyhow::Result<()> {
+    let policy = lock_file_policy(destination)?;
+    let committed = tokio::fs::try_exists(dir.join(LOCK_FILE))
+        .await
+        .unwrap_or(false);
+
+    if !committed {
+        if policy == LockFilePolicy::Require {
+            anyhow::bail!(
+                "this terraform root has no {LOCK_FILE}, and destination '{}' requires one \
+                 ({LOCK_FILE_POLICY_KEY} = \"require\"): {LOCK_FILE_HOW_TO}",
+                destination.name
+            );
+        }
+        logger.log_stderr(&format!(
+            "forest: warning: this terraform root commits no {LOCK_FILE}, so init installs \
+             the newest provider versions its constraints allow. Destination '{}' will \
+             refuse that once it sets {LOCK_FILE_POLICY_KEY} = \"require\": {LOCK_FILE_HOW_TO}",
+            destination.name
+        ));
+        return run_command(logger, destination, dir, env, &["init", "-input=false"]).await;
+    }
+
+    match init_readonly(logger, destination, dir, env).await? {
+        ReadonlyInit::Done => Ok(()),
+        ReadonlyInit::Failed(code) => anyhow::bail!("terraform init failed: {code}"),
+        ReadonlyInit::LockDiffers if policy == LockFilePolicy::Require => anyhow::bail!(
+            "the committed {LOCK_FILE} lists other providers than this root uses (one \
+             missing, one it no longer needs, or a registry.terraform.io entry OpenTofu \
+             rewrites), and destination '{}' refuses to change it ({LOCK_FILE_POLICY_KEY} = \
+             \"require\"): {LOCK_FILE_HOW_TO}",
+            destination.name
+        ),
+        ReadonlyInit::LockDiffers => {
+            logger.log_stderr(&format!(
+                "forest: warning: the committed {LOCK_FILE} lists other providers than this \
+                 root uses (the init error above). Continuing with an init that rewrites it; \
+                 once destination '{}' sets {LOCK_FILE_POLICY_KEY} = \"require\", this release \
+                 fails here: {LOCK_FILE_HOW_TO}",
+                destination.name
+            ));
+            run_command(logger, destination, dir, env, &["init", "-input=false"]).await
+        }
+    }
 }
 
 async fn run_command(
@@ -1618,7 +2305,7 @@ async fn run_command(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stdout(&line);
             }
         });
@@ -1628,7 +2315,7 @@ async fn run_command(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", line);
+                tracing::debug!("terraform@1: {}", logger.mask(&line));
                 logger.log_stderr(&line);
             }
         });
@@ -1654,41 +2341,38 @@ async fn command(
     let exe = resolve_terraform_exe();
 
     let mut cmd = tokio::process::Command::new(exe);
+    cmd.env_clear().envs(inherited_env(std::env::vars()));
     cmd.current_dir(path)
         .env("NO_COLOR", "1")
         .env("TF_IN_AUTOMATION", "true")
         .env("TF_HTTP_LOCK_METHOD", "POST")
         .env("TF_HTTP_UNLOCK_METHOD", "POST")
         .env("TF_HTTP_USERNAME", "forest-terraform-v1")
+        .env("TF_HTTP_RETRY_MAX", "10")
+        .env("TF_HTTP_RETRY_WAIT_MAX", "30")
         .env("CI", "true");
     for (k, v) in tf_envs {
         cmd.env(k, v);
     }
 
     if let Some(cache) = plugin_cache_dir().await {
-        cmd.env("TF_PLUGIN_CACHE_DIR", cache)
-            .env("TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE", "true");
+        cmd.env("TF_PLUGIN_CACHE_DIR", cache);
     }
 
-    if let Ok(mirror_url) = std::env::var("FOREST_TERRAFORM_PROVIDER_MIRROR_URL") {
+    let bundled = std::env::var_os("FOREST_TERRAFORM_BUNDLED_PROVIDERS")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_dir());
+    let mirror_url = std::env::var("FOREST_TERRAFORM_PROVIDER_MIRROR_URL").ok();
+    if let Some(config) = provider_installation(bundled.as_deref(), mirror_url.as_deref()) {
         let cli_config = path.join(".terraformrc");
-        tokio::fs::write(
-            &cli_config,
-            format!(
-                "provider_installation {{\n  network_mirror {{\n    url = \"{mirror_url}\"\n  }}\n}}\n"
-            ),
-        )
-        .await
-        .ok();
+        tokio::fs::write(&cli_config, config).await.ok();
         cmd.env("TF_CLI_CONFIG_FILE", &cli_config);
     }
 
+    cmd.envs(destination_aws_env(destination, std::env::vars()));
     if let Some(aws_config) = write_aws_profile(path, destination).await {
         cmd.env("AWS_CONFIG_FILE", &aws_config)
-            .env("AWS_PROFILE", "forest")
-            .env_remove("AWS_ACCESS_KEY_ID")
-            .env_remove("AWS_SECRET_ACCESS_KEY")
-            .env_remove("AWS_SESSION_TOKEN");
+            .env("AWS_PROFILE", "forest");
     }
 
     if let Some(n) = parallelism(destination) {
@@ -1702,6 +2386,111 @@ async fn command(
     }
 
     cmd
+}
+
+/// Providers shipped in the forest-server image. Forest's own provider is one,
+/// so a project can manage its organisation through a terraform destination.
+const BUNDLED_PROVIDERS: &[&str] = &["registry.terraform.io/understory-io/forest"];
+
+/// The CLI configuration for provider installation: bundled providers come
+/// from the image's filesystem mirror, everything else from the network mirror
+/// or the registries.
+fn provider_installation(
+    bundled: Option<&std::path::Path>,
+    mirror_url: Option<&str>,
+) -> Option<String> {
+    if bundled.is_none() && mirror_url.is_none() {
+        return None;
+    }
+    let sources = BUNDLED_PROVIDERS
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut config = String::from("provider_installation {\n");
+    let exclude = match bundled {
+        Some(dir) => {
+            config.push_str(&format!(
+                "  filesystem_mirror {{\n    path    = \"{}\"\n    include = [{sources}]\n  }}\n",
+                dir.display()
+            ));
+            format!("\n    exclude = [{sources}]")
+        }
+        None => String::new(),
+    };
+    match mirror_url {
+        Some(url) => config.push_str(&format!(
+            "  network_mirror {{\n    url = \"{url}\"{exclude}\n  }}\n"
+        )),
+        None => config.push_str(&format!("  direct {{{exclude}\n  }}\n")),
+    }
+    config.push_str("}\n");
+    Some(config)
+}
+
+/// The part of forest-server's environment Terraform and its providers may
+/// see: system plumbing only, never credentials or configuration. A project's
+/// Terraform is code its authors control, so the database URL, keys and the
+/// server's own AWS identity stay out; a destination brings its own.
+fn inherited_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    const SYSTEM: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ];
+    vars.filter(|(k, _)| SYSTEM.contains(&k.as_str())).collect()
+}
+
+const CONTAINER_CREDENTIALS: &[&str] = &[
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
+/// AWS settings from the destination. The task's container credentials are
+/// passed only when the destination needs them: to assume its `aws_role_arn`
+/// without static keys, or when it opts into running as Forest's own identity
+/// with `aws_credentials = "server"`.
+fn destination_aws_env(
+    destination: &Destination,
+    server_env: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let get = |k: &str| {
+        destination
+            .metadata
+            .get(k)
+            .map(String::as_str)
+            .unwrap_or_default()
+    };
+    let mut env = Vec::new();
+    if !get("aws_region").is_empty() {
+        env.push(("AWS_REGION".to_string(), get("aws_region").to_string()));
+        env.push((
+            "AWS_DEFAULT_REGION".to_string(),
+            get("aws_region").to_string(),
+        ));
+    }
+    let assumes_with_task_role = !get("aws_role_arn").is_empty()
+        && (get("aws_access_key_id").is_empty() || get("aws_secret_access_key").is_empty());
+    if assumes_with_task_role || get("aws_credentials") == "server" {
+        env.extend(server_env.filter(|(k, _)| CONTAINER_CREDENTIALS.contains(&k.as_str())));
+    }
+    env
 }
 
 fn parallelism(destination: &Destination) -> Option<u32> {
@@ -1771,6 +2560,31 @@ impl DestinationEdge for TerraformV1Destination {
                 sensitive: false,
             },
             forest_models::MetadataFieldSchema {
+                name: "aws_credentials".into(),
+                label: "AWS credentials".into(),
+                description: "Set to \"server\" to let this destination's Terraform run as \
+                              forest-server's own AWS identity. Unset, it gets AWS credentials \
+                              only from aws_role_arn or its own keys."
+                    .into(),
+                required: false,
+                field_type: "text".into(),
+                default_value: String::new(),
+                sensitive: false,
+            },
+            forest_models::MetadataFieldSchema {
+                name: LOCK_FILE_POLICY_KEY.into(),
+                label: "Lock file".into(),
+                description: "\"require\": every Terraform root must commit a \
+                              .terraform.lock.hcl that init leaves unchanged, or the release \
+                              fails. \"warn\" (the default) reports a missing or mismatched \
+                              lock file in the release log and lets init resolve providers."
+                    .into(),
+                required: false,
+                field_type: "text".into(),
+                default_value: "warn".into(),
+                sensitive: false,
+            },
+            forest_models::MetadataFieldSchema {
                 name: "tf_parallelism".into(),
                 label: "Parallelism".into(),
                 description: "Number of concurrent resource operations (terraform -parallelism)."
@@ -1798,6 +2612,7 @@ impl DestinationEdge for TerraformV1Destination {
             logger.log_stdout("forest: applying the plan approved in this release's plan stage");
             return Ok(());
         }
+        self.refuse_without_approved_plan(release).await?;
 
         self.run_unplanned(logger, release, destination, Mode::Prepare)
             .await
@@ -1816,13 +2631,7 @@ impl DestinationEdge for TerraformV1Destination {
         let saved = self.plans.load(intent, dest).await?;
 
         if saved.is_empty() {
-            if self.plans.plan_stage_ran(intent, dest).await? {
-                anyhow::bail!(
-                    "this release's plan stage ran against this destination, but there is no saved \
-                     plan to apply (already applied, pruned, or made before forest#284). Refusing to \
-                     re-plan and apply something nobody approved — re-run the release"
-                );
-            }
+            self.refuse_without_approved_plan(release).await?;
 
             return self
                 .run_unplanned(logger, release, destination, Mode::Apply)
@@ -1832,11 +2641,54 @@ impl DestinationEdge for TerraformV1Destination {
 
         let result = self.apply_saved(logger, release, destination, saved).await;
 
-        if let Err(e) = self.plans.discard(intent, dest).await {
+        if self.keeps_plan_for_retry(&result).await {
+            logger.log_stdout(
+                "forest: keeping the saved plan: the apply was interrupted before it started \
+                 applying, and the retry applies it",
+            );
+        } else if let Err(e) = self
+            .plans
+            .discard_fenced(
+                intent,
+                dest,
+                release_jobs::current().map(|c| c.job).as_ref(),
+            )
+            .await
+        {
             tracing::warn!("could not discard applied plans: {e:#}");
         }
 
         result.context("terraform apply failed")
+    }
+
+    async fn remaining_changes(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Option<usize>> {
+        let (intent, dest) = (release.release_intent_id, release.destination_id);
+        let destroy = self.plans.intent_destroys(intent, dest).await?;
+        let env = self
+            .backend_env_clearing_stale_lock(logger, release, destination)
+            .await?;
+        let staged = self.stage(release, destination).await?;
+        let remaining = replan_roots(logger, destination, &env, &staged.dirs, destroy)
+            .await
+            .context("terraform plan after an interrupted apply failed")?;
+
+        if let Err(e) = self
+            .plans
+            .discard_fenced(
+                intent,
+                dest,
+                release_jobs::current().map(|c| c.job).as_ref(),
+            )
+            .await
+        {
+            tracing::warn!("could not discard the interrupted apply's plans: {e:#}");
+        }
+        Ok(Some(remaining))
     }
 
     async fn plan(
@@ -1968,6 +2820,51 @@ async fn write_aws_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_re_plan_counts_resource_and_output_changes_but_not_no_ops_or_reads() {
+        let plan = serde_json::json!({
+            "resource_changes": [
+                {"address": "aws_ecs_service.app", "change": {"actions": ["update"]}},
+                {"address": "aws_s3_bucket.logs", "change": {"actions": ["no-op"]}},
+                {"address": "data.aws_caller_identity.me", "change": {"actions": ["read"]}},
+                {"address": "aws_iam_role.task", "change": {"actions": ["delete", "create"]}}
+            ],
+            "output_changes": {
+                "url": {"actions": ["update"]},
+                "arn": {"actions": ["no-op"]}
+            }
+        });
+        assert_eq!(pending_changes(&plan), 3);
+        assert_eq!(pending_changes(&serde_json::json!({})), 0);
+    }
+
+    #[test]
+    fn provider_installation_is_left_to_terraform_without_a_mirror_or_bundle() {
+        assert_eq!(provider_installation(None, None), None);
+    }
+
+    #[test]
+    fn provider_installation_keeps_the_network_mirror_alone_when_nothing_is_bundled() {
+        assert_eq!(
+            provider_installation(None, Some("https://mirror.test/")).unwrap(),
+            "provider_installation {\n  network_mirror {\n    url = \"https://mirror.test/\"\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn provider_installation_takes_bundled_providers_from_the_image() {
+        let dir = std::path::Path::new("/usr/local/share/forest/terraform-providers");
+        assert_eq!(
+            provider_installation(Some(dir), None).unwrap(),
+            "provider_installation {\n  filesystem_mirror {\n    path    = \"/usr/local/share/forest/terraform-providers\"\n    include = [\"registry.terraform.io/understory-io/forest\"]\n  }\n  direct {\n    exclude = [\"registry.terraform.io/understory-io/forest\"]\n  }\n}\n"
+        );
+        assert!(
+            provider_installation(Some(dir), Some("https://mirror.test/"))
+                .unwrap()
+                .contains("  network_mirror {\n    url = \"https://mirror.test/\"\n    exclude = [\"registry.terraform.io/understory-io/forest\"]\n  }\n")
+        );
+    }
     use forest_models::DestinationType;
     use std::collections::HashMap;
 
@@ -1988,6 +2885,142 @@ mod tests {
                 description: String::new(),
                 fields: vec![],
             },
+        }
+    }
+
+    #[test]
+    fn the_lock_file_policy_defaults_to_warn_and_refuses_anything_unknown() {
+        let policy = |v: &[(&str, &str)]| lock_file_policy(&destination_with(v));
+        assert_eq!(policy(&[]).unwrap(), LockFilePolicy::Warn);
+        assert_eq!(
+            policy(&[("terraform_lock_file", "warn")]).unwrap(),
+            LockFilePolicy::Warn
+        );
+        assert_eq!(
+            policy(&[("terraform_lock_file", " require ")]).unwrap(),
+            LockFilePolicy::Require
+        );
+        assert!(policy(&[("terraform_lock_file", "required")]).is_err());
+    }
+
+    fn root_with_lock(lock: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.tf"),
+            "resource \"terraform_data\" \"x\" {}\n",
+        )
+        .unwrap();
+        if let Some(lock) = lock {
+            std::fs::write(dir.path().join(LOCK_FILE), lock).unwrap();
+        }
+        dir
+    }
+
+    /// Locks a provider the root does not use, which `init` would remove.
+    const STALE_LOCK: &str = r#"provider "registry.opentofu.org/hashicorp/random" {
+  version = "3.9.1"
+  hashes = [
+    "zh:0000000000000000000000000000000000000000000000000000000000000000",
+  ]
+}
+"#;
+
+    const REQUIRE: &[(&str, &str)] = &[("terraform_lock_file", "require")];
+
+    #[tokio::test]
+    async fn require_refuses_a_root_without_a_lock_file_before_terraform_runs() {
+        let root = root_with_lock(None);
+        let error = init(
+            &DestinationLogger::detached(),
+            &destination_with(REQUIRE),
+            root.path(),
+            &[],
+        )
+        .await
+        .expect_err("no lock file");
+
+        assert!(
+            format!("{error:#}").contains("has no .terraform.lock.hcl"),
+            "{error:#}"
+        );
+        assert!(!root.path().join(".terraform").exists(), "terraform ran");
+    }
+
+    #[tokio::test]
+    async fn require_fails_init_when_the_lock_file_does_not_match() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let root = root_with_lock(Some(STALE_LOCK));
+        let error = init(
+            &DestinationLogger::detached(),
+            &destination_with(REQUIRE),
+            root.path(),
+            &[],
+        )
+        .await
+        .expect_err("a lock init would change");
+
+        assert!(
+            format!("{error:#}").contains("lists other providers"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(LOCK_FILE)).unwrap(),
+            STALE_LOCK,
+            "the committed lock was changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_accepts_a_lock_file_init_leaves_alone() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let root = root_with_lock(Some("# no providers\n"));
+        init(
+            &DestinationLogger::detached(),
+            &destination_with(REQUIRE),
+            root.path(),
+            &[],
+        )
+        .await
+        .expect("a matching lock initialises");
+    }
+
+    #[tokio::test]
+    async fn the_deploy_stage_refuses_a_plan_lock_that_lists_other_providers() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = DestinationLogger::detached();
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+
+        let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
+        let (_, mut saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
+            .await
+            .expect("plan");
+        saved[0].lock_file = Some(STALE_LOCK.to_string());
+
+        let (apply_root, apply_dirs) = lay_out(state.path(), "approved");
+        stage_saved_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
+            .await
+            .expect_err("a lock the plan stage did not use");
+        assert_eq!(state_output(state.path()), None, "nothing was applied");
+    }
+
+    #[tokio::test]
+    async fn warn_lets_a_mismatched_or_missing_lock_file_through() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        for lock in [Some(STALE_LOCK), None] {
+            let root = root_with_lock(lock);
+            init(
+                &DestinationLogger::detached(),
+                &destination_with(&[]),
+                root.path(),
+                &[],
+            )
+            .await
+            .expect("warn never fails init over the lock file");
         }
     }
 
@@ -2196,6 +3229,21 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_drops_only_what_read_as_missing() {
+        let plan = serde_json::json!({
+            "resource_drift": [
+                {"address": "aws_iam_role.function", "change": {"actions": ["update"]}},
+                {"address": "aws_iam_role_policy.function", "change": {"actions": ["delete"]}}
+            ]
+        });
+        assert_eq!(
+            dropped_by_refresh(&plan),
+            vec!["aws_iam_role_policy.function"]
+        );
+        assert!(dropped_by_refresh(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
     fn one_destination_takes_exactly_one_terraform_root() {
         let dest = destination("dev/eu-west-1/core", "dev", "terraform");
         let root = std::path::PathBuf::from("/w/dev/a/forest/terraform@1");
@@ -2394,6 +3442,201 @@ output "o" {{
     }
 
     #[tokio::test]
+    async fn a_sensitive_value_in_the_plan_never_reaches_the_policy_plan() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dev/^dev/x$/forest/terraform@1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.tf"),
+            format!(
+                r#"
+terraform {{
+  backend "local" {{
+    path = "{}/terraform.tfstate"
+  }}
+}}
+
+resource "terraform_data" "x" {{
+  input = {{ password = sensitive("hunter2-policy-leak"), plain = "visible" }}
+}}
+"#,
+                state.path().display()
+            ),
+        )
+        .unwrap();
+        let dirs = vec![dir];
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .expect("plan");
+
+        let plan = reduce_saved_roots(&dest, &[], &dirs, &saved)
+            .await
+            .expect("reduce");
+
+        let stored = serde_json::to_string(&plan).unwrap();
+        assert!(!stored.contains("hunter2-policy-leak"), "{stored}");
+        assert_eq!(plan.summary.create, 1);
+        assert!(!plan.image_only);
+    }
+
+    fn server_env() -> Vec<(String, String)> {
+        [
+            ("PATH", "/usr/bin"),
+            ("HTTPS_PROXY", "http://proxy"),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "server-key"),
+            ("AWS_PROFILE", "server"),
+            (
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "/v2/credentials/x",
+            ),
+            ("TF_LOG", "info"),
+            ("TF_VAR_injected", "x"),
+            ("DATABASE_URL", "postgres://secret"),
+            ("FOREST_SERVICE_ACCOUNT_API_KEY", "secret"),
+            ("ACCESS_TOKEN_SECRET_KEY", "secret"),
+            ("S3_SECRET_KEY", "secret"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec()
+    }
+
+    fn names(env: Vec<(String, String)>) -> Vec<String> {
+        env.into_iter().map(|(k, _)| k).collect()
+    }
+
+    #[test]
+    fn terraform_inherits_system_plumbing_and_nothing_else() {
+        assert_eq!(
+            names(inherited_env(server_env().into_iter())),
+            ["PATH", "HTTPS_PROXY"]
+        );
+    }
+
+    #[test]
+    fn a_destination_without_aws_settings_gets_no_aws_identity() {
+        let dest = destination_with(&[]);
+        assert!(destination_aws_env(&dest, server_env().into_iter()).is_empty());
+    }
+
+    #[test]
+    fn a_destination_assuming_a_role_with_the_task_role_gets_the_container_credentials() {
+        let dest = destination_with(&[
+            ("aws_role_arn", "arn:aws:iam::1:role/r"),
+            ("aws_region", "eu-west-1"),
+        ]);
+        let env = destination_aws_env(&dest, server_env().into_iter());
+        assert!(env.contains(&("AWS_REGION".into(), "eu-west-1".into())));
+        assert_eq!(
+            names(env),
+            [
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_destination_with_its_own_keys_does_not_get_the_task_role() {
+        let dest = destination_with(&[
+            ("aws_role_arn", "arn:aws:iam::1:role/r"),
+            ("aws_access_key_id", "AKIAEXAMPLE"),
+            ("aws_secret_access_key", "secret"),
+        ]);
+        assert!(destination_aws_env(&dest, server_env().into_iter()).is_empty());
+    }
+
+    #[test]
+    fn running_as_the_server_identity_is_an_explicit_opt_in() {
+        let dest = destination_with(&[("aws_credentials", "server"), ("aws_region", "eu-west-1")]);
+        assert_eq!(
+            names(destination_aws_env(&dest, server_env().into_iter())),
+            [
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_projects_terraform_cannot_read_the_servers_database_url() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        assert!(
+            std::env::var("DATABASE_URL").is_ok(),
+            "the test environment sets DATABASE_URL"
+        );
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dev/^dev/x$/forest/terraform@1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.tf"),
+            r#"
+resource "terraform_data" "probe" {
+  provisioner "local-exec" {
+    command = "env > seen.env"
+  }
+}
+"#,
+        )
+        .unwrap();
+        let dirs = vec![dir.clone()];
+
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .expect("plan");
+        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+            .await
+            .expect("apply");
+
+        let seen = std::fs::read_to_string(dir.join("seen.env")).unwrap();
+        assert!(seen.lines().any(|l| l.starts_with("PATH=")));
+        assert!(
+            !seen.lines().any(|l| l.starts_with("DATABASE_URL=")),
+            "{seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_an_approved_plan_yields_its_changes_without_applying_them() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+
+        let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
+        let (_, saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
+            .await
+            .expect("plan");
+
+        let (apply_root, apply_dirs) = lay_out(state.path(), "approved");
+        let plans = stage_saved_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
+            .await
+            .expect("stage");
+
+        let evidence = change_evidence::classify(&plans);
+        assert_eq!(evidence.resources.len(), 1);
+        assert_eq!(evidence.resources[0].address, "terraform_data.x");
+        assert_eq!(evidence.resources[0].actions, vec!["create"]);
+        assert_eq!(
+            evidence.kind,
+            change_evidence::ChangeKind::Infrastructure,
+            "terraform_data is not a workload"
+        );
+        assert_eq!(state_output(state.path()), None, "staging applies nothing");
+    }
+
+    #[tokio::test]
     async fn a_plan_against_state_that_already_matches_is_saved_as_changing_nothing() {
         let _exe = TERRAFORM_EXE_LOCK.lock().await;
         require_terraform();
@@ -2586,6 +3829,194 @@ resource "local_file" "x" {{
         assert!(!file.exists());
     }
 
+    fn lay_out_config(main_tf: &str) -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dev/^dev/x$/forest/terraform@1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.tf"), main_tf).unwrap();
+        (root, vec![dir])
+    }
+
+    #[tokio::test]
+    async fn a_resource_that_reads_as_missing_after_the_apply_stays_in_state() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let file = managed.path().join("owned.txt");
+        let config = format!(
+            r#"
+terraform {{
+  backend "local" {{
+    path = "{state}/terraform.tfstate"
+  }}
+}}
+
+resource "local_file" "owned" {{
+  filename = "{file}"
+  content  = "forest"
+}}
+
+resource "terraform_data" "mover" {{
+  depends_on = [local_file.owned]
+  provisioner "local-exec" {{
+    command = "printf moved > {file}"
+  }}
+}}
+"#,
+            state = state.path().display(),
+            file = file.display()
+        );
+
+        let (root, dirs) = lay_out_config(&config);
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .unwrap();
+        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "moved");
+
+        let (root, dirs) = lay_out_config(&config);
+        let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+            .await
+            .unwrap();
+        assert!(
+            reports[0].drifted && reports[0].output.contains("local_file.owned"),
+            "the refresh did not drop local_file.owned, so the check still sees it: {}",
+            reports[0].output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_fails_after_a_successful_apply_does_not_fail_the_release() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let file = managed.path().join("applied.txt");
+        let config = format!(
+            r#"
+terraform {{
+  backend "local" {{
+    path = "{state}/terraform.tfstate"
+  }}
+}}
+
+resource "local_file" "applied" {{
+  filename = "{file}"
+  content  = "forest"
+}}
+
+resource "terraform_data" "break_providers" {{
+  depends_on = [local_file.applied]
+  provisioner "local-exec" {{
+    command = "rm -rf .terraform"
+  }}
+}}
+"#,
+            state = state.path().display(),
+            file = file.display()
+        );
+
+        let (root, dirs) = lay_out_config(&config);
+        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+            .await
+            .unwrap();
+        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+            .await
+            .expect("the apply succeeded, so a failed refresh after it only warns");
+        assert!(!dirs[0].join(".terraform").exists());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "forest");
+    }
+
+    /// The crowdin-sync case: changing an IAM role's inline policy leaves the
+    /// role's `inline_policy` stale in state. Run with LocalStack:
+    /// `FOREST_TEST_LOCALSTACK=http://127.0.0.1:4566 cargo test -- --ignored iam_policy`.
+    #[tokio::test]
+    #[ignore = "needs LocalStack IAM at FOREST_TEST_LOCALSTACK"]
+    async fn an_iam_policy_change_followed_by_a_drift_check_reports_no_drift() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let endpoint = std::env::var("FOREST_TEST_LOCALSTACK").expect("FOREST_TEST_LOCALSTACK");
+        let logger = test_logger().await;
+        let dest = destination_with(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let role = format!("forest-drift-{}", uuid::Uuid::new_v4().simple());
+        let config = |action: &str| {
+            format!(
+                r#"
+terraform {{
+  backend "local" {{
+    path = "{state}/terraform.tfstate"
+  }}
+  required_providers {{
+    aws = {{
+      source  = "hashicorp/aws"
+      version = "~> 6.40"
+    }}
+  }}
+}}
+
+provider "aws" {{
+  region                      = "eu-west-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+  endpoints {{
+    iam = "{endpoint}"
+    sts = "{endpoint}"
+  }}
+}}
+
+resource "aws_iam_role" "function" {{
+  name = "{role}"
+  assume_role_policy = jsonencode({{
+    Version   = "2012-10-17"
+    Statement = [{{ Effect = "Allow", Action = "sts:AssumeRole", Principal = {{ Service = "lambda.amazonaws.com" }} }}]
+  }})
+}}
+
+resource "aws_iam_role_policy" "function" {{
+  name = "function"
+  role = aws_iam_role.function.id
+  policy = jsonencode({{
+    Version   = "2012-10-17"
+    Statement = [{{ Effect = "Allow", Action = "{action}", Resource = "*" }}]
+  }})
+}}
+"#,
+                state = state.path().display(),
+            )
+        };
+
+        for action in ["logs:PutLogEvents", "logs:CreateLogStream"] {
+            let (root, dirs) = lay_out_config(&config(action));
+            let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
+                .await
+                .unwrap();
+            apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
+                .await
+                .unwrap();
+
+            let (root, dirs) = lay_out_config(&config(action));
+            let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+                .await
+                .unwrap();
+            assert!(
+                !reports[0].drifted,
+                "after applying {action}: {}",
+                reports[0].output
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_root_with_no_saved_plan_is_refused_before_anything_runs() {
         let logger = test_logger().await;
@@ -2622,6 +4053,24 @@ resource "local_file" "x" {{
         assert_eq!(
             root_key(root, &root.join("dev/^dev/.*$/forest/terraform@1")),
             "dev/^dev/.*$/forest/terraform@1"
+        );
+    }
+
+    #[test]
+    fn the_saved_plan_digest_does_not_depend_on_the_order_plans_are_listed_in() {
+        let plan = |dir: &str| SavedPlan {
+            work_dir: dir.into(),
+            plan: dir.as_bytes().to_vec(),
+            lock_file: None,
+            has_changes: true,
+        };
+        assert_eq!(
+            saved_plans_digest(&[plan("a"), plan("b")]),
+            saved_plans_digest(&[plan("b"), plan("a")])
+        );
+        assert_ne!(
+            saved_plans_digest(&[plan("a")]),
+            saved_plans_digest(&[plan("a"), plan("b")])
         );
     }
 }

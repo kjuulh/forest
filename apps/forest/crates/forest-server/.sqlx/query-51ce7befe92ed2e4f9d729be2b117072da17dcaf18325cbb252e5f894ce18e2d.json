@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT a.approver AS \"approver!\"\n           FROM policies p\n           JOIN release_intents ri ON ri.project_id = p.project_id\n           CROSS JOIN LATERAL jsonb_array_elements_text(\n               CASE WHEN jsonb_typeof(p.config->'approvers') = 'array'\n                    THEN p.config->'approvers' ELSE '[]'::jsonb END) AS a(approver)\n           WHERE ri.id = $1 AND p.enabled AND p.policy_type = 'approval'\n             AND p.config->>'target_environment' = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approver!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "51ce7befe92ed2e4f9d729be2b117072da17dcaf18325cbb252e5f894ce18e2d"
+}

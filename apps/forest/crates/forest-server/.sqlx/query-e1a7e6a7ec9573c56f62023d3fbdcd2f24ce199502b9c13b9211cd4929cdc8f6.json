@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO org_secret_values\n                       (organisation, name, version, key_provider, key_ref, wrapped_key, nonce, ciphertext, sealed_at)\n                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n                   ON CONFLICT (organisation, name) DO UPDATE SET\n                       version = EXCLUDED.version, key_provider = EXCLUDED.key_provider,\n                       key_ref = EXCLUDED.key_ref, wrapped_key = EXCLUDED.wrapped_key,\n                       nonce = EXCLUDED.nonce, ciphertext = EXCLUDED.ciphertext,\n                       sealed_at = EXCLUDED.sealed_at, reseal_retry_at = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e1a7e6a7ec9573c56f62023d3fbdcd2f24ce199502b9c13b9211cd4929cdc8f6"
+}

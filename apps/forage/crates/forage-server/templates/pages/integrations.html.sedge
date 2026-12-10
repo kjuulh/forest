@@ -2,7 +2,7 @@ use forage_ui::{AlertKind, components::{ActivePill, Flash, Icon, IntegrationCard
 use forage_ui::layouts::{OrgSettings, Shell};
 use forage_ui::org_settings::OrgSection;
 use crate::views::org_settings::{integration_href, integrations_href, message};
-props crate::views::org_settings::IntegrationsPage { chrome, org, error, integrations };
+props crate::views::org_settings::IntegrationsPage { chrome, org, error, integrations, event_sinks_available };
 
 <Shell chrome={chrome}>
   <OrgSettings org={org} section={OrgSection::Integrations}>
@@ -43,6 +43,9 @@ props crate::views::org_settings::IntegrationsPage { chrome, org, error, integra
         <IntegrationCard kind="webhook" name="Webhook" description="Send HTTP POST notifications to any URL when deployments happen. Supports HMAC-SHA256 payload signing and custom headers." href={Some(format!("{}/install/webhook", integrations_href(org)).as_str())} />
         <IntegrationCard kind="slack" name="Slack" description="Post deployment notifications directly to Slack channels. Rich formatting with release details, status, and quick links." href={Some(format!("{}/install/slack", integrations_href(org)).as_str())} />
         <IntegrationCard kind="github" name="GitHub organisation" description="Connect your GitHub organisation once to see which members' releases can be attributed to them for individual notifications." href={Some(format!("{}/install/github", integrations_href(org)).as_str())} />
+        {if *event_sinks_available {
+          <IntegrationCard kind="event_sink" name="Event sink" description="Send Forest integration events, such as completed deployments, to an operator-provided sink like Dash0, mapped with a small Rhai script." href={Some(format!("{}/install/event-sink", integrations_href(org)).as_str())} />
+        }}
         <IntegrationCard kind="discord" name="Discord" description="Send deployment updates to Discord channels via webhook. Includes embeds with release metadata and status." href={None} />
         <IntegrationCard kind="email" name="Email" description="Email notifications for deployment events. Configure recipients and digest frequency per project." href={None} />
       </div>

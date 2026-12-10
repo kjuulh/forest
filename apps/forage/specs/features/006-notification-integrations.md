@@ -249,7 +249,7 @@ Notification rules:
 - `SLACK_CLIENT_ID` — Slack app client ID
 - `SLACK_CLIENT_SECRET` — Slack app client secret (encrypted/from secrets manager)
 - `FORAGE_BASE_URL` — Base URL for OAuth callbacks (e.g., `https://forage.sh`)
-- `INTEGRATION_ENCRYPTION_KEY` — AES-256 key for encrypting integration configs at rest
+- `FORAGE_INTEGRATIONS_KMS_KEY_ID` — KMS key ARN; integration configs are sealed with per-row data keys it wraps. Without KMS, `INTEGRATION_CONFIG_KEY` (at least 32 random bytes). `INTEGRATION_ENCRYPTION_KEY` is legacy: it only reads XOR rows for re-sealing. See the decision "Forage integration configs are sealed with KMS envelope encryption"
 
 ### Webhook Delivery Format
 

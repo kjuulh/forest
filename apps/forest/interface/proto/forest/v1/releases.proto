@@ -224,6 +224,11 @@ message ReleaseStepState {
   optional string started_at = 8;
   optional string completed_at = 9;
   optional string error_message = 10;
+  // The step's current or last attempt. Absent until an interrupted step is
+  // retried; then 2 or 3.
+  optional int32 attempt = 11;
+  // Why each earlier attempt was interrupted, oldest first.
+  repeated string interruptions = 12;
 }
 
 message DestinationState {
@@ -275,6 +280,7 @@ enum PipelineRunStageType {
   PIPELINE_RUN_STAGE_TYPE_WAIT = 2;
   PIPELINE_RUN_STAGE_TYPE_PLAN = 3;
   PIPELINE_RUN_STAGE_TYPE_GATE = 4;
+  PIPELINE_RUN_STAGE_TYPE_POLICY = 5;
 }
 
 enum PipelineRunStageStatus {
@@ -287,6 +293,9 @@ enum PipelineRunStageStatus {
   PIPELINE_RUN_STAGE_STATUS_AWAITING_APPROVAL = 6;
   PIPELINE_RUN_STAGE_STATUS_AWAITING_SIGNAL = 7;
   PIPELINE_RUN_STAGE_STATUS_SUPERSEDED = 8;
+  // A stage on a policy route not taken. Not produced until routing is
+  // enforced.
+  PIPELINE_RUN_STAGE_STATUS_SKIPPED = 9;
 }
 
 message ApprovePlanStageRequest {
@@ -311,6 +320,41 @@ message GetPlanOutputResponse {
   string plan_output = 1;
   string status = 2;
   repeated PlanDestinationOutput outputs = 3;
+  // Unset when the stage names no approval policies or they have not run.
+  // Also served for a policy stage, with no plan outputs.
+  optional ApprovalPolicyDecision policy_decision = 4;
+}
+
+message ApprovalPolicyDecision {
+  // approve, require_human, deny or route.
+  string outcome = 1;
+  optional string route = 2;
+  string reason = 3;
+  // shadow: recorded, never acted on.
+  string mode = 4;
+  bool enforced = 5;
+  string decided_at = 6;
+  repeated ApprovalPolicyEvaluation evaluations = 7;
+  // A policy stage only: the route it takes (enforced) or would take
+  // (shadow); default_route for approve, unset for require_human or deny.
+  optional string stage_route = 8;
+}
+
+message ApprovalPolicyEvaluation {
+  // Empty for a policy stage with no plan stage before it.
+  string release_id = 1;
+  string destination_name = 2;
+  string policy = 3;
+  // Unset when the policy could not be loaded.
+  optional uint32 version = 4;
+  optional string hash = 5;
+  string input_digest = 6;
+  string outcome = 7;
+  optional string route = 8;
+  string reason = 9;
+  optional string error = 10;
+  uint64 duration_ms = 11;
+  repeated string log = 12;
 }
 
 message PlanDestinationOutput {

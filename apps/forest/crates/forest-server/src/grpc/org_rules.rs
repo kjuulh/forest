@@ -7,6 +7,7 @@ use tonic::Response;
 use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
+        approvers,
         event_bus::{EventBusState, EventPayload},
         org_rules::{
             OrgRuleSetInput, OrgRuleSetRecord, OrgRuleSetRegistryState,
@@ -14,6 +15,7 @@ use crate::{
             StoredOrgReleasePipelineRule as SvcOrgReleasePipelineRule,
             StoredOrgTriggerRule as SvcOrgTriggerRule, StoredProjectSelector as SvcProjectSelector,
         },
+        policy::ApprovalConfig,
         release_pipeline::{PipelineStages, StageConfig, StageDefinition},
     },
     state::State,
@@ -66,6 +68,7 @@ fn policy_from_proto(rule: OrgPolicyRule) -> anyhow::Result<SvcOrgPolicyRule> {
             serde_json::to_value(crate::services::policy::ApprovalConfig {
                 target_environment: c.target_environment,
                 required_approvals: c.required_approvals,
+                approvers: c.approvers,
             })?,
         ),
         (4, Some(org_policy_rule::Config::SupersedePending(c))) => (
@@ -120,6 +123,7 @@ fn policy_to_proto(rule: SvcOrgPolicyRule) -> OrgPolicyRule {
                     org_policy_rule::Config::ExternalApproval(ExternalApprovalConfig {
                         target_environment: c.target_environment,
                         required_approvals: c.required_approvals,
+                        approvers: c.approvers,
                     })
                 })
         }
@@ -196,16 +200,17 @@ fn stages_from_proto(proto_stages: Vec<PipelineStage>) -> anyhow::Result<Pipelin
             Some(pipeline_stage::Config::Wait(c)) => StageConfig::Wait {
                 duration_seconds: c.duration_seconds,
             },
-            Some(pipeline_stage::Config::Plan(c)) => StageConfig::Plan {
-                environment: c.environment,
-                auto_approve: c.auto_approve,
-                destroy: c.destroy,
-            },
+            Some(pipeline_stage::Config::Plan(c)) => {
+                crate::grpc::release_pipelines::plan_from_proto(&ps.id, c)?
+            }
             Some(pipeline_stage::Config::Gate(c)) => StageConfig::Gate {
                 requires: crate::grpc::release_pipelines::requirements_from_proto(c.requires),
                 timeout_seconds: c.timeout_seconds,
                 on_timeout: crate::grpc::release_pipelines::gate_timeout_from_proto(c.on_timeout),
             },
+            Some(pipeline_stage::Config::Policy(c)) => {
+                crate::grpc::release_pipelines::policy_from_proto(&ps.id, c)?
+            }
             None => anyhow::bail!("stage '{}' is missing a config", ps.id),
         };
         if stages
@@ -243,10 +248,20 @@ fn stages_to_proto(stages: PipelineStages) -> Vec<PipelineStage> {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policies,
+                    approval_policy_mode,
+                    approvers,
                 } => Some(pipeline_stage::Config::Plan(PlanStageConfig {
                     environment,
                     auto_approve,
                     destroy,
+                    approval_policy_mode:
+                        crate::grpc::release_pipelines::approval_policy_mode_to_proto(
+                            &approval_policies,
+                            approval_policy_mode,
+                        ),
+                    approval_policies,
+                    approvers,
                 })),
                 StageConfig::Gate {
                     requires,
@@ -260,6 +275,19 @@ fn stages_to_proto(stages: PipelineStages) -> Vec<PipelineStage> {
                             &on_timeout,
                         ),
                     },
+                )),
+                StageConfig::Policy {
+                    policies,
+                    routes,
+                    default_route,
+                    mode,
+                } => Some(pipeline_stage::Config::Policy(
+                    crate::grpc::release_pipelines::policy_to_proto(
+                        &policies,
+                        &routes,
+                        default_route.as_ref(),
+                        mode,
+                    ),
                 )),
             };
             PipelineStage {
@@ -348,6 +376,41 @@ fn split_rule_set(
     ))
 }
 
+#[allow(clippy::result_large_err)]
+async fn require_known_approvers(
+    db: &sqlx::PgPool,
+    organisation: &str,
+    policies: &[SvcOrgPolicyRule],
+    release_pipelines: &[SvcOrgReleasePipelineRule],
+) -> Result<(), tonic::Status> {
+    let approval_configs = policies
+        .iter()
+        .filter(|rule| rule.policy_type == "approval")
+        .map(|rule| {
+            serde_json::from_value::<ApprovalConfig>(rule.config.clone())
+                .map(|c| (format!("policy rule '{}'", rule.name), c.approvers))
+                .map_err(|e| tonic::Status::invalid_argument(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut owners: Vec<(String, &[String])> = approval_configs
+        .iter()
+        .map(|(owner, names)| (owner.clone(), names.as_slice()))
+        .collect();
+    for rule in release_pipelines {
+        owners.extend(
+            approvers::of_stages(&rule.stages)
+                .into_iter()
+                .map(|(stage, names)| {
+                    (
+                        format!("release pipeline rule '{}' {stage}", rule.name),
+                        names,
+                    )
+                }),
+        );
+    }
+    crate::grpc::release_pipelines::require_known_approvers(db, organisation, &owners).await
+}
+
 #[async_trait::async_trait]
 impl OrgRuleSetService for OrgRulesServer {
     async fn create_org_rule_set(
@@ -370,6 +433,8 @@ impl OrgRuleSetService for OrgRulesServer {
             authorize::OrgRole::Admin,
         )
         .await?;
+        require_known_approvers(&self.state.db, &organisation, &policies, &release_pipelines)
+            .await?;
 
         let rec = self
             .state
@@ -424,6 +489,8 @@ impl OrgRuleSetService for OrgRulesServer {
             authorize::OrgRole::Admin,
         )
         .await?;
+        require_known_approvers(&self.state.db, &organisation, &policies, &release_pipelines)
+            .await?;
 
         let rec = self
             .state

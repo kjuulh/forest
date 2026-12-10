@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE org_secrets\n                   SET description = $3, rotate_after_days = $4, stream_version = $5\n                   WHERE organisation = $1 AND name = $2 AND stream_version < $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2a617c5a08b7baa0fc1498b899a8065fd9dae73586d2113166b954c4b83f7958"
+}

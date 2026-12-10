@@ -1,7 +1,7 @@
 use anyhow::Context;
-use drop_queue::DropQueue;
 use mire::EventStore;
 use sqlx::PgPool;
+use tokio_util::task::TaskTracker;
 
 async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
     if let Ok(creds) = std::env::var("NATS_CREDS") {
@@ -45,10 +45,11 @@ async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
 pub struct State {
     pub db: PgPool,
     pub nats: async_nats::Client,
-    pub drop_queue: DropQueue,
+    pub temp_cleanup: TaskTracker,
     pub event_store: EventStore,
     pub object_store: crate::object_store::ObjectStore,
     pub dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
+    pub secret_store: crate::secrets::SecretStore,
 
     pub config: Config,
 }
@@ -69,13 +70,23 @@ pub struct Config {
 
     pub service_account_token_hash: Option<Vec<u8>>,
 
+    /// SHA-256 of the token a remote runner must present to RegisterRunner.
+    /// None refuses every registration, which leaves releases to the
+    /// in-process executor.
+    pub runner_token_hash: Option<Vec<u8>>,
+
     pub registration_email_domain_regex: Option<regex::Regex>,
 
     pub require_email_verification: bool,
 
     pub web_app_url: Option<String>,
 
+    pub assertions: crate::assertions::AssertionSettings,
+
     pub password_hashing: PasswordHashing,
+
+    /// None leaves the secret store off: its RPCs fail with FailedPrecondition.
+    pub secret_keys: Option<crate::secrets::KeyConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,6 +133,14 @@ async fn connect_pool() -> anyhow::Result<sqlx::PgPool> {
 }
 
 impl State {
+    pub fn event_sinks(&self) -> crate::event_sinks::EventSinkStore {
+        crate::event_sinks::EventSinkStore::new(
+            self.db.clone(),
+            self.event_store.clone(),
+            self.secret_store.clone(),
+        )
+    }
+
     pub async fn new(config: Config) -> anyhow::Result<Self> {
         let pool = connect_pool().await?;
 
@@ -147,13 +166,20 @@ impl State {
                 .context("failed to initialize DNS resolver")?,
         );
 
+        let secret_store = crate::secrets::SecretStore::new(
+            pool.clone(),
+            event_store.clone(),
+            config.secret_keys.clone(),
+        );
+
         Ok(Self {
-            db: pool,
+            db: pool.clone(),
             nats,
-            drop_queue: DropQueue::new(),
+            temp_cleanup: TaskTracker::new(),
             event_store,
             object_store,
             dns_resolver,
+            secret_store,
             config,
         })
     }
@@ -181,13 +207,20 @@ impl State {
         let object_store = crate::object_store::ObjectStore::from_env()
             .context("failed to initialize S3 object store")?;
 
+        let secret_store = crate::secrets::SecretStore::new(
+            pool.clone(),
+            event_store.clone(),
+            config.secret_keys.clone(),
+        );
+
         Ok(Self {
-            db: pool,
+            db: pool.clone(),
             nats,
-            drop_queue: DropQueue::new(),
+            temp_cleanup: TaskTracker::new(),
             event_store,
             object_store,
             dns_resolver,
+            secret_store,
             config,
         })
     }
@@ -209,10 +242,13 @@ mod tests {
             replica_gone_after: crate::replicas::DEFAULT_GONE_AFTER,
             refresh_token_secret_key: b"test-refresh-token-secret-key32b".to_vec(),
             service_account_token_hash: None,
+            runner_token_hash: None,
             registration_email_domain_regex: None,
             require_email_verification: false,
             web_app_url: None,
+            assertions: Default::default(),
             password_hashing: PasswordHashing::InsecureFastForTests,
+            secret_keys: None,
         }
     }
 

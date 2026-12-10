@@ -1,0 +1,12 @@
+*
+!apps/
+!apps/forage/
+!apps/forage/**
+**/target/
+**/.env
+**/.env.*
+**/.git/
+**/.jj/
+**/node_modules/
+**/.claude/
+**/Dockerfile

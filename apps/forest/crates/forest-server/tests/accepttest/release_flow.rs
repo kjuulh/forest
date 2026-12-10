@@ -214,13 +214,13 @@ async fn test_two_annotations_of_one_artifact_both_list_its_destinations() -> an
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_reaped_release_announces_its_failure() -> anyhow::Result<()> {
-    let (given, when, then) = testcase::<ReleaseFlowData>().await?;
+    let (given, _when, then) = testcase::<ReleaseFlowData>().await?;
 
     let suffix = uuid::Uuid::now_v7();
     let org = format!("test-org-{suffix}");
     let dest = format!("reap-dest-{suffix}");
     let env = format!("reap-env-{suffix}");
-    given
+    let given = given
         .a_registered_user()
         .await
         .an_organisation(&org)
@@ -233,26 +233,53 @@ async fn test_a_reaped_release_announces_its_failure() -> anyhow::Result<()> {
         .await
         .an_annotated_release()
         .await;
-    let when = when
-        .release_is_triggered()
-        .await?
-        .release_reaches_terminal_state()
-        .await?;
 
+    // Built straight as RUNNING with a stale heartbeat: a scheduler claims
+    // only QUEUED releases, and with no release job the job watchdog does
+    // not own it either, so only a reaper can end or announce it.
     let fixture = then.fixture();
-    let artifact_id: uuid::Uuid = when.data().artifact_id.parse()?;
-    sqlx::query(
-        "UPDATE release_states
-         SET status = 'RUNNING', last_heartbeat_at = now() - interval '10 minutes'
-         WHERE artifact_id = $1",
-    )
-    .bind(artifact_id)
-    .execute(&fixture.db)
-    .await?;
+    let artifact_id: uuid::Uuid = given.data().artifact_id.parse()?;
+    let (annotation_id, project_id): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT id, project_id FROM annotations WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .fetch_one(&fixture.db)
+            .await?;
+    let destination_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM destinations WHERE organisation = $1 AND name = $2")
+            .bind(&org)
+            .bind(&dest)
+            .fetch_one(&fixture.db)
+            .await?;
     sqlx::query("DELETE FROM notifications WHERE organisation = $1")
         .bind(&org)
         .execute(&fixture.db)
         .await?;
+    let intent_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO release_intents (id, artifact, annotation_id, project_id, status)
+         VALUES ($1, $2, $3, $4, 'ACTIVE')",
+    )
+    .bind(intent_id)
+    .bind(artifact_id)
+    .bind(annotation_id)
+    .bind(project_id)
+    .execute(&fixture.db)
+    .await?;
+    let release_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO release_states (
+             release_id, release_intent_id, project_id, destination_id, artifact_id, status,
+             runner_id, assigned_at, started_at, last_heartbeat_at
+         ) VALUES ($1, $2, $3, $4, $5, 'RUNNING', 'in-process', now() - interval '10 minutes',
+                   now() - interval '10 minutes', now() - interval '10 minutes')",
+    )
+    .bind(release_id)
+    .bind(intent_id)
+    .bind(project_id)
+    .bind(destination_id)
+    .bind(artifact_id)
+    .execute(&fixture.db)
+    .await?;
 
     forest_server::release_reaper::ReleaseReaper::new(
         &fixture.state,
@@ -261,11 +288,22 @@ async fn test_a_reaped_release_announces_its_failure() -> anyhow::Result<()> {
     .reap()
     .await?;
 
-    let failed: Vec<(String, String)> =
-        sqlx::query_as("SELECT notification_type, body FROM notifications WHERE organisation = $1")
-            .bind(&org)
-            .fetch_all(&fixture.db)
-            .await?;
+    // Another test's reaper may reap this release first and announce it a
+    // moment later. The transition guard lets only one reaper fail it, and a
+    // reaper announces only the failure it recorded.
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for _ in 0..100 {
+        failed = sqlx::query_as(
+            "SELECT notification_type, body FROM notifications WHERE organisation = $1",
+        )
+        .bind(&org)
+        .fetch_all(&fixture.db)
+        .await?;
+        if !failed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(
         failed.len(),
         1,
@@ -273,6 +311,27 @@ async fn test_a_reaped_release_announces_its_failure() -> anyhow::Result<()> {
     );
     assert_eq!(failed[0].0, "RELEASE_FAILED");
     assert!(failed[0].1.contains("heartbeat lost"), "{}", failed[0].1);
+
+    let (status, error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error_message FROM release_states WHERE release_id = $1")
+            .bind(release_id)
+            .fetch_one(&fixture.db)
+            .await?;
+    assert_eq!(status, "FAILED");
+    assert!(
+        error
+            .unwrap_or_default()
+            .starts_with("release heartbeat lost"),
+        "reaped, not ended another way"
+    );
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM release_events
+         WHERE release_id = $1 AND event_type = 'release.failed'",
+    )
+    .bind(release_id)
+    .fetch_one(&fixture.db)
+    .await?;
+    assert_eq!(failures, 1, "the release failed exactly once");
 
     Ok(())
 }

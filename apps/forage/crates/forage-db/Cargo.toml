@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+mire.workspace = true
 forage-core = { path = "../forage-core" }
 anyhow.workspace = true
 sqlx.workspace = true
@@ -15,3 +16,14 @@ serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 moka.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+base64 = "0.22"
+tokio = { workspace = true, features = ["sync"] }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

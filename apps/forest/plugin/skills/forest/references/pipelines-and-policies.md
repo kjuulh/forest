@@ -32,6 +32,7 @@ forest project policy evaluate -o <org> -p <project> --target-environment prod -
 Read what they actually do, not their names:
 
 - **A trigger with `--use-pipeline` ignores its own `--env`/`--dest` and runs every stage of the pipeline.** `trigger list` still shows `environments: dev`. A trigger named `deploy-dev` therefore reaches prod if the pipeline has a prod stage. This was reproduced: it ran `deploy-dev`, parked `plan-prod`, and deployed prod after approval.
+- **A destroy plan stage** prints as `plan(<env>, destroy)` in `pipeline list` after v0.3.21. Older CLIs print it as plain `plan(<env>)`, so on those read `destroy` from the stages JSON (or the Terraform that made the pipeline) before releasing.
 - **Every regex is unanchored.** Trigger patterns (`--branch`, `--title`, `--author`, `--commit-message`, `--source-type`) and policy `--branch-pattern` are tested with "contains". `--branch main` fires for `feature/maintenance`; write `^main$`. A trigger pattern whose field is missing on the annotation does not match.
 - **`policy evaluate` is a partial diagnostic, not release approval.** It has no artifact selector: soak describes the latest successful deploy of **any artifact**, not the artifact you intend to release. A PASS does not prove that artifact has soaked, and an unrelated newer deploy can produce a FAIL. It also exits 0 with `[FAIL]` lines, so neither its exit status nor a PASS is an automation gate. The server evaluates the actual artifact when releasing it.
 
@@ -50,9 +51,10 @@ forest project pipeline create -o <org> -p <project> --name rollout --stages-jso
 | Type | Fields |
 |---|---|
 | `deploy` | `environment` |
-| `plan` | `environment`, `auto_approve` (default false: parks for approval), `destroy` (default false; can't be combined with `auto_approve`) |
+| `plan` | `environment`, `auto_approve` (default false: parks for approval), `destroy` (default false; can't be combined with `auto_approve`), after v0.3.21 `approval_policies` (org policy names, shadow only; see below) and `approvers` (see Approval) |
 | `wait` | `duration_seconds` |
 | `gate` | `requires: [{signal, in: [...]}]`, `timeout_seconds`, `on_timeout: "fail" \| "proceed"` |
+| `policy` | after v0.3.21: `policies` (1-16 org policy names), `routes` (`{"<route>": ["<stage>", ...]}`), `default_route` (required with `routes`), `mode` (`shadow` only); see below |
 
 `depends_on` builds a DAG. Cycles and unknown dependencies are refused, and a failed stage cancels what depends on it. `--stages-file` reads the same JSON from a file, and `pipeline update` and `pipeline delete` exist. For `forest/terraform@1`, the deploy stage applies exactly the plan that was approved. On the Gitea fork server after dc877a6, a `forest/generic@1` destination with a plan-sealing provider (grund) waits like terraform, so a plan never overlaps another release's deploy. A deploy the provider reports as a stale plan is superseded when a later active (or already deployed) release targets the destination, and otherwise replans once. A burst still deploys every release in turn unless a `supersede_pending` policy covers the environment. At dispatch, an older generic deploy is superseded once a newer release has deployed to the destination, and waits while a newer deploy is still queued or running (`same_branch_only` respected), so a soak backlog never lands older artifacts over newer ones. A rollback is a new release of the older artifact. See [pipelines](../../../../docs/docs/concepts/pipelines.md).
 
@@ -65,6 +67,8 @@ forest release show <slug> -o <org> -p <project>        # read the plan output f
 forest release approve <slug> -o <org> -p <project> [--stage plan-prod]
 forest release reject  <slug> -o <org> -p <project> -r "<what to change>"
 ```
+
+After v0.3.21 a plan stage can name `approvers`: `"plan-prod": {"type": "plan", "environment": "prod", "approvers": ["kjuulh", "admins"]}`. Each entry is the username of a current member of the project's organisation, or `admins` (the org admins when the stage parks). An unknown name, a duplicate or a blank entry is refused on save (`stage 'plan-prod' names approver 'ghost', which is not a member of organisation '<org>'; an approver is a member's username or 'admins'`). Names match exactly, case included. Someone who leaves later is skipped and releases keep running, but every later save of that pipeline, policy or preset (CLI, Forage, Terraform apply) is refused until the name is removed. It decides who is **told**, never who may approve: any member still can. Nothing is sent to approvers yet; the notifications come in a later change. `pipeline list` prints them as `plan(prod, approvers kjuulh+admins)`. An older server drops the field silently, so check `pipeline list` shows it.
 
 Approving changes real infrastructure, so it is the user's decision. Show them the plan; never approve on your own initiative. After approval the coordinator activates the next stage on its next sweep; follow with `forest release show <slug> --follow`.
 
@@ -84,6 +88,8 @@ forest project policy create -o <org> -p <project> --name prod-main-only \
   --type branch_restriction --target-environment prod --branch-pattern '^main$'
 forest project policy create -o <org> -p <project> --name soak \
   --type soak_time --source-environment dev --target-environment prod --duration 3600
+forest project policy create -o <org> -p <project> --name prod-approval \
+  --type approval --target-environment prod --required-approvals 1 --approver kjuulh --approver admins
 ```
 
 | Type | Server with the v0.3.17 change | Older server (v0.3.16 and before) |
@@ -92,7 +98,7 @@ forest project policy create -o <org> -p <project> --name soak \
 | `soak_time` | source and target must differ (on the Gitea fork after dc877a6, a self-referential soak is refused; it would park every release forever); only a successful **deploy** of the **same artifact** to the source env counts; never deployed there means not soaked; direct releases wait `QUEUED`, stages wait | the scheduler counts any artifact's success; pipelines count this artifact but include plan steps; no source success at all passes |
 | policy evaluation error | fails closed: release refused, trigger blocked, queued release held | treated as "no policies" |
 | `supersede_pending` | newer pending releases replace older ones for the target (`--same-branch-only` to narrow); after v0.3.18 plans only replace plans and deploys only deploys, and a newer terraform plan supersedes an older plan still awaiting approval | same |
-| approval (server-side; the CLI can't create it) | pipelines only | same |
+| `approval` (after v0.3.21 the CLI creates and updates it: `--type approval` or `external_approval`, `--target-environment`, `--required-approvals` (default 1 on create, required on update), `--approver` repeatable; older CLIs can't) | pipelines only; `approvers` follow the plan stage's rules (members or `admins`, checked on save, tell rather than restrict), and `policy update --type approval` replaces the whole config, so pass `--required-approvals` and every `--approver` again | same |
 
 Since v0.3.17, an applicable branch restriction also rejects absent, empty or whitespace-only branch metadata, even with a permissive pattern. This is a compatibility change from older servers that skipped restrictions when no branch was recorded. The server does not invent provenance from a checkout or default branch, or rewrite historical annotations; projects without an applicable restriction are unchanged.
 
@@ -100,7 +106,27 @@ The v0.3.17 `create` detection also leaves a detached checkout's branch unset in
 
 Missing same-artifact source deployment remains a `QUEUED` prerequisite, not approval and not a deadline. Since v0.3.17, `release show` and project release status expose the current artifact-specific blocker on queued steps and ready pending plan/deploy stages. A plan or another artifact's source deploy does not clear it; source success, policy changes and assignment are reflected on the next status read, without storing stale policy errors. A blocker alone is not a failed release. If evaluation fails, status reports that it cannot evaluate policies rather than implying approval. Soak measures time since the deploy succeeded, not whether the service stayed healthy, so review dev health at approval.
 
-`--force` never bypasses a policy. A forced release behind an unmet soak simply stays `QUEUED`. Older docs show `--branch` and `--environment` on these commands, and an `external_approval` type with `--required-approvals`; the real flags are `--branch-pattern` and `--target-environment`.
+`--force` never bypasses a policy. A forced release behind an unmet soak simply stays `QUEUED`. Older docs show `--branch` and `--environment` on these commands; the real flags are `--branch-pattern` and `--target-environment`. `--type approval` (alias `external_approval`) with `--required-approvals` exists only after v0.3.21.
+
+## Release decision policies (after v0.3.21)
+
+Detect: `forest --help` lists `policy`. `forest policy` (alias `policies`) stores an organisation's **release decision policies**: Rhai scripts that return approve, require_human, deny or a route for a release and its redacted plan. They are not the guardrails of `forest project policy`, which work as above. **They never approve, park or deny anything yet**: plan approval stays manual or `auto_approve`.
+
+A plan stage may name them: `"plan-prod": {"type": "plan", "environment": "prod", "approval_policies": ["image-only"]}`. Shadow mode only (`approval_policy_mode: "enforce"` is refused): once the stage's plans succeed, the server evaluates them once per destination release, records the combined decision, and the stage parks or auto-approves exactly as without them. A missing or retired policy, an error or a destroy plan records `require_human`. `release show` prints `policy (shadow): would approve — <reason> [image-only@v3 sha256:…]` under the plan stage (`-v` adds per-policy lines). A "would approve" is not an approval: still show the user the plan before `release approve`. An older server drops the field silently, so check `release show` prints a policy line before relying on it. After v0.3.21 the Terraform provider and Forage's pipeline editor keep the field; older providers refuse it, and an apply from one drops policies set through the CLI.
+
+A pipeline may also have a `policy` stage (after v0.3.21): `"decide": {"type": "policy", "policies": ["route-by-change"], "depends_on": ["deploy-dev"], "routes": {"via-staging": ["deploy-staging"], "skip-staging": ["plan-prod"]}, "default_route": "via-staging"}`. Each routed stage must depend on `decide`, every stage depending on it must be on exactly one route, route names are `a-z0-9-`, and `mode: "enforce"` is refused. Shadow only: it succeeds as soon as its dependencies do and **every stage after it runs**, whatever the policies say, including a deny. The policies run once against the most recent plan stage before it (none: no plan) and record the route they would take. `release show` prints `policy stage (shadow): would route via-staging — <reason> [route-by-change@v2 sha256:…]` under it. Never describe a route as taken or a stage as skipped because of it. An older server refuses the stage (`missing a config`), before v0.3.21 Forage and the Terraform provider can't express it (after it the provider can, and Forage's editor keeps it unchanged on save but can't edit it), and rolling the server back below this version stalls active intents that have one: let them finish or cancel them first.
+
+```bash
+forest policy test <script.rhai> --fixtures <dir>          # local only, never contacts a server; exit 1 when a fixture fails
+forest policy publish -o <org> --name <name> --file <script.rhai>   # human org Admin (not an app token); compiles first; same content = no new version; max 200 versions
+forest policy list -o <org>
+forest policy show -o <org> --name <name> [--version <n>]    # script on stdout, metadata on stderr
+forest policy retire -o <org> --name <name>                 # org Admin; versions stay readable
+```
+
+- Names: 1–63 of `a-z`, `0-9`, `-`, starting with a letter or digit. Scripts: at most 32 KiB, must compile.
+- A fixture is one JSON file: `{"release": {...}, "terraform_plan": <terraform show -json>?, "expect": {"outcome": "approve"}}`. Only the outcome is compared. Forest's `image-only` policy and its fixtures are in `apps/forest/crates/forest-policy/fixtures/`.
+- Run `forest policy test` before `publish`: the server checks only that the script compiles, not your fixtures. Publish and retire act on shared org config; confirm with the user first.
 
 ## Setup and approval guardrails
 
@@ -111,3 +137,12 @@ Missing same-artifact source deployment remains a `QUEUED` prerequisite, not app
 5. Before approving prod, check the annotation's branch/SHA, the exact artifact's successful dev deploy and elapsed time, and the saved plan. Missing evidence means stop, not `--force` or `-d`. Follow the **deploy** stage and verify the running revision ([releases.md](releases.md#proving-a-deployment)).
 
 All of these commands change shared configuration. Propose the exact commands and let the user approve them.
+
+## Presets
+
+An organisation rule set (a preset) gives every project whose `project.metadata.tags` include all of its selector's tags the preset's triggers, pipelines and policies, as ordinary project resources. Check for them before adding a trigger or pipeline by hand: the project may only need a tag in `forest.cue`.
+
+- Tags reach Forest with `forest publish`, and with `forest release annotate` before the release is recorded (forest CLI since v0.3.20; older CLIs sync only on publish). Removing a tag removes the preset's resources.
+- Override (forest-server since v0.3.20): editing or disabling a preset's resource on the project makes it the project's own, and the preset stops updating it. Deleting the project's copy brings the preset's back at once. A resource the project made itself before taking the tag is already an override. On older servers a preset overwrote edits on its next change.
+- To opt one project out of one preset resource, disable it; deleting an unedited one only recreates it. To leave a preset, remove the tag.
+- Presets are org configuration: change them where the org manages them (Understory: `infrastructure-forest`), and confirm with the user first.

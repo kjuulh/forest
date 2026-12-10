@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.username\n           FROM users u\n           JOIN organisation_members m ON m.user_id = u.id\n           JOIN organisations o ON o.id = m.organisation_id\n           WHERE o.name = $1 AND u.username = ANY($2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "username",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "username"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9cd0deb13ad90ca3e1eedcaa0b64463fc58ced9656251aca56d3bd3560eb60c2"
+}
