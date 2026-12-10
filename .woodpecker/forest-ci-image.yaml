@@ -1,8 +1,7 @@
 # Build + push the amd64 forest-ci plugin image. Woodpecker deploy jobs run
 # on the amd64 homelab runner; CLI release binaries remain multi-architecture.
 #
-# Triggered on every push to the fork's rolling head. The cost is low
-# (~1 min: just curl + apt), so we don't gate on path changes.
+# The deploy workflow consumes the CLI built from this exact commit.
 #
 # Required woodpecker secrets:
 #   registry_token — token with package:write on git.kjuulh.io/kjuulh
@@ -19,6 +18,15 @@ labels:
 
 
 steps:
+  build-cli:
+    image: rust:1.100-trixie
+    environment:
+      SQLX_OFFLINE: "true"
+      FOREST_BUILD_COMMIT: ${CI_COMMIT_SHA}
+    commands:
+      - cargo build --manifest-path apps/forest/Cargo.toml --release --locked -p forest
+      - install -m 0755 apps/forest/target/release/forest apps/forest-ci/forest
+
   build-and-push:
     image: woodpeckerci/plugin-docker-buildx:5
     settings:
