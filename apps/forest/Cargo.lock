@@ -906,7 +906,7 @@ dependencies = [
 [[package]]
 name = "canopy-otel"
 version = "0.1.0"
-source = "git+https://github.com/understory-io/canopy-util-rs#c05daad05ecf59712b8bf9f5c9afe833d32134cc"
+source = "git+https://github.com/understory-io/canopy-util-rs?rev=c05daad05ecf59712b8bf9f5c9afe833d32134cc#c05daad05ecf59712b8bf9f5c9afe833d32134cc"
 dependencies = [
  "anyhow",
  "opentelemetry",
@@ -1924,6 +1924,8 @@ dependencies = [
  "hickory-resolver",
  "hmac 0.12.1",
  "http 1.4.0",
+ "http-body 1.0.1",
+ "http-body-util",
  "indexmap",
  "inquire",
  "jwt",
@@ -1933,6 +1935,10 @@ dependencies = [
  "nostatus",
  "notmad 0.15.0",
  "noworkers",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
  "petname",
  "proptest",
  "prost",
@@ -1960,6 +1966,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
  "zeroize",

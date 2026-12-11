@@ -76,6 +76,7 @@ impl GrpcServer {
         tracing::info!("serving grpc on {}", self.host);
 
         let layer = tower::ServiceBuilder::new()
+            .option_layer(telemetry::RpcTelemetry::from_env())
             .layer(log_layer::LogMiddlewareLayer::default())
             .layer(auth_layer::AuthMiddlewareLayer::new(self.state.clone()))
             .into_inner();
@@ -83,7 +84,6 @@ impl GrpcServer {
         let (_health_reporter, health_service) = tonic_health::server::health_reporter();
 
         tonic::transport::Server::builder()
-            .trace_fn(|_request| tracing::info_span!("grpc"))
             .layer(layer)
             .add_service(health_service)
             .add_service(StatusServiceServer::new(StatusServer {
@@ -189,6 +189,7 @@ impl GrpcServer {
 
 mod auth_layer;
 mod log_layer;
+mod telemetry;
 
 impl notmad::Component for GrpcServer {
     fn info(&self) -> notmad::ComponentInfo {

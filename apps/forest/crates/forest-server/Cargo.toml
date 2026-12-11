@@ -36,6 +36,7 @@ tonic.workspace = true
 tonic-health.workspace = true
 tower.workspace = true
 http.workspace = true
+http-body = "1"
 thiserror.workspace = true
 
 serde = { version = "1.0.197", features = ["derive"] }
@@ -73,7 +74,10 @@ rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustl
 tar = "0.4"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 
-canopy-otel = { git = "https://github.com/understory-io/canopy-util-rs", version = "0.1.0" }
+canopy-otel = { git = "https://github.com/understory-io/canopy-util-rs", rev = "c05daad05ecf59712b8bf9f5c9afe833d32134cc" }
+opentelemetry = "0.31"
+opentelemetry_sdk = "0.31"
+tracing-opentelemetry = "0.32"
 
 [dev-dependencies]
 tempfile = "3"
@@ -85,3 +89,7 @@ proptest = "1.11"
 uuid = { version = "1.7.0", features = ["v7"] }
 sqlx.workspace = true
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+http-body-util = "0.1"
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "metrics", "trace"] }
+opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "metrics", "trace"] }
+tokio = { workspace = true, features = ["test-util"] }

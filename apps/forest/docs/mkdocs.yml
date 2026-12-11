@@ -92,6 +92,7 @@ nav:
       - Configuration Files: reference/configuration-files.md
       - Approvals: reference/approvals.md
       - Integration Events: reference/integration-events.md
+      - RPC Telemetry: reference/rpc-telemetry.md
       - Organisation Secrets: reference/organisation-secrets.md
       - Release Decision Policies: reference/release-decision-policies.md
   - Architecture:

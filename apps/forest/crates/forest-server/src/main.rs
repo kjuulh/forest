@@ -5,6 +5,17 @@ async fn main() -> anyhow::Result<()> {
     forest_server::tls::install_crypto_provider();
 
     dotenvy::dotenv().ok();
+    let _otel = if std::env::var("OTEL_SERVICE_NAME").is_ok() {
+        Some(canopy_otel::init())
+    } else {
+        init_stdout()?;
+        None
+    };
+
+    forest_server::cli::execute().await
+}
+
+fn init_stdout() -> anyhow::Result<()> {
     let log_level = std::env::var("LOG_LEVEL");
 
     match log_level.as_ref().map(|r| r.as_str()) {
@@ -36,8 +47,6 @@ async fn main() -> anyhow::Result<()> {
                 .init();
         }
     }
-
-    forest_server::cli::execute().await?;
 
     Ok(())
 }

@@ -183,6 +183,8 @@ group holds one pending job).
 A change to `deploy-ecs.yml` alone builds nothing, so it takes effect with
 the next build.
 
+For server-side status and latency in Dash0, see the [RPC telemetry reference](apps/forest/docs/docs/reference/rpc-telemetry.md).
+
 Every prod deploy deploys the same digest to dev first. dev was manual until
 DATA-668 and drifted far enough that tightening a health check against a prod-verified image
 took dev out of rotation — the images were simply older there.
