@@ -1422,18 +1422,24 @@ impl ReleaseService for ReleaseServer {
             .context("get release intent states")
             .to_internal_error()?;
 
+        let release_ids: Vec<Uuid> = results
+            .iter()
+            .flat_map(|(_, steps)| steps.iter().map(|step| step.release_id))
+            .collect();
+        let mut requeues = if release_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            event_store
+                .requeues(&release_ids)
+                .await
+                .to_internal_error()?
+        };
+
         let mut policy_blockers = PolicyBlockerCache::new();
         let mut release_intents = Vec::with_capacity(results.len());
         for (intent, steps) in results {
             let mut stages =
                 intent_to_stage_states(&self.state, &intent, &mut policy_blockers).await;
-            let release_ids: Vec<Uuid> = steps.iter().map(|s| s.release_id).collect();
-            let mut requeues = self
-                .state
-                .release_event_store()
-                .requeues(&release_ids)
-                .await
-                .to_internal_error()?;
             let mut proto_steps = Vec::with_capacity(steps.len());
             for s in steps {
                 let interruptions = requeues.remove(&s.release_id).unwrap_or_default();
