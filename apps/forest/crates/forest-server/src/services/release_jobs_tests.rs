@@ -22,6 +22,10 @@ fn holder_dies_before_its_lease_can_expire() {
 async fn jobs() -> ReleaseJobs {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL — see apps/forest/CLAUDE.md");
     let db = PgPool::connect(&url).await.expect("connect");
+    jobs_in(db).await
+}
+
+async fn jobs_in(db: PgPool) -> ReleaseJobs {
     let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let nats = async_nats::connect(nats_url).await.expect("nats");
     let events = EventStore::new(db.clone());
@@ -1331,42 +1335,34 @@ async fn two_concurrent_sweeps_withdraw_a_job_once() {
     }
 }
 
-#[tokio::test]
-async fn an_offered_job_on_a_release_that_left_the_queue_is_never_claimed() {
-    let jobs = jobs().await;
+// Global sweeps in neighbouring tests must not withdraw the offer before the claim exercises it.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_offered_job_on_a_release_that_left_the_queue_is_never_claimed(db: PgPool) {
+    EventStore::new(db.clone()).migrate().await.unwrap();
+    let jobs = jobs_in(db).await;
     for ended in ["FAILED", "SUCCEEDED", "CANCELLED"] {
-        let mut stale_row_tried = false;
-        for _ in 0..10 {
-            let (release, id) = offered_on(&jobs, ended).await;
-            let release_events = release_event_count(&jobs, release).await;
+        let (release, id) = offered_on(&jobs, ended).await;
+        let release_events = release_event_count(&jobs, release).await;
 
-            let claim = jobs
-                .offer_and_claim(release, JobKind::Apply, "embedded:test", "in-process")
-                .await
-                .unwrap();
+        let claim = jobs
+            .offer_and_claim(release, JobKind::Apply, "embedded:test", "in-process")
+            .await
+            .unwrap();
 
-            assert_eq!(claim, None, "{ended}");
-            assert_eq!(status(&jobs, release).await, ended);
-            assert_eq!(release_event_count(&jobs, release).await, release_events);
-            assert_eq!(claimed_jobs(&jobs, release).await, 0, "{ended}");
-            for attempt in 1..=2 {
-                assert!(
-                    !stream_of(&jobs, &job_id(release, attempt))
-                        .await
-                        .iter()
-                        .any(|e| matches!(e, ReleaseJobEvent::Claimed { .. })),
-                    "{ended}: a claim was written"
-                );
-            }
-            if state_of(&jobs, &id).await == "offered" {
-                stale_row_tried = true;
-                break;
-            }
+        assert_eq!(claim, None, "{ended}");
+        assert_eq!(state_of(&jobs, &id).await, "offered", "{ended}");
+        assert_eq!(status(&jobs, release).await, ended);
+        assert_eq!(release_event_count(&jobs, release).await, release_events);
+        assert_eq!(claimed_jobs(&jobs, release).await, 0, "{ended}");
+        for attempt in 1..=2 {
+            assert!(
+                !stream_of(&jobs, &job_id(release, attempt))
+                    .await
+                    .iter()
+                    .any(|e| matches!(e, ReleaseJobEvent::Claimed { .. })),
+                "{ended}: a claim was written"
+            );
         }
-        assert!(
-            stale_row_tried,
-            "{ended}: other tests' sweeps withdrew the stale row before every claim"
-        );
     }
 }
 
