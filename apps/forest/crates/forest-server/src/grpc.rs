@@ -69,22 +69,16 @@ pub struct GrpcServer {
     pub host: SocketAddr,
     pub state: State,
     pub runner_manager: RunnerManager,
+    pub meter: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
 }
 
 impl GrpcServer {
     pub async fn serve(&self, cancellation_token: CancellationToken) -> anyhow::Result<()> {
         tracing::info!("serving grpc on {}", self.host);
 
-        let layer = tower::ServiceBuilder::new()
-            .option_layer(telemetry::RpcTelemetry::from_env())
-            .layer(log_layer::LogMiddlewareLayer::default())
-            .layer(auth_layer::AuthMiddlewareLayer::new(self.state.clone()))
-            .into_inner();
-
         let (_health_reporter, health_service) = tonic_health::server::health_reporter();
 
-        tonic::transport::Server::builder()
-            .layer(layer)
+        let (routes, telemetry) = telemetry::Routes::new(self.meter.as_ref())
             .add_service(health_service)
             .add_service(StatusServiceServer::new(StatusServer {
                 state: self.state.clone(),
@@ -177,6 +171,18 @@ impl GrpcServer {
                     state: self.state.clone(),
                 },
             ))
+            .finish()
+            .await;
+
+        let layer = tower::ServiceBuilder::new()
+            .option_layer(telemetry)
+            .layer(log_layer::LogMiddlewareLayer::default())
+            .layer(auth_layer::AuthMiddlewareLayer::new(self.state.clone()))
+            .into_inner();
+
+        tonic::transport::Server::builder()
+            .layer(layer)
+            .add_routes(routes)
             .serve_with_shutdown(
                 self.host,
                 async move { cancellation_token.cancelled().await },

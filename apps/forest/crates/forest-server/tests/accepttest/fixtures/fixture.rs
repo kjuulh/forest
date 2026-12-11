@@ -159,6 +159,7 @@ fn bring_up(mut config: forest_server::Config) -> Fixture {
                         host: addr,
                         state: state.clone(),
                         runner_manager: runner_manager.clone(),
+                        meter: None,
                     };
                     grpc.serve(cancel).await.ok();
                 });

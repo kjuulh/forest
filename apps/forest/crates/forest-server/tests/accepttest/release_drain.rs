@@ -620,7 +620,9 @@ async fn sigterm_stops_the_reapers_at_once_and_what_releases_use_only_after_the_
     let serve = forest_server::cli::serve::ServeCommand::try_parse_from(["serve"])?;
     let drain = ReleaseDrain::new(Duration::from_secs(60));
     let ecs = EcsLifecycle::new(Arc::new(FakeTask::running()), Timing::default());
-    let topology = serve.server(&fixture.state, &drain, Some(ecs)).topology();
+    let topology = serve
+        .server(&fixture.state, &drain, Some(ecs), None)
+        .topology();
 
     let names = |stage: usize| {
         let mut names = topology.stages[stage].components.clone();

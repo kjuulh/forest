@@ -105,15 +105,21 @@ enum Commands {
 }
 
 impl Commands {
-    async fn execute(&self, state: &State) -> anyhow::Result<()> {
+    async fn execute(
+        &self,
+        state: &State,
+        meter: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+    ) -> anyhow::Result<()> {
         match self {
-            Commands::Serve(cmd) => cmd.execute(state).await,
+            Commands::Serve(cmd) => cmd.execute(state, meter).await,
             Commands::Admin(cmd) => cmd.execute(state).await,
         }
     }
 }
 
-pub async fn execute() -> anyhow::Result<()> {
+pub async fn execute(
+    meter: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+) -> anyhow::Result<()> {
     let cli = Command::parse();
     tracing::debug!("starting cli");
 
@@ -229,7 +235,7 @@ pub async fn execute() -> anyhow::Result<()> {
 
     let state = State::new(config).await?;
 
-    cli.command.execute(&state).await?;
+    cli.command.execute(&state, meter).await?;
 
     Ok(())
 }

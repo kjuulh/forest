@@ -1,35 +1,94 @@
 use std::{
+    collections::HashMap,
+    convert::Infallible,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use http::HeaderMap;
 use http_body::{Body as _, Frame, SizeHint};
 use opentelemetry::{
-    KeyValue, global,
-    metrics::Histogram,
+    KeyValue,
+    metrics::{Counter, Histogram, Meter, MeterProvider as _},
     propagation::{Extractor, TextMapPropagator},
     trace::Status as SpanStatus,
 };
-use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::{metrics::SdkMeterProvider, propagation::TraceContextPropagator};
 use tokio::time::Instant;
-use tonic::{Code, Status, body::Body};
+use tonic::{Code, Status, body::Body, server::NamedService, service::RoutesBuilder};
 use tower::{Layer, Service};
 use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-#[derive(Clone)]
-pub(super) struct RpcTelemetry(Histogram<f64>);
+const HEALTH_SERVICE: &str = "grpc.health.v1.Health";
+type Method = (&'static str, &'static str);
 
-impl RpcTelemetry {
-    pub(super) fn from_env() -> Option<Self> {
-        std::env::var("OTEL_SERVICE_NAME").ok()?;
-        Some(Self::new(&global::meter("forest-server.grpc")))
+pub(super) struct Routes {
+    routes: RoutesBuilder,
+    telemetry: Option<(SdkMeterProvider, RpcTelemetry)>,
+}
+
+impl Routes {
+    pub(super) fn new(meter: Option<&SdkMeterProvider>) -> Self {
+        Self {
+            routes: tonic::service::Routes::builder(),
+            telemetry: meter.map(|meter| {
+                (
+                    meter.clone(),
+                    RpcTelemetry::new(&meter.meter("forest-server.grpc")),
+                )
+            }),
+        }
     }
 
-    fn new(meter: &opentelemetry::metrics::Meter) -> Self {
-        Self(
-            meter
+    pub(super) fn add_service<S>(mut self, service: S) -> Self
+    where
+        S: Service<http::Request<Body>, Response = http::Response<Body>, Error = Infallible>
+            + NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        if let Some((_, telemetry)) = &mut self.telemetry {
+            telemetry.register(S::NAME);
+        }
+        self.routes.add_service(service);
+        self
+    }
+
+    pub(super) async fn finish(self) -> (tonic::service::Routes, Option<RpcTelemetry>) {
+        let telemetry = if let Some((meter, telemetry)) = self.telemetry {
+            // The first collected sample must be zero, but collector failure may not prevent serving.
+            let flush = tokio::task::spawn_blocking(move || meter.force_flush());
+            match tokio::time::timeout(Duration::from_millis(500), flush).await {
+                Ok(Ok(Ok(()))) => {}
+                _ => tracing::warn!(
+                    "initial RPC counter export not confirmed; serving without a zero baseline"
+                ),
+            }
+            Some(telemetry)
+        } else {
+            None
+        };
+        (self.routes.routes(), telemetry)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RpcTelemetry {
+    duration: Histogram<f64>,
+    calls: Counter<u64>,
+    methods: Arc<HashMap<&'static str, Method>>,
+}
+
+impl RpcTelemetry {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            duration: meter
                 .f64_histogram("rpc.server.call.duration")
                 .with_unit("s")
                 .with_description("Duration of inbound gRPC calls through their final status")
@@ -38,7 +97,25 @@ impl RpcTelemetry {
                     15., 20., 25., 30., 35., 40., 45., 50., 60., 90., 120.,
                 ])
                 .build(),
-        )
+            calls: meter
+                .u64_counter("forest.rpc.server.calls")
+                .with_description("Completed Forest RPC calls grouped by alert outcome")
+                .with_unit("{call}")
+                .build(),
+            methods: Arc::default(),
+        }
+    }
+
+    fn register(&mut self, service: &str) {
+        let methods = Arc::make_mut(&mut self.methods);
+        for &(name, shape) in service_methods(service) {
+            methods.insert(name, (name, shape));
+            if service != HEALTH_SERVICE && shape == "unary" {
+                for outcome in AlertOutcome::ALL {
+                    record_calls(&self.calls, name, shape, outcome, 0);
+                }
+            }
+        }
     }
 }
 
@@ -48,7 +125,7 @@ impl<S> Layer<S> for RpcTelemetry {
     fn layer(&self, inner: S) -> Self::Service {
         ObserveRpc {
             inner,
-            duration: self.0.clone(),
+            telemetry: self.clone(),
         }
     }
 }
@@ -56,7 +133,7 @@ impl<S> Layer<S> for RpcTelemetry {
 #[derive(Clone)]
 pub(super) struct ObserveRpc<S> {
     inner: S,
-    duration: Histogram<f64>,
+    telemetry: RpcTelemetry,
 }
 
 impl<S> Service<http::Request<Body>> for ObserveRpc<S>
@@ -74,7 +151,13 @@ where
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         let start = Instant::now();
-        let (method, shape) = rpc_method(request.uri().path());
+        let (method, shape) = request
+            .uri()
+            .path()
+            .strip_prefix('/')
+            .and_then(|path| self.telemetry.methods.get(path))
+            .copied()
+            .unwrap_or(("_OTHER", "unknown"));
         let name = if method == "_OTHER" { "grpc" } else { method };
         let span = tracing::info_span!(
             "grpc", otel.name = name, otel.kind = "server",
@@ -91,7 +174,8 @@ where
             method,
             shape,
             span: span.clone(),
-            duration: self.duration.clone(),
+            duration: self.telemetry.duration.clone(),
+            calls: self.telemetry.calls.clone(),
             status: Code::Cancelled,
         };
         Box::pin(
@@ -124,11 +208,14 @@ where
     }
 }
 
-fn rpc_method(path: &str) -> (&'static str, &'static str) {
-    match path {
-        "/grpc.health.v1.Health/Check" => ("grpc.health.v1.Health/Check", "unary"),
-        "/grpc.health.v1.Health/Watch" => ("grpc.health.v1.Health/Watch", "streaming"),
-        path => include!(concat!(env!("OUT_DIR"), "/rpc_methods.rs")),
+fn service_methods(service: &str) -> &'static [Method] {
+    if service == HEALTH_SERVICE {
+        &[
+            ("grpc.health.v1.Health/Check", "unary"),
+            ("grpc.health.v1.Health/Watch", "streaming"),
+        ]
+    } else {
+        include!(concat!(env!("OUT_DIR"), "/rpc_methods.rs"))
     }
 }
 
@@ -156,6 +243,7 @@ struct Call {
     shape: &'static str,
     span: tracing::Span,
     duration: Histogram<f64>,
+    calls: Counter<u64>,
     status: Code,
 }
 
@@ -186,8 +274,20 @@ impl Drop for Call {
             Code::DataLoss => "DATA_LOSS",
             Code::Unauthenticated => "UNAUTHENTICATED",
         };
-        self.span.record("rpc.status_code", status);
         let elapsed = self.start.elapsed().as_secs_f64();
+        let outcome = match self.status {
+            Code::Unavailable => AlertOutcome::Unavailable,
+            Code::DeadlineExceeded => AlertOutcome::DeadlineExceeded,
+            Code::Internal => AlertOutcome::Internal,
+            Code::Cancelled if self.shape == "unary" && elapsed >= 40. => {
+                AlertOutcome::LateCancellation
+            }
+            _ => AlertOutcome::Other,
+        };
+        if self.method != "_OTHER" && !self.method.starts_with("grpc.health.v1.Health/") {
+            record_calls(&self.calls, self.method, self.shape, outcome, 1);
+        }
+        self.span.record("rpc.status_code", status);
         let mut extra = None;
         let failed = matches!(
             self.status,
@@ -204,7 +304,7 @@ impl Drop for Call {
             extra = Some(KeyValue::new("error.type", status));
         }
         // A proxy can time out before Forest has a status to send back.
-        if self.status == Code::Cancelled && self.shape == "unary" && elapsed >= 40. {
+        if outcome == AlertOutcome::LateCancellation {
             extra = Some(KeyValue::new("forest.rpc.late_cancellation", "true"));
         }
         let base = [
@@ -221,6 +321,61 @@ impl Drop for Call {
             self.duration.record(elapsed, &base);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlertOutcome {
+    Other,
+    Unavailable,
+    DeadlineExceeded,
+    Internal,
+    LateCancellation,
+}
+
+impl AlertOutcome {
+    const ALL: [Self; 5] = [
+        Self::Other,
+        Self::Unavailable,
+        Self::DeadlineExceeded,
+        Self::Internal,
+        Self::LateCancellation,
+    ];
+}
+
+fn record_calls(
+    counter: &Counter<u64>,
+    method: &'static str,
+    shape: &'static str,
+    outcome: AlertOutcome,
+    count: u64,
+) {
+    let method = KeyValue::new("rpc.method", method);
+    let shape = KeyValue::new("forest.rpc.shape", shape);
+    let status = match outcome {
+        AlertOutcome::Other => {
+            counter.add(count, &[method, shape]);
+            return;
+        }
+        AlertOutcome::Unavailable => "UNAVAILABLE",
+        AlertOutcome::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        AlertOutcome::Internal => "INTERNAL",
+        AlertOutcome::LateCancellation => {
+            counter.add(
+                count,
+                &[
+                    method,
+                    shape,
+                    KeyValue::new("rpc.status_code", "CANCELLED"),
+                    KeyValue::new("forest.rpc.late_cancellation", "true"),
+                ],
+            );
+            return;
+        }
+    };
+    counter.add(
+        count,
+        &[method, shape, KeyValue::new("rpc.status_code", status)],
+    );
 }
 
 struct ObserveBody {

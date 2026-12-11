@@ -97,7 +97,11 @@ enum LifecycleKind {
 }
 
 impl ServeCommand {
-    pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
+    pub async fn execute(
+        &self,
+        state: &State,
+        meter: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             (1..=MAX_RUN_CAP_MINUTES).contains(&self.release_job_run_cap_minutes),
             "FOREST_RELEASE_JOB_RUN_CAP_MINUTES must be between 1 and {MAX_RUN_CAP_MINUTES}, \
@@ -152,7 +156,7 @@ impl ServeCommand {
             "graceful drain configured"
         );
 
-        let mut mad = self.server(state, &drain, ecs);
+        let mut mad = self.server(state, &drain, ecs, meter);
         tracing::info!(topology = %mad.topology().to_json(), "shutdown order");
         mad.run().await?;
 
@@ -169,6 +173,7 @@ impl ServeCommand {
         state: &State,
         drain: &ReleaseDrain,
         ecs: Option<EcsLifecycle>,
+        meter: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     ) -> notmad::Mad {
         let runner_manager = RunnerManager::new();
 
@@ -207,6 +212,7 @@ impl ServeCommand {
             host: self.host,
             state: state.clone(),
             runner_manager,
+            meter,
         })
         .and(ServeHttp {
             host: self.http_host,

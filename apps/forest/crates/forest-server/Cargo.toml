@@ -76,8 +76,12 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 
 canopy-otel = { git = "https://github.com/understory-io/canopy-util-rs", rev = "c05daad05ecf59712b8bf9f5c9afe833d32134cc" }
 opentelemetry = "0.31"
+opentelemetry-appender-tracing = "0.31"
 opentelemetry_sdk = "0.31"
 tracing-opentelemetry = "0.32"
+
+[build-dependencies]
+protox = "0.9.1"
 
 [dev-dependencies]
 tempfile = "3"

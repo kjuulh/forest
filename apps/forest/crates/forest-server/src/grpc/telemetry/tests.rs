@@ -4,7 +4,7 @@ use axum::{Router, body::Bytes, routing::post};
 use futures::{FutureExt, stream};
 use http::{HeaderValue, Request, Response};
 use http_body_util::{BodyExt as _, StreamBody};
-use opentelemetry::{metrics::MeterProvider as _, trace::TracerProvider as _};
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _};
 use opentelemetry_proto::tonic::{
     collector::{metrics::v1::ExportMetricsServiceRequest, trace::v1::ExportTraceServiceRequest},
@@ -12,11 +12,11 @@ use opentelemetry_proto::tonic::{
     metrics::v1::metric::Data,
     trace::v1::span::SpanKind,
 };
-use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider, trace::SdkTracerProvider};
+use opentelemetry_sdk::{Resource, metrics::PeriodicReader, trace::SdkTracerProvider};
 use prost::Message as _;
 use tokio::{
     net::TcpListener,
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, watch},
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic_health::pb::{
@@ -175,11 +175,15 @@ async fn exports_one_terminal_observation_per_call_without_unbounded_method_labe
         .build();
     let metrics = SdkMeterProvider::builder()
         .with_resource(resource.clone())
-        .with_periodic_exporter(
-            MetricExporter::builder()
-                .with_http()
-                .with_endpoint(format!("{endpoint}/v1/metrics"))
-                .build()?,
+        .with_reader(
+            PeriodicReader::builder(
+                MetricExporter::builder()
+                    .with_http()
+                    .with_endpoint(format!("{endpoint}/v1/metrics"))
+                    .build()?,
+            )
+            .with_interval(Duration::from_secs(30))
+            .build(),
         )
         .build();
     let traces = SdkTracerProvider::builder()
@@ -200,7 +204,24 @@ async fn exports_one_terminal_observation_per_call_without_unbounded_method_labe
                 })),
         ),
     );
-    let layer = RpcTelemetry::new(&metrics.meter("rpc-test"));
+    let mut routes = Routes::new(Some(&metrics));
+    let (_, layer) = routes.telemetry.as_mut().unwrap();
+    layer.register("forest.v1.ReleaseService");
+    layer.register(HEALTH_SERVICE);
+    let (_, layer) = routes.finish().await;
+    let layer = layer.unwrap();
+    let first = metrics_rx.try_recv()?;
+    assert_eq!(
+        alert_counts(&first, REJECT),
+        [
+            ("", "", 0),
+            ("CANCELLED", "true", 0),
+            ("DEADLINE_EXCEEDED", "", 0),
+            ("INTERNAL", "", 0),
+            ("UNAVAILABLE", "", 0)
+        ],
+    );
+    assert!(metric(&first, "rpc.server.call.duration").is_none());
     let service = layer.layer(service_fn(|request: Request<Body>| async move {
         if request.headers().contains_key("test-pending") {
             return std::future::pending().await;
@@ -234,6 +255,7 @@ async fn exports_one_terminal_observation_per_call_without_unbounded_method_labe
     for method in [
         READ,
         APPROVE,
+        REJECT,
         REJECT,
         "forest.v1.ReleaseService/unrecognised-user-input",
     ] {
@@ -274,6 +296,28 @@ async fn exports_one_terminal_observation_per_call_without_unbounded_method_labe
     let metrics = tokio::time::timeout(Duration::from_secs(2), metrics_rx.recv())
         .await?
         .unwrap();
+    assert_eq!(
+        alert_counts(&metrics, REJECT),
+        [
+            ("", "", 0),
+            ("CANCELLED", "true", 0),
+            ("DEADLINE_EXCEEDED", "", 0),
+            ("INTERNAL", "", 0),
+            ("UNAVAILABLE", "", 2)
+        ],
+    );
+    assert_eq!(
+        alert_counts(&metrics, READ),
+        [
+            ("", "", 2),
+            ("CANCELLED", "true", 1),
+            ("DEADLINE_EXCEEDED", "", 0),
+            ("INTERNAL", "", 0),
+            ("UNAVAILABLE", "", 0)
+        ],
+    );
+    assert!(alert_counts(&metrics, "grpc.health.v1.Health/Check").is_empty());
+    assert!(alert_counts(&metrics, "_OTHER").is_empty());
     let traces = tokio::time::timeout(Duration::from_secs(2), traces_rx.recv())
         .await?
         .unwrap();
@@ -284,7 +328,7 @@ async fn exports_one_terminal_observation_per_call_without_unbounded_method_labe
         string_attr(attrs, "deployment.environment.name"),
         "development"
     );
-    let duration = &resource.scope_metrics[0].metrics[0];
+    let duration = metric(&metrics, "rpc.server.call.duration").unwrap();
     assert_eq!(duration.name, "rpc.server.call.duration");
     assert_eq!(duration.unit, "s");
     let Some(Data::Histogram(histogram)) = &duration.data else {
@@ -317,7 +361,7 @@ async fn exports_one_terminal_observation_per_call_without_unbounded_method_labe
         (READ, "CANCELLED", "unary", "", 1),
         (READ, "CANCELLED", "unary", "true", 1),
         (APPROVE, "DEADLINE_EXCEEDED", "unary", "", 1),
-        (REJECT, "UNAVAILABLE", "unary", "", 1),
+        (REJECT, "UNAVAILABLE", "unary", "", 2),
         ("_OTHER", "UNIMPLEMENTED", "unknown", "", 1),
         (
             "grpc.health.v1.Health/Watch",
@@ -352,5 +396,91 @@ async fn exports_one_terminal_observation_per_call_without_unbounded_method_labe
         "DEADLINE_EXCEEDED"
     );
     assert_eq!(hex::encode(&span.parent_span_id), "00f067aa0ba902b7");
+    Ok(())
+}
+
+fn metric<'a>(
+    request: &'a ExportMetricsServiceRequest,
+    name: &str,
+) -> Option<&'a opentelemetry_proto::tonic::metrics::v1::Metric> {
+    request
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .find(|m| m.name == name)
+}
+
+fn alert_counts<'a>(
+    request: &'a ExportMetricsServiceRequest,
+    method: &str,
+) -> Vec<(&'a str, &'a str, i64)> {
+    use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
+    let Some(Data::Sum(sum)) = &metric(request, "forest.rpc.server.calls").unwrap().data else {
+        panic!("expected a counter")
+    };
+    assert!(sum.is_monotonic);
+    let mut counts = sum
+        .data_points
+        .iter()
+        .filter(|point| string_attr(&point.attributes, "rpc.method") == method)
+        .map(|point| {
+            let Some(Value::AsInt(count)) = point.value else {
+                panic!("expected an integer counter")
+            };
+            (
+                string_attr(&point.attributes, "rpc.status_code"),
+                string_attr(&point.attributes, "forest.rpc.late_cancellation"),
+                count,
+            )
+        })
+        .collect::<Vec<_>>();
+    counts.sort_unstable();
+    counts
+}
+
+#[tokio::test]
+async fn a_stalled_collector_cannot_keep_rpc_startup_waiting() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/v1/metrics", listener.local_addr()?);
+    let (release, stalled) = watch::channel(false);
+    let (attempted, mut attempts) = mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/v1/metrics",
+        post(move || {
+            let mut stalled = stalled.clone();
+            let attempted = attempted.clone();
+            async move {
+                let _ = attempted.send(());
+                let _ = stalled.wait_for(|ready| *ready).await;
+            }
+        }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, router).await });
+    let metrics = SdkMeterProvider::builder()
+        .with_reader(
+            PeriodicReader::builder(
+                MetricExporter::builder()
+                    .with_http()
+                    .with_endpoint(endpoint)
+                    .build()?,
+            )
+            .with_interval(Duration::from_secs(30))
+            .build(),
+        )
+        .build();
+    let mut routes = Routes::new(Some(&metrics));
+    routes
+        .telemetry
+        .as_mut()
+        .unwrap()
+        .1
+        .register("forest.v1.ReleaseService");
+    let (_, layer) = tokio::time::timeout(Duration::from_secs(2), routes.finish()).await?;
+    assert!(layer.is_some());
+    attempts.try_recv()?;
+    release.send(true)?;
+    tokio::task::spawn_blocking(move || metrics.shutdown()).await??;
+    receiver.abort();
     Ok(())
 }
