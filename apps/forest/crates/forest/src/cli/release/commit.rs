@@ -190,10 +190,9 @@ impl CommitCommand {
 
             if outcome.end == WatchEnd::Parked {
                 let intent_id = release_result.release_intent_id;
-                let target = match (&self.slug, &self.organisation) {
-                    (Some(slug), _) => slug.clone(),
-                    (None, Some(org)) => format!("{intent_id} --organisation {org}"),
-                    (None, None) => intent_id.to_string(),
+                let target = match &self.organisation {
+                    Some(org) => format!("{intent_id} --organisation {org}"),
+                    None => intent_id.to_string(),
                 };
                 eprintln!("read the plan with:\n  forest release show {target}\n");
                 for stage in outcome.progress.awaiting_approval() {

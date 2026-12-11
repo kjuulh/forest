@@ -16,7 +16,7 @@ use crate::{
 /// That is what this command is (DATA-655).
 ///
 ///   forest release approve                          # the one stage waiting
-///   forest release approve <slug|intent-uuid>
+///   forest release approve <intent-uuid>
 ///   forest release approve <intent-uuid> --stage plan-prod
 ///
 /// Read the plan before approving it:
@@ -24,7 +24,7 @@ use crate::{
 ///   forest release show <intent-uuid>
 #[derive(clap::Parser)]
 pub struct ApproveCommand {
-    /// Release slug or release-intent UUID. Omit for an interactive picker.
+    /// Release intent UUID. A slug or prefix needs an interactive selection.
     #[arg()]
     target: Option<String>,
 

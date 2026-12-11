@@ -9,6 +9,7 @@ use crate::{
 
 pub(crate) mod annotate;
 pub(crate) mod approve;
+mod attempts;
 pub(crate) mod commit;
 mod create;
 pub(crate) mod detect;

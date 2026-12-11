@@ -62,13 +62,15 @@ Use a snapshot to read a parked plan; `--follow` intentionally waits through app
 Since v0.3.17, a follower reads the final intent state before rendering its body, so a completed release does not retain its initial queued blocker. Follow stream errors or a stream ending before a terminal outcome exit nonzero; they are not deployment success. Snapshot mode retains its existing persisted-history fallback.
 
 ```bash
-forest release show <slug|intent-uuid> -o <org> -p <project>
-forest release show <slug> --follow
-forest release show <slug> --logs-only > release.log
+forest release show <slug> -o <org> -p <project>
+forest release show <intent-uuid> --follow
+forest release show <intent-uuid> --logs-only > release.log
 forest project releases -o <org> -p <project> [--all]
 ```
 
-After v0.3.21 (detect: `release show --help` mentions "the start of one"), `release show` and `release approve` also take an intent prefix of at least 8 hex characters, such as the `Release 166c8234` that `project releases` prints; `-p` narrows the search, and an ambiguous prefix lists the matches. Without a terminal on stdin, `release show` with no target prints the 20 most recent releases (`<intent prefix>  <project>  <created>  <slug>  [<step counts>]  <title>`) and exits 0, instead of failing with `The input device is not a TTY`; it needs `-o` unless you belong to one organisation, and lists every project without `-p`. With `--follow`, `--logs-only` or `--stage` and no target it fails instead of listing. A hyphenless prefix longer than 8 characters does not match: keep the id's hyphens. Older CLIs accept only the slug or the full intent UUID.
+After v0.3.21, on CLIs whose `release show --help` has `--page-token`, a slug lists every attempt newest first. Continue with the printed token and the same scope. For plan output or logs, select a full UUID or a unique prefix of at least eight hex digits. With `--follow`, `--logs-only` or `--stage`, a multi-attempt slug needs an interactive pick or an explicit UUID. Without a target or terminal, show lists 20 recent attempts by default. A server without exact lookup uses legacy history; pass `-p` if the UUID is outside the organisation's latest 50. Older CLIs without `--page-token` show one attempt for a slug; prefix support depends on what `release show --help` lists.
+
+A scoped OAuth token needs a server with exact release-intent reads before updating this CLI. On an older server the token gets permission denied, not the unsupported-method response that permits fallback.
 
 How to read `release show`:
 
@@ -77,7 +79,7 @@ How to read `release show`:
 - **`destinations:`** lists one row per step, and a plan step counts. During an approval wait you can see `✓ [prod] prod/eu [SUCCEEDED]` while `deploy-prod` is still `PENDING`; that row is the plan. After the deploy, `prod/eu` appears twice. Decide "deployed" from the **deploy** stage.
 - Steps go `QUEUED → ASSIGNED → RUNNING → SUCCEEDED | FAILED | TIMED_OUT | CANCELLED | SUPERSEDED`. A step left `QUEUED` is usually held by a soak-time policy or by another in-flight release for that destination. After v0.3.18 (server-side, no CLI flag), a terraform plan step also stays `QUEUED` while another release of the project has an earlier plan for that destination still queued or running, or an approved saved plan (under 7 days old, and not "No changes") that its deploy has not yet applied. `release show` and `project releases` then print `waiting: waiting for release <slug> to apply its plan for <destination> before planning` under the stage, and the log has the same line.
 - A retried step (server and CLI after v0.3.21, server with `FOREST_RELEASE_JOBS=on`) prints `attempt <n>` under its destination and one `↻ attempt <n> interrupted: <why>; attempt <n+1> <what it does>` line per interruption. It is back in `QUEUED` or `RUNNING` and needs nothing from you; see the troubleshooting rows below. Only a `QUEUED` release's step is ever claimed: if the release is cancelled or otherwise leaves the queue first, its offered step is never run, and servers after v0.3.21 end it as `withdrawn` within about 10 seconds. Nothing to do.
-- `no release intent found for slug '<slug>'`: the annotation exists but nothing was released. No trigger matched (often a laptop annotation without `--source-type ci`), or it was a `create --skip-commit` on a CLI without the annotate-for-triggers change.
+- `no release intents found`: the annotation may exist without a release. Check whether a trigger matched and whether `--source-type` was set.
 - Exit codes: `show` exits 1 if a step failed, timed out or was cancelled. Since v0.3.17 it also exits 1 when a pipeline stage failed or was cancelled, for example blocked by a branch policy; on v0.3.16 and older such a release exits 0, so read the stage lines. It exits 0 while queued, running or awaiting approval. `release`/`create` exit 0 when parked for approval or with `--no-wait`, and 1 when a destination failed.
 
 `forest project releases` renders a plan stage as `deploy(<env>)`; trust `release show` for stage types. Neither command shows the image or SHA running in the service.

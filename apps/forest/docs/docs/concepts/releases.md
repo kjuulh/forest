@@ -73,10 +73,10 @@ The slug printed by `annotate` names the artifact. `forest release release <slug
 
 ### 3. Follow
 
-Stream progress in real-time:
+Use `forest release show <slug>` to find the attempt, then follow that intent UUID. If the artifact is released again, the follower stays on the selected attempt.
 
 ```bash
-forest release show <slug> --follow
+forest release show <intent-uuid> --follow
 ```
 
 The wait stream includes:

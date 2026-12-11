@@ -63,14 +63,17 @@ forest project pipeline create -o <org> -p <project> --name rollout --stages-jso
 A plan stage with `auto_approve: false` parks as `AWAITING_APPROVAL`. `release create`/`release` and `release show` print the exact command and exit 0; they don't wait for a human.
 
 ```bash
-forest release show <slug> -o <org> -p <project>        # read the plan output first
-forest release approve <slug> -o <org> -p <project> [--stage plan-prod]
-forest release reject  <slug> -o <org> -p <project> -r "<what to change>"
+forest release show <slug> -o <org> -p <project>        # list attempts; copy its intent UUID
+forest release show <intent-uuid> -o <org> -p <project> # read this attempt's plan
+forest release approve <intent-uuid> -o <org> -p <project> [--stage plan-prod]
+forest release reject <intent-uuid> -o <org> -p <project> -r "<what to change>"
 ```
+
+After v0.3.21 (detect `--page-token` in `release show --help`), approve and reject take a full intent UUID without a terminal; a slug or prefix needs an interactive selection. Older CLIs can silently choose one attempt for a slug. Use the full UUID across versions.
 
 After v0.3.21 a plan stage can name `approvers`: `"plan-prod": {"type": "plan", "environment": "prod", "approvers": ["kjuulh", "admins"]}`. Each entry is the username of a current member of the project's organisation, or `admins` (the org admins when the stage parks). An unknown name, a duplicate or a blank entry is refused on save (`stage 'plan-prod' names approver 'ghost', which is not a member of organisation '<org>'; an approver is a member's username or 'admins'`). Names match exactly, case included. Someone who leaves later is skipped and releases keep running, but every later save of that pipeline, policy or preset (CLI, Forage, Terraform apply) is refused until the name is removed. It decides who is **told**, never who may approve: any member still can. Nothing is sent to approvers yet; the notifications come in a later change. `pipeline list` prints them as `plan(prod, approvers kjuulh+admins)`. An older server drops the field silently, so check `pipeline list` shows it.
 
-Approving changes real infrastructure, so it is the user's decision. Show them the plan; never approve on your own initiative. After approval the coordinator activates the next stage on its next sweep; follow with `forest release show <slug> --follow`.
+Approving changes real infrastructure, so it is the user's decision. Show them the plan; never approve on your own initiative. After approval the coordinator activates the next stage on its next sweep; follow with `forest release show <intent-uuid> --follow`.
 
 ## Triggers
 

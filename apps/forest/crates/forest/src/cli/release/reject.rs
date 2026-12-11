@@ -11,7 +11,7 @@ use crate::{cli::release::show::ResolvedRelease, grpc::GrpcClientState, state::S
 ///   forest release reject <intent-uuid> --reason "destroys the prod volumes"
 #[derive(clap::Parser)]
 pub struct RejectCommand {
-    /// Release slug or release-intent UUID. Omit for an interactive picker.
+    /// Release intent UUID. A slug or prefix needs an interactive selection.
     #[arg()]
     target: Option<String>,
 

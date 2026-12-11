@@ -42,6 +42,7 @@ use crate::{
 
 mod binary_download;
 mod interceptor;
+mod release_intents;
 pub mod release_watch;
 
 const DOWNLOAD_STREAM_WINDOW: u32 = 4 * 1024 * 1024;

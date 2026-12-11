@@ -42,11 +42,11 @@ On a server with the v0.3.17 [policy enforcement changes](policies.md), a stage 
 
 ## Plan stages and approval
 
-With `auto_approve: false`, a plan stage parks as `AWAITING_APPROVAL` once the plan completes. `forest release show <slug>` prints the plan output and the command to approve it:
+With `auto_approve: false`, a plan stage parks as `AWAITING_APPROVAL` once the plan completes. The slug can name multiple attempts. `forest release show <slug>` lists them; `forest release show <intent-uuid>` displays the selected attempt's plan and exact approval command.
 
 ```bash
-forest release approve <slug> -o my-org -p my-service [--stage plan-prod]
-forest release reject  <slug> -o my-org -p my-service -r "<what to change>"
+forest release approve <intent-uuid> -o my-org -p my-service [--stage plan-prod]
+forest release reject <intent-uuid> -o my-org -p my-service -r "<what to change>"
 ```
 
 For `forest/terraform@1` destinations, what you approve is what gets applied. The plan stage saves the binary plan with the provider lock file, and the deploy stage of the same release applies **that file** without planning again. If the state changed in between, terraform refuses the stale plan and the deploy fails; re-run the release and review the new plan. Saved plans are deleted once their apply is attempted, and pruned after 7 days if never applied.

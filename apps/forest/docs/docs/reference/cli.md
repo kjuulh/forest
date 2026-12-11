@@ -311,21 +311,32 @@ Do not also pass an environment to the release action: that can race the trigger
 
 ### `forest release show`
 
-Print a release's stages, destinations, plan output and deploy logs.
+List release attempts by slug, or print one attempt's stages, destinations, plan output and deploy logs.
 
 ```bash
-forest release show <slug|intent-id|intent-prefix> [--organisation <ORG>] [--project <PROJECT>]
-forest release show <slug> --follow
+forest release show <slug> [--page-size <N>] [--page-token <TOKEN>]
+forest release show <intent-id|intent-prefix> [--organisation <ORG>] [--project <PROJECT>] [--follow]
 ```
 
 | Target | Lookup |
 |--------|--------|
-| slug | across organisations you belong to |
-| intent UUID | in `--organisation` (prompted for if you belong to several) |
-| intent prefix, 8 or more hex characters (after v0.3.21) | in `--organisation`, narrowed by `--project`; the `Release <prefix>` that `forest project releases` prints. An ambiguous prefix lists the matches. |
-| none | a picker of the 20 most recent releases; without a terminal on stdin (after v0.3.21), that list printed with each intent prefix and project, exit 0. With `--follow`, `--logs-only` or `--stage` it fails instead. |
+| slug | Every attempt for the artifact, newest first; supplied organisation and project must match. |
+| intent UUID | One exact attempt in `--organisation` (prompted for on a terminal if you belong to several). |
+| intent prefix | One attempt in `--organisation`, optionally narrowed to `--project`; an ambiguous prefix is refused. Prefixes need at least eight hex digits. |
+| none | Choose an attempt on a terminal, or list the 20 most recent attempts without a terminal. |
 
-`forest release approve` resolves its target the same way.
+Slug lists default to 50 attempts. `--page-size` accepts 1–100 with a list, and
+`--page-token` continues the same list. With `--follow`, `--logs-only`, or
+`--stage`, a slug with several attempts requires a terminal selection or a full
+UUID. `--follow` streams the selected attempt; it does not switch attempts.
+
+`forest release approve` and `forest release reject` require a full intent
+UUID without a terminal. On a terminal you can choose an attempt explicitly.
+On an older server, pass `--project` if the attempt is outside the 50 newest
+attempts for the organisation.
+
+With a scoped OAuth token, update the server before updating the CLI: older
+servers deny the new read method before they can report it as unsupported.
 
 ---
 
