@@ -2,7 +2,7 @@ use anyhow::Context;
 use mire::{Event, ExpectedVersion, TransactionScope};
 use uuid::Uuid;
 
-use crate::domains::release_intent_display::{CATEGORY, IntentDisplayChanged, stream_id};
+use crate::domains::release_intent_display::{CATEGORY, DisplayNotice, IntentKey, stream_id};
 
 /// Call once per transaction, after all source writes and locks. Append in
 /// intent order so overlapping batches take Mire stream locks in the same order.
@@ -13,8 +13,8 @@ pub(crate) async fn capture(
     if intent_ids.is_empty() {
         return Ok(());
     }
-    let keys: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-        "SELECT o.id, p.id, i.id FROM release_intents i
+    let keys: Vec<IntentKey> = sqlx::query_as(
+        "SELECT o.id AS org_id, p.id AS project_id, i.id AS intent_id FROM release_intents i
          JOIN projects p ON p.id = i.project_id
          JOIN organisations o ON o.name = p.organisation
          WHERE i.id = ANY($1) ORDER BY i.id",
@@ -24,17 +24,13 @@ pub(crate) async fn capture(
     .await
     .context("look up display notice keys")?;
 
-    for (org_id, project_id, intent_id) in keys {
+    for key in keys {
         scope
             .append(
-                &stream_id(intent_id),
+                &stream_id(key.intent_id),
                 CATEGORY,
                 ExpectedVersion::Any,
-                &[Event::new(IntentDisplayChanged {
-                    org_id,
-                    project_id,
-                    intent_id,
-                })],
+                &[Event::new(DisplayNotice::IntentDisplayChanged(key))],
             )
             .await
             .context("append release intent display notice")?;

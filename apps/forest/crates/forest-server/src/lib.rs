@@ -32,10 +32,17 @@ mod features {
 }
 mod infrastructure {
     pub(crate) mod runtime {
+        pub(crate) mod release_intent_projection;
         pub(crate) mod release_intent_rpc;
     }
 }
+mod observability {
+    pub(crate) mod projection_freshness;
+}
 mod persistence {
+    pub(crate) mod projections {
+        pub(crate) mod release_intent_lookup;
+    }
     pub(crate) mod repositories {
         pub(crate) mod release_intent_display_capture;
         pub(crate) mod release_intents;

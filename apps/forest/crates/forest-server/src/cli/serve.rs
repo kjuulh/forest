@@ -88,6 +88,19 @@ pub struct ServeCommand {
         default_value_t = 90
     )]
     secrets_data_key_max_age_days: u64,
+
+    /// Build and shadow-read this release projection generation. Set only
+    /// after every writer without transactional display capture has drained.
+    #[arg(long, env = "FOREST_RELEASE_PROJECTION_GENERATION")]
+    release_projection_generation: Option<std::num::NonZeroU32>,
+
+    /// Activate the configured generation after backfill, barrier, and parity.
+    #[arg(
+        long,
+        env = "FOREST_RELEASE_PROJECTION_ACTIVATE",
+        requires = "release_projection_generation"
+    )]
+    release_projection_activate: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -206,6 +219,17 @@ impl ServeCommand {
                 state.secret_store.clone(),
                 Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
             ));
+        }
+        if let Some(generation) = self.release_projection_generation {
+            use opentelemetry::metrics::MeterProvider as _;
+            at_sigterm = at_sigterm.and(
+                crate::infrastructure::runtime::release_intent_projection::ReleaseIntentProjection::new(
+                    state,
+                    i64::from(generation.get()),
+                    self.release_projection_activate,
+                    meter.as_ref().map(|provider| provider.meter("forest-server.projections")),
+                ),
+            );
         }
 
         let mut after_drain = stage(grpc::GrpcServer {

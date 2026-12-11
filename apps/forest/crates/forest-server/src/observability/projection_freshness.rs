@@ -1,0 +1,193 @@
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use mire::ProjectionHandle;
+use opentelemetry::{
+    KeyValue, global,
+    metrics::{Counter, Meter},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const MAX_SAMPLE_AGE: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Building,
+    Shadow,
+    Active,
+}
+
+#[derive(Clone)]
+pub(crate) struct Registration {
+    pub(crate) name: &'static str,
+    pub(crate) generation: i64,
+    pub(crate) subscription: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProjectionRegistry(Arc<Registry>);
+
+struct Registry {
+    entries: RwLock<BTreeMap<(&'static str, i64), Entry>>,
+    shadow_counter: AtomicUsize,
+    shadow_slots: Arc<Semaphore>,
+    receipt_stalls: Counter<u64>,
+}
+
+impl Default for ProjectionRegistry {
+    fn default() -> Self {
+        Self::with_meter(global::meter("forest-server.projections"))
+    }
+}
+
+impl ProjectionRegistry {
+    pub(crate) fn with_meter(meter: Meter) -> Self {
+        Self(Arc::new(Registry {
+            entries: RwLock::default(),
+            shadow_counter: AtomicUsize::new(0),
+            shadow_slots: Arc::new(Semaphore::new(1)),
+            receipt_stalls: meter
+                .u64_counter("forest.projection.receipt_stalls")
+                .with_description(
+                    "Receipt waits that timed out with an unchanged durable checkpoint",
+                )
+                .build(),
+        }))
+    }
+}
+
+struct Entry {
+    handle: ProjectionHandle,
+    observed: Option<Instant>,
+    mode: Mode,
+    parity_match: bool,
+    parity_mismatch: bool,
+}
+
+impl ProjectionRegistry {
+    pub(crate) fn register(&self, reg: &Registration, handle: ProjectionHandle) {
+        self.record_receipt_stalls(reg.name, reg.generation, 0);
+        self.0
+            .entries
+            .write()
+            .expect("projection registry poisoned")
+            .insert(
+                (reg.name, reg.generation),
+                Entry {
+                    handle,
+                    observed: None,
+                    mode: Mode::Building,
+                    parity_match: false,
+                    parity_mismatch: false,
+                },
+            );
+    }
+
+    pub(crate) fn record_receipt_stalls(
+        &self,
+        projection: &'static str,
+        generation: i64,
+        count: u64,
+    ) {
+        self.0.receipt_stalls.add(
+            count,
+            &[
+                KeyValue::new("projection", projection),
+                KeyValue::new("generation", generation),
+            ],
+        );
+    }
+
+    pub(crate) fn unregister(&self, reg: &Registration) {
+        self.0
+            .entries
+            .write()
+            .expect("projection registry poisoned")
+            .remove(&(reg.name, reg.generation));
+    }
+
+    pub(crate) fn shadow(&self, name: &'static str) -> Option<(i64, OwnedSemaphorePermit)> {
+        let entries = self.0.entries.read().expect("projection registry poisoned");
+        let generation = entries
+            .iter()
+            .rev()
+            .find_map(|((key, generation), entry)| {
+                (*key == name && entry.mode != Mode::Building && entry.usable())
+                    .then_some(*generation)
+            })?;
+        if !self
+            .0
+            .shadow_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(16)
+        {
+            return None;
+        }
+        Some((
+            generation,
+            self.0.shadow_slots.clone().try_acquire_owned().ok()?,
+        ))
+    }
+
+    pub(crate) fn active(&self, name: &'static str) -> Option<(i64, ProjectionHandle)> {
+        self.0
+            .entries
+            .read()
+            .expect("projection registry poisoned")
+            .iter()
+            .rev()
+            .find_map(|((key, generation), entry)| {
+                (*key == name && entry.mode == Mode::Active && entry.usable())
+                    .then(|| (*generation, entry.handle.clone()))
+            })
+    }
+
+    pub(crate) fn parity(&self, name: &'static str, generation: i64, matches: bool) {
+        if let Some(entry) = self
+            .0
+            .entries
+            .write()
+            .expect("projection registry poisoned")
+            .get_mut(&(name, generation))
+        {
+            entry.parity_match |= matches;
+            entry.parity_mismatch |= !matches;
+        }
+    }
+
+    pub(crate) fn has_parity(&self, reg: &Registration) -> bool {
+        self.0
+            .entries
+            .read()
+            .expect("projection registry poisoned")
+            .get(&(reg.name, reg.generation))
+            .is_some_and(|entry| entry.parity_match && !entry.parity_mismatch)
+    }
+
+    pub(crate) fn observe(&self, reg: &Registration, mode: Mode, available: bool) {
+        if let Some(entry) = self
+            .0
+            .entries
+            .write()
+            .expect("projection registry poisoned")
+            .get_mut(&(reg.name, reg.generation))
+        {
+            entry.observed = available.then(Instant::now);
+            entry.mode = mode;
+        }
+    }
+}
+
+impl Entry {
+    fn usable(&self) -> bool {
+        self.observed
+            .is_some_and(|at| at.elapsed() <= MAX_SAMPLE_AGE)
+            && !self.parity_mismatch
+    }
+}

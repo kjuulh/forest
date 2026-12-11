@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::{
     State,
+    domains::release_intent_display::IntentKey,
+    infrastructure::runtime::release_intent_projection::NAME as PROJECTION_NAME,
+    observability::projection_freshness::ProjectionRegistry,
+    persistence::projections::release_intent_lookup,
     persistence::repositories::release_intents::{Intent, ReleaseIntents},
     queries::release_intent_display::{
         PolicyBlockerCache, ReleaseIntentDisplay, ReleaseIntentDisplayState,
@@ -105,6 +109,7 @@ pub(crate) struct ReleaseIntentQuery {
     pub(crate) repo: ReleaseIntents,
     display: ReleaseIntentDisplay,
     key: Arc<[u8; 32]>,
+    projections: ProjectionRegistry,
 }
 
 pub(crate) trait ReleaseIntentQueryState {
@@ -128,6 +133,7 @@ impl ReleaseIntentQueryState for State {
             repo: ReleaseIntents(pool),
             display: self.release_intent_display(),
             key: Arc::new(key.finalize().into_bytes().into()),
+            projections: self.projections.clone(),
         }
     }
 }
@@ -171,6 +177,9 @@ impl ReleaseIntentQuery {
                     },
                 },
             );
+        }
+        if let Some(first) = intents.first() {
+            self.shadow(scope, first);
         }
         Ok((intents, next))
     }
@@ -334,6 +343,9 @@ impl ReleaseIntentQuery {
         if matches!(page, DetailPage::First) && intent.slug.is_some() && annotation.is_none() {
             return Err(ReadError::TooLarge);
         }
+        if matches!(page, DetailPage::First) {
+            self.shadow(scope, &intent);
+        }
         Ok(IntentDetail {
             intent,
             annotation,
@@ -342,6 +354,46 @@ impl ReleaseIntentQuery {
             next_stage,
             next_step,
         })
+    }
+
+    fn shadow(&self, scope: &Scope, intent: &Intent) {
+        let Some((generation, permit)) = self.projections.shadow(PROJECTION_NAME) else {
+            return;
+        };
+        let projections = self.projections.clone();
+        let pool = self.repo.0.clone();
+        let key = IntentKey {
+            intent_id: intent.id,
+            org_id: scope.org_id,
+            project_id: intent.project_id,
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                release_intent_lookup::compare(&pool, generation, key),
+            )
+            .await
+            {
+                Ok(Ok(Some(matches))) => {
+                    projections.parity(PROJECTION_NAME, generation, matches);
+                    if !matches {
+                        tracing::warn!(
+                            generation,
+                            "release projection differs at a matching source version"
+                        );
+                    }
+                }
+                Ok(Ok(None)) => tracing::trace!(
+                    generation,
+                    "release projection parity sample not comparable"
+                ),
+                Ok(Err(error)) => {
+                    tracing::warn!(generation, %error, "release projection parity sample failed")
+                }
+                Err(_) => tracing::debug!(generation, "release projection parity sample timed out"),
+            }
+        });
     }
 
     async fn requeues(&self, releases: Vec<Uuid>) -> Result<HashMap<Uuid, Vec<String>>, ReadError> {

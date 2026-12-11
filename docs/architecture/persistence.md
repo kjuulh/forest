@@ -38,7 +38,7 @@ One unit of work per command:
 - Each read model has **one** `apply_*` function, and every write it makes is guarded by `stream_version`. A replay or an older event never moves a row backwards, and the read model can be rebuilt from its stream.
 - Stream ids are injective. Use `{org}/{name}` only where `/` cannot occur in either part, otherwise a UUID. Categories are named `<app>-<thing>` (`forest-org-secret`, `forest-release-integration`, `forage-event-delivery`).
 - A stream that grows without bound implements `mire::Snapshot` from day one. A bounded stream says why in its doc comment.
-- forest-server projects inline. There is no `ProjectionRunner` yet, so a rebuild is a deliberate, one-off job.
+- Most forest-server projections are inline. The [release display projection](/decisions/release-intent-shadow-projection.md) uses a `ProjectionRunner` and a durable scan cursor per generation.
 - Changes to the legacy release display append [transactional notices](/decisions/release-intent-display-notices.md). The notice is an invalidation, not an aggregate event: rebuilding the display requires the authoritative rows as well as the stream.
 
 ## What never goes into an event

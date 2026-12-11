@@ -50,6 +50,7 @@ pub struct State {
     pub object_store: crate::object_store::ObjectStore,
     pub dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
     pub secret_store: crate::secrets::SecretStore,
+    pub(crate) projections: crate::observability::projection_freshness::ProjectionRegistry,
 
     pub config: Config,
 }
@@ -228,6 +229,7 @@ impl State {
             object_store,
             dns_resolver,
             secret_store,
+            projections: Default::default(),
             config,
         })
     }
@@ -261,6 +263,7 @@ impl State {
             object_store,
             dns_resolver,
             secret_store,
+            projections: Default::default(),
             config,
         })
     }

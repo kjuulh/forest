@@ -102,4 +102,5 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 http-body-util = "0.1"
 opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "metrics", "trace"] }
 opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "metrics", "trace"] }
+opentelemetry_sdk = { version = "0.31", features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
