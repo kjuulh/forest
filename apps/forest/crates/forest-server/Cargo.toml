@@ -16,7 +16,7 @@ forest-ecs-task.workspace = true
 forest-lifecycle.workspace = true
 forest-runner.workspace = true
 rustls.workspace = true
-mire.workspace = true
+mire = { workspace = true, features = ["nats"] }
 mire-sagas.workspace = true
 
 
@@ -74,6 +74,7 @@ totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 serde_yaml = "0.9"
 hex = "0.4"
 async-nats.workspace = true
+mire-async-nats = { package = "async-nats", version = "0.53" }
 rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustls-tls", "fail-on-err"] }
 tar = "0.4"
 zip = { version = "8", default-features = false, features = ["deflate"] }

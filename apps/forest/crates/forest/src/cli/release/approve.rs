@@ -57,7 +57,7 @@ impl ApproveCommand {
 
         let stage_id = super::pick_awaiting_stage(&intent_state, self.stage.as_deref())?;
 
-        state
+        let receipt = state
             .grpc_client()
             .approve_plan_stage(intent_id, &stage_id)
             .await
@@ -68,6 +68,9 @@ impl ApproveCommand {
             project.organisation, project.project
         );
         eprintln!("  intent: {intent_id}");
+        if let Some(receipt) = receipt {
+            eprintln!("  projection receipt: {receipt}");
+        }
         eprintln!("\nthe coordinator activates dependent stages on its next sweep; follow with:");
         eprintln!("  forest release show {intent_id} --follow");
 
@@ -84,7 +87,8 @@ pub(crate) async fn resolve(
     match target {
         Some(target) => resolve_target(state, target, organisation, project).await,
         None => {
-            crate::cli::release::show::pick_release_interactive(state, organisation, project).await
+            crate::cli::release::show::pick_release_interactive(state, organisation, project, true)
+                .await
         }
     }
 }

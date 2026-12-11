@@ -44,6 +44,7 @@ struct Scope<'a> {
     organisation: Option<&'a str>,
     project: Option<&'a str>,
     slug: Option<&'a str>,
+    strong: bool,
 }
 
 async fn page(state: &State, scope: Scope<'_>, page_size: u8, token: &str) -> anyhow::Result<Page> {
@@ -57,6 +58,7 @@ async fn page(state: &State, scope: Scope<'_>, page_size: u8, token: &str) -> an
                 .map(|slug| wire::list_release_intents_request::Filter::Slug(slug.into())),
             page_size: page_size.into(),
             page_token: token.into(),
+            strong: scope.strong,
             ..Default::default()
         })
         .await?
@@ -184,6 +186,7 @@ pub(super) async fn show_list(
             organisation,
             project,
             slug,
+            strong: false,
         },
         page_size,
         token,
@@ -217,6 +220,7 @@ pub(super) async fn pick(
         organisation,
         project,
         slug,
+        strong: true,
     };
     let mut token = String::new();
     loop {

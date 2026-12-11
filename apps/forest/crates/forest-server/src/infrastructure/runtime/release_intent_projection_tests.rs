@@ -1,6 +1,6 @@
 use std::{future::Future, time::Duration};
 
-use mire::{Event, EventStore, ExpectedVersion};
+use mire::{CommittedCursor, Event, EventStore, ExpectedVersion, WaitOutcome, lease};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -11,9 +11,10 @@ use crate::{
     domains::release_intent_display::{CATEGORY, IntentKey, stream_id},
     observability::projection_freshness::ProjectionRegistry,
     persistence::{
-        projections::release_intent_lookup::compare,
+        projections::release_intent_lookup::{compare, contains, list, read_detail},
         repositories::release_intent_display_capture::capture,
     },
+    queries::get_release_intent::Scope,
 };
 
 #[derive(Clone, Serialize, Deserialize, mire::EventData)]
@@ -155,10 +156,21 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
     .execute(&pool)
     .await
     .unwrap();
+    let destination: Uuid = sqlx::query_scalar(
+        "WITH env AS (
+            INSERT INTO environments (organisation, name) VALUES ('shadow-test', 'prod') RETURNING id
+         )
+         INSERT INTO destinations (name, environment, organisation, type_organisation,
+             type_name, type_version, metadata, environment_id)
+         SELECT 'p', 'prod', 'shadow-test', 'forest', 'noop', 1, '{}', id FROM env RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let release: Uuid = sqlx::query_scalar(
         "INSERT INTO release_states (release_intent_id,project_id,destination_id,artifact_id,stage_id)
          VALUES ($1,$2,$3,$4,'plan') RETURNING release_id",
-    ).bind(intent).bind(project_id).bind(Uuid::new_v4()).bind(artifact).fetch_one(&pool).await.unwrap();
+    ).bind(intent).bind(project_id).bind(destination).bind(artifact).fetch_one(&pool).await.unwrap();
     sqlx::query("INSERT INTO release_events (release_id,event_type,payload) VALUES ($1,'release.requeued','{}')")
         .bind(release).execute(&pool).await.unwrap();
     sqlx::query("UPDATE release_intents SET stage_states=jsonb_set(stage_states, '{plan,release_ids}', to_jsonb($2::text[])) WHERE id=$1")
@@ -208,6 +220,63 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
     assert_eq!(old, (0, None));
     registry.parity(registration(1).name, 1, true);
     until(|| async { registry.active(registration(1).name).is_some() }).await;
+    let owner = Scope {
+        org_id,
+        organisation: "shadow-test".into(),
+        project: Some(project_id),
+    };
+    let attempts = list(&pool, 1, &owner, Some(artifact), None, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempts.len(), 2);
+    let detail = read_detail(&pool, 1, &owner, intent, Some(None), Some(None), 2)
+        .await
+        .unwrap()
+        .expect("projected detail");
+    let stage =
+        forest_grpc_interface::PipelineStageState::from(detail.stages.into_iter().next().unwrap());
+    assert_eq!(stage.approval_status.as_deref(), Some("AWAITING_APPROVAL"));
+    assert_eq!(detail.steps[0].release_id, release);
+    assert_eq!(detail.steps[0].retry_count, Some(1));
+    let foreign = Scope {
+        org_id: Uuid::new_v4(),
+        organisation: owner.organisation.clone(),
+        project: Some(project_id),
+    };
+    assert!(
+        read_detail(&pool, 1, &foreign, intent, Some(None), Some(None), 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        list(&pool, 1, &foreign, Some(artifact), None, 2)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        list(&pool, 2, &owner, Some(artifact), None, 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        contains(
+            &pool,
+            1,
+            IntentKey {
+                intent_id: legacy,
+                ..key
+            },
+            0
+        )
+        .await
+        .unwrap()
+    );
+    assert!(!contains(&pool, 1, key, 2).await.unwrap());
     assert_eq!(
         sqlx::query_scalar::<_, i32>(
             "SELECT retry_count FROM forest_release_step WHERE generation=1 AND release_id=$1"
@@ -231,11 +300,29 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
         .await
         .unwrap();
     capture(&mut scope, &[intent]).await.unwrap();
-    scope.commit().await.unwrap();
-    until(|| async {
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM forest_release_intent_summary WHERE generation=1 AND intent_id=$1 AND stream_version=2 AND status='FAILED')")
-            .bind(intent).fetch_one(&pool).await.unwrap()
-    }).await;
+    let committed = scope.commit().await.unwrap();
+    let (_, projection) = registry.active(registration(1).name).unwrap();
+    let receipt = committed.events.last().unwrap();
+    assert_eq!(
+        projection
+            .wait_for(
+                receipt.into(),
+                tokio::time::Instant::now() + Duration::from_secs(4)
+            )
+            .await
+            .unwrap(),
+        WaitOutcome::Applied
+    );
+    assert!(
+        contains(&pool, 1, key, receipt.stream_version)
+            .await
+            .unwrap()
+    );
+    let detail = read_detail(&pool, 1, &owner, intent, None, None, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.intent.status, "FAILED");
     assert_eq!(compare(&pool, 1, key).await.unwrap(), Some(true));
 
     let mut scope = events.begin_transaction().await.unwrap();
@@ -277,4 +364,64 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
     assert_eq!(children, 0);
     stop.cancel();
     task.await.unwrap().unwrap();
+
+    use crate::{
+        domains::release_intent_display::DisplayNotice,
+        queries::get_release_intent::{ReceiptWait, wait_for_receipt},
+    };
+    let mut pending = Vec::new();
+    for generation in [2, 3] {
+        let mut tx = events.begin_transaction().await.unwrap();
+        tx.append(
+            &format!("{CATEGORY}-barrier-{generation}"),
+            CATEGORY,
+            ExpectedVersion::NoStream,
+            &[Event::new(DisplayNotice::GenerationBarrier { generation })],
+        )
+        .await
+        .unwrap();
+        pending.push(CommittedCursor::from(&tx.commit().await.unwrap().events[0]));
+    }
+    assert_eq!(
+        wait_for_receipt(&projection, receipt.into(), Duration::from_millis(250))
+            .await
+            .unwrap(),
+        ReceiptWait::Applied,
+    );
+    assert_eq!(
+        wait_for_receipt(&projection, pending[1], Duration::from_millis(250))
+            .await
+            .unwrap(),
+        ReceiptWait::Stalled,
+    );
+
+    let subscription = registration(1).subscription;
+    let lease::AcquireOutcome::Acquired { fence_token } = lease::try_acquire(
+        &pool,
+        &subscription,
+        "advancing-test",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap() else {
+        panic!("stopped runner must have released its lease");
+    };
+    let (result, ()) = tokio::join!(
+        wait_for_receipt(&projection, pending[1], Duration::from_millis(650)),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                lease::checkpoint(
+                    &pool,
+                    &subscription,
+                    fence_token,
+                    pending[0].global_position,
+                    pending[0].transaction_id,
+                )
+                .await
+                .unwrap()
+            );
+        },
+    );
+    assert_eq!(result.unwrap(), ReceiptWait::TimedOut);
 }

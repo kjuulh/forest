@@ -45,6 +45,24 @@ impl GrpcClient {
         Ok(wire::ReleaseIntentServiceClient::new(transport, config))
     }
 
+    pub(crate) async fn wait_for_release_projection(
+        &self,
+        request: wire::WatchReleaseIntentRequest,
+    ) -> anyhow::Result<()> {
+        match self
+            .release_reads()
+            .await?
+            .watch_release_intent(request)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == ErrorCode::Unimplemented => {
+                Err(error).context("this server does not support release show --watch")
+            }
+            Err(error) => Err(error).context("wait for release display update"),
+        }
+    }
+
     pub(crate) async fn list_release_intents(
         &self,
         request: wire::ListReleaseIntentsRequest,

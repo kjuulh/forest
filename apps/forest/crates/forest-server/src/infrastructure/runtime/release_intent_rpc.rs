@@ -80,6 +80,7 @@ impl Interceptor for Authorize {
             path,
             "/forest.v1.ReleaseIntentService/GetReleaseIntent"
                 | "/forest.v1.ReleaseIntentService/ListReleaseIntents"
+                | "/forest.v1.ReleaseIntentService/WatchReleaseIntent"
         ) || matches!(actor, Actor::App { scopes: Some(scopes), .. } if !scoped_token_permits(path, scopes))
         {
             return Err(ConnectError::permission_denied(

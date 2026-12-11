@@ -690,6 +690,9 @@ type CreateEventSubscriptionRequest struct {
 	ResourceTypes []string               `protobuf:"bytes,3,rep,name=resource_types,json=resourceTypes,proto3" json:"resource_types,omitempty"`
 	Actions       []string               `protobuf:"bytes,4,rep,name=actions,proto3" json:"actions,omitempty"`
 	Projects      []string               `protobuf:"bytes,5,rep,name=projects,proto3" json:"projects,omitempty"`
+	// Start after the organisation's newest event instead of replaying its
+	// history from the beginning.
+	FromLatest    bool `protobuf:"varint,6,opt,name=from_latest,json=fromLatest,proto3" json:"from_latest,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -757,6 +760,13 @@ func (x *CreateEventSubscriptionRequest) GetProjects() []string {
 		return x.Projects
 	}
 	return nil
+}
+
+func (x *CreateEventSubscriptionRequest) GetFromLatest() bool {
+	if x != nil {
+		return x.FromLatest
+	}
+	return false
 }
 
 type CreateEventSubscriptionResponse struct {
@@ -1178,13 +1188,15 @@ const file_forest_v1_events_proto_rawDesc = "" +
 	"created_at\x18\t \x01(\tR\tcreatedAt\x12\x1d\n" +
 	"\n" +
 	"updated_at\x18\n" +
-	" \x01(\tR\tupdatedAt\"\xb5\x01\n" +
+	" \x01(\tR\tupdatedAt\"\xd6\x01\n" +
 	"\x1eCreateEventSubscriptionRequest\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12%\n" +
 	"\x0eresource_types\x18\x03 \x03(\tR\rresourceTypes\x12\x18\n" +
 	"\aactions\x18\x04 \x03(\tR\aactions\x12\x1a\n" +
-	"\bprojects\x18\x05 \x03(\tR\bprojects\"c\n" +
+	"\bprojects\x18\x05 \x03(\tR\bprojects\x12\x1f\n" +
+	"\vfrom_latest\x18\x06 \x01(\bR\n" +
+	"fromLatest\"c\n" +
 	"\x1fCreateEventSubscriptionResponse\x12@\n" +
 	"\fsubscription\x18\x01 \x01(\v2\x1c.forest.v1.EventSubscriptionR\fsubscription\"\x84\x02\n" +
 	"\x1eUpdateEventSubscriptionRequest\x12\"\n" +

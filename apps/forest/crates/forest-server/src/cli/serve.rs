@@ -101,6 +101,10 @@ pub struct ServeCommand {
         requires = "release_projection_generation"
     )]
     release_projection_activate: bool,
+
+    /// Keep building the projection but serve only authoritative release reads.
+    #[arg(long, env = "FOREST_RELEASE_PROJECTION_STRONG_READS")]
+    release_projection_strong_reads: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -220,6 +224,9 @@ impl ServeCommand {
                 Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
             ));
         }
+        state
+            .projections
+            .force_strong(self.release_projection_strong_reads);
         if let Some(generation) = self.release_projection_generation {
             use opentelemetry::metrics::MeterProvider as _;
             at_sigterm = at_sigterm.and(

@@ -38,6 +38,8 @@ message ReleaseRequest {
 }
 message ReleaseResponse {
   repeated ReleaseIntent intents = 1;
+  // Opaque cursor for the committed release display change, when available.
+  optional string projection_receipt = 2;
 }
 
 message ReleaseIntent {
@@ -302,14 +304,18 @@ message ApprovePlanStageRequest {
   string release_intent_id = 1;
   string stage_id = 2;
 }
-message ApprovePlanStageResponse {}
+message ApprovePlanStageResponse {
+  optional string projection_receipt = 1;
+}
 
 message RejectPlanStageRequest {
   string release_intent_id = 1;
   string stage_id = 2;
   optional string reason = 3;
 }
-message RejectPlanStageResponse {}
+message RejectPlanStageResponse {
+  optional string projection_receipt = 1;
+}
 
 message GetPlanOutputRequest {
   string release_intent_id = 1;

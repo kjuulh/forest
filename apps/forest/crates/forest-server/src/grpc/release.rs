@@ -18,6 +18,8 @@ use crate::{
     actor::Actor,
     domains::trigger::AnnotationMatchData,
     grpc::{artifacts::GrpcErrorExt, authorize},
+    persistence::projections::release_intent_lookup::last_notice,
+    queries::get_release_intent::committed_receipt,
     queries::release_intent_display::{
         PolicyBlockerCache, ReleaseIntentDisplayState, intent_to_stage_states, plan_wait,
         release_policy_blocker, show_plan_wait, stage_def_to_type_fields, stage_status_to_proto,
@@ -42,6 +44,40 @@ use crate::{
 
 pub struct ReleaseServer {
     pub state: State,
+}
+
+impl ReleaseServer {
+    fn projection_receipt(&self, intent_id: Uuid, event: &mire::RecordedEvent) -> Option<String> {
+        use crate::domains::release_intent_display::{DisplayNotice, stream_id};
+        if event.stream_id != stream_id(intent_id) {
+            return None;
+        }
+        let DisplayNotice::IntentDisplayChanged(key) =
+            serde_json::from_value(event.data.clone()).ok()?
+        else {
+            return None;
+        };
+        Some(committed_receipt(
+            &self.state.config.access_token_secret_key,
+            key,
+            event.stream_version,
+            event.into(),
+        ))
+    }
+
+    async fn created_projection_receipt(&self, id: Uuid) -> Option<String> {
+        // A direct release also commits step writes after creating the intent.
+        // Read the latest committed notice only after those writes return.
+        match tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            let mut conn = self.state.db.acquire().await?;
+            last_notice(&mut conn, id).await
+        })
+        .await
+        {
+            Ok(Ok(Some(event))) => self.projection_receipt(id, &event),
+            _ => None,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -735,7 +771,13 @@ impl ReleaseService for ReleaseServer {
                 .collect()
         };
 
-        Ok(Response::new(ReleaseResponse { intents }))
+        let projection_receipt = self
+            .created_projection_receipt(created.release_intent_id)
+            .await;
+        Ok(Response::new(ReleaseResponse {
+            intents,
+            projection_receipt,
+        }))
     }
 
     type WaitReleaseStream = ReceiverStream<Result<WaitReleaseEvent, tonic::Status>>;
@@ -1647,7 +1689,12 @@ impl ReleaseService for ReleaseServer {
         )
         .await
         .to_internal_error()?;
-        scope.commit().await.context("commit").to_internal_error()?;
+        let committed = scope.commit().await.context("commit").to_internal_error()?;
+        let projection_receipt = committed
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| self.projection_receipt(intent_id, event));
 
         let _ = self
             .state
@@ -1655,7 +1702,9 @@ impl ReleaseService for ReleaseServer {
             .publish("forest.intent.evaluate", intent_id.to_string().into())
             .await;
 
-        Ok(Response::new(ApprovePlanStageResponse {}))
+        Ok(Response::new(ApprovePlanStageResponse {
+            projection_receipt,
+        }))
     }
 
     async fn reject_plan_stage(
@@ -1797,7 +1846,12 @@ impl ReleaseService for ReleaseServer {
         )
         .await
         .to_internal_error()?;
-        scope.commit().await.context("commit").to_internal_error()?;
+        let committed = scope.commit().await.context("commit").to_internal_error()?;
+        let projection_receipt = committed
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| self.projection_receipt(intent_id, event));
 
         let _ = self
             .state
@@ -1805,7 +1859,9 @@ impl ReleaseService for ReleaseServer {
             .publish("forest.intent.evaluate", intent_id.to_string().into())
             .await;
 
-        Ok(Response::new(RejectPlanStageResponse {}))
+        Ok(Response::new(RejectPlanStageResponse {
+            projection_receipt,
+        }))
     }
 
     async fn check_drift(

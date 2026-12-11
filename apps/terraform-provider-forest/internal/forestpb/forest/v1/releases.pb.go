@@ -652,10 +652,12 @@ func (x *ReleaseRequest) GetPrepareOnly() bool {
 }
 
 type ReleaseResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Intents       []*ReleaseIntent       `protobuf:"bytes,1,rep,name=intents,proto3" json:"intents,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Intents []*ReleaseIntent       `protobuf:"bytes,1,rep,name=intents,proto3" json:"intents,omitempty"`
+	// Opaque cursor for the committed release display change, when available.
+	ProjectionReceipt *string `protobuf:"bytes,2,opt,name=projection_receipt,json=projectionReceipt,proto3,oneof" json:"projection_receipt,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ReleaseResponse) Reset() {
@@ -693,6 +695,13 @@ func (x *ReleaseResponse) GetIntents() []*ReleaseIntent {
 		return x.Intents
 	}
 	return nil
+}
+
+func (x *ReleaseResponse) GetProjectionReceipt() string {
+	if x != nil && x.ProjectionReceipt != nil {
+		return *x.ProjectionReceipt
+	}
+	return ""
 }
 
 type ReleaseIntent struct {
@@ -2979,9 +2988,10 @@ func (x *ApprovePlanStageRequest) GetStageId() string {
 }
 
 type ApprovePlanStageResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	ProjectionReceipt *string                `protobuf:"bytes,1,opt,name=projection_receipt,json=projectionReceipt,proto3,oneof" json:"projection_receipt,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ApprovePlanStageResponse) Reset() {
@@ -3012,6 +3022,13 @@ func (x *ApprovePlanStageResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ApprovePlanStageResponse.ProtoReflect.Descriptor instead.
 func (*ApprovePlanStageResponse) Descriptor() ([]byte, []int) {
 	return file_forest_v1_releases_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *ApprovePlanStageResponse) GetProjectionReceipt() string {
+	if x != nil && x.ProjectionReceipt != nil {
+		return *x.ProjectionReceipt
+	}
+	return ""
 }
 
 type RejectPlanStageRequest struct {
@@ -3075,9 +3092,10 @@ func (x *RejectPlanStageRequest) GetReason() string {
 }
 
 type RejectPlanStageResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	ProjectionReceipt *string                `protobuf:"bytes,1,opt,name=projection_receipt,json=projectionReceipt,proto3,oneof" json:"projection_receipt,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *RejectPlanStageResponse) Reset() {
@@ -3108,6 +3126,13 @@ func (x *RejectPlanStageResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use RejectPlanStageResponse.ProtoReflect.Descriptor instead.
 func (*RejectPlanStageResponse) Descriptor() ([]byte, []int) {
 	return file_forest_v1_releases_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *RejectPlanStageResponse) GetProjectionReceipt() string {
+	if x != nil && x.ProjectionReceipt != nil {
+		return *x.ProjectionReceipt
+	}
+	return ""
 }
 
 type GetPlanOutputRequest struct {
@@ -4491,9 +4516,11 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"\fenvironments\x18\x03 \x03(\tR\fenvironments\x12\x14\n" +
 	"\x05force\x18\x04 \x01(\bR\x05force\x12!\n" +
 	"\fuse_pipeline\x18\x05 \x01(\bR\vusePipeline\x12!\n" +
-	"\fprepare_only\x18\x06 \x01(\bR\vprepareOnly\"E\n" +
+	"\fprepare_only\x18\x06 \x01(\bR\vprepareOnly\"\x90\x01\n" +
 	"\x0fReleaseResponse\x122\n" +
-	"\aintents\x18\x01 \x03(\v2\x18.forest.v1.ReleaseIntentR\aintents\"\x7f\n" +
+	"\aintents\x18\x01 \x03(\v2\x18.forest.v1.ReleaseIntentR\aintents\x122\n" +
+	"\x12projection_receipt\x18\x02 \x01(\tH\x00R\x11projectionReceipt\x88\x01\x01B\x15\n" +
+	"\x13_projection_receipt\"\x7f\n" +
 	"\rReleaseIntent\x12*\n" +
 	"\x11release_intent_id\x18\x01 \x01(\tR\x0freleaseIntentId\x12 \n" +
 	"\vdestination\x18\x02 \x01(\tR\vdestination\x12 \n" +
@@ -4754,14 +4781,18 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"\x0e_gate_deadline\"`\n" +
 	"\x17ApprovePlanStageRequest\x12*\n" +
 	"\x11release_intent_id\x18\x01 \x01(\tR\x0freleaseIntentId\x12\x19\n" +
-	"\bstage_id\x18\x02 \x01(\tR\astageId\"\x1a\n" +
-	"\x18ApprovePlanStageResponse\"\x87\x01\n" +
+	"\bstage_id\x18\x02 \x01(\tR\astageId\"e\n" +
+	"\x18ApprovePlanStageResponse\x122\n" +
+	"\x12projection_receipt\x18\x01 \x01(\tH\x00R\x11projectionReceipt\x88\x01\x01B\x15\n" +
+	"\x13_projection_receipt\"\x87\x01\n" +
 	"\x16RejectPlanStageRequest\x12*\n" +
 	"\x11release_intent_id\x18\x01 \x01(\tR\x0freleaseIntentId\x12\x19\n" +
 	"\bstage_id\x18\x02 \x01(\tR\astageId\x12\x1b\n" +
 	"\x06reason\x18\x03 \x01(\tH\x00R\x06reason\x88\x01\x01B\t\n" +
-	"\a_reason\"\x19\n" +
-	"\x17RejectPlanStageResponse\"]\n" +
+	"\a_reason\"d\n" +
+	"\x17RejectPlanStageResponse\x122\n" +
+	"\x12projection_receipt\x18\x01 \x01(\tH\x00R\x11projectionReceipt\x88\x01\x01B\x15\n" +
+	"\x13_projection_receipt\"]\n" +
 	"\x14GetPlanOutputRequest\x12*\n" +
 	"\x11release_intent_id\x18\x01 \x01(\tR\x0freleaseIntentId\x12\x19\n" +
 	"\bstage_id\x18\x02 \x01(\tR\astageId\"\xf1\x01\n" +
@@ -5140,6 +5171,7 @@ func file_forest_v1_releases_proto_init() {
 	if File_forest_v1_releases_proto != nil {
 		return
 	}
+	file_forest_v1_releases_proto_msgTypes[7].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[10].OneofWrappers = []any{
 		(*WaitReleaseEvent_StatusUpdate)(nil),
 		(*WaitReleaseEvent_LogLine)(nil),
@@ -5157,7 +5189,9 @@ func file_forest_v1_releases_proto_init() {
 	file_forest_v1_releases_proto_msgTypes[35].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[36].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[38].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[40].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[41].OneofWrappers = []any{}
+	file_forest_v1_releases_proto_msgTypes[42].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[44].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[45].OneofWrappers = []any{}
 	file_forest_v1_releases_proto_msgTypes[46].OneofWrappers = []any{}

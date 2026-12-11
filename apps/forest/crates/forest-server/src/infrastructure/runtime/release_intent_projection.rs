@@ -49,6 +49,7 @@ impl ReleaseIntentProjection {
             .as_ref()
             .clone()
             .options([("statement_timeout", "3000"), ("lock_timeout", "1000")]);
+        let meter = meter.unwrap_or_else(|| global::meter("forest-server.projections"));
         Self {
             writer: EventStore::new(pool(6, options.clone())),
             source: pool(
@@ -58,10 +59,7 @@ impl ReleaseIntentProjection {
             target,
             activate,
             registry: state.projections.clone(),
-            runner_up: meter
-                .unwrap_or_else(|| global::meter("forest-server.projections"))
-                .u64_gauge("forest.projection.runner_up")
-                .build(),
+            runner_up: meter.u64_gauge("forest.projection.runner_up").build(),
         }
     }
 
@@ -230,7 +228,7 @@ impl ReleaseIntentProjection {
         .await?;
         let mut mode = state.mode();
         let sample = tokio::time::timeout(Duration::from_secs(1), projection.progress()).await??;
-        if let Some(sample) = sample {
+        if let Some(sample) = sample.as_ref() {
             if !state.ready
                 && state.barrier()?.is_some_and(|barrier| {
                     (sample.transaction_id, sample.global_position)
@@ -261,7 +259,31 @@ impl Component for ReleaseIntentProjection {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
-        if let Err(error) = self.run_generations(cancel.clone()).await {
+        let mut worker = self.clone();
+        let connect = async {
+            let url =
+                std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned());
+            tokio::time::timeout(Duration::from_secs(2), mire_async_nats::connect(url)).await
+        };
+        let remote = tokio::select! {
+            result = connect => result,
+            _ = cancel.cancelled() => return Ok(()),
+        };
+        if let Ok(Ok(client)) = remote {
+            worker.writer = worker.writer.with_projection_notifier(
+                mire::NatsProjectionNotifier::new(client)
+                    .with_subject_prefix("forest.release.projection"),
+                mire::ProjectionWakeSettings {
+                    local: true,
+                    remote: true,
+                },
+            );
+        } else {
+            tracing::warn!(
+                "release projection remote wakes unavailable; using checkpoint backstop"
+            );
+        }
+        if let Err(error) = worker.run_generations(cancel.clone()).await {
             self.record_runner(&registration(self.target), false);
             tracing::error!(%error, "release intent projection unavailable; reads remain authoritative");
         }

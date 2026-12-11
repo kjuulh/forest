@@ -198,7 +198,43 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.4",
  "tokio-util",
- "tokio-websockets",
+ "tokio-websockets 0.10.1",
+ "tracing",
+ "tryhard",
+ "url",
+]
+
+[[package]]
+name = "async-nats"
+version = "0.53.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "486635b3139935dcea5b88d219c5998aefa3c5b99e9a204312b93ac3aa10b30f"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "memchr",
+ "nkeys",
+ "nuid",
+ "pin-project",
+ "portable-atomic",
+ "rand 0.10.1",
+ "regex",
+ "ring",
+ "rustls-native-certs 0.8.3",
+ "rustls-pki-types",
+ "rustls-webpki 0.103.13",
+ "serde",
+ "serde_json",
+ "serde_nanos",
+ "serde_repr",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-stream",
+ "tokio-util",
+ "tokio-websockets 0.13.3",
  "tracing",
  "tryhard",
  "url",
@@ -2041,7 +2077,8 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2",
- "async-nats",
+ "async-nats 0.40.0",
+ "async-nats 0.53.0",
  "async-trait",
  "aws-config",
  "aws-sdk-kms",
@@ -3387,7 +3424,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8248f80713b650940245aecfdf58ba0baff4e3273b647fb9623a6d67c728d422"
 dependencies = [
  "anyhow",
+ "async-nats 0.53.0",
  "chrono",
+ "futures-util",
  "mire-derive",
  "parking_lot 0.13.0",
  "serde",
@@ -5795,6 +5834,25 @@ dependencies = [
  "tokio-rustls 0.26.4",
  "tokio-util",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "tokio-websockets"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d52efb639344a7c6adb8e62c6f3d2c19c001ff1b79a5041ba1c6ed42e19c6aa5"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "http 1.4.0",
+ "httparse",
+ "rand 0.10.1",
+ "sha1_smol",
+ "simdutf8",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

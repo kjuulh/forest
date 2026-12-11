@@ -2,12 +2,16 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use mire::{EventStore, ReadDirection, StreamQuery};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
+
+mod detail;
+pub(crate) use detail::read as read_detail;
 
 use crate::{
     domains::release_intent_display::{IntentKey, stream_id},
-    persistence::repositories::release_intents::DETAIL_JSON_MAX,
+    persistence::repositories::release_intents::{DETAIL_JSON_MAX, Intent},
+    queries::get_release_intent::{Scope, Seek},
     services::release_pipeline::{PipelineStages, StageConfig, StageStates, StageStatus},
 };
 
@@ -71,6 +75,19 @@ pub(crate) async fn source_head(
     conn: &mut PgConnection,
     intent_id: Uuid,
 ) -> anyhow::Result<Option<SourcePosition>> {
+    Ok(last_notice(conn, intent_id)
+        .await?
+        .map(|event| SourcePosition {
+            stream_version: event.stream_version,
+            transaction_id: event.transaction_id,
+            global_position: event.global_position,
+        }))
+}
+
+pub(crate) async fn last_notice(
+    conn: &mut PgConnection,
+    intent_id: Uuid,
+) -> anyhow::Result<Option<mire::RecordedEvent>> {
     Ok(EventStore::read_stream_with(
         conn,
         &stream_id(intent_id),
@@ -81,12 +98,92 @@ pub(crate) async fn source_head(
         },
     )
     .await?
-    .pop()
-    .map(|event| SourcePosition {
-        stream_version: event.stream_version,
-        transaction_id: event.transaction_id,
-        global_position: event.global_position,
-    }))
+    .pop())
+}
+
+pub(crate) async fn is_active(conn: &mut PgConnection, generation: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM forest_release_projection_generation WHERE generation = $1 AND active)",
+    )
+    .bind(generation)
+    .fetch_one(conn)
+    .await
+}
+
+const SUMMARY: &str =
+    "SELECT i.intent_id AS id, i.project_id, p.project, i.artifact_id, i.annotation_id,
+            i.slug, i.created_at AS created, i.status
+     FROM forest_release_intent_summary i JOIN projects p ON p.id = i.project_id
+     WHERE NOT i.tombstoned AND i.org_id = ";
+
+pub(crate) async fn list(
+    pool: &PgPool,
+    generation: i64,
+    scope: &Scope,
+    artifact: Option<Uuid>,
+    after: Option<Seek>,
+    limit: usize,
+) -> sqlx::Result<Option<Vec<Intent>>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    if !is_active(&mut tx, generation).await? {
+        return Ok(None);
+    }
+    let mut query = QueryBuilder::<Postgres>::new(SUMMARY);
+    query
+        .push_bind(scope.org_id)
+        .push(" AND i.generation = ")
+        .push_bind(generation)
+        .push(" AND p.organisation = ")
+        .push_bind(&scope.organisation);
+    if let Some(project) = scope.project {
+        query.push(" AND i.project_id = ").push_bind(project);
+    }
+    if let Some(artifact) = artifact {
+        query.push(" AND i.artifact_id = ").push_bind(artifact);
+    }
+    if let Some(after) = after {
+        query
+            .push(" AND (i.created_at, i.intent_id) < (")
+            .push_bind(after.at)
+            .push(", ")
+            .push_bind(after.id)
+            .push(")");
+    }
+    let rows = query
+        .push(" ORDER BY i.created_at DESC, i.intent_id DESC LIMIT ")
+        .push_bind(limit as i64)
+        .build_query_as()
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(rows))
+}
+
+pub(crate) async fn contains(
+    pool: &PgPool,
+    generation: i64,
+    key: IntentKey,
+    stream_version: i64,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM forest_release_intent_summary i
+            JOIN forest_release_projection_generation g USING (generation)
+            WHERE g.active AND i.generation = $1 AND i.org_id = $2
+              AND i.project_id = $3 AND i.intent_id = $4 AND NOT i.tombstoned
+              AND i.stream_version >= $5
+        )",
+    )
+    .bind(generation)
+    .bind(key.org_id)
+    .bind(key.project_id)
+    .bind(key.intent_id)
+    .bind(stream_version)
+    .fetch_one(pool)
+    .await
 }
 
 pub(crate) async fn scan_keys(

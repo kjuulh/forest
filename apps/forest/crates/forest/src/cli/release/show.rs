@@ -52,6 +52,14 @@ pub struct ShowCommand {
     #[arg(long)]
     follow: bool,
 
+    /// Wait for the read model to include a committed change for this full intent UUID.
+    #[arg(long, requires = "target", conflicts_with_all = ["follow", "page_size", "page_token"])]
+    watch: bool,
+
+    /// Wait for this specific write receipt instead of the current committed change.
+    #[arg(long, requires = "watch")]
+    receipt: Option<String>,
+
     /// Number of attempts to list (default 50 for a slug, 20 without a target).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     page_size: Option<u8>,
@@ -70,6 +78,10 @@ impl ShowCommand {
         let project = self.project.as_deref();
         let detail = self.follow || self.logs_only || self.stage.is_some();
         let lookup = target.and_then(IntentLookup::parse);
+        anyhow::ensure!(
+            !self.watch || matches!(lookup, Some(IntentLookup::Exact(_))),
+            "--watch requires a full release intent UUID"
+        );
         let page_token = self.page_token.as_deref().unwrap_or_default();
         if !detail
             && lookup.is_none()
@@ -101,15 +113,38 @@ impl ShowCommand {
         let resolved = match (target, lookup) {
             (_, Some(lookup)) => {
                 let organisation = organisation(state, org).await?;
-                resolve_intent(state, lookup, &organisation, project).await?
+                if self.watch
+                    && let IntentLookup::Exact(id) = &lookup
+                {
+                    grpc.wait_for_release_projection(wire::WatchReleaseIntentRequest {
+                        organisation: organisation.clone(),
+                        project: project.map(str::to_owned),
+                        id: id.clone(),
+                        projection_receipt: self.receipt.clone(),
+                        ..Default::default()
+                    })
+                    .await?;
+                }
+                // A separate read may reach a different replica or a new generation.
+                // Do not display a snapshot older than the confirmed receipt.
+                resolve_intent(
+                    state,
+                    lookup,
+                    &organisation,
+                    project,
+                    self.follow || self.watch,
+                )
+                .await?
             }
-            (Some(slug), None) => resolve_slug_pick(state, org, project, slug, true).await?,
+            (Some(slug), None) => {
+                resolve_slug_pick(state, org, project, slug, true, self.follow).await?
+            }
             (None, None) if !std::io::stdin().is_terminal() => {
                 anyhow::bail!(
                     "--follow, --logs-only and --stage need a release: pass its full intent UUID"
                 )
             }
-            (None, None) => pick_release_interactive(state, org, project).await?,
+            (None, None) => pick_release_interactive(state, org, project, self.follow).await?,
         };
 
         let ResolvedRelease {
@@ -211,6 +246,7 @@ impl ShowCommand {
                 IntentLookup::Exact(intent_id.to_string()),
                 &project.organisation,
                 Some(&project.project),
+                true,
             )
             .await
             .context("refresh followed release state")?
@@ -333,7 +369,7 @@ pub(crate) async fn resolve_target(
     let lookup = IntentLookup::parse(target);
     if matches!(lookup, Some(IntentLookup::Exact(_))) {
         let organisation = organisation(state, organisation_hint).await?;
-        return resolve_intent(state, lookup.unwrap(), &organisation, project_hint).await;
+        return resolve_intent(state, lookup.unwrap(), &organisation, project_hint, true).await;
     }
     anyhow::ensure!(
         std::io::stdin().is_terminal(),
@@ -341,7 +377,7 @@ pub(crate) async fn resolve_target(
     );
     if let Some(lookup) = lookup {
         let organisation = organisation(state, organisation_hint).await?;
-        let picked = resolve_intent(state, lookup, &organisation, project_hint).await?;
+        let picked = resolve_intent(state, lookup, &organisation, project_hint, true).await?;
         anyhow::ensure!(
             inquire::Confirm::new(&format!("Select release attempt {}?", picked.intent_id))
                 .with_default(false)
@@ -353,10 +389,11 @@ pub(crate) async fn resolve_target(
             IntentLookup::Exact(picked.intent_id.to_string()),
             &organisation,
             Some(&picked.project.project),
+            true,
         )
         .await;
     }
-    resolve_slug_pick(state, organisation_hint, project_hint, target, false).await
+    resolve_slug_pick(state, organisation_hint, project_hint, target, false, true).await
 }
 
 async fn resolve_slug_pick(
@@ -365,6 +402,7 @@ async fn resolve_slug_pick(
     project: Option<&str>,
     slug: &str,
     auto_select_unique: bool,
+    strong: bool,
 ) -> anyhow::Result<ResolvedRelease> {
     let (id, organisation, project) =
         super::attempts::pick(state, organisation, project, Some(slug), auto_select_unique).await?;
@@ -373,6 +411,7 @@ async fn resolve_slug_pick(
         IntentLookup::Exact(id.to_string()),
         &organisation,
         Some(&project),
+        strong,
     )
     .await
 }
@@ -381,6 +420,7 @@ pub(crate) async fn pick_release_interactive(
     state: &State,
     organisation_hint: Option<&str>,
     project_hint: Option<&str>,
+    strong: bool,
 ) -> anyhow::Result<ResolvedRelease> {
     anyhow::ensure!(
         std::io::stdin().is_terminal(),
@@ -394,6 +434,7 @@ pub(crate) async fn pick_release_interactive(
         IntentLookup::Exact(id.to_string()),
         &organisation,
         Some(&project),
+        strong,
     )
     .await
 }
@@ -403,6 +444,7 @@ async fn resolve_intent(
     lookup: IntentLookup,
     organisation: &str,
     project: Option<&str>,
+    strong: bool,
 ) -> anyhow::Result<ResolvedRelease> {
     use wire::get_release_intent_request::Identifier;
     let grpc = state.grpc_client();
@@ -415,6 +457,7 @@ async fn resolve_intent(
             organisation: organisation.into(),
             project: project.map(str::to_owned),
             identifier: Some(identifier),
+            strong,
             ..Default::default()
         })
         .await?

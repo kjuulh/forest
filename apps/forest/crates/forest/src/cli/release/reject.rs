@@ -49,7 +49,7 @@ impl RejectCommand {
 
         let stage_id = super::pick_awaiting_stage(&intent_state, self.stage.as_deref())?;
 
-        state
+        let receipt = state
             .grpc_client()
             .reject_plan_stage(intent_id, &stage_id, self.reason.as_deref())
             .await
@@ -60,6 +60,9 @@ impl RejectCommand {
             project.organisation, project.project
         );
         eprintln!("  intent: {intent_id}");
+        if let Some(receipt) = receipt {
+            eprintln!("  projection receipt: {receipt}");
+        }
         if let Some(reason) = &self.reason {
             eprintln!("  reason: {reason}");
         }

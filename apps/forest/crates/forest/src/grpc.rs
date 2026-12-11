@@ -1903,6 +1903,7 @@ impl GrpcClient {
 
         Ok(ReleaseResult {
             release_intent_id: release_intent_id.parse().context("release_intent_id")?,
+            projection_receipt: resp.projection_receipt,
             releases: resp
                 .intents
                 .into_iter()
@@ -2324,9 +2325,9 @@ impl GrpcClient {
         &self,
         release_intent_id: Uuid,
         stage_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
         let mut client = self.release_client().await?;
-        client
+        let response = client
             .approve_plan_stage(forest_grpc_interface::ApprovePlanStageRequest {
                 release_intent_id: release_intent_id.to_string(),
                 stage_id: stage_id.to_string(),
@@ -2334,7 +2335,7 @@ impl GrpcClient {
             .await
             .map_err(grpc_err)
             .context("approve plan stage (grpc)")?;
-        Ok(())
+        Ok(response.into_inner().projection_receipt)
     }
 
     pub async fn reject_plan_stage(
@@ -2342,9 +2343,9 @@ impl GrpcClient {
         release_intent_id: Uuid,
         stage_id: &str,
         reason: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
         let mut client = self.release_client().await?;
-        client
+        let response = client
             .reject_plan_stage(forest_grpc_interface::RejectPlanStageRequest {
                 release_intent_id: release_intent_id.to_string(),
                 stage_id: stage_id.to_string(),
@@ -2353,7 +2354,7 @@ impl GrpcClient {
             .await
             .map_err(grpc_err)
             .context("reject plan stage (grpc)")?;
-        Ok(())
+        Ok(response.into_inner().projection_receipt)
     }
 
     pub async fn watch_release<F>(
@@ -3206,6 +3207,7 @@ pub enum GetProjectsQuery {
 }
 
 pub struct ReleaseResult {
+    pub projection_receipt: Option<String>,
     pub release_intent_id: Uuid,
     pub releases: Vec<ReleaseIntentInfo>,
 }

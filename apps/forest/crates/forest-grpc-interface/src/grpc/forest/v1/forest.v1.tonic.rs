@@ -9463,7 +9463,6 @@ pub mod release_service_client {
                 .insert(GrpcMethod::new("forest.v1.ReleaseService", "WaitRelease"));
             self.inner.server_streaming(req, path, codec).await
         }
-        ///
         pub async fn get_artifact_by_slug(
             &mut self,
             request: impl tonic::IntoRequest<super::GetArtifactBySlugRequest>,
@@ -9860,7 +9859,6 @@ pub mod release_service_server {
             tonic::Response<Self::WaitReleaseStream>,
             tonic::Status,
         >;
-        ///
         async fn get_artifact_by_slug(
             &self,
             request: tonic::Request<super::GetArtifactBySlugRequest>,

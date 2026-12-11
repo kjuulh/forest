@@ -178,6 +178,11 @@ impl CommitCommand {
             "release intent created"
         );
 
+        if self.no_wait
+            && let Some(receipt) = release_result.projection_receipt.as_deref()
+        {
+            eprintln!("  projection receipt: {receipt}");
+        }
         if !self.no_wait {
             eprintln!("Waiting for release to complete (streaming logs)...\n");
 

@@ -2718,6 +2718,9 @@ pub struct ReleaseRequest {
 pub struct ReleaseResponse {
     #[prost(message, repeated, tag="1")]
     pub intents: ::prost::alloc::vec::Vec<ReleaseIntent>,
+    /// Opaque cursor for the committed release display change, when available.
+    #[prost(string, optional, tag="2")]
+    pub projection_receipt: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReleaseIntent {
@@ -3102,8 +3105,10 @@ pub struct ApprovePlanStageRequest {
     #[prost(string, tag="2")]
     pub stage_id: ::prost::alloc::string::String,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ApprovePlanStageResponse {
+    #[prost(string, optional, tag="1")]
+    pub projection_receipt: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RejectPlanStageRequest {
@@ -3114,8 +3119,10 @@ pub struct RejectPlanStageRequest {
     #[prost(string, optional, tag="3")]
     pub reason: ::core::option::Option<::prost::alloc::string::String>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RejectPlanStageResponse {
+    #[prost(string, optional, tag="1")]
+    pub projection_receipt: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetPlanOutputRequest {

@@ -5,7 +5,8 @@ use connectrpc::{
 use forest_grpc_interface::{CreateOrganisationRequest, RegisterRequest};
 use forest_release_intents_proto::forest::v1::{
     GetReleaseIntentRequest, ListReleaseIntentsRequest, ReleaseIntentServiceClient,
-    get_release_intent_request::Identifier, list_release_intents_request::Filter,
+    WatchReleaseIntentRequest, get_release_intent_request::Identifier,
+    list_release_intents_request::Filter,
 };
 use uuid::Uuid;
 
@@ -259,6 +260,47 @@ async fn release_intent_lookup_requires_the_release_read_grant_and_its_tenant() 
         ids[59].to_string()
     );
     let publish = client(&fixture, &publisher);
+    let watch = WatchReleaseIntentRequest {
+        organisation: org.clone(),
+        id: ids[0].to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        read.watch_release_intent(watch.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        publish
+            .watch_release_intent(watch.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        read.watch_release_intent(WatchReleaseIntentRequest {
+            projection_receipt: Some("not-a-receipt".into()),
+            ..watch.clone()
+        })
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        read.watch_release_intent(WatchReleaseIntentRequest {
+            organisation: foreign.clone(),
+            id: foreign_ids[0].to_string(),
+            ..watch
+        })
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    );
     assert_eq!(
         publish.get_release_intent(request).await.unwrap_err().code,
         ErrorCode::PermissionDenied

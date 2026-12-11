@@ -57,6 +57,7 @@ pub(crate) struct Step {
     pub(crate) started_at: Option<DateTime<Utc>>,
     pub(crate) completed_at: Option<DateTime<Utc>>,
     pub(crate) error_message: Option<String>,
+    pub(crate) retry_count: Option<i32>,
 }
 
 const SUMMARY: &str = "i.id, p.id AS project_id, p.project, i.artifact AS artifact_id, \
@@ -205,7 +206,7 @@ impl ReleaseIntents {
         let mut query = QueryBuilder::<Postgres>::new(
             "SELECT s.release_id, s.stage_id, d.name AS destination_name, d.environment,
                     s.status, s.queued_at, s.assigned_at, s.started_at, s.completed_at,
-                    left(s.error_message, 1024) AS error_message
+                    left(s.error_message, 1024) AS error_message, NULL::int AS retry_count
              FROM release_states s JOIN destinations d ON d.id = s.destination_id
              WHERE s.release_intent_id = ",
         );

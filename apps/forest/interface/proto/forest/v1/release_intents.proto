@@ -15,6 +15,11 @@ service ReleaseIntentService {
   rpc ListReleaseIntents(ListReleaseIntentsRequest) returns (ListReleaseIntentsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Waits for the selected generation to include a committed intent change.
+  // This is a bounded unary wait, not a follow stream.
+  rpc WatchReleaseIntent(WatchReleaseIntentRequest) returns (WatchReleaseIntentResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 message GetReleaseIntentRequest {
@@ -31,6 +36,8 @@ message GetReleaseIntentRequest {
     string stage_page_token = 5;
     string step_page_token = 6;
   }
+  // Bypass the projection. Commands resolve their targets using this mode.
+  bool strong = 7;
 }
 
 message GetReleaseIntentResponse {
@@ -56,6 +63,8 @@ message ListReleaseIntentsRequest {
   int32 page_size = 5;
   // An opaque continuation for the same scope and filter, not a snapshot.
   string page_token = 6;
+  // Bypass the projection when selecting an attempt for a command.
+  bool strong = 7;
 }
 
 message ListReleaseIntentsResponse {
@@ -72,6 +81,21 @@ message ReleaseIntentReadSummary {
   google.protobuf.Timestamp created_at = 6;
   // The intent lifecycle status, not the status of an individual stage or step.
   string status = 7;
+}
+
+message WatchReleaseIntentRequest {
+  string organisation = 1;
+  optional string project = 2;
+  // The full intent UUID, never a slug or prefix.
+  string id = 3;
+  // Opaque receipt from a successful write. If absent, wait for the intent's
+  // current committed display notice.
+  optional string projection_receipt = 4;
+}
+
+message WatchReleaseIntentResponse {
+  // Returned only after this generation's checkpoint covers the receipt.
+  uint64 generation = 1;
 }
 
 message ReleaseIntentError {

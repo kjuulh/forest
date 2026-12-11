@@ -64,6 +64,7 @@ Since v0.3.17, a follower reads the final intent state before rendering its body
 ```bash
 forest release show <slug> -o <org> -p <project>
 forest release show <intent-uuid> --follow
+forest release show <intent-uuid> --watch [--receipt <TOKEN>]
 forest release show <intent-uuid> --logs-only > release.log
 forest project releases -o <org> -p <project> [--all]
 ```
@@ -71,6 +72,11 @@ forest project releases -o <org> -p <project> [--all]
 After v0.3.21, on CLIs whose `release show --help` has `--page-token`, a slug lists every attempt newest first. Continue with the printed token and the same scope. For plan output or logs, select a full UUID or a unique prefix of at least eight hex digits. With `--follow`, `--logs-only` or `--stage`, a multi-attempt slug needs an interactive pick or an explicit UUID. Without a target or terminal, show lists 20 recent attempts by default. A server without exact lookup uses legacy history; pass `-p` if the UUID is outside the organisation's latest 50. Older CLIs without `--page-token` show one attempt for a slug; prefix support depends on what `release show --help` lists.
 
 A scoped OAuth token needs a server with exact release-intent reads before updating this CLI. On an older server the token gets permission denied, not the unsupported-method response that permits fallback.
+
+On servers with release display projections enabled, `--watch` waits briefly
+for one committed display change and then takes a snapshot. Use a full UUID and
+the receipt from the write if available. A timeout is not a failed deploy;
+use `--follow` when you need the actual deploy outcome.
 
 How to read `release show`:
 

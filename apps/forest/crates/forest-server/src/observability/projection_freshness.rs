@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,6 +38,8 @@ struct Registry {
     shadow_counter: AtomicUsize,
     shadow_slots: Arc<Semaphore>,
     receipt_stalls: Counter<u64>,
+    wait_slots: Arc<Semaphore>,
+    strong: AtomicBool,
 }
 
 impl Default for ProjectionRegistry {
@@ -58,6 +60,8 @@ impl ProjectionRegistry {
                     "Receipt waits that timed out with an unchanged durable checkpoint",
                 )
                 .build(),
+            wait_slots: Arc::new(Semaphore::new(32)),
+            strong: AtomicBool::new(false),
         }))
     }
 }
@@ -135,7 +139,14 @@ impl ProjectionRegistry {
         ))
     }
 
+    pub(crate) fn force_strong(&self, force: bool) {
+        self.0.strong.store(force, Ordering::Relaxed);
+    }
+
     pub(crate) fn active(&self, name: &'static str) -> Option<(i64, ProjectionHandle)> {
+        if self.0.strong.load(Ordering::Relaxed) {
+            return None;
+        }
         self.0
             .entries
             .read()
@@ -146,6 +157,10 @@ impl ProjectionRegistry {
                 (*key == name && entry.mode == Mode::Active && entry.usable())
                     .then(|| (*generation, entry.handle.clone()))
             })
+    }
+
+    pub(crate) fn wait_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.wait_slots.clone().try_acquire_owned().ok()
     }
 
     pub(crate) fn parity(&self, name: &'static str, generation: i64, matches: bool) {

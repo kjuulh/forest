@@ -316,6 +316,7 @@ List release attempts by slug, or print one attempt's stages, destinations, plan
 ```bash
 forest release show <slug> [--page-size <N>] [--page-token <TOKEN>]
 forest release show <intent-id|intent-prefix> [--organisation <ORG>] [--project <PROJECT>] [--follow]
+forest release show <intent-id> --watch [--receipt <TOKEN>]
 ```
 
 | Target | Lookup |
@@ -329,6 +330,12 @@ Slug lists default to 50 attempts. `--page-size` accepts 1–100 with a list, an
 `--page-token` continues the same list. With `--follow`, `--logs-only`, or
 `--stage`, a slug with several attempts requires a terminal selection or a full
 UUID. `--follow` streams the selected attempt; it does not switch attempts.
+
+Use `--watch` with a full UUID to wait for the display to catch up, then print a
+snapshot. Pass `--receipt` with the token printed by a write to wait for that
+specific change; otherwise watch the latest committed change at the time of the
+request. `--watch` does not follow a deploy and cannot be combined with
+`--follow`. If the server cannot confirm catch-up, the command exits nonzero.
 
 `forest release approve` and `forest release reject` require a full intent
 UUID without a terminal. On a terminal you can choose an attempt explicitly.

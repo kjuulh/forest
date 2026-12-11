@@ -57,7 +57,7 @@ impl wire::ReleaseIntentService for ReleaseIntentRpc {
         let scope = self.scope(actor, organisation, project).await?;
         let result = self
             .0
-            .get(&scope, identifier, page)
+            .get(&scope, identifier, page, req.strong)
             .await
             .map_err(read_error)?;
         let response = wire::GetReleaseIntentResponse {
@@ -144,7 +144,7 @@ impl wire::ReleaseIntentService for ReleaseIntentRpc {
         };
         let (intents, next_page_token) = self
             .0
-            .list(&scope, artifact, page_size, &req.page_token)
+            .list(&scope, artifact, page_size, &req.page_token, req.strong)
             .await
             .map_err(read_error)?;
         bounded(wire::ListReleaseIntentsResponse {
@@ -153,6 +153,36 @@ impl wire::ReleaseIntentService for ReleaseIntentRpc {
                 .map(|intent| summary(intent, &scope.organisation))
                 .collect(),
             next_page_token,
+            ..Default::default()
+        })
+    }
+
+    async fn watch_release_intent<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, wire::WatchReleaseIntentRequest>,
+    ) -> ServiceResult<impl Encodable<wire::WatchReleaseIntentResponse> + Send + use<'a>> {
+        let actor = actor(&ctx)?;
+        let req = request.to_owned_message();
+        let organisation = name(&req.organisation, "organisation")?;
+        let project = req
+            .project
+            .as_deref()
+            .map(|p| name(p, "project"))
+            .transpose()?;
+        let id = uuid(&req.id)?;
+        let scope = self.scope(actor, organisation, project).await?;
+        let generation = self
+            .0
+            .watch(&scope, id, req.projection_receipt.as_deref())
+            .await
+            .map_err(read_error)?;
+        let current = self.scope(actor, organisation, project).await?;
+        if current.org_id != scope.org_id || current.project != scope.project {
+            return Err(read_error(ReadError::NotFound));
+        }
+        bounded(wire::WatchReleaseIntentResponse {
+            generation: generation as u64,
             ..Default::default()
         })
     }
@@ -264,6 +294,22 @@ fn read_error(err: ReadError) -> ConnectError {
         ReadError::BadToken => (
             ConnectError::invalid_argument(err.to_string()),
             "invalid_page_token",
+        ),
+        ReadError::BadReceipt => (
+            ConnectError::invalid_argument(err.to_string()),
+            "invalid_projection_receipt",
+        ),
+        ReadError::ProjectionUnavailable => (
+            ConnectError::unavailable(err.to_string()),
+            "release_projection_unavailable",
+        ),
+        ReadError::ProjectionTimeout => (
+            ConnectError::deadline_exceeded(err.to_string()),
+            "release_projection_timeout",
+        ),
+        ReadError::ProjectionBusy => (
+            ConnectError::resource_exhausted(err.to_string()),
+            "release_projection_busy",
         ),
         ReadError::TooLarge => (
             ConnectError::resource_exhausted(err.to_string()),

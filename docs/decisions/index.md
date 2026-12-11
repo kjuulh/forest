@@ -24,3 +24,4 @@
 * [Release display changes carry transactional notices](release-intent-display-notices.md) - Legacy release commands append identity-only Mire notices in the transaction changing release display facts.
 * [Forest's database sessions time out](db-session-timeouts.md) - Every pooled forest-server Postgres session starts with a 5-minute statement timeout, a 1-minute lock timeout and a 10-minute idle-in-transaction timeout, each overridable by environment; migrations run on their own connection without them.
 * [Build release display projections in shadow](release-intent-shadow-projection.md) - Rebuild beside the active generation and check parity without changing command or read behavior.
+* [Release display reads can wait for a committed write](release-intent-projected-reads.md) - Ordinary reads use a healthy active generation; commands stay authoritative and a bounded watch uses the write's receipt.
