@@ -37,6 +37,7 @@ mod infrastructure {
 }
 mod persistence {
     pub(crate) mod repositories {
+        pub(crate) mod release_intent_display_capture;
         pub(crate) mod release_intents;
     }
 }

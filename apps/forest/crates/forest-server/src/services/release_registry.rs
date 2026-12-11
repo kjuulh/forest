@@ -287,6 +287,7 @@ impl ReleaseRegistry {
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
 
+        let mut scope = event_store.events.begin_transaction().await?;
         let release_intent = sqlx::query!(
             "
             INSERT INTO release_intents (
@@ -310,9 +311,15 @@ impl ReleaseRegistry {
             actor_id,
             actor_type,
         )
-        .fetch_one(&self.db)
+        .fetch_one(&mut **scope.tx())
         .await
         .context("create release_intent")?;
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            &mut scope,
+            &[release_intent.id],
+        )
+        .await?;
+        scope.commit().await?;
 
         let mut created_releases = Vec::new();
 
@@ -490,6 +497,7 @@ impl ReleaseRegistry {
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
 
+        let mut scope = event_store.events.begin_transaction().await?;
         let release_intent = sqlx::query!(
             "
             INSERT INTO release_intents (
@@ -513,9 +521,15 @@ impl ReleaseRegistry {
             actor_id,
             actor_type,
         )
-        .fetch_one(&self.db)
+        .fetch_one(&mut **scope.tx())
         .await
         .context("create release_intent for failed release")?;
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            &mut scope,
+            &[release_intent.id],
+        )
+        .await?;
+        scope.commit().await?;
 
         let mut created_releases = Vec::new();
 
@@ -570,7 +584,7 @@ impl ReleaseRegistry {
         organisation: &str,
         project: &str,
         actor: &Actor,
-        _event_store: &crate::services::release_event_store::ReleaseEventStore,
+        event_store: &crate::services::release_event_store::ReleaseEventStore,
         _force: bool,
         pipeline_rec: crate::services::release_pipeline::PipelineRecord,
     ) -> anyhow::Result<CreatedReleaseIntent> {
@@ -586,6 +600,7 @@ impl ReleaseRegistry {
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
 
+        let mut scope = event_store.events.begin_transaction().await?;
         let release_intent = sqlx::query!(
             "INSERT INTO release_intents (
                 artifact, annotation_id, project_id,
@@ -602,9 +617,15 @@ impl ReleaseRegistry {
             stages_json,
             stage_states_json,
         )
-        .fetch_one(&self.db)
+        .fetch_one(&mut **scope.tx())
         .await
         .context("create pipeline release_intent")?;
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            &mut scope,
+            &[release_intent.id],
+        )
+        .await?;
+        scope.commit().await?;
 
         tracing::info!(
             release_intent_id = %release_intent.id,

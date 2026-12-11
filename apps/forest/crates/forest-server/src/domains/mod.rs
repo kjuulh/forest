@@ -10,6 +10,7 @@ pub mod policy;
 pub mod policy_decision;
 pub mod policy_script;
 pub mod release_integration;
+pub(crate) mod release_intent_display;
 pub mod release_job;
 pub mod release_policy;
 pub mod trigger;

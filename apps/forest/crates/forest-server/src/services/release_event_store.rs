@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::persistence::repositories::release_intent_display_capture::capture;
 use crate::{State, actor::Actor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +74,7 @@ pub struct InvalidTransition {
 #[must_use]
 pub struct PostCommit {
     release_id: Uuid,
-    release_intent_id: Uuid,
+    pub(crate) release_intent_id: Uuid,
     project_id: Uuid,
     destination_id: Uuid,
     stage_id: Option<String>,
@@ -105,12 +106,14 @@ pub struct CreateReleaseParams {
 pub struct ReleaseEventStore {
     pub(crate) db: PgPool,
     pub(crate) nats: async_nats::Client,
+    pub(crate) events: mire::EventStore,
 }
 
 impl ReleaseEventStore {
     pub async fn create_release(&self, params: CreateReleaseParams) -> anyhow::Result<Uuid> {
         let release_id = Uuid::now_v7();
-        let mut tx = self.db.begin().await?;
+        let mut scope = self.events.begin_transaction().await?;
+        let tx = scope.tx();
 
         let actor_id = params.actor.actor_id();
         let actor_type = params.actor.actor_type();
@@ -125,7 +128,7 @@ impl ReleaseEventStore {
                 params.project_id,
                 params.destination_id,
             )
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
             .context("cancel queued releases for force")?;
 
@@ -140,7 +143,7 @@ impl ReleaseEventStore {
                     actor_id,
                     actor_type,
                 )
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
                 intent_ids.push((row.release_id, row.release_intent_id));
             }
@@ -171,7 +174,7 @@ impl ReleaseEventStore {
             params.artifact_id,
             params.stage_id,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("insert release_states")?;
 
@@ -183,11 +186,15 @@ impl ReleaseEventStore {
             actor_id,
             actor_type,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("insert release.requested event")?;
 
-        tx.commit().await?;
+        let mut ids = Vec::with_capacity(cancelled_intent_ids.len() + 1);
+        ids.push(params.release_intent_id);
+        ids.extend(cancelled_intent_ids.iter().map(|(_, intent_id)| *intent_id));
+        capture(&mut scope, &ids).await?;
+        scope.commit().await?;
 
         for (cancelled_id, cancelled_intent_id) in &cancelled_intent_ids {
             let subject = format!("forest.release.status.{}", cancelled_intent_id);
@@ -215,7 +222,8 @@ impl ReleaseEventStore {
         error_message: &str,
     ) -> anyhow::Result<Uuid> {
         let release_id = Uuid::now_v7();
-        let mut tx = self.db.begin().await?;
+        let mut scope = self.events.begin_transaction().await?;
+        let tx = scope.tx();
 
         let actor_id = params.actor.actor_id();
         let actor_type = params.actor.actor_type();
@@ -234,7 +242,7 @@ impl ReleaseEventStore {
             params.stage_id,
             error_message,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("insert failed release_states")?;
 
@@ -246,7 +254,7 @@ impl ReleaseEventStore {
             actor_id,
             actor_type,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("insert release.requested event")?;
 
@@ -259,11 +267,12 @@ impl ReleaseEventStore {
             actor_id,
             actor_type,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("insert release.failed event")?;
 
-        tx.commit().await?;
+        capture(&mut scope, &[params.release_intent_id]).await?;
+        scope.commit().await?;
 
         let subject = format!("forest.release.status.{}", params.release_intent_id);
         let payload = serde_json::json!({
@@ -282,18 +291,19 @@ impl ReleaseEventStore {
         payload: EventPayload,
         actor: Option<&Actor>,
     ) -> anyhow::Result<()> {
-        let mut tx = self.db.begin().await?;
+        let mut scope = self.events.begin_transaction().await?;
         let post = self
-            .emit_event_in(&mut tx, release_id, event_type, payload, actor)
+            .emit_event_in(scope.tx(), release_id, event_type, payload, actor)
             .await?;
-        tx.commit().await?;
+        capture(&mut scope, &[post.release_intent_id]).await?;
+        scope.commit().await?;
         self.publish(post).await;
         Ok(())
     }
 
-    /// Records the transition in the caller's transaction. Nothing is
-    /// announced: pass the result to [`Self::publish`] once the transaction
-    /// has committed. A refused transition is an [`InvalidTransition`].
+    /// Records a transition in the caller's transaction. Capture the display
+    /// notice after all source writes, then publish the result after commit.
+    /// A refused transition is an [`InvalidTransition`].
     pub async fn emit_event_in(
         &self,
         conn: &mut PgConnection,
@@ -600,13 +610,19 @@ impl ReleaseEventStore {
                 "SUCCEEDED"
             };
 
-            sqlx::query!(
-                "UPDATE release_intents SET status = $1, updated = now() WHERE id = $2",
-                intent_status,
-                intent_id,
+            let mut scope = self.events.begin_transaction().await?;
+            let updated = sqlx::query(
+                "UPDATE release_intents SET status = $1, updated = now()
+                 WHERE id = $2 AND status = 'ACTIVE'",
             )
-            .execute(&self.db)
+            .bind(intent_status)
+            .bind(intent_id)
+            .execute(&mut **scope.tx())
             .await?;
+            if updated.rows_affected() != 0 {
+                capture(&mut scope, &[*intent_id]).await?;
+            }
+            scope.commit().await?;
 
             tracing::debug!(
                 %intent_id,
@@ -1192,6 +1208,7 @@ impl ReleaseEventStoreState for State {
         ReleaseEventStore {
             db: self.db.clone(),
             nats: self.nats.clone(),
+            events: self.event_store.clone(),
         }
     }
 }

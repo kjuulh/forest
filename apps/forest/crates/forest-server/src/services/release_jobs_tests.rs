@@ -24,10 +24,11 @@ async fn jobs() -> ReleaseJobs {
     let db = PgPool::connect(&url).await.expect("connect");
     let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let nats = async_nats::connect(nats_url).await.expect("nats");
+    let events = EventStore::new(db.clone());
     ReleaseJobs::new(
         db.clone(),
-        EventStore::new(db.clone()),
-        ReleaseEventStore { db, nats },
+        events.clone(),
+        ReleaseEventStore { db, nats, events },
     )
 }
 
@@ -626,6 +627,55 @@ async fn lock_exists(jobs: &ReleaseJobs, state_id: &str) -> bool {
         .unwrap()
 }
 
+async fn display_notices(jobs: &ReleaseJobs, release: Uuid) -> Vec<mire::RecordedEvent> {
+    let intent =
+        sqlx::query_scalar("SELECT release_intent_id FROM release_states WHERE release_id = $1")
+            .bind(release)
+            .fetch_one(&jobs.db)
+            .await
+            .unwrap();
+    jobs.events
+        .read_stream(
+            &crate::domains::release_intent_display::stream_id(intent),
+            mire::StreamQuery::default(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rolled_back_display_notice_is_not_visible_and_repeated_keys_are_coalesced() {
+    use crate::persistence::repositories::release_intent_display_capture::capture;
+
+    let jobs = jobs().await;
+    let release = queued_release(&jobs).await;
+    let (intent, project, org): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "SELECT i.id, p.id, o.id FROM release_states s
+         JOIN release_intents i ON i.id = s.release_intent_id
+         JOIN projects p ON p.id = i.project_id JOIN organisations o ON o.name = p.organisation
+         WHERE s.release_id = $1",
+    )
+    .bind(release)
+    .fetch_one(&jobs.db)
+    .await
+    .unwrap();
+
+    let mut rolled_back = jobs.events.begin_transaction().await.unwrap();
+    capture(&mut rolled_back, &[intent]).await.unwrap();
+    assert!(display_notices(&jobs, release).await.is_empty());
+    rolled_back.rollback().await.unwrap();
+
+    let mut committed = jobs.events.begin_transaction().await.unwrap();
+    capture(&mut committed, &[intent, intent]).await.unwrap();
+    committed.commit().await.unwrap();
+    let notices = display_notices(&jobs, release).await;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].data,
+        serde_json::json!({"org_id": org, "project_id": project, "intent_id": intent})
+    );
+}
+
 #[tokio::test]
 async fn an_expired_job_requeues_its_release_with_the_next_attempt_offered() {
     let jobs = retrying().await;
@@ -648,6 +698,9 @@ async fn an_expired_job_requeues_its_release_with_the_next_attempt_offered() {
         requeues[&release]
     );
     assert_eq!(jobs.retry_attempt(release).await.unwrap(), Some(2));
+    let notices = display_notices(&jobs, release).await;
+    assert_eq!(notices.len(), 2, "one notice for claim, one for requeue");
+    assert_eq!(notices[1].stream_version, 2);
 
     let next = claim_again(&jobs, release).await;
     assert_eq!(next.job_id, job_id(release, 2));

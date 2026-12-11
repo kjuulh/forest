@@ -11,6 +11,7 @@ pub struct ServeHttp {
     pub host: SocketAddr,
     pub object_store: ObjectStore,
     pub db: sqlx::PgPool,
+    pub event_store: mire::EventStore,
 }
 
 impl Component for ServeHttp {
@@ -24,6 +25,7 @@ impl Component for ServeHttp {
             .merge(crate::oci_registry::oci_routes(self.object_store.clone()))
             .merge(webhooks::webhook_routes(webhooks::WebhookState {
                 db: self.db.clone(),
+                event_store: self.event_store.clone(),
             }));
 
         let listener = TcpListener::bind(&self.host)

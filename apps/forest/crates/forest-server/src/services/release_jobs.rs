@@ -310,6 +310,11 @@ impl ReleaseJobs {
                 Err(e) => return Err(e),
             }
         }
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            &mut scope,
+            &[posts[0].release_intent_id],
+        )
+        .await?;
 
         scope.commit().await?;
         for post in posts {
@@ -400,6 +405,7 @@ impl ReleaseJobs {
             release_locks_in(&mut *scope.tx(), job).await?;
             discard_plan_in(&mut *scope.tx(), row.release_state_id).await?;
         }
+        capture_transition(&mut scope, post.as_ref()).await?;
         scope.commit().await?;
         Ok(match post {
             Some(post) => {
@@ -516,6 +522,7 @@ impl ReleaseJobs {
                 TofuExit::Unknown,
             )
             .await?;
+        capture_transition(&mut scope, post.as_ref()).await?;
         scope.commit().await?;
 
         tracing::warn!(
@@ -672,6 +679,7 @@ impl ReleaseJobs {
                 tofu_exit,
             )
             .await?;
+        capture_transition(&mut scope, post.as_ref()).await?;
         scope.commit().await?;
         if let Some(post) = post {
             self.releases.publish(post).await;
@@ -910,6 +918,20 @@ impl ReleaseJobs {
             Err(e) => Err(e),
         }
     }
+}
+
+async fn capture_transition(
+    scope: &mut mire::TransactionScope<'_>,
+    post: Option<&PostCommit>,
+) -> anyhow::Result<()> {
+    if let Some(post) = post {
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            scope,
+            &[post.release_intent_id],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Serialises requeues and claims of one target (project and destination),

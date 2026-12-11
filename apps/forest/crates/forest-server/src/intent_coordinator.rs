@@ -955,6 +955,13 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         intent_status == "ACTIVE",
     )
     .await?;
+    if changed || intent_status != intent.status {
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            &mut scope,
+            &[intent_id],
+        )
+        .await?;
+    }
     scope.commit().await?;
 
     for rid in &new_release_ids {

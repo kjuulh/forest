@@ -21,3 +21,4 @@
 * [Forest measures gRPC calls through their final status](grpc-telemetry.md) - One middleware records duration and outcome on completion or cancellation and exports them through the existing account-local OpenTelemetry sidecar.
 * [Release intent reads select exact attempts](exact-release-intent-reads.md) - Forest finds one release attempt by UUID or unique prefix and pages all attempts for an artifact without loading project history.
 * [Release commands act on a selected attempt](explicit-release-intent-selection.md) - A slug lists release attempts; approval and rejection use a full intent UUID or an explicit selection on a terminal.
+* [Release display changes carry transactional notices](release-intent-display-notices.md) - Legacy release commands append identity-only Mire notices in the transaction changing release display facts.

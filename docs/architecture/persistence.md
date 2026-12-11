@@ -39,6 +39,7 @@ One unit of work per command:
 - Stream ids are injective. Use `{org}/{name}` only where `/` cannot occur in either part, otherwise a UUID. Categories are named `<app>-<thing>` (`forest-org-secret`, `forest-release-integration`, `forage-event-delivery`).
 - A stream that grows without bound implements `mire::Snapshot` from day one. A bounded stream says why in its doc comment.
 - forest-server projects inline. There is no `ProjectionRunner` yet, so a rebuild is a deliberate, one-off job.
+- Changes to the legacy release display append [transactional notices](/decisions/release-intent-display-notices.md). The notice is an invalidation, not an aggregate event: rebuilding the display requires the authoritative rows as well as the stream.
 
 ## What never goes into an event
 

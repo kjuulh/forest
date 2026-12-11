@@ -218,6 +218,7 @@ impl ServeCommand {
             host: self.http_host,
             object_store: state.object_store.clone(),
             db: state.db.clone(),
+            event_store: state.event_store.clone(),
         })
         .and(Checks {
             state: state.clone(),

@@ -1641,6 +1641,12 @@ impl ReleaseService for ReleaseServer {
         .await
         .context("record the approval")
         .to_internal_error()?;
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            &mut scope,
+            &[intent_id],
+        )
+        .await
+        .to_internal_error()?;
         scope.commit().await.context("commit").to_internal_error()?;
 
         let _ = self
@@ -1784,6 +1790,12 @@ impl ReleaseService for ReleaseServer {
         )
         .await
         .context("record the approval")
+        .to_internal_error()?;
+        crate::persistence::repositories::release_intent_display_capture::capture(
+            &mut scope,
+            &[intent_id],
+        )
+        .await
         .to_internal_error()?;
         scope.commit().await.context("commit").to_internal_error()?;
 

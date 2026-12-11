@@ -618,6 +618,11 @@ async fn retire(
     )
     .await
     .context("record the retired approval")?;
+    crate::persistence::repositories::release_intent_display_capture::capture(
+        &mut scope,
+        &[holder.intent_id],
+    )
+    .await?;
     scope.commit().await.context("commit retire plan")?;
     Ok(Retired::Done(Some(kind.clone())))
 }

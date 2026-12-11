@@ -14,6 +14,7 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Clone)]
 pub struct WebhookState {
     pub db: PgPool,
+    pub event_store: mire::EventStore,
 }
 
 pub fn webhook_routes(state: WebhookState) -> Router {
@@ -181,7 +182,7 @@ async fn handle_flux_notification(
     };
 
     if let Err(e) = transition_release(
-        &state.db,
+        &state.event_store,
         &running_release.release_id,
         event_type,
         error_message.as_deref(),
@@ -267,12 +268,13 @@ async fn get_latest_running_release(
 }
 
 async fn transition_release(
-    db: &PgPool,
+    events: &mire::EventStore,
     release_id: &uuid::Uuid,
     event_type: &str,
     error_message: Option<&str>,
 ) -> anyhow::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut scope = events.begin_transaction().await?;
+    let tx = scope.tx();
 
     let target_status = match event_type {
         "release.succeeded" => "SUCCEEDED",
@@ -280,26 +282,27 @@ async fn transition_release(
         _ => anyhow::bail!("unexpected event type: {event_type}"),
     };
 
-    let updated = sqlx::query(
+    let intent_id: Option<uuid::Uuid> = sqlx::query_scalar(
         "UPDATE release_states
          SET status = $2, error_message = $3,
              completed_at = now(), updated_at = now()
-         WHERE release_id = $1 AND status = 'RUNNING'",
+         WHERE release_id = $1 AND status = 'RUNNING'
+         RETURNING release_intent_id",
     )
     .bind(release_id)
     .bind(target_status)
     .bind(error_message)
-    .execute(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
-    if updated.rows_affected() == 0 {
+    let Some(intent_id) = intent_id else {
         tracing::debug!(
             release_id = %release_id,
             "flux webhook: release already transitioned, skipping"
         );
-        tx.rollback().await?;
+        scope.rollback().await?;
         return Ok(());
-    }
+    };
 
     let payload = serde_json::json!({
         "error_message": error_message,
@@ -315,10 +318,15 @@ async fn transition_release(
     .bind(event_type)
     .bind(&payload)
     .bind(actor_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
-    tx.commit().await?;
+    crate::persistence::repositories::release_intent_display_capture::capture(
+        &mut scope,
+        &[intent_id],
+    )
+    .await?;
+    scope.commit().await?;
 
     Ok(())
 }
