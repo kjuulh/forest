@@ -8,3 +8,5 @@ plugins:
     out: ./crates/forest-grpc-interface/src/grpc/
 inputs:
   - directory: ./interface/proto
+    exclude_paths:
+      - interface/proto/forest/v1/release_intents.proto

@@ -25,6 +25,25 @@ pub mod destinations;
 pub mod event_sinks;
 
 pub mod grpc;
+mod features {
+    pub(crate) mod get_release_intent {
+        pub(crate) mod rpc;
+    }
+}
+mod infrastructure {
+    pub(crate) mod runtime {
+        pub(crate) mod release_intent_rpc;
+    }
+}
+mod persistence {
+    pub(crate) mod repositories {
+        pub(crate) mod release_intents;
+    }
+}
+mod queries {
+    pub(crate) mod get_release_intent;
+    pub(crate) mod release_intent_display;
+}
 pub mod intent_coordinator;
 pub mod lifecycle;
 pub mod oauth_reaper;

@@ -17,6 +17,7 @@ use tonic::transport::Channel;
 #[derive(Clone)]
 pub struct Fixture {
     pub channel: Channel,
+    pub rpc_addr: SocketAddr,
     pub db: sqlx::PgPool,
     pub dns: std::sync::Arc<forest_server::dns::MockDnsResolver>,
 
@@ -193,6 +194,7 @@ fn bring_up(mut config: forest_server::Config) -> Fixture {
 
             Fixture {
                 channel,
+                rpc_addr: addr,
                 db,
                 dns: mock_dns,
                 state,
@@ -220,6 +222,7 @@ fn scoped_to_this_test(base: &Fixture) -> Fixture {
 
     Fixture {
         channel: base.channel.clone(),
+        rpc_addr: base.rpc_addr,
         db,
         dns: base.dns.clone(),
         state,

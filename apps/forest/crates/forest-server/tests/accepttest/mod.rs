@@ -37,6 +37,7 @@ mod release_destination_scoping;
 mod release_drain;
 mod release_flow;
 mod release_intent_history;
+mod release_intent_lookup;
 mod release_jobs;
 mod release_pipeline_destination_scoping;
 mod release_retries;

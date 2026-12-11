@@ -7,3 +7,7 @@ plugins:
     opt:
       - client_mod_attribute=*=cfg(feature = "client")
       - server_mod_attribute=*=cfg(feature = "server")
+inputs:
+  - directory: .
+    exclude_paths:
+      - interface/proto/forest/v1/release_intents.proto

@@ -13,3 +13,5 @@ plugins:
     opt: paths=source_relative
 inputs:
   - directory: ../forest/interface/proto
+    exclude_paths:
+      - ../forest/interface/proto/forest/v1/release_intents.proto

@@ -5,6 +5,10 @@ version.workspace = true
 
 [dependencies]
 forest-grpc-interface.workspace = true
+forest-release-intents-proto.workspace = true
+connectrpc.workspace = true
+buffa = "=0.9.2"
+buffa-types = "=0.9.2"
 forest-manifest.workspace = true
 forest-models.workspace = true
 forest-policy.workspace = true
@@ -84,6 +88,8 @@ tracing-opentelemetry = "0.32"
 protox = "0.9.1"
 
 [dev-dependencies]
+forest-release-intents-proto = { workspace = true, features = ["client"] }
+connectrpc = { workspace = true, features = ["client"] }
 tempfile = "3"
 forest-ecs-task = { workspace = true, features = ["fake"] }
 forest-lifecycle.workspace = true

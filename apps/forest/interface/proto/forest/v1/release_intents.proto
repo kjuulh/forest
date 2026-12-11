@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package forest.v1;
+
+import "forest/v1/releases.proto";
+import "google/protobuf/timestamp.proto";
+
+// Release intent reads never select an attempt on behalf of a command.
+service ReleaseIntentService {
+  // Finds exactly one visible intent. A prefix matching two intents is refused.
+  rpc GetReleaseIntent(GetReleaseIntentRequest) returns (GetReleaseIntentResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Returns newest attempts first, with UUIDs breaking creation-time ties.
+  rpc ListReleaseIntents(ListReleaseIntentsRequest) returns (ListReleaseIntentsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+message GetReleaseIntentRequest {
+  string organisation = 1;
+  optional string project = 2;
+  oneof identifier {
+    string id = 3;
+    // Eight to 31 hex digits, without hyphens.
+    string id_prefix = 4;
+  }
+  // Set exactly one continuation to read only that child collection. Use the
+  // selected full UUID, not a prefix, when continuing.
+  oneof continuation {
+    string stage_page_token = 5;
+    string step_page_token = 6;
+  }
+}
+
+message GetReleaseIntentResponse {
+  ReleaseIntentReadSummary intent = 1;
+  Artifact annotation = 2;
+  repeated PipelineStageState stages = 3;
+  repeated ReleaseStepState steps = 4;
+  string next_stage_page_token = 5;
+  string next_step_page_token = 6;
+}
+
+message ListReleaseIntentsRequest {
+  // Optional only for a globally unique slug. The caller must be a member of
+  // the owning organisation even when no name is supplied.
+  optional string organisation = 1;
+  optional string project = 2;
+  oneof filter {
+    string slug = 3;
+    // A project is required with an artifact UUID.
+    string artifact_id = 4;
+  }
+  // Zero uses 50. Values outside 0–100 are rejected.
+  int32 page_size = 5;
+  // An opaque continuation for the same scope and filter, not a snapshot.
+  string page_token = 6;
+}
+
+message ListReleaseIntentsResponse {
+  repeated ReleaseIntentReadSummary intents = 1;
+  string next_page_token = 2;
+}
+
+message ReleaseIntentReadSummary {
+  string id = 1;
+  string artifact_id = 2;
+  string annotation_id = 3;
+  Project project = 4;
+  optional string slug = 5;
+  google.protobuf.Timestamp created_at = 6;
+  // The intent lifecycle status, not the status of an individual stage or step.
+  string status = 7;
+}
+
+message ReleaseIntentError {
+  string reason = 1;
+}

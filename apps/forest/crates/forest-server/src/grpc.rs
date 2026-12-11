@@ -27,6 +27,7 @@ use registry::RegistryServer;
 use status::StatusServer;
 use tokio_util::sync::CancellationToken;
 
+use crate::queries::get_release_intent::ReleaseIntentQueryState;
 use crate::{
     grpc::{
         artifacts::ArtifactServer, destinations::DestinationServer, release::ReleaseServer,
@@ -92,6 +93,9 @@ impl GrpcServer {
             .add_service(ReleaseServiceServer::new(ReleaseServer {
                 state: self.state.clone(),
             }))
+            .add_service(crate::infrastructure::runtime::release_intent_rpc::adapter(
+                self.state.release_intent_query(),
+            ))
             .add_service(DestinationServiceServer::new(DestinationServer {
                 state: self.state.clone(),
             }))
@@ -193,7 +197,7 @@ impl GrpcServer {
     }
 }
 
-mod auth_layer;
+pub(crate) mod auth_layer;
 mod log_layer;
 mod telemetry;
 

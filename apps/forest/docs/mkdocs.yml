@@ -88,6 +88,7 @@ nav:
   - Reference:
       - reference/index.md
       - CLI Reference: reference/cli.md
+      - Release Intent Reads: reference/release-intent-reads.md
       - CUE Schema Reference: reference/cue-schema.md
       - Configuration Files: reference/configuration-files.md
       - Approvals: reference/approvals.md

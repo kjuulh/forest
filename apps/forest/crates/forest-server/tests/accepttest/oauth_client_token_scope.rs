@@ -56,7 +56,7 @@ async fn machine_app(fixture: &Fixture, token: &str, org_id: &str) -> (String, S
     .await
 }
 
-async fn machine_app_with_scopes(
+pub(super) async fn machine_app_with_scopes(
     fixture: &Fixture,
     token: &str,
     org_id: &str,
@@ -83,7 +83,7 @@ async fn machine_app_with_scopes(
     (resp.app.expect("app").client_id, resp.client_secret)
 }
 
-async fn client_token(client_id: &str, client_secret: &str, scopes: &[&str]) -> String {
+pub(super) async fn client_token(client_id: &str, client_secret: &str, scopes: &[&str]) -> String {
     restricted_fixture()
         .await
         .unwrap()

@@ -28,6 +28,8 @@ forest-models = { path = "crates/forest-models" }
 forest-policy = { path = "crates/forest-policy" }
 forest-build-core = { path = "crates/forest-build-core" }
 forest-grpc-interface = { path = "crates/forest-grpc-interface" }
+forest-release-intents-proto = { path = "crates/forest-release-intents-proto" }
+connectrpc = "=0.9.0"
 forest-manifest = { path = "crates/forest-manifest" }
 forest-ecs-task = { path = "crates/forest-ecs-task" }
 forest-lifecycle = { path = "crates/forest-lifecycle" }
