@@ -67,6 +67,18 @@ For pipeline releases, the IntentCoordinator manages the multi-stage lifecycle:
 - Handles transitive cancellation
 - Tracks `stage_states` JSONB as the saga's source of truth
 
+### Database session timeouts
+
+Every pooled Postgres session starts with these settings. Migrations run on their own connection without them.
+
+| Variable | Postgres setting | Default |
+|---|---|---|
+| `DATABASE_STATEMENT_TIMEOUT` | `statement_timeout` | `5min` |
+| `DATABASE_LOCK_TIMEOUT` | `lock_timeout` | `1min` |
+| `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT` | `idle_in_transaction_session_timeout` | `10min` |
+
+Values are Postgres durations (`30s`, `2500ms`, `5min`), and `0` turns a setting off. Any other value stops the server at startup. The settings are sent in the connection's startup `options` parameter, so a pooler in front of Postgres must pass it through. Check with `SHOW statement_timeout` on a pooled connection.
+
 ## Scheduler
 
 NATS-driven with 5s fallback sweep:

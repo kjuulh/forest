@@ -119,17 +119,73 @@ pub fn validate_config(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn connect_pool() -> anyhow::Result<sqlx::PgPool> {
+pub const SESSION_TIMEOUTS: [(&str, &str, &str); 3] = [
+    ("statement_timeout", "DATABASE_STATEMENT_TIMEOUT", "5min"),
+    ("lock_timeout", "DATABASE_LOCK_TIMEOUT", "1min"),
+    (
+        "idle_in_transaction_session_timeout",
+        "DATABASE_IDLE_IN_TRANSACTION_TIMEOUT",
+        "10min",
+    ),
+];
+
+pub fn session_timeouts(
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+    SESSION_TIMEOUTS
+        .iter()
+        .map(|&(setting, var, default)| {
+            let value = env(var)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.to_string());
+            let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let unit = &value[digits.len()..];
+            anyhow::ensure!(
+                !digits.is_empty()
+                    && digits.chars().all(|c| c.is_ascii_digit())
+                    && ["", "us", "ms", "s", "min", "h", "d"].contains(&unit),
+                "{var} must be a whole Postgres duration such as 30s or 5min (0 turns it off), got {value:?}"
+            );
+            Ok((setting, value))
+        })
+        .collect()
+}
+
+pub fn session_connect_options(url: &str) -> anyhow::Result<sqlx::postgres::PgConnectOptions> {
+    let base: sqlx::postgres::PgConnectOptions = url
+        .parse()
+        .context("DATABASE_URL is not a valid Postgres URL")?;
+    Ok(base.options(session_timeouts(|var| std::env::var(var).ok())?))
+}
+
+async fn connect_and_migrate() -> anyhow::Result<(PgPool, EventStore)> {
     let url = std::env::var("DATABASE_URL").context("failed to find DATABASE_URL in env")?;
     let max = std::env::var("DATABASE_MAX_CONNECTIONS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(10);
+    let sessions = session_connect_options(&url)?;
+    let base: sqlx::postgres::PgConnectOptions = url
+        .parse()
+        .context("DATABASE_URL is not a valid Postgres URL")?;
 
-    Ok(sqlx::postgres::PgPoolOptions::new()
+    let migrator = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(base)
+        .await?;
+    sqlx::migrate!("./migrations/").run(&migrator).await?;
+    EventStore::new(migrator.clone())
+        .migrate()
+        .await
+        .context("event store migration")?;
+    migrator.close().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(max)
-        .connect(&url)
-        .await?)
+        .connect_with(sessions)
+        .await?;
+    Ok((pool.clone(), EventStore::new(pool)))
 }
 
 impl State {
@@ -142,15 +198,7 @@ impl State {
     }
 
     pub async fn new(config: Config) -> anyhow::Result<Self> {
-        let pool = connect_pool().await?;
-
-        sqlx::migrate!("./migrations/").run(&pool).await?;
-
-        let event_store = EventStore::new(pool.clone());
-        event_store
-            .migrate()
-            .await
-            .context("event store migration")?;
+        let (pool, event_store) = connect_and_migrate().await?;
 
         let nats_url =
             std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string());
@@ -188,15 +236,7 @@ impl State {
         config: Config,
         dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
     ) -> anyhow::Result<Self> {
-        let pool = connect_pool().await?;
-
-        sqlx::migrate!("./migrations/").run(&pool).await?;
-
-        let event_store = EventStore::new(pool.clone());
-        event_store
-            .migrate()
-            .await
-            .context("event store migration")?;
+        let (pool, event_store) = connect_and_migrate().await?;
 
         let nats_url =
             std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string());
@@ -276,5 +316,50 @@ mod tests {
         c.registration_email_domain_regex = Some(regex::Regex::new(r"@understory\.io$").unwrap());
         c.require_email_verification = true;
         assert!(validate_config(&c).is_ok());
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |var| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn session_timeouts_default_when_unset() {
+        let timeouts = session_timeouts(env(&[])).unwrap();
+        assert_eq!(
+            timeouts,
+            vec![
+                ("statement_timeout", "5min".to_string()),
+                ("lock_timeout", "1min".to_string()),
+                ("idle_in_transaction_session_timeout", "10min".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_timeouts_take_overrides_and_zero_turns_one_off() {
+        let timeouts = session_timeouts(env(&[
+            ("DATABASE_STATEMENT_TIMEOUT", "30s"),
+            ("DATABASE_LOCK_TIMEOUT", "0"),
+            ("DATABASE_IDLE_IN_TRANSACTION_TIMEOUT", "2500ms"),
+        ]))
+        .unwrap();
+        assert_eq!(timeouts[0].1, "30s");
+        assert_eq!(timeouts[1].1, "0");
+        assert_eq!(timeouts[2].1, "2500ms");
+        assert!(session_timeouts(env(&[("DATABASE_LOCK_TIMEOUT", "500us")])).is_ok());
+    }
+
+    #[test]
+    fn session_timeouts_refuse_a_value_postgres_would_not_parse() {
+        for bad in ["thirty", "30 s", "-5s", "5weeks", "s"] {
+            let err = session_timeouts(env(&[("DATABASE_LOCK_TIMEOUT", bad)]))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("DATABASE_LOCK_TIMEOUT"), "{bad}: {err}");
+        }
     }
 }

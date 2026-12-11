@@ -213,8 +213,9 @@ fn scoped_to_this_test(base: &Fixture) -> Fixture {
     let db = sqlx::postgres::PgPoolOptions::new()
         .min_connections(0)
         .max_connections(4)
-        .connect_lazy(&url)
-        .expect("build the per-test pool");
+        .connect_lazy_with(
+            forest_server::session_connect_options(&url).expect("per-test session options"),
+        );
 
     let mut state = base.state.clone();
     state.db = db.clone();

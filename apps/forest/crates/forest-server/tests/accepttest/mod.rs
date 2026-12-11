@@ -7,6 +7,7 @@ mod authz_flow;
 mod auto_join_flow;
 mod component_flow;
 mod component_sharing;
+mod db_session_timeouts;
 mod destination_secret_references;
 mod destination_sensitive_metadata;
 mod destination_widening;

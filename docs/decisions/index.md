@@ -22,3 +22,4 @@
 * [Release intent reads select exact attempts](exact-release-intent-reads.md) - Forest finds one release attempt by UUID or unique prefix and pages all attempts for an artifact without loading project history.
 * [Release commands act on a selected attempt](explicit-release-intent-selection.md) - A slug lists release attempts; approval and rejection use a full intent UUID or an explicit selection on a terminal.
 * [Release display changes carry transactional notices](release-intent-display-notices.md) - Legacy release commands append identity-only Mire notices in the transaction changing release display facts.
+* [Forest's database sessions time out](db-session-timeouts.md) - Every pooled forest-server Postgres session starts with a 5-minute statement timeout, a 1-minute lock timeout and a 10-minute idle-in-transaction timeout, each overridable by environment; migrations run on their own connection without them.
