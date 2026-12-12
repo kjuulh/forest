@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use mire::{
     CommittedCursor, Event, EventStore, ExpectedVersion, HandledEvent, ProjectionHandle,
     ProjectionRunner, TransactionalBatchEventHandler,
@@ -133,12 +134,13 @@ impl ReleaseIntentProjection {
         let mut backfill = interval(Duration::from_millis(250));
         backfill.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut scan_pending = reg.generation == self.target;
+        let mut observed = None;
         loop {
             tokio::select! {
                 result = &mut task => return result?,
                 _ = cancel.cancelled() => return task.await?,
                 _ = stats.tick() => {
-                    if let Err(error) = self.advance_readiness(reg, &projection).await {
+                    if let Err(error) = self.advance_readiness(reg, &projection, &mut observed).await {
                         self.registry.observe(reg, Mode::Building, false);
                         self.record_runner(reg, false);
                         tracing::warn!(generation = reg.generation, %error, "release intent projection sample failed");
@@ -218,9 +220,10 @@ impl ReleaseIntentProjection {
         &self,
         reg: &Registration,
         projection: &ProjectionHandle,
+        observed: &mut Option<GenerationReadiness>,
     ) -> anyhow::Result<()> {
         let state: Generation = sqlx::query_as(
-            "SELECT active, ready_at IS NOT NULL AS ready, barrier_xid::text, barrier_position
+            "SELECT active, scan_complete, ready_at, barrier_xid::text, barrier_position
              FROM forest_release_projection_generation WHERE generation = $1",
         )
         .bind(reg.generation)
@@ -228,13 +231,39 @@ impl ReleaseIntentProjection {
         .await?;
         let mut mode = state.mode();
         let sample = tokio::time::timeout(Duration::from_secs(1), projection.progress()).await??;
-        if let Some(sample) = sample.as_ref() {
-            if !state.ready
-                && state.barrier()?.is_some_and(|barrier| {
-                    (sample.transaction_id, sample.global_position)
-                        >= (barrier.transaction_id, barrier.global_position)
-                })
-            {
+        let barrier = state.barrier()?;
+        let checkpoint = sample.as_ref().map(|sample| CommittedCursor {
+            transaction_id: sample.transaction_id,
+            global_position: sample.global_position,
+        });
+        let covers_barrier = matches!((checkpoint, barrier), (Some(checkpoint), Some(barrier)) if checkpoint >= barrier);
+        let readiness = GenerationReadiness {
+            scan_complete: state.scan_complete,
+            ready_at: state.ready_at,
+            active: state.active,
+            checkpoint_vs_barrier: match (checkpoint, barrier) {
+                (_, None) => "no_barrier",
+                (None, Some(_)) => "no_checkpoint",
+                _ if covers_barrier => "covered",
+                (Some(_), Some(_)) => "behind",
+            },
+        };
+        if observed.as_ref() != Some(&readiness) {
+            tracing::info!(
+                projection = reg.name,
+                generation = reg.generation,
+                scan_complete = readiness.scan_complete,
+                ready_at = ?readiness.ready_at,
+                active = readiness.active,
+                checkpoint_vs_barrier = readiness.checkpoint_vs_barrier,
+                ?checkpoint,
+                ?barrier,
+                "release projection generation state"
+            );
+            *observed = Some(readiness);
+        }
+        if sample.is_some() {
+            if state.ready_at.is_none() && covers_barrier {
                 sqlx::query("UPDATE forest_release_projection_generation SET ready_at = clock_timestamp() WHERE generation = $1 AND ready_at IS NULL")
                     .bind(reg.generation).execute(self.writer.pool()).await?;
                 mode = Mode::Shadow;
@@ -295,16 +324,25 @@ impl Component for ReleaseIntentProjection {
 #[derive(sqlx::FromRow)]
 struct Generation {
     active: bool,
-    ready: bool,
+    scan_complete: bool,
+    ready_at: Option<DateTime<Utc>>,
     barrier_xid: Option<String>,
     barrier_position: Option<i64>,
+}
+
+#[derive(PartialEq, Eq)]
+struct GenerationReadiness {
+    scan_complete: bool,
+    ready_at: Option<DateTime<Utc>>,
+    active: bool,
+    checkpoint_vs_barrier: &'static str,
 }
 
 impl Generation {
     fn mode(&self) -> Mode {
         if self.active {
             Mode::Active
-        } else if self.ready {
+        } else if self.ready_at.is_some() {
             Mode::Shadow
         } else {
             Mode::Building

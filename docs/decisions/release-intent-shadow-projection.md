@@ -27,3 +27,5 @@ changes the active pointer but not responses. Keep the prior generation for
 rollback; do not reset a live checkpoint. A stopped worker is visible as
 `forest.projection.runner_up=0`, labeled by projection and generation, and does
 not stop authoritative reads. An idle checkpoint is not a lag signal.
+
+The worker logs its first generation observation and subsequent readiness changes, including whether the checkpoint covers the committed barrier. `forest.projection.parity_samples` counts comparable samples by `projection`, `generation`, and `outcome` (`match` or `mismatch`). Incomparable versions do not count.

@@ -38,6 +38,7 @@ struct Registry {
     shadow_counter: AtomicUsize,
     shadow_slots: Arc<Semaphore>,
     receipt_stalls: Counter<u64>,
+    parity_samples: Counter<u64>,
     wait_slots: Arc<Semaphore>,
     strong: AtomicBool,
 }
@@ -60,6 +61,10 @@ impl ProjectionRegistry {
                     "Receipt waits that timed out with an unchanged durable checkpoint",
                 )
                 .build(),
+            parity_samples: meter
+                .u64_counter("forest.projection.parity_samples")
+                .with_description("Shadow comparisons at equal source versions")
+                .build(),
             wait_slots: Arc::new(Semaphore::new(32)),
             strong: AtomicBool::new(false),
         }))
@@ -77,6 +82,9 @@ struct Entry {
 impl ProjectionRegistry {
     pub(crate) fn register(&self, reg: &Registration, handle: ProjectionHandle) {
         self.record_receipt_stalls(reg.name, reg.generation, 0);
+        for matches in [true, false] {
+            self.record_parity(reg.name, reg.generation, matches, 0);
+        }
         self.0
             .entries
             .write()
@@ -164,16 +172,39 @@ impl ProjectionRegistry {
     }
 
     pub(crate) fn parity(&self, name: &'static str, generation: i64, matches: bool) {
-        if let Some(entry) = self
-            .0
-            .entries
-            .write()
-            .expect("projection registry poisoned")
-            .get_mut(&(name, generation))
-        {
+        let first_match = {
+            let mut entries = self
+                .0
+                .entries
+                .write()
+                .expect("projection registry poisoned");
+            let Some(entry) = entries.get_mut(&(name, generation)) else {
+                return;
+            };
+            let first_match = matches && !entry.parity_match;
             entry.parity_match |= matches;
             entry.parity_mismatch |= !matches;
+            first_match
+        };
+        self.record_parity(name, generation, matches, 1);
+        if first_match {
+            tracing::info!(
+                projection = name,
+                generation,
+                "release projection shadow sample matched"
+            );
         }
+    }
+
+    fn record_parity(&self, name: &'static str, generation: i64, matches: bool, count: u64) {
+        self.0.parity_samples.add(
+            count,
+            &[
+                KeyValue::new("projection", name),
+                KeyValue::new("generation", generation),
+                KeyValue::new("outcome", if matches { "match" } else { "mismatch" }),
+            ],
+        );
     }
 
     pub(crate) fn has_parity(&self, reg: &Registration) -> bool {

@@ -4,6 +4,7 @@ use mire::{CommittedCursor, Event, EventStore, ExpectedVersion, WaitOutcome, lea
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
+use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
 use super::{ReleaseIntentProjection, registration};
@@ -36,7 +37,7 @@ async fn until<F: Future<Output = bool>>(mut condition: impl FnMut() -> F) {
 }
 
 #[tokio::test]
-async fn registration_exports_both_projection_signals_at_zero() {
+async fn projection_metrics_export_health_baselines_and_split_parity_outcomes() {
     use opentelemetry::{KeyValue, metrics::MeterProvider};
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
@@ -73,6 +74,9 @@ async fn registration_exports_both_projection_signals_at_zero() {
         )
         .build();
     worker.register(&reg, runner.projection(&reg.subscription).unwrap());
+    worker.registry.parity(reg.name, reg.generation, true);
+    worker.registry.parity(reg.name, reg.generation, true);
+    worker.registry.parity(reg.name, reg.generation, false);
 
     provider.force_flush().unwrap();
     let batch = exporter.get_finished_metrics().unwrap();
@@ -89,6 +93,7 @@ async fn registration_exports_both_projection_signals_at_zero() {
     };
     let mut runner_exported = false;
     let mut stalls_exported = false;
+    let mut parity = std::collections::BTreeMap::new();
     for metric in metrics {
         match (metric.name(), metric.data()) {
             ("forest.projection.runner_up", AggregatedMetrics::U64(MetricData::Gauge(data))) => {
@@ -101,6 +106,18 @@ async fn registration_exports_both_projection_signals_at_zero() {
                     point.value() == 0 && matches_labels(point.attributes().collect())
                 });
             }
+            ("forest.projection.parity_samples", AggregatedMetrics::U64(MetricData::Sum(data))) => {
+                for point in data.data_points() {
+                    let mut attributes = point.attributes().collect::<Vec<_>>();
+                    let index = attributes
+                        .iter()
+                        .position(|label| label.key.as_str() == "outcome")
+                        .unwrap();
+                    let outcome = attributes.swap_remove(index).value.as_str().into_owned();
+                    assert!(matches_labels(attributes));
+                    parity.insert(outcome, point.value());
+                }
+            }
             _ => {}
         }
     }
@@ -112,6 +129,7 @@ async fn registration_exports_both_projection_signals_at_zero() {
         stalls_exported,
         "receipt counter must have a baseline before the first wait"
     );
+    assert_eq!(parity, [("match".into(), 2), ("mismatch".into(), 1)].into());
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -200,6 +218,7 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
             .u64_gauge("projection.test.up")
             .build(),
     };
+    let sampler = worker.clone();
     let stop = CancellationToken::new();
     let task = tokio::spawn({
         let stop = stop.clone();
@@ -220,6 +239,59 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
     assert_eq!(old, (0, None));
     registry.parity(registration(1).name, 1, true);
     until(|| async { registry.active(registration(1).name).is_some() }).await;
+    struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || LogWriter(logs.clone())
+        })
+        .finish();
+    let (_, handle) = registry.active(registration(1).name).unwrap();
+    async {
+        let mut observed = None;
+        for _ in 0..2 {
+            sampler
+                .advance_readiness(&registration(1), &handle, &mut observed)
+                .await
+                .unwrap();
+        }
+    }
+    .with_subscriber(subscriber)
+    .await;
+    {
+        let logs = logs.lock().unwrap();
+        let logs = std::str::from_utf8(&logs).unwrap();
+        let state: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("release projection generation state"))
+            .collect();
+        assert_eq!(
+            state.len(),
+            1,
+            "stable observations must not repeat: {logs}"
+        );
+        for field in [
+            "generation=1",
+            "scan_complete=true",
+            "ready_at=Some",
+            "active=true",
+            "covered",
+        ] {
+            assert!(state[0].contains(field), "missing {field}: {logs}");
+        }
+    }
     let owner = Scope {
         org_id,
         organisation: "shadow-test".into(),
