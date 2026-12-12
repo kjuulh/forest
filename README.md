@@ -169,7 +169,8 @@ then `platform-prod` (`462774209206`) with the same digests, `eu-west-1`.
 **A dev deploy or health check that fails stops prod from being touched.**
 The jobs live in [`.github/workflows/ci.yaml`](.github/workflows/ci.yaml) and
 [`deploy-ecs.yml`](.github/workflows/deploy-ecs.yml); deploys wait for both
-image builds, so the two services never roll onto mismatched images.
+image builds, so the two services never roll onto mismatched images, and for the
+forest and forage test jobs: a red run stops the deploy, a skipped one passes.
 
 **Each run deploys only the images it built.** A service the run did not
 rebuild stays as it is, and only `main` deploys, including a manual `ci` run

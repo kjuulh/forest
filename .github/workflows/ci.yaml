@@ -418,7 +418,7 @@ jobs:
 
   build-ok:
     name: build ok
-    needs: [changes, build-and-push, forage-tests, docs]
+    needs: [changes, build-and-push, forage-tests, forest-tests, docs]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -427,6 +427,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           BUILDS: ${{ needs['build-and-push'].result }}
           FORAGE_TESTS: ${{ needs['forage-tests'].result }}
+          FOREST_TESTS: ${{ needs['forest-tests'].result }}
           DOCS: ${{ needs.docs.result }}
         run: |
           set -euo pipefail
@@ -448,6 +449,11 @@ jobs:
             *) echo "::error::forage tests reported '$FORAGE_TESTS'"; exit 1 ;;
           esac
 
+          case "$FOREST_TESTS" in
+            success|skipped) ;;
+            *) echo "::error::forest tests reported '$FOREST_TESTS'"; exit 1 ;;
+          esac
+
           if [ "$DOCS" != "success" ]; then
             echo "::error::docs structure reported '$DOCS'"
             exit 1
@@ -460,12 +466,13 @@ jobs:
 
   resolve-images:
     name: resolve images to deploy
-    needs: [changes, build-and-push, forage-tests]
+    needs: [changes, build-and-push, forage-tests, forest-tests]
     if: >-
       !cancelled()
       && needs.changes.result == 'success'
       && !contains(fromJSON('["failure", "cancelled"]'), needs['build-and-push'].result)
       && !contains(fromJSON('["failure", "cancelled"]'), needs['forage-tests'].result)
+      && !contains(fromJSON('["failure", "cancelled"]'), needs['forest-tests'].result)
       && github.repository == 'understory-io/forest'
       && (
         (github.event_name == 'push' && github.ref == 'refs/heads/main')
