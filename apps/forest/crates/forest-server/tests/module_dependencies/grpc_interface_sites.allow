@@ -1,0 +1,13 @@
+# Files that use the generated proto types outside the edge. They are allowed in forest-grpc-mapping,
+# forest-server's edge and a feature's grpc.rs, never in the domain, pipeline, persistence or the
+# infrastructure (docs/architecture/layout.md).
+forest-server/src/destinations/foragev1.rs
+forest-server/src/destinations/genericv1.rs
+forest-server/src/infrastructure/runtime/release_intent_projection_tests.rs
+forest-server/src/persistence/projections/release_intent_lookup/detail.rs
+forest-server/src/queries/get_release_intent.rs
+forest-server/src/queries/release_intent_display.rs
+forest-server/src/runner_manager.rs
+forest-server/src/scheduler.rs
+forest-server/src/services/component_aggregate.rs
+forest-server/src/services/component_registry.rs

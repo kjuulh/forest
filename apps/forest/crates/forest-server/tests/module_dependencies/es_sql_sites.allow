@@ -1,0 +1,3 @@
+# Files that read or write mire's es_* tables directly. mire owns them; only the migration tool
+# that backfilled the event store may, and it keeps its SQL.
+forest-server/src/bin/forest-event-migration.rs

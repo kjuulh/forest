@@ -1,0 +1,8 @@
+//! The wire edge, in one place.
+//!
+//! proto to domain conversions, errors to `tonic::Status` with forest's stable codes and messages,
+//! and the helpers the handlers share today by accident: `GrpcErrorExt`, the `to_status` mappings
+//! and actor labels.
+//!
+//! It may see the generated `forest-grpc-interface` types and the persistence read models. It holds
+//! no business logic: a conversion that decides something belongs in the domain instead.

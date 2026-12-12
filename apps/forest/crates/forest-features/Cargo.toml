@@ -1,0 +1,7 @@
+[package]
+name = "forest-features"
+edition = "2024"
+version.workspace = true
+description = "Forest's use cases: one folder per command, query and saga, each with the transport entry it actually has"
+
+[dependencies]

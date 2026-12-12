@@ -1,0 +1,47 @@
+---
+type: Decision
+title: forest-server's layers are Cargo crates
+description: forest-server takes shiitake's crate-per-layer shape - forest-domain, forest-pipeline, forest-persistence, forest-infrastructure, forest-grpc-mapping and forest-features - so Cargo enforces the dependency direction while conformance tests hold the layout and the old code moves.
+resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/tests/module_dependencies.rs
+tags: [architecture, layout, crates, conformance]
+status: stable
+generated: { by: omp/deepseek-v4.1-flash, at: 2026-12-12T15:26:45Z }
+---
+
+**The layout is a Cargo graph, not a convention.** forest-server is one crate, so nothing stops a handler from writing SQL, a store from importing tonic, or a domain rule from reading the clock. Kasper, 12 December 2026: "Now that we've done these changes / refactoring to shiitake, we should begin to do the same for forest. I.e. mire, read models, features commands / queries etc."
+
+## Decision
+
+Six library crates under `apps/forest/crates/`, with forest-server shrinking to composition:
+
+| Crate | Holds | May depend on |
+|---|---|---|
+| `forest-domain` | aggregates (`Aggregate::apply`), events, mire commands, value objects, policies | nothing internal; no `sqlx`, `tokio`, `tonic`, `aws-*` or `async-nats`; no clock |
+| `forest-pipeline` | `CommandPipeline::record`/`record_in`, the only command `TransactionScope`, `Outcome` | domain |
+| `forest-persistence` | read models as a struct over a trait, one projection per read model, SQL, the migrations folder | domain |
+| `forest-infrastructure` | effect ports and their live adapters, the runtime hosts (projection runner, freshness, gRPC auth, telemetry, drain) | domain, pipeline |
+| `forest-grpc-mapping` | proto to domain conversions, errors to `Status`, the shared wire helpers | domain, persistence, `forest-grpc-interface` |
+| `forest-features` | `commands/<verb_noun>/`, `queries/<get\|list_noun>/`, `sagas/`, each with the `grpc.rs`/`http.rs`/`cron.rs`/`wake.rs` entries it actually has | everything below |
+| `forest-server` | `main.rs`, `config/`, `state.rs` + `state/`, the `grpc/` trait impls that delegate, `wiring/`, the tests | all of the above |
+
+Two rules ride on the crates: every read model is a struct over a trait, and every command write goes through one `CommandPipeline`.
+
+`crates/forest-server/tests/module_dependencies.rs` enforces all of it: the inbound-only crate graph, the feature folder set, the file-level list of `forest-server/src` files still to move, and five source scans (tonic outside its layer, the generated proto types outside the edge, SQL outside persistence, a transaction outside the write path, raw `es_*` SQL anywhere). Each exception list is a `.allow` file beside the test, one site per line, seeded with the sites of the day. A list may only shrink, and that holds by the stale-row check and by review rather than by a frozen copy: a row whose site is gone fails whoever removed the code.
+
+The first change ships the crates, the tests and the docs, and nothing else. Every new crate is empty, so no dead code and no behaviour change ships with it.
+
+## Considered
+
+- **Modules inside forest-server, promoted to crates later.** Rejected: Cargo would not enforce the direction, and a source scan can only approximate the graph it is asked to keep.
+- **One large move.** Rejected: a failing accept test could not be attributed to a handler. The pilot is policy scripts alone, validated end to end, then one group per change, each deleting the path it replaced.
+- **shiitake's fungus-generated gRPC crate and its `convert.rs`.** Forest keeps `forest-grpc-interface` and its existing buf flow; protos do not change in this work.
+- **An async `ProjectionRunner` for every inline projection.** The capture contract needs the notice inside the source transaction, and RPCs such as `RetirePolicyScript` read their own projection straight after writing, so inline projections stay during the layout phase. Moving them is a later, separately approved phase.
+
+## Consequences
+
+- A handler that writes SQL, a service that imports tonic, or a pipeline bypass fails a test instead of a review.
+- The ratchets only shrink. Each slice that moves code deletes the exceptions it made obsolete, and the closing slice expects them empty.
+- The migration folder and the plain-SQL stores (users, orgs, oauth, pipelines, org rules, environments) keep working as they are; event-sourcing them is a separate phase, one aggregate at a time.
+- Behavior is unchanged by design: the same streams, event names, SQL, status codes and transaction boundaries, verified by the accept tests, which this work does not touch.
+
+The layers and the checks are in [Layout](/architecture/layout.md); the write path they route through is in [Persistence](/architecture/persistence.md).

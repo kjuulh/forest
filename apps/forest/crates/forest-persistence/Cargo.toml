@@ -1,0 +1,7 @@
+[package]
+name = "forest-persistence"
+edition = "2024"
+version.workspace = true
+description = "Forest's PostgreSQL side: read models as a struct over a trait, one projection per read model, and the migration folder"
+
+[dependencies]

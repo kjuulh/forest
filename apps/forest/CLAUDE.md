@@ -2,6 +2,12 @@
 
 A change to CLI, server or manifest behaviour updates the `forest` skill (`apps/forest/plugin/skills/forest/`) and the docs in the same change; see "Keep the skill current" in the root `AGENTS.md`.
 
+## Layout
+
+New code goes into one of the layer crates under `crates/`, never into `forest-server/src`: the rules into `forest-domain` (pure, no I/O, no clock), the one write path into `forest-pipeline`, read models and SQL into `forest-persistence`, effect ports and runtime hosts into `forest-infrastructure`, proto and `Status` conversions into `forest-grpc-mapping`, and every command, query and saga into `forest-features` (`commands/`, `queries/`, `sagas/`, each with the `grpc.rs`/`http.rs`/`cron.rs`/`wake.rs` entries it actually has). `forest-server` keeps composition only.
+
+The layers, the permitted dependency direction and the conformance tests that enforce them are in [`docs/architecture/layout.md`](../../docs/architecture/layout.md). `cargo test -p forest-server --test module_dependencies` and `cargo test -p forest-domain` are the gate; a new violation fails them, and each exception list may only shrink.
+
 ## Authorization
 
 Every new gRPC endpoint MUST include authorization checks using `crate::grpc::authorize`. Before any business logic:
@@ -28,14 +34,14 @@ The authz acceptance tests in `tests/accepttest/authz_flow.rs` verify cross-org 
 
 ## Event-Sourced Aggregates
 
-All new persistence uses mire; the rules, the write path and the allowed raw-table exceptions are in [`docs/architecture/persistence.md`](../../docs/architecture/persistence.md). New aggregates use `mire::Command` and one `TransactionScope` per write (see `secrets.rs`, `services/integration_events.rs`); the older aggregates below use associated functions and `save_with`.
+Most of the tree is served by aggregates that predate the layer split, and the two shapes below describe that code; new code follows [Layout](#layout) above and does not land in `crates/forest-server/src`.
 
-Domain aggregates live in `crates/forest-server/src/domains/`. Write operations go through aggregate commands + `save_with()` for atomic event + projection updates. Read operations query projections directly.
+The persistence rules, the allowed raw-table exceptions and the write path are in [`docs/architecture/persistence.md`](../../docs/architecture/persistence.md).
 
-When adding a new aggregate:
-- Domain logic (events, state, commands) in `domains/<name>.rs`
-- Service orchestration in `services/<name>_aggregate.rs`
-- Keep projection tables as-is (no schema changes needed)
+- The older aggregates keep their events, state and commands in `crates/forest-server/src/domains/<name>.rs`, their orchestration in `services/<name>_aggregate.rs`, and write with `save_with()` for one event plus projection update. Reads query the projections directly, and projection tables stay as they are.
+- `secrets.rs` and `services/integration_events.rs` are the first that write with `mire::Command` and one `TransactionScope` per write. That is the shape `forest-domain` and `forest-pipeline` are named after: the rules as pure commands, and one write path.
+
+A new aggregate therefore puts its rules in `forest-domain`, its write through `forest-pipeline` (from the pilot on), its read model and projection in `forest-persistence`, and its handler in `forest-features`.
 
 ## Build
 

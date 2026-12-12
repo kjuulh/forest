@@ -1,0 +1,6 @@
+disallowed-methods = [
+  { path = "chrono::Utc::now", reason = "the domain takes the time as a value" },
+  { path = "chrono::Local::now", reason = "the domain takes the time as a value" },
+  { path = "std::time::SystemTime::now", reason = "the domain takes the time as a value" },
+  { path = "std::time::Instant::now", reason = "the domain takes the time as a value" },
+]

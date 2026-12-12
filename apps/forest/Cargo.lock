@@ -1930,6 +1930,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forest-domain"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "forest-ecs-task"
 version = "0.1.0"
 dependencies = [
@@ -1950,6 +1957,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "forest-features"
+version = "0.1.0"
+
+[[package]]
 name = "forest-grpc-interface"
 version = "0.1.0"
 dependencies = [
@@ -1961,7 +1972,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forest-grpc-mapping"
+version = "0.1.0"
+
+[[package]]
 name = "forest-hello"
+version = "0.1.0"
+
+[[package]]
+name = "forest-infrastructure"
 version = "0.1.0"
 
 [[package]]
@@ -1994,6 +2013,14 @@ dependencies = [
  "prost-types",
  "uuid",
 ]
+
+[[package]]
+name = "forest-persistence"
+version = "0.1.0"
+
+[[package]]
+name = "forest-pipeline"
+version = "0.1.0"
 
 [[package]]
 name = "forest-policy"

@@ -1,0 +1,10 @@
+[package]
+name = "forest-domain"
+edition = "2024"
+version.workspace = true
+description = "Forest's rules as plain data and pure functions: aggregates, events, mire commands, value objects and policies, with no I/O and no clock"
+
+[dependencies]
+
+[dev-dependencies]
+serde_json.workspace = true

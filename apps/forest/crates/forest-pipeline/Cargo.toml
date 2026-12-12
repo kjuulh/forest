@@ -1,0 +1,7 @@
+[package]
+name = "forest-pipeline"
+edition = "2024"
+version.workspace = true
+description = "The one write path for forest commands: CommandPipeline::record/record_in around mire's TransactionScope, and the Outcome it returns"
+
+[dependencies]

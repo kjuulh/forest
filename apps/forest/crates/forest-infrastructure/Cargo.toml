@@ -1,0 +1,7 @@
+[package]
+name = "forest-infrastructure"
+edition = "2024"
+version.workspace = true
+description = "Effect ports and their live adapters, plus the runtime hosts (projection runner, read-model freshness, gRPC auth and telemetry, drain and lifecycle)"
+
+[dependencies]

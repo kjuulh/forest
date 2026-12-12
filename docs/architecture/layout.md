@@ -1,0 +1,90 @@
+---
+type: Architecture
+title: Layout
+description: How forest's crates are layered - which crate holds what, which way a dependency may point, where a new feature goes, and the conformance tests that hold the layout while the old code moves.
+resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/tests/module_dependencies.rs
+tags: [architecture, layout, crates, conformance, forest-server]
+status: stable
+generated: { by: omp/deepseek-v4.1-flash, at: 2026-12-12T15:26:45Z }
+---
+
+**Dependencies point one way, and Cargo says so.** Each layer is its own crate under `apps/forest/crates/`, so an illegal edge is a compile error rather than a review comment. Decided in [forest-server's layers are Cargo crates](/decisions/forest-server-layered-crates.md).
+
+```mermaid
+flowchart TB
+  server["forest-server: composition"]
+  features["forest-features: commands, queries, sagas"]
+  mapping["forest-grpc-mapping"]
+  infrastructure["forest-infrastructure"]
+  persistence["forest-persistence"]
+  pipeline["forest-pipeline"]
+  domain["forest-domain: rules, no I/O"]
+  server --> features
+  server --> mapping
+  server --> infrastructure
+  server --> persistence
+  server --> pipeline
+  server --> domain
+  features --> mapping
+  features --> infrastructure
+  features --> persistence
+  features --> pipeline
+  features --> domain
+  mapping --> persistence
+  mapping --> domain
+  infrastructure --> pipeline
+  infrastructure --> domain
+  persistence --> domain
+  pipeline --> domain
+```
+
+An arrow is a permitted dependency. `forest-grpc-interface` is generated, and it sits outside the order: within the layer crates only `forest-grpc-mapping` and a feature's `grpc.rs` entry may use it, and `forest-infrastructure` may use tonic (the auth layer and the telemetry middleware) but never the generated types. Outside the layer crates, `forest-server` itself, the CLI (`forest`), `forest-models` and `forest-runner` use the generated types by policy, which the crate table in `crates/forest-server/tests/module_dependencies.rs` records.
+
+## Where a change goes
+
+| The change | Goes in |
+|---|---|
+| a rule ("a retired secret can still resolve its old versions") | `forest-domain`, as a pure command and value objects |
+| a new endpoint that writes | `forest-features/src/commands/<verb_noun>/{mod.rs,grpc.rs}`, through `CommandPipeline` |
+| a new endpoint that reads | `forest-features/src/queries/<get\|list_noun>/{mod.rs,grpc.rs}` over a persistence read model |
+| a flow that spans aggregates | `forest-features/src/sagas/<noun_phrase>/` |
+| a table, a read model, its `apply_*` | `forest-persistence` (SQL lives here and nowhere else) |
+| a call to S3, KMS, NATS, ECS, DNS, flux, k8s or forage | `forest-infrastructure/ports` |
+| a proto type, a `Status`, an actor label | `forest-grpc-mapping` |
+| wiring, config, state, a delegating `grpc/` impl | `forest-server` |
+
+`forest-server` keeps only composition: `main.rs`, `config/`, `state.rs` and `state/` (one `<Type>State` trait per area), `grpc/<service>.rs` files whose methods call `self.x.grpc(request).await`, and `wiring/` for the notmad components. Long-running loops (the coordinator, the scheduler, the reapers, the rotator, the release-job watchdog) become features with a `cron.rs` or `wake.rs` entry; `wiring/` only starts them.
+
+## What the tests refuse
+
+`cargo test -p forest-server --test module_dependencies` and `cargo test -p forest-domain` carry the checks. The first is a test binary of its own, so it needs no database, NATS or MinIO, and the accept-test binary is untouched by it.
+
+Each site list is a file beside it, under `tests/module_dependencies/`: `left_to_move.allow`, `tonic_sites.allow`, `grpc_interface_sites.allow`, `sql_sites.allow`, `transaction_sites.allow`, `es_sql_sites.allow`. One site per line, `#` for comments, paths relative to `apps/forest/crates`. A list may only shrink, and that holds by the stale-row check and by review rather than by a frozen second copy: a row whose site is gone fails whoever removed the code, and every row is a one-line diff in a file whose whole purpose is that list.
+
+| Check | Refuses |
+|---|---|
+| `workspace_crates_only_depend_inward` | a workspace crate depending on one its policy omits; a crate with no policy at all |
+| `features_are_only_commands_queries_and_sagas` | a file or folder in `forest-features/src` that is not one of the three kinds, or a loose file inside a kind |
+| `new_code_goes_into_a_layer_crate` | a `.rs` file under `forest-server/src` that is neither composition (`main.rs`, `lib.rs`, `state.rs`, `cli.rs`, `cli/`, `grpc.rs`) nor a row of `left_to_move.allow`, and a row whose file is gone |
+| `tonic_stays_in_its_layer` | `tonic` outside `forest-infrastructure`, `forest-grpc-mapping`, the server's edge, and a feature's `grpc.rs` |
+| `generated_grpc_types_stay_at_the_edge` | `forest_grpc_interface` outside the server's edge, `forest-grpc-mapping` and a feature's `grpc.rs` - including anywhere in `forest-infrastructure` |
+| `sql_stays_in_persistence` | `sqlx::query`, `raw_sql` or `QueryBuilder` outside `forest-persistence` |
+| `transactions_stay_in_the_write_path` | `TransactionScope`, `begin_transaction` or `.begin()` outside `forest-pipeline` and `forest-persistence` |
+| `mire_event_tables_are_never_queried_directly` | SQL on mire's `es_*` tables, from anywhere in the layer crates |
+| `the_domain_depends_on_no_io_crate_directly`, `the_domain_source_reads_no_clock` | an I/O crate or a `now()` call in `forest-domain` |
+
+The scans read code lines only: a `//`, `///` or `//!` line is documentation, so a doc comment may name a type or a statement it may not use. Test code is out of scope throughout, deliberately: the accept tests inspect the event store. CI runs no clippy step yet, so these scans are the gate and `forest-domain/clippy.toml` carries the same rules for local runs.
+
+### What the tests cannot see
+
+Text scans, and a ratchet that names files, have edges worth knowing before trusting them:
+
+* `use sqlx::{query}` and then a bare `query!(..)`: the SQL scan looks for `sqlx::query`, `raw_sql` and `QueryBuilder`, so an imported name slips past it.
+* A crate-level alias, `pub use forest_grpc_interface as pb;`: the scan flags the re-exporting file and nothing else, so `crate::pb::..` in its siblings is invisible. It is caught where it is written, because no layer crate's `lib.rs` is an allowed file.
+* A wrapper in an allowed crate can hand a banned type to a caller the scan never reads: the checks match text, not types.
+* Dev-dependency edges: the crate check reads normal and build dependencies, so a layer crate may dev-depend on `forest-server`.
+* What a file contains: the ratchet lists files, so a listed file may grow logic until the slice that moves it is reviewed. Nothing but review keeps a listed file from growing.
+
+## What still has to move
+
+The layout is enforced before the code is in it. `forest-server/src` still holds every module the design maps into the crates, and `left_to_move.allow` names its files: everything but the composition files, 173 rows of them. The five scans name the individual files that hold tonic, the generated types, SQL, a transaction or `es_*` SQL. Each change that moves a slice deletes the rows it emptied.

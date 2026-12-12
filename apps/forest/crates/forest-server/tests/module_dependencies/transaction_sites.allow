@@ -1,0 +1,31 @@
+# Files that open a transaction outside the write path: TransactionScope, begin_transaction or
+# pool.begin(). forest-pipeline owns the command transaction; forest-persistence runs SQL in it.
+forest-server/src/bin/forest-event-migration.rs
+forest-server/src/destinations/terraform_plans.rs
+forest-server/src/destinations/terraformv1.rs
+forest-server/src/event_sinks.rs
+forest-server/src/event_store.rs
+forest-server/src/grpc/release.rs
+forest-server/src/infrastructure/runtime/release_intent_projection.rs
+forest-server/src/infrastructure/runtime/release_intent_projection_tests.rs
+forest-server/src/intent_coordinator.rs
+forest-server/src/persistence/projections/release_intent_lookup.rs
+forest-server/src/persistence/projections/release_intent_lookup/detail.rs
+forest-server/src/persistence/repositories/release_intent_display_capture.rs
+forest-server/src/repositories/staging.rs
+forest-server/src/repositories/users.rs
+forest-server/src/secrets.rs
+forest-server/src/services/approval_notifications.rs
+forest-server/src/services/approvals.rs
+forest-server/src/services/integration_events.rs
+forest-server/src/services/organisations.rs
+forest-server/src/services/plan_guard.rs
+forest-server/src/services/policy_decisions.rs
+forest-server/src/services/policy_scripts.rs
+forest-server/src/services/release_event_store.rs
+forest-server/src/services/release_jobs.rs
+forest-server/src/services/release_jobs_tests.rs
+forest-server/src/services/release_policy.rs
+forest-server/src/services/release_registry.rs
+forest-server/src/services/users.rs
+forest-server/src/webhooks.rs

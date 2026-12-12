@@ -1,0 +1,7 @@
+[package]
+name = "forest-grpc-mapping"
+edition = "2024"
+version.workspace = true
+description = "proto to domain conversions, error to Status mapping, and the shared wire helpers every feature's grpc.rs leans on"
+
+[dependencies]

@@ -1,0 +1,10 @@
+//! Forest's domain: the rules, as plain data and pure functions.
+//!
+//! Aggregates (`mire::Aggregate::apply`), events (`EventData`, `#[mire(entity)]`), mire commands
+//! (whose `handle` decides), value objects and policies, one folder per bounded context
+//! (`releases/`, `approvals/`, `policies/`, `components/`, `destinations/`, `secrets/`, `identity/`,
+//! `events/`, ...).
+//!
+//! Nothing else belongs here. No `sqlx`, `tokio`, `tonic`, `aws-*` or `async-nats` dependency, and
+//! no clock: the time, the ids and the actor arrive as values on the command. The rules are in
+//! `docs/architecture/layout.md`; `tests/no_io_dependencies.rs` guards them.
