@@ -18,7 +18,7 @@ use forest_server::scheduler::Scheduler;
 use futures::Stream;
 use uuid::Uuid;
 
-use crate::accepttest::fixtures::{Fixture, GivenReleaseFlow, testcase};
+use crate::accepttest::fixtures::{Fixture, Given, GivenReleaseFlow, TestCase, testcase};
 use crate::accepttest::release_flow::ReleaseFlowData;
 
 const BEHAVIOUR: &str = "drain_test_behaviour";
@@ -150,9 +150,31 @@ impl Queued {
         Self::with_mode(behaviour, "deploy").await
     }
 
+    pub(super) async fn new_in(fixture: Fixture, behaviour: &str) -> anyhow::Result<Self> {
+        Self::seed(
+            Given {
+                testcase: TestCase {
+                    fixture,
+                    data: Default::default(),
+                },
+            },
+            behaviour,
+            "deploy",
+        )
+        .await
+    }
+
     pub(super) async fn with_mode(behaviour: &str, mode: &str) -> anyhow::Result<Self> {
-        let provider_url = start_stub_provider().await;
         let (given, _, _) = testcase::<ReleaseFlowData>().await?;
+        Self::seed(given, behaviour, mode).await
+    }
+
+    async fn seed(
+        given: Given<ReleaseFlowData>,
+        behaviour: &str,
+        mode: &str,
+    ) -> anyhow::Result<Self> {
+        let provider_url = start_stub_provider().await;
         let suffix = Uuid::now_v7();
         let organisation = format!("test-org-{suffix}");
         let environment = format!("drain-env-{suffix}");

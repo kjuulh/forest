@@ -131,76 +131,85 @@ fn bring_up(mut config: forest_server::Config) -> Fixture {
                 .await
                 .expect("failed to create state (is DATABASE_URL or TEST_DATABASE_URL set?)");
 
-            let db = state.db.clone();
-
-            {
-                let router = forest_server::destinations::terraformv1::TerraformV1Server::router(
-                    state.clone(),
-                );
-                FIXTURE_RUNTIME.spawn(async move {
-                    axum::serve(terraform_listener, router).await.ok();
-                });
-            }
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind to random port");
-            let addr = listener.local_addr().expect("get local addr");
-            drop(listener);
-
-            let runner_manager = forest_server::runner_manager::RunnerManager::new();
-
-            let cancel = tokio_util::sync::CancellationToken::new();
-            {
-                let state = state.clone();
-                let runner_manager = runner_manager.clone();
-                let cancel = cancel.clone();
-                FIXTURE_RUNTIME.spawn(async move {
-                    let grpc = forest_server::grpc::GrpcServer {
-                        host: addr,
-                        state: state.clone(),
-                        runner_manager: runner_manager.clone(),
-                        meter: None,
-                    };
-                    grpc.serve(cancel).await.ok();
-                });
-            }
-
-            {
-                let state = state.clone();
-                let runner_manager = runner_manager.clone();
-                let cancel = cancel.clone();
-                FIXTURE_RUNTIME.spawn(async move {
-                    use notmad::Component;
-                    let sched = forest_server::scheduler::Scheduler::new(
-                        &state,
-                        runner_manager,
-                        false,
-                        forest_server::release_drain::ReleaseDrain::new(
-                            forest_server::release_drain::DEFAULT_DRAIN_TIMEOUT,
-                        ),
-                    );
-                    sched.run(cancel).await.ok();
-                });
-            }
-
-            probe_grpc(addr).await;
-
-            let channel = Channel::from_shared(format!("http://{}", addr))
-                .expect("valid uri")
-                .connect()
-                .await
-                .expect("connect to grpc server");
-
-            Fixture {
-                channel,
-                rpc_addr: addr,
-                db,
-                dns: mock_dns,
-                state,
-            }
+            serve_fixture(state, mock_dns, terraform_listener, true).await
         })
     })
+}
+
+async fn serve_fixture(
+    state: forest_server::State,
+    dns: std::sync::Arc<forest_server::dns::MockDnsResolver>,
+    terraform_listener: tokio::net::TcpListener,
+    run_scheduler: bool,
+) -> Fixture {
+    let router = forest_server::destinations::terraformv1::TerraformV1Server::router(state.clone());
+    tokio::spawn(async move {
+        axum::serve(terraform_listener, router).await.ok();
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind to random port");
+    let addr = listener.local_addr().expect("get local addr");
+    drop(listener);
+    let runner_manager = forest_server::runner_manager::RunnerManager::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let grpc = forest_server::grpc::GrpcServer {
+        host: addr,
+        state: state.clone(),
+        runner_manager: runner_manager.clone(),
+        meter: None,
+    };
+    tokio::spawn({
+        let cancel = cancel.clone();
+        async move { grpc.serve(cancel).await.ok() }
+    });
+    if run_scheduler {
+        let state = state.clone();
+        tokio::spawn(async move {
+            use notmad::Component;
+            let sched = forest_server::scheduler::Scheduler::new(
+                &state,
+                runner_manager,
+                false,
+                forest_server::release_drain::ReleaseDrain::new(
+                    forest_server::release_drain::DEFAULT_DRAIN_TIMEOUT,
+                ),
+            );
+            sched.run(cancel).await.ok();
+        });
+    }
+
+    probe_grpc(addr).await;
+    let channel = Channel::from_shared(format!("http://{}", addr))
+        .expect("valid uri")
+        .connect()
+        .await
+        .expect("connect to grpc server");
+    Fixture {
+        channel,
+        rpc_addr: addr,
+        db: state.db.clone(),
+        dns,
+        state,
+    }
+}
+
+pub async fn fixture_without_scheduler(db: sqlx::PgPool) -> anyhow::Result<Fixture> {
+    let mut state = FIXTURE_RUNTIME.spawn(fixture()).await??.state;
+    let dns = std::sync::Arc::new(forest_server::dns::MockDnsResolver::new());
+    state.dns_resolver = dns.clone();
+    state.db = db.clone();
+    state.event_store = mire::EventStore::new(db.clone());
+    state.event_store.migrate().await?;
+    state.secret_store = forest_server::secrets::SecretStore::new(
+        db,
+        state.event_store.clone(),
+        state.config.secret_keys.clone(),
+    );
+    let terraform_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    state.config.terraform_external_host = format!("http://{}", terraform_listener.local_addr()?);
+    Ok(serve_fixture(state, dns, terraform_listener, false).await)
 }
 
 pub async fn fixture() -> anyhow::Result<Fixture> {

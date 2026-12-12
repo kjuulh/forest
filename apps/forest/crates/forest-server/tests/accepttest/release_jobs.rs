@@ -15,7 +15,7 @@ use http::{Method, Request, StatusCode};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::fixtures::{Fixture, fixture};
+use super::fixtures::{Fixture, fixture, fixture_without_scheduler};
 use super::release_drain::Queued;
 
 fn job_scheduler(queued: &Queued, run_cap: Duration) -> Scheduler {
@@ -70,10 +70,12 @@ async fn end_lease(f: &Fixture, job: &JobScope, ago: Duration) {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_job_backed_release_succeeds_and_keeps_the_release_row_old_code_expects()
--> anyhow::Result<()> {
-    let mut queued = Queued::new("finish").await?;
+// Manual dispatch must be the only path that can claim this release.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_job_backed_release_succeeds_and_keeps_the_release_row_old_code_expects(
+    db: sqlx::PgPool,
+) -> anyhow::Result<()> {
+    let mut queued = Queued::new_in(fixture_without_scheduler(db).await?, "finish").await?;
     let scheduler = job_scheduler(&queued, Duration::from_secs(600));
 
     scheduler.dispatch(queued.release_id);
