@@ -1313,6 +1313,7 @@
 
     --sig-ok: #059669;
     --sig-fail: #dc2626;
+    --sig-fail-ink: #b91c1c;
     --sig-attn: #d97706;
     --sig-attn-bg: #fde68a;
     --sig-run: #0284c7;
@@ -1323,6 +1324,8 @@
     .rt {
       --sig-ok: #34d399;
       --sig-fail: #f87171;
+    --sig-fail-ink: #f87171;
+      --sig-fail-ink: #f87171;
       --sig-attn: #fbbf24;
       --sig-attn-bg: #a16207;
       --sig-run: #38bdf8;
@@ -1333,6 +1336,7 @@
   :global(:root[data-theme="dark"]) .rt {
     --sig-ok: #34d399;
     --sig-fail: #f87171;
+    --sig-fail-ink: #f87171;
     --sig-attn: #fbbf24;
     --sig-attn-bg: #a16207;
     --sig-run: #38bdf8;
@@ -1342,6 +1346,7 @@
   :global(:root[data-theme="light"]) .rt {
     --sig-ok: #059669;
     --sig-fail: #dc2626;
+    --sig-fail-ink: #b91c1c;
     --sig-attn: #d97706;
     --sig-attn-bg: #fde68a;
     --sig-run: #0284c7;
@@ -2152,9 +2157,9 @@
     margin: 0 auto 14px;
     padding: 10px 14px;
     border-radius: 8px;
-    border: 1px solid color-mix(in oklab, #dc2626 35%, transparent);
-    background: color-mix(in oklab, #dc2626 8%, transparent);
-    color: #b91c1c;
+    border: 1px solid color-mix(in oklab, var(--sig-fail) 35%, transparent);
+    background: color-mix(in oklab, var(--sig-fail) 8%, transparent);
+    color: var(--sig-fail-ink);
     font-size: 13px;
   }
 
@@ -2198,7 +2203,7 @@
     background: var(--surface-sunken);
   }
 
-  .rt-placeholder-error { border-color: color-mix(in oklab, #dc2626 35%, transparent); }
+  .rt-placeholder-error { border-color: color-mix(in oklab, var(--sig-fail) 35%, transparent); }
   .rt-placeholder-error p { color: var(--sig-fail); }
 
   .rt-link-button {

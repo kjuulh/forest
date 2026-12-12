@@ -66,7 +66,7 @@
 
 <style>
   .spec-root {
-    border: 1px solid #e5e7eb;
+    border: 1px solid var(--color-gray-200, #e5e7eb);
     border-radius: 0.5rem;
     overflow: hidden;
     font-family: system-ui, -apple-system, sans-serif;
@@ -83,7 +83,7 @@
     justify-content: space-between;
     width: 100%;
     padding: 0.5rem 0.75rem;
-    background: #f9fafb;
+    background: var(--color-gray-50, #f9fafb);
     border: none;
     border-bottom: 1px solid transparent;
     cursor: pointer;
@@ -94,11 +94,11 @@
     position: sticky;
     top: 0;
     z-index: 1;
-    border-bottom-color: #e5e7eb;
+    border-bottom-color: var(--color-gray-200, #e5e7eb);
   }
 
   .spec-header:hover {
-    background: #f3f4f6;
+    background: var(--color-gray-100, #f3f4f6);
   }
 
   .spec-header-left {
@@ -108,7 +108,7 @@
   }
 
   .spec-chevron {
-    color: #6b7280;
+    color: var(--color-gray-500, #6b7280);
     transition: transform 0.15s ease;
     flex-shrink: 0;
   }
@@ -121,12 +121,12 @@
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
     font-size: 0.8125rem;
     font-weight: 500;
-    color: #374151;
+    color: var(--color-gray-700, #374151);
   }
 
   .spec-meta {
     font-size: 0.75rem;
-    color: #9ca3af;
+    color: var(--color-gray-400, #9ca3af);
   }
 
   .spec-code {

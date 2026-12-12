@@ -20,7 +20,7 @@ component ProviderTile(provider: &str) {
 {match *provider {
   "github" => { <div class="w-8 h-8 bg-gray-900 rounded flex items-center justify-center flex-shrink-0"><Icon name="github" class="w-4 h-4 text-white" /></div> }
   "google" => { <div class="w-8 h-8 bg-white border border-gray-200 rounded flex items-center justify-center flex-shrink-0"><GoogleIcon /></div> }
-  "slack" => { <div class="w-8 h-8 bg-[#4A154B] rounded flex items-center justify-center flex-shrink-0"><IntegrationIcon kind="slack" class="w-4 h-4 text-white" /></div> }
+  "slack" => { <div class="w-8 h-8 bg-[#4A154B] rounded flex items-center justify-center flex-shrink-0"><IntegrationIcon kind="slack" class="w-4 h-4 text-[#fff]" /></div> }
   _ => { {""} }
 }}
 }

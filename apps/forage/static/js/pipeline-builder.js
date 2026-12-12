@@ -1003,7 +1003,7 @@ class PipelineBuilder extends HTMLElement {
       if (!stage) return;
       const style = TYPE_STYLE[this._stageType(stage.config)];
       const isSel = id === this._selectedId;
-      node.style.border = `2px solid ${isSel ? "#111827" : style.border}`;
+      node.style.border = `2px solid ${isSel ? "var(--color-gray-900)" : style.border}`;
       node.style.boxShadow = isSel ? "0 4px 14px -2px rgba(17,24,39,0.25)" : "";
     });
   }
@@ -1022,8 +1022,8 @@ class PipelineBuilder extends HTMLElement {
     if (!port) return;
     const prevBorder = port.style.border;
     const prevBg = port.style.background;
-    port.style.border = "2px solid #ef4444";
-    port.style.background = "#fee2e2";
+    port.style.border = "2px solid var(--color-red-500)";
+    port.style.background = "var(--color-red-100)";
     if (reason) port.title = reason;
     setTimeout(() => {
       port.style.border = prevBorder;
@@ -1361,7 +1361,7 @@ class PipelineBuilder extends HTMLElement {
         const chip = el("button", `text-xs px-2 py-1 rounded-md border inline-flex items-center gap-1.5 transition-colors ${sel ? "bg-gray-900 text-white border-gray-900" : "border-gray-200 bg-white text-gray-700 hover:border-gray-400"}`);
         chip.type = "button";
         const dot = el("span", "inline-block w-1.5 h-1.5 rounded-full shrink-0");
-        dot.style.background = sel ? "#ffffff" : ts.accent;
+        dot.style.background = sel ? "var(--color-white)" : ts.accent;
         chip.append(dot, document.createTextNode(id));
         chip.onclick = () => {
           if (sel) {

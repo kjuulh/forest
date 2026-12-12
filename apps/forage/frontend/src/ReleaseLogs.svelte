@@ -230,7 +230,7 @@
 <style>
   .logs-root {
     position: relative;
-    border: 1px solid #e5e7eb;
+    border: 1px solid var(--color-gray-200, #e5e7eb);
     border-radius: 0.5rem;
     overflow: hidden;
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;

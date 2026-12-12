@@ -15,7 +15,7 @@ expression: main
 <h1 class="text-2xl font-bold" title="feat: ledger
 
 Longer body">feat: ledger…</h1>
-<span class="inline-flex items-center px-2.5 py-0.5 rounded text-sm font-medium bg-green-100 text-green-800">v3.1.0</span>
+<span class="inline-flex items-center px-2.5 py-0.5 rounded text-sm font-medium whitespace-nowrap shrink-0 bg-green-100 text-green-800">v3.1.0</span>
 </div>
 <p class="text-sm font-mono text-gray-400 mt-1">my-api-rel</p>
 <div class="flex flex-wrap items-center gap-2 mt-3">

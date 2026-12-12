@@ -182,7 +182,7 @@ props crate::views::account::AccountPage { chrome, csrf_token, username, profile
           }}
           {if linked.add_slack {
             <a href="/settings/account/slack/connect" class="inline-flex items-center gap-2 px-4 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50 text-gray-700">
-              <IntegrationIcon kind="slack" class="w-4 h-4 text-[#4A154B]" />
+              <IntegrationIcon kind="slack" class="w-4 h-4 text-[#4A154B] dark:text-[#d8b4fe]" />
               Add Slack workspace
             </a>
           }}
