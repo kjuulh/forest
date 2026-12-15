@@ -2,7 +2,16 @@ name: deploy to ECS
 
 on:
   workflow_call:
+    outputs:
+      forest_verified_image:
+        value: ${{ jobs.deploy.outputs.forest_verified_image }}
     inputs:
+      forest_runtime:
+        type: string
+        required: false
+      forest_verified_image:
+        type: string
+        required: false
       environment:
         type: string
         required: true
@@ -33,6 +42,8 @@ jobs:
   deploy:
     name: ${{ inputs.service }}
     runs-on: ubuntu-latest
+    outputs:
+      forest_verified_image: ${{ steps.forest_dev.outputs.image }}
 
     # A leg with nothing to deploy stays out of the lock: GitHub keeps one
     # pending job per group, so a no-op arrival would cancel a real pending
@@ -46,18 +57,17 @@ jobs:
       ECS_CLUSTER: infrastructure-platform
 
     steps:
-      # The repo's plan offers no required reviewers on environments, so this
-      # hold is the only gate that lets a forest-server change be checked on
-      # dev before prod gets it. Its value is shown as the reason, so it should
-      # say who set it and why. Only the newest held run can release prod: the
-      # guard below turns a re-run of an older one into a green no-op.
+      # This opt-in stop does not block builds or dev; the freshness guard
+      # below prevents a superseded run from deploying when the stop is lifted.
       - name: Refuse a prod forest deploy while prod is on hold
-        if: inputs.environment == 'prod' && inputs.service == 'forest' && inputs.image != '' && vars.FOREST_PROD_HOLD != ''
+        if: inputs.environment == 'prod' && inputs.service == 'forest' && inputs.image != ''
         env:
           HOLD: ${{ vars.FOREST_PROD_HOLD }}
         run: |
-          echo "::error::prod forest deploys are on hold: $HOLD. To deploy, from the newest held run on main: gh variable delete FOREST_PROD_HOLD -R ${{ github.repository }} && gh run rerun <newest held run> --failed -R ${{ github.repository }} (this run is ${{ github.run_id }}; an older run re-runs as a no-op)"
-          exit 1
+          if [ -n "$HOLD" ]; then
+            echo "Forest prod deploy is stopped: $HOLD"
+            exit 1
+          fi
 
       - name: Checkout code
         if: inputs.image != ''
@@ -77,11 +87,23 @@ jobs:
           SERVICE: ${{ inputs.service }}
         run: |
           set -euo pipefail
+          paths=("apps/$SERVICE" .github/workflows/ci.yaml)
+          if [ "$SERVICE" = forest ]; then
+            paths+=(apps/terraform-provider-forest .github/workflows/deploy-ecs.yml scripts/forest_prod_deploy.py)
+          fi
           git fetch --quiet origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::$GITHUB_SHA is not on main; only main deploys"
             exit 1
-          elif ! git diff --quiet "$GITHUB_SHA" origin/main -- "apps/$SERVICE" .github/workflows/ci.yaml; then
+          fi
+          if [ "$SERVICE" = forest ]; then
+            newer=$(git rev-list --full-history -1 "$GITHUB_SHA..origin/main" -- "${paths[@]}")
+          elif git diff --quiet "$GITHUB_SHA" origin/main -- "${paths[@]}"; then
+            newer=""
+          else
+            newer=true
+          fi
+          if [ -n "$newer" ]; then
             echo "::notice::main has a later change to $SERVICE than $GITHUB_SHA; its own run deploys it, so this run leaves ${{ inputs.environment }} as it is"
             echo "deploy=false" >> "$GITHUB_OUTPUT"
           else
@@ -112,6 +134,8 @@ jobs:
       - name: Register a task definition pinned to that digest
         if: steps.guard.outputs.deploy == 'true'
         id: taskdef
+        env:
+          PROMOTION_ORDER: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && format('{0}.{1}', github.run_number, github.run_attempt) || '' }}
         run: |
           # Base the new revision on the family's *latest* revision, not on the
           # one the service happens to be running.
@@ -132,9 +156,12 @@ jobs:
             --region "$AWS_REGION" --query 'taskDefinition' > td.json
 
           # Swap only this service's own container image; leave sidecars alone.
-          jq --arg name "${{ inputs.service }}" --arg image "${{ inputs.image }}" '
-            .containerDefinitions = (.containerDefinitions
-              | map(if .name == $name then .image = $image else . end))
+          jq --arg name "${{ inputs.service }}" --arg image "${{ inputs.image }}" --arg order "$PROMOTION_ORDER" '
+            .containerDefinitions = (.containerDefinitions | map(
+              if .name == $name then
+                .image = $image
+                | if $order != "" then .dockerLabels["io.understory.forest-promotion"] = $order else . end
+              else . end))
             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
                   .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
           ' td.json > new-td.json
@@ -145,8 +172,47 @@ jobs:
           echo "arn=$arn" >> "$GITHUB_OUTPUT"
           echo "registered $arn"
 
+      - name: Wait for idle Forest prod before changing service
+        id: forest_idle
+        if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'prod' && inputs.service == 'forest'
+        env:
+          IMAGE: ${{ inputs.image }}
+          DEV_IMAGE: ${{ inputs.forest_verified_image }}
+        run: |
+          if [ -z "$DEV_IMAGE" ] || [ "$DEV_IMAGE" != "$IMAGE" ]; then
+            echo "::error::This run did not verify the proposed Forest prod digest in dev"
+            exit 1
+          fi
+          python3 scripts/forest_prod_deploy.py preflight
+
+      # Idle and rollout can each wait 25 minutes; recovery needs its own
+      # headroom before the one-hour AWS session expires.
+      - name: Refresh AWS session for Forest prod rollout and rollback
+        if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'prod' && inputs.service == 'forest'
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets[inputs.key_id_secret] }}
+          aws-secret-access-key: ${{ secrets[inputs.secret_key_secret] }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars[inputs.role_arn_var] }}
+          role-session-name: forest-ci-deploy
+          role-duration-seconds: "3600"
+          unset-current-credentials: true
+          allowed-account-ids: ${{ inputs.account }}
+
+      - name: Promote the dev-verified Forest digest to prod
+        if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'prod' && inputs.service == 'forest'
+        env:
+          REVISION: ${{ steps.taskdef.outputs.arn }}
+          PREVIOUS: ${{ steps.forest_idle.outputs.previous }}
+          PREVIOUS_ID: ${{ steps.forest_idle.outputs.previous_deployment }}
+          PREVIOUS_DIGEST: ${{ steps.forest_idle.outputs.previous_digest }}
+          IMAGE: ${{ inputs.image }}
+          RUNTIME: ${{ inputs.forest_runtime }}
+        run: python3 scripts/forest_prod_deploy.py promote "$REVISION" "$IMAGE" "$RUNTIME" "$PREVIOUS" "$PREVIOUS_ID" "$PREVIOUS_DIGEST"
+
       - name: Deploy that revision
-        if: steps.guard.outputs.deploy == 'true'
+        if: steps.guard.outputs.deploy == 'true' && !(inputs.environment == 'prod' && inputs.service == 'forest')
         run: |
           aws ecs update-service \
             --cluster "$ECS_CLUSTER" \
@@ -156,17 +222,14 @@ jobs:
             --query 'service.deployments[0].[id,status,taskDefinition]' \
             --output text
 
-      # A forest replica holding a release keeps ECS task protection for up to
-      # 20 minutes after its newest claim, and ECS waits for it before
-      # stopping the task. `aws ecs wait services-stable` gives up after 10
-      # minutes, so this waits for the new deployment's tasks to be healthy and
-      # then counts the deploy done once every task left from older deployments
-      # is either gone or protected, and names those tasks. A service whose
-      # tasks report no health status only finishes when fully stable.
+      # The ECS CLI's standard waiter can time out before protected tasks exit.
       - name: Wait for the deployment
-        if: steps.guard.outputs.deploy == 'true'
+        if: steps.guard.outputs.deploy == 'true' && !(inputs.environment == 'prod' && inputs.service == 'forest')
         env:
           SERVICE: ${{ inputs.service }}
+          REVISION: ${{ steps.taskdef.outputs.arn }}
+          IMAGE: ${{ inputs.image }}
+          RUNTIME: ${{ inputs.forest_runtime }}
         run: |
           set -euo pipefail
           deadline=$(( $(date +%s) + 25 * 60 ))
@@ -197,6 +260,25 @@ jobs:
               healthy=$(jq --arg p "$primary_id" \
                 '[.tasks[] | select(.startedBy == $p)] | length > 0 and all(.healthStatus == "HEALTHY")' <<<"$tasks")
               old=$(jq --arg p "$primary_id" '[.tasks[] | select(.startedBy != $p) | .taskArn]' <<<"$tasks")
+              # ECS can retain empty DRAINING records after the candidate takes over.
+              if [ "$SERVICE" = forest ] && [ -n "$RUNTIME" ] \
+                && jq -e --arg rev "$REVISION" '
+                  .pendingCount == 0 and .runningCount == .desiredCount
+                  and all(.deployments[]; if .status == "PRIMARY" then
+                    .taskDefinition == $rev and .runningCount > 0 and .runningCount == .desiredCount and .pendingCount == 0
+                  else .runningCount == 0 and .pendingCount == 0 end)
+                ' <<<"$svc" >/dev/null \
+                && jq -e --arg id "$primary_id" --arg rev "$REVISION" --arg digest "${IMAGE#*@}" \
+                  --arg runtime "$RUNTIME" --argjson desired "$desired" '
+                  (.failures | length) == 0 and (.tasks | length) == $desired
+                  and all(.tasks[]; .startedBy == $id and .taskDefinitionArn == $rev
+                    and .lastStatus == "RUNNING" and .healthStatus == "HEALTHY"
+                    and ([.containers[] | select(.name == "forest" and .lastStatus == "RUNNING"
+                         and (.imageDigest == $digest or .imageDigest == $runtime))] | length) == 1)
+                ' <<<"$tasks" >/dev/null; then
+                echo "Forest candidate $primary_id is healthy; remaining ECS deployments are empty"
+                exit 0
+              fi
               if [ "$healthy" = true ] && [ "$(jq length <<<"$old")" -gt 0 ]; then
                 protection=$(aws ecs get-task-protection --cluster "$ECS_CLUSTER" \
                   --tasks $(jq -r '.[]' <<<"$old") --region "$AWS_REGION" --output json)
@@ -218,3 +300,16 @@ jobs:
             echo "waiting: $primary_id runs $running/$desired, $deployments deployments"
             sleep 15
           done
+
+      # A missing proof blocks Forest prod only; Forage keeps the existing dev gate.
+      - name: Verify exact Forest dev digest and HTTP readiness
+        id: forest_dev
+        if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'dev' && inputs.service == 'forest'
+        continue-on-error: true
+        env:
+          REVISION: ${{ steps.taskdef.outputs.arn }}
+          IMAGE: ${{ inputs.image }}
+          RUNTIME: ${{ inputs.forest_runtime }}
+        run: |
+          python3 scripts/forest_prod_deploy.py verify-dev "$REVISION" "$IMAGE" "$RUNTIME"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"

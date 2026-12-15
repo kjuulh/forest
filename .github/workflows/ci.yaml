@@ -47,6 +47,8 @@ jobs:
               - 'apps/forest/**'
               - 'apps/terraform-provider-forest/**'
               - '.github/workflows/ci.yaml'
+              - '.github/workflows/deploy-ecs.yml'
+              - 'scripts/forest_prod_deploy.py'
             forage:
               - 'apps/forage/**'
               - 'apps/forest/crates/forest-plan-summary/**'
@@ -150,6 +152,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+
+      - name: Exercise Forest promotion policy
+        run: python3 -m unittest discover -s scripts -p 'test_forest_*.py'
 
       - name: OKF knowledge bundle and Diataxis docs site
         run: |
@@ -415,6 +420,7 @@ jobs:
         run: echo "BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
 
       - name: Build and push Docker image
+        id: image
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
@@ -432,6 +438,29 @@ jobs:
             default=${{ env.SSH_AUTH_SOCK }}
           cache-from: type=gha,scope=${{ matrix.app }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope={0},mode=max', matrix.app) || '' }}
+
+      # A tag can move between push and promotion. Persist the producing step's
+      # digest in this run so downstream failed-job retries can still read it.
+      - name: Record the pushed Forest digest
+        if: matrix.app == 'forest' && github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The Forest image build returned no valid registry digest"
+            exit 1
+          fi
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/forest-image-digest"
+
+      - name: Publish Forest digest within this workflow run
+        if: matrix.app == 'forest' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: forest-image-digest
+          path: ${{ runner.temp }}/forest-image-digest
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
 
   build-ok:
     name: build ok
@@ -498,6 +527,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       forest: ${{ steps.resolve.outputs.forest }}
+      forest_runtime: ${{ steps.resolve.outputs.forest_runtime }}
       forage: ${{ steps.resolve.outputs.forage }}
     steps:
       - name: Log in to ghcr
@@ -510,16 +540,19 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      # Resolve the tag this run's own build pushed, never `:latest`. Two main
-      # runs that overlap would otherwise both deploy whatever `:latest` held
-      # when each resolved, and the slower one rolled prod back (2026-11-30,
-      # forest#374). The tag is computed exactly as build-and-push computes it.
-      # A service this run did not build is not deployed by this run.
+      - name: Read the Forest digest produced by this run
+        if: needs.changes.outputs.forest == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: forest-image-digest
+          path: ${{ runner.temp }}/forest-image-proof
+
       - name: Resolve each image this run built to a digest, once for both environments
         id: resolve
         env:
           BUILT_FOREST: ${{ needs.changes.outputs.forest }}
           BUILT_FORAGE: ${{ needs.changes.outputs.forage }}
+          FOREST_DIGEST_FILE: ${{ runner.temp }}/forest-image-proof/forest-image-digest
         run: |
           set -euo pipefail
           short_sha=$(git rev-parse --short HEAD)
@@ -535,15 +568,31 @@ jobs:
               continue
             fi
             image="ghcr.io/${{ github.repository_owner }}/$service"
-            tag="$branch-$short_sha"
-            digest=$(docker buildx imagetools inspect "$image:$tag" \
-              --format '{{ .Manifest.Digest }}')
-            if [ -z "$digest" ]; then
-              echo "::error::could not resolve $image:$tag, which this run built, to a digest"
+            if [ "$service" = forest ]; then
+              digest=$(cat "$FOREST_DIGEST_FILE")
+            else
+              digest=$(docker buildx imagetools inspect "$image:$branch-$short_sha" \
+                --format '{{ .Manifest.Digest }}')
+            fi
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::could not resolve the $service image this run built to a digest"
               exit 1
             fi
             echo "$service=$image@$digest" >> "$GITHUB_OUTPUT"
-            echo "resolved $service $tag -> $digest"
+            echo "resolved $service -> $digest"
+            if [ "$service" = forest ]; then
+              # ECS can report the platform manifest rather than the index digest.
+              if runtime=$(docker buildx imagetools inspect --raw "$image@$digest" | jq -er --arg digest "$digest" '
+                if has("manifests") then
+                  [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest]
+                  | if length == 1 then .[0] else error("Expected one linux/amd64 Forest manifest") end
+                else $digest end
+                | select(test("^sha256:[0-9a-f]{64}$"))'); then
+                echo "forest_runtime=$runtime" >> "$GITHUB_OUTPUT"
+              else
+                echo "::warning::Could not identify the Forest runtime digest; Forest prod cannot promote"
+              fi
+            fi
           done
 
   deploy-dev:
@@ -563,6 +612,7 @@ jobs:
       role_arn_var: PLATFORM_DEV_DEPLOYMENT_ROLE_ARN
       service: ${{ matrix.service }}
       image: ${{ needs.resolve-images.outputs[matrix.service] }}
+      forest_runtime: ${{ needs.resolve-images.outputs.forest_runtime }}
     secrets: inherit
 
   verify-dev:
@@ -593,7 +643,7 @@ jobs:
 
   deploy-prod:
     name: deploy prod
-    needs: [resolve-images, verify-dev]
+    needs: [resolve-images, deploy-dev, verify-dev]
     if: ${{ !cancelled() && needs.verify-dev.result == 'success' && needs.resolve-images.result == 'success' }}
     strategy:
       fail-fast: false
@@ -608,4 +658,6 @@ jobs:
       role_arn_var: PLATFORM_DEPLOYMENT_ROLE_ARN
       service: ${{ matrix.service }}
       image: ${{ needs.resolve-images.outputs[matrix.service] }}
+      forest_verified_image: ${{ needs.deploy-dev.outputs.forest_verified_image }}
+      forest_runtime: ${{ needs.resolve-images.outputs.forest_runtime }}
     secrets: inherit

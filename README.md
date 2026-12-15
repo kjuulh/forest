@@ -172,46 +172,34 @@ The jobs live in [`.github/workflows/ci.yaml`](.github/workflows/ci.yaml) and
 image builds, so the two services never roll onto mismatched images, and for the
 forest and forage test jobs: a red run stops the deploy, a skipped one passes.
 
-**Each run deploys only the images it built.** A service the run did not
+**Forest deploys the digest reported by that run's image build.**
+It does not deploy from a moving branch or commit tag. A service the run did not
 rebuild stays as it is, and only `main` deploys, including a manual `ci` run
 with `deploy` ticked, which rebuilds and deploys both. Under the per-service
 deploy lock, a commit is skipped when a later `main` commit changed that
-service (`apps/<service>/` or `ci.yaml`): that commit's own run deploys it.
+service: that commit's own run deploys it.
 Two cases leave the newest commit undeployed until a rerun or a manual run:
 its own run fails, or, while a third deploy of the service is running,
 an older run's deploy queues after it and GitHub cancels it (a concurrency
 group holds one pending job).
-A change to `deploy-ecs.yml` alone builds nothing, so it takes effect with
-the next build.
+Changes to the deploy workflow or Forest promotion script rebuild Forest.
 
 For server-side status and latency in Dash0, see the [RPC telemetry reference](apps/forest/docs/docs/reference/rpc-telemetry.md).
 
-Every prod deploy deploys the same digest to dev first. dev was manual until
-DATA-668 and drifted far enough that tightening a health check against a prod-verified image
-took dev out of rotation — the images were simply older there.
-
-```sh
-aws ecs update-service \
-  --cluster infrastructure-platform \
-  --service forest \
-  --force-new-deployment \
-  --region eu-west-1
-aws ecs wait services-stable \
-  --cluster infrastructure-platform \
-  --services forest \
-  --region eu-west-1
-```
-
-The task definitions pin `:latest`, so nothing registers a new task definition
-— which is why the deploy identity needs neither `ecs:RegisterTaskDefinition`
-nor `iam:PassRole`.
+Forest automatically promotes the verified dev digest when prod is idle.
+A nonempty `FOREST_PROD_HOLD` stops Forest prod only; leave it absent for
+automatic promotion. If the new revision fails prod health checks, CI attempts
+to restore the previous task definition only while it owns the deployment.
+The run fails even if the rollback succeeds. See
+[Forest prod auto-promotes](docs/decisions/forest-prod-auto-promotion.md)
+for the stop, recovery, and verification rules.
 
 ### Credentials
 
 CI authenticates as the `platform-deployment` IAM user, whose *only* permission
-is `sts:AssumeRole` on the `ecs-deployer` role. That role is scoped to
-`ecs:UpdateService` / `DescribeServices` / `ListTasks` / `DescribeTasks` on the
-`infrastructure-platform` cluster's services and nothing else. Both are defined
+is `sts:AssumeRole` on the `ecs-deployer` role. That role reads and updates the
+`infrastructure-platform` services, checks task protection and registers
+digest-pinned task definitions. Both are defined
 in [`infrastructure-platform/ecs-deploy.tf`](https://github.com/understory-io/infrastructure-platform/blob/dev/ecs-deploy.tf),
 mirroring `infrastructure-data`.
 
