@@ -73,13 +73,13 @@ props crate::views::destinations::DestinationDetailPage { chrome, org, csrf_toke
               <div class="px-5 py-3 flex items-center gap-3 metadata-row">
                 {if entry.sensitive {
                   <input type="text" name="metadata_keys" value={entry.key} placeholder="key" readonly
-                    class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono bg-gray-50 text-gray-500">
+                    class="flex-1 min-w-0 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono bg-gray-50 text-gray-500">
                   <input type="hidden" name="preserve_sensitive_keys" value={entry.key}>
                   <div class="flex-1 flex items-center gap-2">
                     <input type="text" name="metadata_values" value="" autocomplete="off"
                       data-sensitive-key={entry.key}
                       placeholder="hidden — leave blank to keep, or type to replace"
-                      class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+                      class="flex-1 min-w-0 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
                     <button type="button" class="reveal-btn shrink-0 text-xs px-2 py-1 border border-gray-200 rounded-md text-gray-500 hover:text-gray-900 hover:border-gray-300 transition-colors"
                       data-key={entry.key} title="Fetch and show this value">Reveal</button>
                   </div>
@@ -91,10 +91,12 @@ props crate::views::destinations::DestinationDetailPage { chrome, org, csrf_toke
                   }}
                 } else {
                   <input type="text" name="metadata_keys" value={entry.key} placeholder="key"
-                    class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
-                  <input type="text" name="metadata_values" value={entry.value} placeholder="value" list="org-secret-references"
-                    class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
-                  {if let Some(secret) = &entry.secret { <SecretRefChip name={secret.as_str()} href={secrets_href.as_str()} /> }}
+                    class="flex-1 min-w-0 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+                  <div class="flex-1 min-w-0 flex items-center gap-2">
+                    <input type="text" name="metadata_values" value={entry.value} placeholder="value" list="org-secret-references"
+                      class="flex-1 min-w-0 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+                    {if let Some(secret) = &entry.secret { <SecretRefChip name={secret.as_str()} href={secrets_href.as_str()} /> }}
+                  </div>
                   <SecretToggle title="Mark as a credential: the value is hidden after saving. This cannot be undone from the UI." />
                 }}
                 <RemoveRowButton />
@@ -102,9 +104,11 @@ props crate::views::destinations::DestinationDetailPage { chrome, org, csrf_toke
             }}
             <div class="px-5 py-3 flex items-center gap-3 metadata-row">
               <input type="text" name="metadata_keys" placeholder="key"
-                class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
-              <input type="text" name="metadata_values" placeholder="value" list="org-secret-references"
-                class="flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+                class="flex-1 min-w-0 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+              <div class="flex-1 min-w-0 flex items-center gap-2">
+                <input type="text" name="metadata_values" placeholder="value" list="org-secret-references"
+                  class="flex-1 min-w-0 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono">
+              </div>
               <SecretToggle title="Mark as a credential: the value is hidden after saving. This cannot be undone from the UI." />
               <RemoveRowButton />
             </div>
@@ -136,7 +140,7 @@ props crate::views::destinations::DestinationDetailPage { chrome, org, csrf_toke
                 {if entry.sensitive {
                   <span class="flex-1 text-sm font-mono text-gray-400 select-none" title="Hidden — ask an admin to reveal it">••••••••</span>
                 } else if let Some(secret) = &entry.secret {
-                  <span class="flex-1 flex items-center gap-2 text-sm font-mono text-gray-900">{entry.value} <SecretRefChip name={secret.as_str()} href={secrets_href.as_str()} /></span>
+                  <span class="flex-1 min-w-0 flex items-center gap-2 text-sm font-mono text-gray-900"><span class="min-w-0 truncate" title={entry.value}>{entry.value}</span> <SecretRefChip name={secret.as_str()} href={secrets_href.as_str()} /></span>
                 } else {
                   <span class="flex-1 text-sm font-mono text-gray-900">{entry.value}</span>
                 }}

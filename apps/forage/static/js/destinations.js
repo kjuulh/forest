@@ -1,13 +1,15 @@
 (function() {
     const CREATE_ROW_INPUT = 'flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-1 focus:ring-green-500 font-mono';
-    const DETAIL_ROW_INPUT = 'flex-1 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono';
+    const DETAIL_ROW_INPUT = 'flex-1 min-w-0 text-sm px-3 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent font-mono';
     const REMOVE_BUTTON = '<button type="button" class="remove-meta-row text-gray-300 hover:text-red-500 transition-colors p-1" title="Remove row">'
         + '<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>'
         + '</button>';
 
-    function rowHtml(inputClass, secretTitle) {
+    function rowHtml(inputClass, secretTitle, valueColumnClass) {
+        let value = '<input type="text" name="metadata_values" placeholder="value" list="org-secret-references" class="' + inputClass + '">';
+        if (valueColumnClass) value = '<div class="' + valueColumnClass + '">' + value + '</div>';
         return '<input type="text" name="metadata_keys" placeholder="key" class="' + inputClass + '">'
-            + '<input type="text" name="metadata_values" placeholder="value" list="org-secret-references" class="' + inputClass + '">'
+            + value
             + '<label class="shrink-0 flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 cursor-pointer" title="' + secretTitle + '">'
             + '<input type="checkbox" class="meta-sensitive accent-green-600">secret'
             + '</label>'
@@ -358,7 +360,7 @@
                 const container = document.getElementById('metadata-rows');
                 const row = document.createElement('div');
                 row.className = 'px-5 py-3 flex items-center gap-3 metadata-row';
-                row.innerHTML = rowHtml(DETAIL_ROW_INPUT, 'Mark as a credential: the value is hidden after saving. This cannot be undone from the UI.');
+                row.innerHTML = rowHtml(DETAIL_ROW_INPUT, 'Mark as a credential: the value is hidden after saving. This cannot be undone from the UI.', 'flex-1 min-w-0 flex items-center gap-2');
                 container.appendChild(row);
                 row.querySelector('input').focus();
             }, { signal: signal });

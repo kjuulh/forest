@@ -427,6 +427,82 @@ async fn a_secret_reference_shows_as_a_chip_and_the_form_offers_the_orgs_secrets
     assert!(!html.contains("value_never_rendered"));
 }
 
+#[tokio::test]
+async fn a_secret_reference_row_has_the_plain_row_columns_and_fields() {
+    const NAME: &str = "hubspot.infrastructure-hubspot.hubspot-access-token";
+    let mut dest = destination("app prod&eu", "prod", true);
+    dest.metadata.insert(
+        "hubspot_access_token".into(),
+        format!("secret://testorg/{NAME}"),
+    );
+    let platform = MockPlatformClient::with_behavior(MockPlatformBehavior {
+        list_environments_result: Some(Ok(vec![environment("env-prod", "prod", 10)])),
+        list_destinations_result: Some(Ok(vec![dest])),
+        list_destination_types_result: Some(Ok(vec![terraform_type("terraform")])),
+        ..Default::default()
+    });
+    let (state, sessions) = test_state_with(MockForestClient::new(), platform);
+    let state = state.with_secrets_client(std::sync::Arc::new(MockSecretsClient::with_secret(
+        "testorg",
+        NAME,
+        "value_never_rendered",
+    )));
+    let cookie = create_test_session(&sessions).await;
+    let response = build_router(state)
+        .oneshot(
+            Request::builder()
+                .uri(DETAIL)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    let rows: Vec<&str> = html.split(r#"metadata-row">"#).skip(1).collect();
+    let row = |key: &str| {
+        rows.iter()
+            .find(|r| r.contains(&format!(r#"name="metadata_keys" value="{key}""#)))
+            .unwrap_or_else(|| panic!("no row for {key}: {html}"))
+    };
+    let field_names = |row: &str| -> Vec<String> {
+        row.split(r#"name=""#)
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap_or_default().to_string())
+            .collect()
+    };
+    let reference = row("hubspot_access_token");
+    let plain = row("region");
+
+    assert_eq!(field_names(reference), field_names(plain));
+    assert_eq!(field_names(reference), ["metadata_keys", "metadata_values"]);
+    assert!(
+        reference.contains(&format!(
+            r#"name="metadata_values" value="secret://testorg/{NAME}""#
+        )),
+        "{reference}"
+    );
+    for control in ["meta-sensitive", "remove-meta-row"] {
+        assert!(
+            reference.contains(control),
+            "{control} missing: {reference}"
+        );
+    }
+    assert!(
+        reference.contains(&format!(r#"title="secret: {NAME}"#)),
+        "{reference}"
+    );
+    assert!(!html.contains("value_never_rendered"));
+    insta::assert_snapshot!(reference.split("</form>").next().unwrap_or_default());
+}
+
 #[test]
 fn only_a_well_formed_reference_into_the_org_names_a_secret() {
     use crate::views::destinations::referenced_secret;
