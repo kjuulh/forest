@@ -573,6 +573,11 @@ as `-backend-config`. Use a fresh working directory when switching states.
 Provider permissions are independent: **do not run apply with `--plan`**.
 Provider changes could succeed before the backend refuses to save state.
 
+The HTTP backend accepts state documents up to 16 MiB. A larger write
+returns HTTP 413 without changing the stored version. Use a current CLI
+for `forest state pull` and `forest state list` on large states: older
+clients cannot decode responses larger than 4 MiB.
+
 Each issuance owns its own plan locks. Expiry or a disconnected laptop can
 leave a lock behind; a new credential cannot remove it. `forest state versions`
 identifies the holder. `forest state unlock` is a separate admin operation:

@@ -11,6 +11,11 @@ use std::{
     ops::Deref,
 };
 
+/// Maximum document accepted for one Terraform state version.
+pub const MAX_TERRAFORM_STATE_BYTES: usize = 16 * 1024 * 1024;
+/// Allow the state ID, version, timestamp and framing in addition to the document.
+pub const MAX_TERRAFORM_STATE_RESPONSE_BYTES: usize = MAX_TERRAFORM_STATE_BYTES + 64 * 1024;
+
 pub struct OrganisationName(String);
 impl Deref for OrganisationName {
     type Target = String;

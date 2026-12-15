@@ -1035,6 +1035,7 @@ impl GrpcClient {
         Ok(self
             .terraform_state_client()
             .await?
+            .max_decoding_message_size(forest_models::MAX_TERRAFORM_STATE_RESPONSE_BYTES)
             .get_terraform_state(GetTerraformStateRequest {
                 state: Some(state),
                 version,

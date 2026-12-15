@@ -224,6 +224,67 @@ async fn an_admin_gets_a_credential_that_works_against_the_backend() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn large_state_round_trips_and_oversize_does_not_replace_it() {
+    let f = fixture().await.unwrap();
+    let w = world(&f).await;
+    terraform_destination(&f, &w, "tf-only").await;
+    let grant = f
+        .terraform_state()
+        .issue_terraform_state_credential(authed(
+            &w.token,
+            IssueTerraformStateCredentialRequest {
+                state: state_ref(&w, ""),
+                write: true,
+                plan: false,
+                ttl_seconds: 60,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let path = format!("/{}", grant.state_id);
+    let post = async |suffix: &str, body: &str| {
+        let uri = format!("{path}{suffix}");
+        backend(&f, Method::POST, &uri, &grant.password, body)
+            .await
+            .0
+    };
+    let mut document = String::from(r#"{"version":4,"serial":19}"#);
+    document.extend(std::iter::repeat_n(
+        ' ',
+        forest_models::MAX_TERRAFORM_STATE_BYTES - document.len(),
+    ));
+    assert_eq!(
+        post("/lock", &document).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let lock = r#"{"ID":"large"}"#;
+    assert_eq!(post("/lock", lock).await, StatusCode::OK);
+    assert_eq!(post("?ID=large", &document).await, StatusCode::OK);
+    document.push(' ');
+    assert_eq!(
+        post("?ID=large", &document).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(post("/unlock", lock).await, StatusCode::OK);
+    let restored = f
+        .terraform_state()
+        .max_decoding_message_size(forest_models::MAX_TERRAFORM_STATE_RESPONSE_BYTES)
+        .get_terraform_state(authed(
+            &w.token,
+            GetTerraformStateRequest {
+                state: state_ref(&w, ""),
+                version: 0,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    document.pop();
+    assert!(restored.content == document, "state bytes changed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_operator_urls_use_the_private_https_origin() {
     let f = fixture_with_operator_host("https://state.example/");
     let w = world(&f).await;

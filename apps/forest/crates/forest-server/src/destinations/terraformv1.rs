@@ -1055,7 +1055,12 @@ impl TerraformV1Server {
 
     pub fn router(state: State) -> axum::Router {
         axum::Router::new()
-            .route("/{state_id}", get(Self::get_state).post(Self::post_state))
+            .route(
+                "/{state_id}",
+                get(Self::get_state).post(Self::post_state).layer(
+                    axum::extract::DefaultBodyLimit::max(forest_models::MAX_TERRAFORM_STATE_BYTES),
+                ),
+            )
             .route("/{state_id}/lock", post(Self::lock_state))
             .route("/{state_id}/unlock", post(Self::unlock_state))
             .layer(TraceLayer::new_for_http().on_request(

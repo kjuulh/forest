@@ -475,7 +475,9 @@ async fn flag_off_legacy_extractors_reject_before_authentication(
 ) -> anyhow::Result<()> {
     let mut state = native_state(&pool).await?;
     state.config.protected_state_enabled = false;
-    let router = TerraformV1Server::router(state).layer(axum::extract::DefaultBodyLimit::max(64));
+    let router = TerraformV1Server::router(state);
+    let oversized =
+        axum::body::Bytes::from(vec![b'x'; forest_models::MAX_TERRAFORM_STATE_BYTES + 1]);
 
     // Query rejection wins even if the body is oversized.
     for (url, status) in [
@@ -491,7 +493,7 @@ async fn flag_off_legacy_extractors_reject_before_authentication(
                 Request::builder()
                     .method(Method::POST)
                     .uri(url)
-                    .body(Body::from(vec![b'x'; 65]))?,
+                    .body(Body::from(oversized.clone()))?,
             )
             .await?;
         assert_eq!(response.status(), status, "{url}");
