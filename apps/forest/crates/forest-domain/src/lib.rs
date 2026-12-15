@@ -12,6 +12,7 @@
 pub mod direct_route;
 pub mod identity;
 pub mod native_route;
+pub mod pipeline_graph;
 pub mod policies;
 pub mod pr_publication;
 pub mod preset_selection;

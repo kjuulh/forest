@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
+use forest_domain::pipeline_graph;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -459,12 +460,6 @@ fn validate_policy_stage(
 }
 
 pub fn validate_pipeline(stages: &PipelineStages) -> anyhow::Result<()> {
-    if stages.is_empty() {
-        anyhow::bail!("pipeline must have at least one stage");
-    }
-
-    let ids: HashSet<&str> = stages.keys().map(|s| s.as_str()).collect();
-
     for (id, def) in stages {
         if let StageConfig::Deploy { environment } | StageConfig::Plan { environment, .. } =
             &def.config
@@ -543,53 +538,11 @@ pub fn validate_pipeline(stages: &PipelineStages) -> anyhow::Result<()> {
                 }
             }
         }
-
-        for dep in &def.depends_on {
-            if !ids.contains(dep.as_str()) {
-                anyhow::bail!("stage '{id}' depends on '{dep}' which does not exist");
-            }
-            if dep == id {
-                anyhow::bail!("stage '{id}' depends on itself");
-            }
-        }
     }
 
-    let mut in_degree: HashMap<&str, usize> = HashMap::new();
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-
-    for (id, def) in stages {
-        in_degree.entry(id.as_str()).or_insert(0);
-        for dep in &def.depends_on {
-            adj.entry(dep.as_str()).or_default().push(id.as_str());
-            *in_degree.entry(id.as_str()).or_insert(0) += 1;
-        }
-    }
-
-    let mut queue: VecDeque<&str> = in_degree
-        .iter()
-        .filter(|(_, d)| **d == 0)
-        .map(|(&id, _)| id)
-        .collect();
-
-    let mut visited = 0;
-    while let Some(node) = queue.pop_front() {
-        visited += 1;
-        if let Some(neighbors) = adj.get(node) {
-            for &n in neighbors {
-                let d = in_degree.get_mut(n).unwrap();
-                *d -= 1;
-                if *d == 0 {
-                    queue.push_back(n);
-                }
-            }
-        }
-    }
-
-    if visited != stages.len() {
-        anyhow::bail!("pipeline contains a cycle");
-    }
-
-    Ok(())
+    pipeline_graph::dependency_order(stages, |stage| &stage.depends_on)
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 pub fn find_ready_stages(stages: &PipelineStages, states: &StageStates) -> Vec<String> {
