@@ -2,6 +2,8 @@
 //! supply operator-approved display labels; every identity remains keyed and
 //! opaque because even Terraform instance keys can contain credentials.
 
+pub mod apply;
+
 use std::{collections::BTreeMap, fmt};
 
 use hmac::{Hmac, Mac};
