@@ -9,6 +9,7 @@
 //! no clock: the time, the ids and the actor arrive as values on the command. The rules are in
 //! `docs/architecture/layout.md`; `tests/no_io_dependencies.rs` guards them.
 
+pub mod direct_route;
 pub mod identity;
 pub mod native_route;
 pub mod policies;

@@ -279,11 +279,9 @@ impl GenericV1Destination {
             let selected = item
                 .get("destination")
                 .and_then(|d| d.as_str())
-                .map(|pattern| {
-                    crate::services::destination_selector::matches(pattern, &destination.name)
-                })
+                .map(|pattern| forest_domain::direct_route::matches(pattern, &destination.name))
                 .unwrap_or(false)
-                && crate::services::destination_selector::type_matches(
+                && forest_domain::direct_route::type_matches(
                     item.get("destination_type")
                         .and_then(|t| t.as_str())
                         .unwrap_or_default(),

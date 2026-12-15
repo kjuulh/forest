@@ -1455,7 +1455,11 @@ async fn work_dirs(
             .iter()
             .filter(|parsed| parsed.item.env == destination.environment)
             .filter(|parsed| {
-                destination_selector::selects(&parsed.item, &destination.name, &destination_type)
+                forest_domain::direct_route::selects(
+                    &parsed.item,
+                    &destination.name,
+                    &destination_type,
+                )
             })
             .map(|parsed| temp_dir.join(&parsed.root))
             .collect();

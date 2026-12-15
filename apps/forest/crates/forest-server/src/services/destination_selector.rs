@@ -1,28 +1,7 @@
 use anyhow::Context;
-
-pub fn matches(pattern: &str, destination_name: &str) -> bool {
-    if pattern.is_empty() {
-        return false;
-    }
-
-    match regex::Regex::new(pattern) {
-        Ok(re) => re.is_match(destination_name),
-        Err(_) => pattern == destination_name,
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct DeploymentItem {
-    pub env: String,
-
-    pub destination: String,
-
-    #[serde(default)]
-    pub destination_type: String,
-
-    #[serde(default)]
-    pub config: Option<serde_json::Value>,
-}
+use forest_domain::direct_route::{
+    self, DeploymentItem, SelectionNotice, selects, widened_by_new_destination,
+};
 
 const ITEM_RECORD_SUFFIX: &str = "forest/config.json";
 
@@ -158,209 +137,44 @@ pub async fn projects_widened_by(
     Ok(widened)
 }
 
-pub fn type_matches(declared: &str, actual: &str) -> bool {
-    let declared = declared.trim();
-    let actual = actual.trim();
-
-    if declared.is_empty() || actual.is_empty() {
-        return true;
-    }
-
-    declared == actual
-}
-
-pub fn selects(item: &DeploymentItem, destination_name: &str, destination_type: &str) -> bool {
-    matches(&item.destination, destination_name)
-        && type_matches(&item.destination_type, destination_type)
-}
-
 pub fn narrow_to_declared<T>(
     candidates: Vec<T>,
     items: &[DeploymentItem],
     environment: &str,
     describe: impl Fn(&T) -> (&str, &str),
 ) -> Result<Vec<T>, String> {
-    let declared: Vec<&DeploymentItem> = items
-        .iter()
-        .filter(|item| item.env == environment)
-        .collect();
-    if declared.is_empty() {
-        return narrow_undeclared(candidates, items, environment, describe);
-    }
-
-    for item in &declared {
-        if !candidates.iter().any(|candidate| {
-            let (name, destination_type) = describe(candidate);
-            selects(item, name, destination_type)
-        }) {
-            tracing::warn!(
-                environment,
-                selector = item.destination,
-                destination_type = item.destination_type,
-                "declared destination selector matches nothing in this environment"
-            );
-        }
-    }
-
-    let available: Vec<String> = candidates
-        .iter()
-        .map(|candidate| describe_one(&describe, candidate))
-        .collect();
-
-    let mut wrong_kind: Vec<String> = Vec::new();
-
-    let selected: Vec<T> = candidates
-        .into_iter()
-        .filter(|candidate| {
-            let (name, destination_type) = describe(candidate);
-
-            if declared
-                .iter()
-                .any(|item| selects(item, name, destination_type))
-            {
-                return true;
-            }
-
-            if declared.iter().any(|item| matches(&item.destination, name)) {
-                tracing::info!(
-                    environment,
-                    destination = name,
-                    destination_type,
-                    "not scheduled: this project declares no component of this destination's type"
-                );
-                wrong_kind.push(format!("{name} ({destination_type})"));
-            }
-
-            false
-        })
-        .collect();
-
-    if selected.is_empty() {
-        let selectors: Vec<String> = declared
-            .iter()
-            .map(|item| describe_declared(item))
-            .collect();
-
-        let mut message = format!(
-            "environment '{environment}' holds {} ({}), and this project declared [{}] for it, which match none of them",
-            match available.len() {
-                1 => "1 destination".to_string(),
-                n => format!("{n} destinations"),
-            },
-            available.join(", "),
-            selectors.join(", "),
-        );
-
-        if !wrong_kind.is_empty() {
-            message.push_str(&format!(
-                " — {} match by name but are of a type this project declares nothing for",
-                wrong_kind.join(", "),
-            ));
-        }
-
-        return Err(message);
-    }
-
-    Ok(selected)
+    direct_route::narrow_to_declared(candidates, items, environment, describe, log_selection)
 }
 
-pub fn rendered_types(items: &[DeploymentItem]) -> Option<std::collections::BTreeSet<&str>> {
-    if items.is_empty()
-        || items
-            .iter()
-            .any(|item| item.destination_type.trim().is_empty())
-    {
-        return None;
-    }
-
-    Some(
-        items
-            .iter()
-            .map(|item| item.destination_type.trim())
-            .collect(),
-    )
-}
-
-fn narrow_undeclared<T>(
-    candidates: Vec<T>,
-    items: &[DeploymentItem],
-    environment: &str,
-    describe: impl Fn(&T) -> (&str, &str),
-) -> Result<Vec<T>, String> {
-    let Some(rendered) = rendered_types(items) else {
-        return Ok(candidates);
-    };
-
-    let available: Vec<String> = candidates
-        .iter()
-        .map(|candidate| describe_one(&describe, candidate))
-        .collect();
-
-    let selected: Vec<T> = candidates
-        .into_iter()
-        .filter(|candidate| {
-            let (name, destination_type) = describe(candidate);
-            let keep = rendered
-                .iter()
-                .any(|rendered| type_matches(rendered, destination_type));
-            if !keep {
-                tracing::info!(
-                    environment,
-                    destination = name,
-                    destination_type,
-                    "not scheduled: this project declares nothing for the environment and renders nothing of this destination's type"
-                );
-            }
-            keep
-        })
-        .collect();
-
-    if selected.is_empty() && !available.is_empty() {
-        return Err(format!(
-            "this project declares no destinations for environment '{environment}', and none of what it holds ({}) is of a type the artifact renders ({})",
-            available.join(", "),
-            rendered.into_iter().collect::<Vec<_>>().join(", "),
-        ));
-    }
-
-    Ok(selected)
-}
-
-pub fn widened_by_new_destination(
-    items: Option<&[DeploymentItem]>,
-    environment: &str,
-    destination_type: &str,
-) -> bool {
-    let Some(items) = items else {
-        return true;
-    };
-
-    if items.iter().any(|item| item.env == environment) {
-        return false;
-    }
-
-    match rendered_types(items) {
-        None => true,
-        Some(rendered) => rendered
-            .iter()
-            .any(|rendered| type_matches(rendered, destination_type)),
-    }
-}
-
-fn describe_one<T>(describe: &impl Fn(&T) -> (&str, &str), candidate: &T) -> String {
-    let (name, destination_type) = describe(candidate);
-    if destination_type.is_empty() {
-        name.to_string()
-    } else {
-        format!("{name} ({destination_type})")
-    }
-}
-
-fn describe_declared(item: &DeploymentItem) -> String {
-    if item.destination_type.is_empty() {
-        item.destination.clone()
-    } else {
-        format!("{} ({})", item.destination, item.destination_type)
+pub fn log_selection(notice: SelectionNotice<'_>) {
+    match notice {
+        SelectionNotice::ExplicitOverride(target) => tracing::warn!(
+            destination = target.name,
+            environment = target.environment,
+            "released to a destination this project does not declare, because it was named explicitly"
+        ),
+        SelectionNotice::UnmatchedDeclaration {
+            environment,
+            selector,
+            kind,
+        } => tracing::warn!(
+            environment,
+            selector,
+            destination_type = kind,
+            "declared destination selector matches nothing in this environment"
+        ),
+        SelectionNotice::UndeclaredKind(target) => tracing::info!(
+            environment = target.environment,
+            destination = target.name,
+            destination_type = target.kind,
+            "not scheduled: this project declares no component of this destination's type"
+        ),
+        SelectionNotice::UnrenderedKind(target) => tracing::info!(
+            environment = target.environment,
+            destination = target.name,
+            destination_type = target.kind,
+            "not scheduled: this project declares nothing for the environment and renders nothing of this destination's type"
+        ),
     }
 }
 
@@ -425,25 +239,15 @@ pub fn attribute_files<'a>(
     attributed
 }
 
-pub fn selectors_for_env<'a>(items: &'a [DeploymentItem], env: &str) -> Vec<&'a str> {
-    let mut selectors: Vec<&str> = items
-        .iter()
-        .filter(|item| item.env == env)
-        .map(|item| item.destination.as_str())
-        .collect();
-
-    selectors.sort_unstable();
-    selectors.dedup();
-    selectors
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use forest_domain::direct_route::{matches, type_matches};
+
     use super::{
-        DeploymentItem, config_for_destination, matches, narrow_to_declared, parse_declaration,
-        selectors_for_env, type_matches, widened_by_new_destination,
+        DeploymentItem, config_for_destination, narrow_to_declared, parse_declaration,
+        widened_by_new_destination,
     };
 
     fn item_record(env: &str, selector: &str) -> (PathBuf, String) {
@@ -567,29 +371,6 @@ mod tests {
 
         let err = parse_declaration(&files).expect_err("must be refused");
         assert!(format!("{err:#}").contains("262144"), "got: {err:#}");
-    }
-
-    #[test]
-    fn selectors_are_scoped_to_the_stage_environment() {
-        let items = vec![
-            DeploymentItem {
-                env: "data-dev".into(),
-                destination: "^data-dev/.*$".into(),
-                destination_type: "forest/generic@1".into(),
-                config: None,
-            },
-            DeploymentItem {
-                env: "data".into(),
-                destination: "^data-prod/.*$".into(),
-                destination_type: "forest/generic@1".into(),
-                config: None,
-            },
-        ];
-
-        assert_eq!(selectors_for_env(&items, "data-dev"), vec!["^data-dev/.*$"]);
-        assert_eq!(selectors_for_env(&items, "data"), vec!["^data-prod/.*$"]);
-
-        assert!(selectors_for_env(&items, "data-prod").is_empty());
     }
 
     fn item(env: &str, selector: &str, config: serde_json::Value) -> DeploymentItem {

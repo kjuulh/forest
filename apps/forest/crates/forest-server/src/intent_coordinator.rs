@@ -1284,7 +1284,7 @@ async fn resolve_stage_destinations(
 
     let declared = declared.filter(|value| !value.is_null());
 
-    let items: Vec<destination_selector::DeploymentItem> = match declared {
+    let items: Vec<forest_domain::direct_route::DeploymentItem> = match declared {
         Some(value) => match serde_json::from_value(value) {
             Ok(items) => items,
             Err(e) => {

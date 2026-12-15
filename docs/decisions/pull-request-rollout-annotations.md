@@ -44,6 +44,8 @@ Unknown future squash/merge commit title, message or release actor must not beco
 
 The shared trigger matcher distinguishes a known absent field from a fact not yet known at merge. Pending fields are listed only if every other field can still match; a known mismatch or invalid pattern rules out the trigger. Preview reads report disabled triggers and invalid field names without echoing regex text or inputs. Live release matching retains the same field order, first failure and invalid-pattern warning, and still selects enabled triggers only.
 
+For a direct release, the shared domain selector narrows organisation-scoped candidates using the deployment declaration. Explicit names are all-or-nothing and may override an otherwise nonmatching declaration; implicit environment selection uses declared name/type selectors, then the existing rendered-type fallback for undeclared environments. Live callers keep their destination reads, warnings and release writes. A preview must supply the declaration from each pinned manifest and candidates from the same registered snapshot; trigger target names alone do not prove a resolved destination.
+
 Example: `merge to data-dev → trigger deploy-data-dev → pipeline data-dev → plan-data-dev (human approval; notified: kjuulh) → deploy-data-dev`. A disabled pipeline says `no rollout: pipeline disabled`; a conditional route says why it is conditional.
 
 ## Decision: check plus sticky comment

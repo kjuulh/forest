@@ -226,7 +226,7 @@ impl ReleaseRegistry {
         project: &str,
         reference: &Reference,
         actor: &Actor,
-        deployment_items: &[crate::services::destination_selector::DeploymentItem],
+        deployment_items: &[forest_domain::direct_route::DeploymentItem],
     ) -> anyhow::Result<ReleaseAnnotation> {
         let metadata = serde_json::to_value(metadata)?;
         let deployment_items = serde_json::to_value(deployment_items)?;
@@ -711,78 +711,34 @@ impl ReleaseRegistry {
         organisation: &str,
         destinations: &[String],
         environments: &[String],
-        declared: &[crate::services::destination_selector::DeploymentItem],
+        declared: &[forest_domain::direct_route::DeploymentItem],
     ) -> anyhow::Result<Vec<DestinationRec>> {
-        let by_name = !destinations.is_empty();
-        let recs = self
+        use forest_domain::direct_route::{DirectRouteError, Target, select_direct};
+
+        let candidates = self
             .destination_candidates(organisation, destinations, environments)
             .await?;
-        if by_name {
-            let found: std::collections::BTreeSet<&str> =
-                recs.iter().map(|r| r.name.as_str()).collect();
-            let missing: Vec<&str> = destinations
-                .iter()
-                .map(String::as_str)
-                .filter(|name| !found.contains(name))
-                .collect();
-
-            if !missing.is_empty() {
-                anyhow::bail!(
-                    "no destination named {} in organisation {organisation}",
-                    missing.join(", "),
-                );
-            }
-        }
-
-        if recs.is_empty() {
-            anyhow::bail!(
+        select_direct(
+            candidates,
+            destinations,
+            declared,
+            |candidate| Target {
+                environment: &candidate.environment,
+                name: &candidate.name,
+                kind: &candidate.destination_type,
+            },
+            destination_selector::log_selection,
+        )
+        .map_err(|error| match error {
+            DirectRouteError::MissingNamed(missing) => anyhow::anyhow!(
+                "no destination named {} in organisation {organisation}",
+                missing.join(", ")
+            ),
+            DirectRouteError::NoCandidates => anyhow::anyhow!(
                 "found no destinations in organisation {organisation} for requested environment"
-            );
-        }
-
-        if by_name {
-            for rec in &recs {
-                let declared_here: Vec<&str> =
-                    destination_selector::selectors_for_env(declared, &rec.environment);
-                if !declared_here.is_empty()
-                    && !declared.iter().any(|item| {
-                        destination_selector::selects(item, &rec.name, &rec.destination_type)
-                    })
-                {
-                    tracing::warn!(
-                        destination = %rec.name,
-                        environment = %rec.environment,
-                        "released to a destination this project does not declare, because it was named explicitly"
-                    );
-                }
-            }
-
-            return Ok(recs);
-        }
-
-        let mut by_environment: std::collections::BTreeMap<String, Vec<DestinationRec>> =
-            std::collections::BTreeMap::new();
-        for rec in recs {
-            by_environment
-                .entry(rec.environment.clone())
-                .or_default()
-                .push(rec);
-        }
-
-        let mut selected = Vec::new();
-        for (environment, candidates) in by_environment {
-            match destination_selector::narrow_to_declared(
-                candidates,
-                declared,
-                &environment,
-                |rec| (rec.name.as_str(), rec.destination_type.as_str()),
-            ) {
-                Ok(mut narrowed) => selected.append(&mut narrowed),
-                Err(message) => anyhow::bail!(message),
-            }
-        }
-
-        Ok(selected)
+            ),
+            DirectRouteError::NoDeclaredMatch(message) => anyhow::anyhow!(message),
+        })
     }
 
     pub async fn release_failed(
