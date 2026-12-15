@@ -91,6 +91,8 @@ Neither raises a notification or an org event when it starts waiting. `pipeline/
 
 ### Pull request shows its pipeline (Forage, GitHub App)
 
+The following is the accepted 8 December scope. The proposed [PR rollout annotations](/decisions/pull-request-rollout-annotations.md) decision widens it to before/after routing, speculative plans, check runs and post-merge progress; those additions are not shipped by this document.
+
 - **Surface: one sticky PR comment, edited in place.** It answers two questions on the PR: what happens when this merges, and is anything released from this PR waiting for approval. It does not follow the rollout after merge; Forage and Slack do that. **After merge, the comment is left as it was.**
 - **Which project.** Repositories map to projects by the project's `git_url` metadata, looked up **only inside the Forest org that the GitHub App installation is bound to**. `git_url` is free-form and any project writer sets it, so a lookup across orgs would let one org's project comment on another org's repository. URLs are normalised before matching: ssh and https forms become `host/owner/repo`, lower-case, without `.git`.
 - **Expected releases on merge.** A new Forest RPC, `PreviewRelease(project, branch, source_type, title?, author?, commit_message?)`, runs annotate's trigger matching and branch restriction against the PR's *base* branch, and returns a **list** of predicted releases: each trigger that would fire, with its pipeline (a `use_pipeline` trigger uses the project's single enabled pipeline) or its environments and destinations, and approvers resolved. Nothing is recorded.
