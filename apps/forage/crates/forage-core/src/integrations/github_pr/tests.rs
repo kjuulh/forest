@@ -18,6 +18,47 @@ fn target() -> PrTarget {
     .unwrap()
 }
 
+#[test]
+fn validation_only_reports_the_revision_without_claiming_a_plan_or_rollout() {
+    let target = target();
+    let original = render(
+        &target,
+        &AnnotationView::ValidationOnly(ValidationStatus::Success),
+    )
+    .unwrap();
+    for (status, notice) in [
+        (ValidationStatus::Pending, "No unambiguous"),
+        (ValidationStatus::Success, "validation passed"),
+        (ValidationStatus::Failure, "validation failed"),
+    ] {
+        let rendered = render(&target, &AnnotationView::ValidationOnly(status)).unwrap();
+        assert_eq!(
+            rendered.check_state(),
+            CheckState::Completed(CheckConclusion::Neutral)
+        );
+        assert_eq!(
+            rendered.check_summary(),
+            original.check_summary(),
+            "same-head reruns never strand a stale Forest success/failure"
+        );
+        assert!(rendered.comment_body().contains(notice));
+        assert_eq!(rendered.check_name(), "Forest preview — Validation only");
+        assert!(
+            rendered
+                .comment_body()
+                .starts_with(&target.comment_marker()),
+            "validation preserves the sticky comment identity"
+        );
+        for body in [rendered.check_summary(), rendered.comment_body()] {
+            assert!(body.contains("no Forest plan run"));
+            assert!(body.contains(target.head_sha()));
+            for claim in ["Apply", "Route", "Approval", "View in Forest", "rollout"] {
+                assert!(!body.contains(claim), "{claim} leaked into validation");
+            }
+        }
+    }
+}
+
 fn label(text: &str) -> Label<'_> {
     Label::new(text).unwrap()
 }

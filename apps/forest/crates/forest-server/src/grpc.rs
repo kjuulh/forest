@@ -29,7 +29,13 @@ use tokio_util::sync::CancellationToken;
 
 use connectrpc::{Encodable, RequestContext, Router, ServiceRequest, ServiceResult};
 use forest_features::{
-    UpdateProject, commands::reconcile_project_presets::ReconcileProjectPresets,
+    UpdateProject,
+    commands::{
+        reconcile_project_presets::ReconcileProjectPresets,
+        record_github_pr_observation::{
+            AUTH as GITHUB_PR_OBSERVATION_AUTH, RecordGithubPrObservation,
+        },
+    },
 };
 use forest_infrastructure::runtime::{
     authorize::Authorizer,
@@ -101,7 +107,8 @@ impl GrpcServer {
         let presets = ReconcileProjectPresets::new(pipeline.clone());
         let auth = Authorizer::new(ServerAuthorizer::new(self.state.db.clone()));
 
-        let (routes, telemetry) = telemetry::Routes::new(self.meter.as_ref())
+        let observations = self.state.github_pr_observation_feature().await?;
+        let routes = telemetry::Routes::new(self.meter.as_ref())
             .add_service(health_service)
             .add_service(StatusServiceServer::new(StatusServer {
                 state: self.state.clone(),
@@ -206,9 +213,13 @@ impl GrpcServer {
                 terraform_state::TerraformStateServer {
                     state: self.state.clone(),
                 },
-            ))
-            .finish()
-            .await;
+            ));
+        let routes = if let Some(record) = observations {
+            routes.add_service(GithubPrObservationServer::adapter(record))
+        } else {
+            routes
+        };
+        let (routes, telemetry) = routes.finish().await;
 
         let layer = tower::ServiceBuilder::new()
             .option_layer(telemetry)
@@ -226,6 +237,35 @@ impl GrpcServer {
             .await?;
 
         Ok(())
+    }
+}
+
+struct GithubPrObservationServer {
+    record: RecordGithubPrObservation,
+}
+
+impl GithubPrObservationServer {
+    fn adapter(record: RecordGithubPrObservation) -> ConnectAdapter<Self> {
+        ConnectAdapter::new(
+            Router::new().add_service(Arc::new(Self { record })),
+            GITHUB_PR_OBSERVATION_AUTH,
+        )
+    }
+}
+
+impl ConnectService for GithubPrObservationServer {
+    const NAME: &'static str = connect_wire::GITHUB_PR_OBSERVATION_SERVICE_SERVICE_NAME;
+}
+
+impl connect_wire::GithubPrObservationService for GithubPrObservationServer {
+    async fn record_github_pr_observation<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, connect_wire::RecordGithubPrObservationRequest>,
+    ) -> ServiceResult<
+        impl Encodable<connect_wire::RecordGithubPrObservationResponse> + Send + use<'a>,
+    > {
+        self.record.connect(ctx, request).await
     }
 }
 
@@ -260,6 +300,127 @@ impl connect_wire::ProjectionSettingsService for ProjectionSettingsServer {
 pub(crate) mod auth_layer;
 mod log_layer;
 mod telemetry;
+
+#[cfg(test)]
+mod github_pr_observation_tests {
+    use std::num::NonZeroU64;
+
+    use bytes::Bytes;
+    use forest_persistence::repositories::github_pr_observations::RepositoryScope;
+    use http::{Request, StatusCode};
+    use http_body_util::Full;
+    use serde_json::{Value, json};
+    use tonic::body::Body;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::actor::Actor;
+
+    #[tokio::test]
+    async fn unauthenticated_or_foreign_github_observations_do_not_reach_storage() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        pool.close().await;
+        let tenant_id = Uuid::from_u128(1);
+        let service = GithubPrObservationServer::adapter(RecordGithubPrObservation::new(
+            pool,
+            RepositoryScope {
+                organisation_id: tenant_id,
+                installation_id: NonZeroU64::new(7).unwrap(),
+                repository_id: NonZeroU64::new(47).unwrap(),
+            },
+            NonZeroU64::new(59).unwrap(),
+        ));
+        let foreign_app = Actor::App {
+            app_id: Uuid::from_u128(2),
+            organisation_id: Uuid::from_u128(3),
+            scopes: None,
+        };
+        let platform = Actor::ServiceAccount {
+            service_account_id: Uuid::nil(),
+        };
+        for (actor, installation, repo, hint, expected) in [
+            (
+                None,
+                "7",
+                "47",
+                json!({"prNumber": "59"}),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Some(&foreign_app),
+                "7",
+                "47",
+                json!({"prNumber": "59"}),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(&platform),
+                "8",
+                "47",
+                json!({"prNumber": "59"}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Some(&platform),
+                "7",
+                "48",
+                json!({"branchMoved": true}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Some(&platform),
+                "7",
+                "47",
+                json!({"prNumber": "60"}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Some(&platform),
+                "7",
+                "47",
+                json!({"branchMoved": false}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Some(&platform),
+                "7",
+                "47",
+                json!({"validationCheckRunId": "0"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Some(&platform),
+                "7",
+                "47",
+                json!({}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut input = json!({
+                "deliveryId": "01920a8c-89e2-7000-8000-000000000001",
+                "installationId": installation,
+                "repositoryId": repo,
+            });
+            if let (Value::Object(input), Value::Object(hint)) = (&mut input, hint) {
+                input.extend(hint);
+            }
+            let mut request = Request::post(
+                connect_wire::GITHUB_PR_OBSERVATION_SERVICE_RECORD_GITHUB_PR_OBSERVATION_SPEC
+                    .procedure,
+            )
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header("connect-protocol-version", "1")
+            .body(Body::new(Full::new(Bytes::from(input.to_string()))))
+            .unwrap();
+            if let Some(actor) = actor {
+                request.extensions_mut().insert(actor.clone());
+            }
+            let response = service.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "input: {input}");
+        }
+    }
+}
 
 impl notmad::Component for GrpcServer {
     fn info(&self) -> notmad::ComponentInfo {

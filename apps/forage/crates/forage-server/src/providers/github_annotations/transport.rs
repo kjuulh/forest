@@ -45,6 +45,7 @@ pub enum GitHubAnnotationError {
     InvalidResponse,
     ReconciliationLimit,
     CompletedCheck,
+    StalePublication,
     /// A mutation may have applied. Reconcile before making another attempt.
     AmbiguousWrite,
 }
@@ -76,6 +77,9 @@ impl fmt::Display for GitHubAnnotationError {
             }
             Self::CompletedCheck => {
                 "GitHub check is already completed; use a new lifecycle generation"
+            }
+            Self::StalePublication => {
+                "GitHub publication lost its current PR or integration consent"
             }
             Self::AmbiguousWrite => {
                 "GitHub annotation write outcome is unknown; reconcile before retrying"

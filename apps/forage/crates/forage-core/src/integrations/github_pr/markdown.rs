@@ -10,13 +10,37 @@ const MAX_BYTES: usize = 32 * 1024;
 const TRUNCATED: &str = "\nAdditional details omitted to fit GitHub's size limit.\n";
 const TRUST_NOTICE: &str =
     "Forest did not publish rollout details because this pull request is not trusted for previews.";
+const VALIDATION_TITLE: &str = "Forest preview — Validation only";
 
 pub(super) fn render<'target>(
     target: &'target PrTarget,
     view: &AnnotationView<'_>,
 ) -> Result<RenderedAnnotation<'target>, RenderError> {
     let marker = target.comment_marker();
+    let mut check_name_override = None;
+    let mut validation_notice = None;
     let (check_title, check_state, check_summary) = match view {
+        AnnotationView::ValidationOnly(status) => {
+            check_name_override = Some(VALIDATION_TITLE);
+            validation_notice = Some(match status {
+                ValidationStatus::Pending => "No unambiguous GitHub Actions validation result.",
+                ValidationStatus::Success => {
+                    "GitHub Actions validation passed when Forest checked."
+                }
+                ValidationStatus::Failure => {
+                    "GitHub Actions validation failed when Forest checked."
+                }
+            });
+            let summary = format!(
+                "### {VALIDATION_TITLE}\n\nThe `Format and validate` GitHub Actions check reports the result. See the Forest PR comment for the latest observation.\n\nRevision: `{}`. Validation only; no Forest plan run.",
+                target.head_sha()
+            );
+            (
+                VALIDATION_TITLE,
+                CheckState::Completed(CheckConclusion::Neutral),
+                summary,
+            )
+        }
         AnnotationView::Untrusted => (
             "Rollout details withheld",
             CheckState::InProgress,
@@ -64,12 +88,18 @@ pub(super) fn render<'target>(
         }
     };
     let mut comment_body = marker;
-    comment_body.reserve(1 + check_summary.len());
+    comment_body
+        .reserve(1 + check_summary.len() + validation_notice.map_or(0, |notice| notice.len() + 2));
     comment_body.push('\n');
     comment_body.push_str(&check_summary);
+    if let Some(notice) = validation_notice {
+        comment_body.push_str("\n\n");
+        comment_body.push_str(notice);
+    }
     Ok(RenderedAnnotation {
         target,
         comment_body,
+        check_name_override,
         check_title,
         check_summary,
         check_state,

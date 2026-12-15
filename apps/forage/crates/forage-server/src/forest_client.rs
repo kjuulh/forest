@@ -153,6 +153,15 @@ impl GrpcForestClient {
         forage_grpc::event_service_client::EventServiceClient::new(self.channel.clone())
     }
 
+    pub(crate) fn github_pr_observation_client(
+        &self,
+    ) -> forage_grpc::github_pr_observation_service_client::GithubPrObservationServiceClient<Channel>
+    {
+        forage_grpc::github_pr_observation_service_client::GithubPrObservationServiceClient::new(
+            self.channel.clone(),
+        )
+    }
+
     pub(crate) fn event_subscription_client(
         &self,
     ) -> forage_grpc::event_subscription_service_client::EventSubscriptionServiceClient<Channel>

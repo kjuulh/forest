@@ -54,6 +54,11 @@ struct Command {
     )]
     terraform_state_signing_key: Option<String>,
 
+    /// Accept hints from Forage's verified GitHub webhooks for one registered organisation:
+    /// <organisation>:<installation-id>:<repository-id>:<pr-number>. Off when unset.
+    #[arg(long, env = "FOREST_GITHUB_PR_OBSERVATION_SCOPE")]
+    github_pr_observation_scope: Option<crate::state::GithubPrObservationScope>,
+
     /// Permit encrypted state for explicitly attested bindings with an installed provider.
     #[arg(long, env = "FOREST_PROTECTED_STATE_ENABLED", default_value_t = false)]
     protected_state_enabled: bool,
@@ -232,6 +237,8 @@ pub async fn execute(
                 tracing::info!("service account API key configured");
                 sha2::Sha256::digest(key.as_bytes()).to_vec()
             }),
+
+        github_pr_observation_scope: cli.github_pr_observation_scope,
 
         runner_token_hash: std::env::var("FOREST_RUNNER_TOKEN")
             .ok()

@@ -825,8 +825,8 @@ pub(super) async fn github_connection_page(
     Ok(Html(html).into_response())
 }
 
-/// GitHub App webhook. Only installation lifecycle events change anything;
-/// GitHub membership never changes Forest membership.
+/// GitHub App webhook. Verify the signature before handling installation
+/// lifecycle or recording an observation for the explicitly enrolled PR.
 async fn github_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -847,7 +847,20 @@ async fn github_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     if event != "installation" {
-        return StatusCode::NO_CONTENT.into_response();
+        let Some(bot) = &state.github_pr_preview else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        let delivery = headers
+            .get("x-github-delivery")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        use crate::github_pr_preview::IngestError;
+        return match bot.ingest(event, delivery, &body).await {
+            Ok(()) => StatusCode::NO_CONTENT,
+            Err(IngestError::Invalid) => StatusCode::BAD_REQUEST,
+            Err(IngestError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+        .into_response();
     }
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -874,6 +887,8 @@ async fn github_webhook(
         "unsuspend" => "GitHub installation unsuspended",
         _ => return StatusCode::NO_CONTENT.into_response(),
     };
+    // Provider suspension and tenant consent are independent. In
+    // particular, GitHub unsuspending cannot re-enable a disabled link.
     let suspended = action == "suspend";
     if let Ok(mut integration) = store.get_integration(&org, &integration_id).await
         && let IntegrationConfig::GitHub { suspended: s, .. } = &mut integration.config
@@ -886,9 +901,6 @@ async fn github_webhook(
                 &integration.name,
                 &integration.config,
             )
-            .await;
-        let _ = store
-            .set_integration_enabled(&org, &integration_id, !suspended)
             .await;
     }
     let delivery = headers

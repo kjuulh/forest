@@ -7,6 +7,7 @@ mod compute_grpc;
 mod durable_subscription;
 mod email_consumer;
 mod forest_client;
+mod github_pr_preview;
 mod forest_event_sinks;
 mod forest_secrets;
 mod oidc;
@@ -420,6 +421,28 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?;
         tracing::info!("GitHub organisation connections enabled");
         state = state.with_github_app(std::sync::Arc::new(app));
+    }
+
+    if let Some(scope) = config.github_pr_preview {
+        let github = state
+            .github_app
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("FORAGE_GITHUB_PR_PREVIEW requires a configured GitHub App"))?;
+        let integrations = integration_store
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("FORAGE_GITHUB_PR_PREVIEW requires DATABASE_URL"))?;
+        let db = health_db
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("FORAGE_GITHUB_PR_PREVIEW requires DATABASE_URL"))?;
+        let bot = Arc::new(github_pr_preview::Bot::new(
+            scope,
+            github,
+            integrations,
+            forest_client.clone(),
+            db,
+        )?);
+        mad.add(github_pr_preview::PreviewWorker(bot.clone()));
+        state.github_pr_preview = Some(bot);
     }
 
     if let Some(service_token) = forest_client.service_account_key() {

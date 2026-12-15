@@ -3,9 +3,11 @@ use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
+mod github_pr_observations;
 mod policy_scripts;
 mod projection_settings;
 
+pub use github_pr_observations::GithubPrObservationScope;
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
@@ -87,6 +89,8 @@ pub struct Config {
 
     pub service_account_token_hash: Option<Vec<u8>>,
 
+    pub github_pr_observation_scope: Option<GithubPrObservationScope>,
+
     /// SHA-256 of the token a remote runner must present to RegisterRunner.
     /// None refuses every registration, which leaves releases to the
     /// in-process executor.
@@ -126,6 +130,10 @@ impl PasswordHashing {
 }
 
 pub fn validate_config(config: &Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.github_pr_observation_scope.is_none() || config.service_account_token_hash.is_some(),
+        "FOREST_GITHUB_PR_OBSERVATION_SCOPE requires the existing FOREST_SERVICE_ACCOUNT_API_KEY"
+    );
     if let Some(origin) = &config.terraform_operator_host {
         let authority = origin
             .strip_suffix('/')
@@ -361,6 +369,7 @@ mod tests {
             replica_gone_after: crate::replicas::DEFAULT_GONE_AFTER,
             refresh_token_secret_key: b"test-refresh-token-secret-key32b".to_vec(),
             service_account_token_hash: None,
+            github_pr_observation_scope: None,
             runner_token_hash: None,
             registration_email_domain_regex: None,
             require_email_verification: false,
@@ -369,6 +378,15 @@ mod tests {
             password_hashing: PasswordHashing::InsecureFastForTests,
             secret_keys: None,
         }
+    }
+
+    #[test]
+    fn github_pr_observation_opt_in_needs_the_existing_service_account() {
+        let mut config = base_config();
+        config.github_pr_observation_scope = Some("understory:7:47:59".parse().unwrap());
+        let err = validate_config(&config).unwrap_err().to_string();
+        assert!(err.contains("FOREST_GITHUB_PR_OBSERVATION_SCOPE"));
+        assert!(err.contains("FOREST_SERVICE_ACCOUNT_API_KEY"));
     }
 
     #[test]

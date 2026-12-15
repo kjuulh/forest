@@ -6,6 +6,8 @@ pub mod observation;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
+
 use forest_plan_summary::PublicPlanSummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -171,6 +173,7 @@ pub enum CheckConclusion {
 pub struct RenderedAnnotation<'target> {
     target: &'target PrTarget,
     comment_body: String,
+    check_name_override: Option<&'static str>,
     check_title: &'static str,
     check_summary: String,
     check_state: CheckState,
@@ -182,6 +185,12 @@ impl<'target> RenderedAnnotation<'target> {
     }
     pub fn comment_body(&self) -> &str {
         &self.comment_body
+    }
+    pub fn check_name(&self) -> Cow<'static, str> {
+        match self.check_name_override {
+            Some(name) => Cow::Borrowed(name),
+            None => Cow::Owned(self.target.check_name()),
+        }
     }
     pub fn check_title(&self) -> &str {
         self.check_title
@@ -299,6 +308,8 @@ pub struct Scope<'a> {
 
 pub enum AnnotationView<'a> {
     Untrusted,
+    /// Only a verified GitHub Actions validation result, with no Forest plan.
+    ValidationOnly(ValidationStatus),
     /// Terminal lifecycle notices that disclose no Forest metadata.
     PublicTerminal(PublicTerminal),
     Trusted {
@@ -308,6 +319,14 @@ pub enum AnnotationView<'a> {
         route: RouteComparison<'a>,
         rollout: Rollout<'a>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationStatus {
+    /// No authoritative success or failure for this revision has been established.
+    Pending,
+    Success,
+    Failure,
 }
 
 #[derive(Clone, Copy)]

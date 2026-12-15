@@ -10,6 +10,11 @@ pub struct Command {
     /// on a deployed Forage.
     #[arg(long, env = "FORAGE_INSECURE_DEV_INTEGRATION_KEY", default_value = "false")]
     pub insecure_dev_integration_key: bool,
+
+    /// Enrol one PR in the validation-only Forest preview bot. JSON scope;
+    /// absent disables signed intake and all annotation writes.
+    #[arg(long, env = "FORAGE_GITHUB_PR_PREVIEW", value_parser = crate::github_pr_preview::parse_scope)]
+    pub(crate) github_pr_preview: Option<crate::github_pr_preview::Scope>,
 }
 
 /// Public on purpose: it only stands in where nothing real is stored.

@@ -4,7 +4,9 @@ use std::{
 };
 
 use connectrpc::{ConnectError, ErrorCode};
-use forest_release_intents_proto::forest::v1::PROJECTION_SETTINGS_SERVICE_SERVICE_NAME;
+use forest_release_intents_proto::forest::v1::{
+    GITHUB_PR_OBSERVATION_SERVICE_SERVICE_NAME, PROJECTION_SETTINGS_SERVICE_SERVICE_NAME,
+};
 use sha2::Digest;
 use tonic::body::Body;
 use tower::{Layer, Service};
@@ -231,7 +233,10 @@ fn auth_failure(
     code: ErrorCode,
     message: &str,
 ) -> http::Response<Body> {
-    if req.uri().path().split('/').nth(1) == Some(PROJECTION_SETTINGS_SERVICE_SERVICE_NAME) {
+    if matches!(
+        req.uri().path().split('/').nth(1),
+        Some(GITHUB_PR_OBSERVATION_SERVICE_SERVICE_NAME | PROJECTION_SETTINGS_SERVICE_SERVICE_NAME)
+    ) {
         return ConnectError::new(code, message)
             .into_http_response(req.headers())
             .map(Body::new);
@@ -397,41 +402,47 @@ where
 
 #[cfg(test)]
 #[tokio::test]
-async fn projection_settings_auth_failures_use_the_requested_wire_protocol() {
-    use forest_release_intents_proto::forest::v1::PROJECTION_SETTINGS_SERVICE_GET_PROJECTION_SETTINGS_SPEC as GET;
+async fn github_pr_observation_and_projection_auth_failures_follow_the_wire_protocol() {
+    use forest_release_intents_proto::forest::v1::{
+        GITHUB_PR_OBSERVATION_SERVICE_RECORD_GITHUB_PR_OBSERVATION_SPEC as RECORD,
+        PROJECTION_SETTINGS_SERVICE_GET_PROJECTION_SETTINGS_SPEC as GET,
+    };
     use http_body_util::BodyExt as _;
 
-    for (code, status) in [
-        (ErrorCode::Unauthenticated, http::StatusCode::UNAUTHORIZED),
-        (ErrorCode::PermissionDenied, http::StatusCode::FORBIDDEN),
-    ] {
-        let native = http::Request::builder()
-            .uri(GET.procedure)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header("connect-protocol-version", "1")
-            .body(())
-            .unwrap();
-        let response = auth_failure(&native, code, "credential refused");
-        assert_eq!(response.status(), status);
-        assert_eq!(
-            response.headers()[http::header::CONTENT_TYPE],
-            "application/json",
-        );
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(error["code"], code.as_str());
+    for path in [GET.procedure, RECORD.procedure] {
+        assert!(auth_mode(path) == AuthMode::Required);
+        for (code, status) in [
+            (ErrorCode::Unauthenticated, http::StatusCode::UNAUTHORIZED),
+            (ErrorCode::PermissionDenied, http::StatusCode::FORBIDDEN),
+        ] {
+            let native = http::Request::builder()
+                .uri(path)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header("connect-protocol-version", "1")
+                .body(())
+                .unwrap();
+            let response = auth_failure(&native, code, "credential refused");
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[http::header::CONTENT_TYPE],
+                "application/json",
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], code.as_str());
 
-        let grpc = http::Request::builder()
-            .uri(GET.procedure)
-            .header(http::header::CONTENT_TYPE, "application/grpc")
-            .body(())
-            .unwrap();
-        let response = auth_failure(&grpc, code, "credential refused");
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(
-            response.headers()["grpc-status"],
-            code.grpc_code().to_string(),
-        );
+            let grpc = http::Request::builder()
+                .uri(path)
+                .header(http::header::CONTENT_TYPE, "application/grpc")
+                .body(())
+                .unwrap();
+            let response = auth_failure(&grpc, code, "credential refused");
+            assert_eq!(response.status(), http::StatusCode::OK);
+            assert_eq!(
+                response.headers()["grpc-status"],
+                code.grpc_code().to_string(),
+            );
+        }
     }
 }
 

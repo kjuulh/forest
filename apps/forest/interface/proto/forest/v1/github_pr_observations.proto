@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package forest.v1;
+
+// Records narrow invalidation hints from Forage's signature-verified GitHub webhook.
+// Forest configures the destination organisation and permitted installation, repository and PR.
+service GithubPrObservationService {
+  // Replaying a delivery UUID in the bound repository never records another event.
+  rpc RecordGithubPrObservation(RecordGithubPrObservationRequest) returns (RecordGithubPrObservationResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+message RecordGithubPrObservationRequest {
+  string delivery_id = 1; // Non-nil GitHub delivery UUID.
+  uint64 installation_id = 2;
+  uint64 repository_id = 3;
+
+  // Only pr_number claims a PR identity. The other hints invalidate a read of
+  // the configured PR; they do not establish that a branch or check belongs to it.
+  oneof hint {
+    uint64 pr_number = 4;
+    bool branch_moved = 5; // Only true is valid.
+    uint64 validation_check_run_id = 6;
+    uint64 rerequested_check_run_id = 7;
+  }
+}
+
+message RecordGithubPrObservationResponse {
+  bool recorded = 1; // False means this delivery was already recorded.
+}

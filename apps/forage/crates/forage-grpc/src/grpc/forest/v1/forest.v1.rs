@@ -1858,6 +1858,43 @@ impl RolloutStatus {
         }
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RecordGithubPrObservationRequest {
+    /// Non-nil GitHub delivery UUID.
+    #[prost(string, tag="1")]
+    pub delivery_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag="2")]
+    pub installation_id: u64,
+    #[prost(uint64, tag="3")]
+    pub repository_id: u64,
+    /// Only pr_number claims a PR identity. The other hints invalidate a read of
+    /// the configured PR; they do not establish that a branch or check belongs to it.
+    #[prost(oneof="record_github_pr_observation_request::Hint", tags="4, 5, 6, 7")]
+    pub hint: ::core::option::Option<record_github_pr_observation_request::Hint>,
+}
+/// Nested message and enum types in `RecordGithubPrObservationRequest`.
+pub mod record_github_pr_observation_request {
+    /// Only pr_number claims a PR identity. The other hints invalidate a read of
+    /// the configured PR; they do not establish that a branch or check belongs to it.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Hint {
+        #[prost(uint64, tag="4")]
+        PrNumber(u64),
+        /// Only true is valid.
+        #[prost(bool, tag="5")]
+        BranchMoved(bool),
+        #[prost(uint64, tag="6")]
+        ValidationCheckRunId(u64),
+        #[prost(uint64, tag="7")]
+        RerequestedCheckRunId(u64),
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RecordGithubPrObservationResponse {
+    /// False means this delivery was already recorded.
+    #[prost(bool, tag="1")]
+    pub recorded: bool,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetStatusRequest {
 }
@@ -4612,6 +4649,77 @@ pub struct GetPolicyScriptResponse {
     pub policy_script: ::core::option::Option<PolicyScript>,
     #[prost(message, optional, tag="2")]
     pub version: ::core::option::Option<PolicyScriptVersion>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetProjectionSettingsRequest {
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetProjectionSettingsResponse {
+    #[prost(message, optional, tag="1")]
+    pub settings: ::core::option::Option<ProjectionSettings>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetProjectionSettingsRequest {
+    /// Required. Set explicitly to zero if there has been no settings change.
+    #[prost(int64, optional, tag="1")]
+    pub expected_revision: ::core::option::Option<i64>,
+    /// Required. A new generation must be higher than any prior generation, start
+    /// with strong reads, and not request activation.
+    #[prost(message, optional, tag="2")]
+    pub desired: ::core::option::Option<ProjectionSettingsValues>,
+    /// Required audit reason: 1–512 UTF-8 bytes after trimming. Do not include secrets.
+    #[prost(string, tag="3")]
+    pub reason: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetProjectionSettingsResponse {
+    #[prost(message, optional, tag="1")]
+    pub settings: ::core::option::Option<ProjectionSettings>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProjectionSettings {
+    /// Zero means no settings change has been recorded.
+    #[prost(int64, tag="1")]
+    pub revision: i64,
+    #[prost(message, optional, tag="2")]
+    pub desired: ::core::option::Option<ProjectionSettingsValues>,
+    /// Desired settings after applying overrides. At revision zero the environment
+    /// alone decides, as before runtime settings existed (unset strong reads are
+    /// false). This is not an observation of replica convergence, readiness, or the
+    /// generation actually serving reads.
+    #[prost(message, optional, tag="3")]
+    pub effective: ::core::option::Option<ProjectionSettingsValues>,
+    #[prost(message, optional, tag="4")]
+    pub overrides: ::core::option::Option<ProjectionSettingsOverrides>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProjectionSettingsValues {
+    /// A positive generation to run; absent stops the projection and uses authoritative reads.
+    #[prost(int64, optional, tag="1")]
+    pub generation: ::core::option::Option<i64>,
+    /// Use authoritative reads even while the projection runs.
+    #[prost(bool, tag="2")]
+    pub strong_reads: bool,
+    /// Request activation. This does not bypass readiness or parity checks.
+    #[prost(bool, tag="3")]
+    pub activate: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProjectionSettingsOverrides {
+    #[prost(int64, optional, tag="1")]
+    pub generation: ::core::option::Option<i64>,
+    #[prost(bool, optional, tag="2")]
+    pub strong_reads: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag="3")]
+    pub activate: ::core::option::Option<bool>,
+    /// Emergency disable stops the projection and wins over every other setting.
+    #[prost(bool, tag="4")]
+    pub disabled: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProjectionSettingsError {
+    #[prost(string, tag="1")]
+    pub reason: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetComponentsRequest {

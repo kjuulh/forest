@@ -6,11 +6,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new("../../interface/proto");
     let lookup = root.join("forest/v1/release_intents.proto");
     let settings = root.join("forest/v1/projection_settings.proto");
+    let observations = root.join("forest/v1/github_pr_observations.proto");
     let releases = root.join("forest/v1/releases.proto");
-    for proto in [&lookup, &settings, &releases] {
+    for proto in [&lookup, &settings, &observations, &releases] {
         println!("cargo:rerun-if-changed={}", proto.display());
     }
-    let mut descriptors = protox::compile([lookup, settings], [root])?;
+    let mut descriptors = protox::compile([lookup, settings, observations], [root])?;
     for file in &mut descriptors.file {
         if file.name() == "forest/v1/releases.proto" {
             file.service.clear();
@@ -22,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .files(&[
             "forest/v1/release_intents.proto",
             "forest/v1/projection_settings.proto",
+            "forest/v1/github_pr_observations.proto",
             "forest/v1/releases.proto",
         ])
         .descriptor_set(descriptor)

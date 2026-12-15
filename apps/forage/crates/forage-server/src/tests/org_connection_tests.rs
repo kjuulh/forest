@@ -1210,13 +1210,17 @@ async fn github_installation_webhooks_suspend_and_remove_the_connection() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, _, _) = send(&w.app, github_hook("installation", suspend, HOOK)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert!(
-        !w.store
-            .get_integration("testorg", &id)
-            .await
-            .unwrap()
-            .enabled
-    );
+    let integration = w.store.get_integration("testorg", &id).await.unwrap();
+    assert!(matches!(integration.config, IntegrationConfig::GitHub { suspended: true, .. }));
+    assert!(integration.enabled, "provider suspension does not overwrite local consent");
+
+    w.store.set_integration_enabled("testorg", &id, false).await.unwrap();
+    let unsuspend = r#"{"action":"unsuspend","installation":{"id":777}}"#;
+    let (s, _, _) = send(&w.app, github_hook("installation", unsuspend, HOOK)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let integration = w.store.get_integration("testorg", &id).await.unwrap();
+    assert!(matches!(integration.config, IntegrationConfig::GitHub { suspended: false, .. }));
+    assert!(!integration.enabled, "GitHub cannot restore withdrawn tenant consent");
 
     let deleted = r#"{"action":"deleted","installation":{"id":777}}"#;
     send(&w.app, github_hook("installation", deleted, HOOK)).await;

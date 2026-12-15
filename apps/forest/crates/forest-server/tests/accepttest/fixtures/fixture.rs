@@ -96,6 +96,7 @@ pub(crate) fn base_test_config() -> forest_server::Config {
             forest_server::destinations::terraform_locks::DEFAULT_STALE_LOCK_AFTER,
         replica_gone_after: forest_server::replicas::DEFAULT_GONE_AFTER,
         service_account_token_hash: None,
+        github_pr_observation_scope: None,
         runner_token_hash: Some(
             <sha2::Sha256 as sha2::Digest>::digest(RUNNER_TOKEN.as_bytes()).to_vec(),
         ),

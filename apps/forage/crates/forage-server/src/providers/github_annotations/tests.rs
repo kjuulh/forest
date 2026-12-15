@@ -14,10 +14,12 @@ use serde_json::{Value, json};
 use super::*;
 
 mod manifest_reads;
+mod validation_reads;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const TOKEN: &str = "fake-installation-token";
 const PR_READ_TOKEN: &str = "fake-pr-read-token";
+const CHECKS_READ_TOKEN: &str = "fake-checks-read-token";
 const CONTENTS_TOKEN: &str = "fake-contents-token";
 const APP_ID: u64 = 7;
 const TOKEN_PATH: &str = "/app/installations/13/access_tokens";
@@ -145,6 +147,7 @@ fn mint(permission: &str) -> Step {
 fn mint_scoped(permission: &str, access: &str) -> Step {
     let token = match (permission, access) {
         ("pull_requests", "read") => PR_READ_TOKEN,
+        ("checks", "read") => CHECKS_READ_TOKEN,
         ("contents", "read") => CONTENTS_TOKEN,
         _ => TOKEN,
     };
@@ -251,6 +254,34 @@ async fn comment_updates_only_the_exact_app_owned_marker_in_this_pr() {
             .unwrap()
             .get(),
         4
+    );
+    fake.finished();
+}
+
+#[tokio::test]
+async fn publisher_honours_a_revoked_mutation_after_refreshing_provider_identity() {
+    let target = target();
+    let rendered = render(&target, &AnnotationView::Untrusted).unwrap();
+    let fake = FakeGitHub::start(|_| {
+        vec![
+            mint("pull_requests"),
+            list_comments(1, json!([])),
+            mint("checks"),
+            list_checks(json!([])),
+        ]
+    })
+    .await;
+    assert_eq!(
+        fake.app
+            .upsert_guarded_pr_comment(&target, &rendered, async || Ok(false))
+            .await,
+        Err(GitHubAnnotationError::StalePublication)
+    );
+    assert_eq!(
+        fake.app
+            .upsert_guarded_pr_check(&target, &rendered, async || Ok(false))
+            .await,
+        Err(GitHubAnnotationError::StalePublication)
     );
     fake.finished();
 }

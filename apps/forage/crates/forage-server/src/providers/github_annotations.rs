@@ -1,4 +1,4 @@
-//! Inactive PR publication effects. The caller owns consent, binding checks,
+//! Scoped PR annotation effects. The caller owns consent, binding checks,
 //! one-writer fencing and reconciliation after an ambiguous write.
 
 use std::collections::BTreeMap;
@@ -16,6 +16,7 @@ use super::GitHubApp;
 
 pub mod pr_inputs;
 mod transport;
+pub mod validation;
 
 pub use transport::{GitHubAnnotationError, RateLimit, RateLimitKind};
 use transport::{
@@ -29,6 +30,7 @@ const MAX_PAGES: usize = 5;
 enum Permission {
     PullRequestsWrite,
     ChecksWrite,
+    ChecksRead,
     PullRequestsRead,
     ContentsRead,
 }
@@ -37,14 +39,14 @@ impl Permission {
     fn key(self) -> &'static str {
         match self {
             Self::PullRequestsRead | Self::PullRequestsWrite => "pull_requests",
-            Self::ChecksWrite => "checks",
+            Self::ChecksRead | Self::ChecksWrite => "checks",
             Self::ContentsRead => "contents",
         }
     }
 
     fn access(self) -> &'static str {
         match self {
-            Self::PullRequestsRead | Self::ContentsRead => "read",
+            Self::PullRequestsRead | Self::ChecksRead | Self::ContentsRead => "read",
             Self::PullRequestsWrite | Self::ChecksWrite => "write",
         }
     }
@@ -116,11 +118,23 @@ struct AnnotationSession<'a> {
 }
 
 impl GitHubApp {
-    /// Upsert a sticky issue comment on the PR conversation, not a review comment.
-    pub async fn upsert_pr_comment(
+    #[cfg(test)]
+    async fn upsert_pr_comment(
         &self,
         target: &PrTarget,
         rendered: &RenderedAnnotation<'_>,
+    ) -> Result<NonZeroU64, GitHubAnnotationError> {
+        self.upsert_guarded_pr_comment(target, rendered, async || Ok(true))
+            .await
+    }
+
+    /// Check consent and the target after all provider lookups, just before
+    /// writing the sticky issue comment. GitHub has no atomic head precondition.
+    pub async fn upsert_guarded_pr_comment(
+        &self,
+        target: &PrTarget,
+        rendered: &RenderedAnnotation<'_>,
+        before_write: impl AsyncFnOnce() -> Result<bool, GitHubAnnotationError>,
     ) -> Result<NonZeroU64, GitHubAnnotationError> {
         let session = self
             .annotation_session(target, rendered, Permission::PullRequestsWrite)
@@ -149,6 +163,9 @@ impl GitHubApp {
                 None,
             ),
         };
+        if !before_write().await? {
+            return Err(GitHubAnnotationError::StalePublication);
+        }
         let posted: IssueComment = mutate(
             request.json(&serde_json::json!({"body": body})),
             expected_status,
@@ -164,11 +181,22 @@ impl GitHubApp {
         Ok(posted.id)
     }
 
-    /// Upsert a check on this head and generation. Completed runs are immutable.
-    pub async fn upsert_pr_check(
+    #[cfg(test)]
+    async fn upsert_pr_check(
         &self,
         target: &PrTarget,
         rendered: &RenderedAnnotation<'_>,
+    ) -> Result<NonZeroU64, GitHubAnnotationError> {
+        self.upsert_guarded_pr_check(target, rendered, async || Ok(true))
+            .await
+    }
+
+    /// Upsert a check on this head and generation. Completed runs are immutable.
+    pub async fn upsert_guarded_pr_check(
+        &self,
+        target: &PrTarget,
+        rendered: &RenderedAnnotation<'_>,
+        before_write: impl AsyncFnOnce() -> Result<bool, GitHubAnnotationError>,
     ) -> Result<NonZeroU64, GitHubAnnotationError> {
         let session = self
             .annotation_session(target, rendered, Permission::ChecksWrite)
@@ -178,24 +206,25 @@ impl GitHubApp {
         let desired = CheckOutput::from_rendered(rendered);
         let check_path = format!("{}/check-runs", session.repo_path);
         let found = session.find_check(head, &external_id).await?;
-        let (posted, expected_id): (CheckRun, _) = if let Some(found) = found {
+        let (request, status, expected_id) = if let Some(found) = found {
             if !found.needs_update(&desired)? {
                 return Ok(found.id);
             }
             let request = session.request(Method::PATCH, &format!("{check_path}/{}", found.id));
-            (
-                mutate(request.json(&desired), StatusCode::OK).await?,
-                Some(found.id),
-            )
+            (request.json(&desired), StatusCode::OK, Some(found.id))
         } else {
             let request = session.request(Method::POST, &check_path).json(&NewCheck {
                 head_sha: head,
-                name: &target.check_name(),
+                name: &rendered.check_name(),
                 external_id: &external_id,
                 update: &desired,
             });
-            (mutate(request, StatusCode::CREATED).await?, None)
+            (request, StatusCode::CREATED, None)
         };
+        if !before_write().await? {
+            return Err(GitHubAnnotationError::StalePublication);
+        }
+        let posted: CheckRun = mutate(request, status).await?;
         if expected_id.is_some_and(|id| id != posted.id)
             || !posted.owned_by(session.app_id, head, &external_id)
             || !posted.matches_output(&desired)
@@ -223,10 +252,7 @@ impl GitHubApp {
         repo: &RepositoryTarget,
         permission: Permission,
     ) -> Result<AnnotationSession<'a>, GitHubAnnotationError> {
-        let app_id = self
-            .app_id
-            .parse::<NonZeroU64>()
-            .map_err(|_| GitHubAnnotationError::InvalidAppId)?;
+        let app_id = self.annotation_app_id()?;
         let client = client_for(&self.api_base)?;
         let scope = permission.key();
         let token_path = format!(

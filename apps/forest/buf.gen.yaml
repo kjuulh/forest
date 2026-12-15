@@ -11,3 +11,4 @@ inputs:
     exclude_paths:
       - interface/proto/forest/v1/release_intents.proto
       - interface/proto/forest/v1/projection_settings.proto
+      - interface/proto/forest/v1/github_pr_observations.proto
