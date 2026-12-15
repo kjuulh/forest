@@ -1,6 +1,5 @@
-//! Fetch the two immutable root manifests needed for rollout preview. This
-//! proves GitHub object identity only, not project binding, consent, code trust
-//! or plan admission. The controller must recheck the inputs before publication.
+//! Fetch immutable PR manifests and HubSpot plan inputs. This proves GitHub
+//! object identity only, not project binding, consent, code trust or admission.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forage_core::integrations::github_pr::CommitSha;
@@ -10,6 +9,8 @@ use super::*;
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+pub mod hubspot_plan_source;
 
 pub enum ManifestRead {
     Unavailable(ManifestUnavailable),
@@ -172,6 +173,7 @@ impl GitHubApp {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct Selection {
     target_branch: String,
     base: CommitSha,

@@ -1,7 +1,9 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::*;
-use crate::providers::github_annotations::pr_inputs::{ManifestRead, ManifestUnavailable};
+use crate::providers::github_annotations::pr_inputs::{
+    ManifestRead, ManifestUnavailable, hubspot_plan_source::HubspotSourcePin,
+};
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MERGE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -67,6 +69,127 @@ fn selection() -> Vec<Step> {
         commit(MERGE, MERGE_TREE, &[BASE, SHA]),
         commit(BASE, BASE_TREE, &[]),
     ]
+}
+
+fn hubspot_root() -> Vec<Value> {
+    [
+        ".terraform.lock.hcl",
+        "forest.cue",
+        "forest_override.tf",
+        "main.tf",
+        "properties.tf",
+        "providers.tf",
+        "variables.tf",
+    ]
+    .into_iter()
+    .map(|path| json!({"path":path,"sha":MERGE_BLOB,"type":"blob","mode":"100644"}))
+    .collect()
+}
+
+fn plan_source_pin(target: &PrTarget) -> HubspotSourcePin<'_> {
+    use forage_core::integrations::github_pr::CommitSha;
+
+    HubspotSourcePin {
+        target,
+        base: CommitSha::parse(BASE).unwrap(),
+        candidate: CommitSha::parse(MERGE).unwrap(),
+    }
+}
+
+fn plan_source_steps(pr: Value, mut entries: Vec<Value>) -> Vec<Step> {
+    entries.push(json!({"path":"docs","sha":BASE_BLOB,"type":"tree","mode":"040000"}));
+    vec![
+        mint_scoped("pull_requests", "read"),
+        get("pulls/42", pr),
+        mint_scoped("contents", "read"),
+        commit(MERGE, MERGE_TREE, &[BASE, SHA]),
+        tree(MERGE_TREE, entries),
+    ]
+}
+
+#[tokio::test]
+async fn hubspot_source_reads_only_the_approved_candidate_and_discards_a_late_base_change() {
+    for base_changes in [false, true] {
+        let fake = FakeGitHub::start(|_| {
+            let mut steps = plan_source_steps(pull(), hubspot_root());
+            steps.extend((0..7).map(|_| blob(MERGE_BLOB, b"pinned candidate bytes")));
+            let mut latest = pull();
+            if base_changes {
+                latest["base"]["sha"] = json!(BASE_BLOB);
+            }
+            steps.push(get("pulls/42", latest));
+            steps
+        })
+        .await;
+        let result = fake
+            .app
+            .read_hubspot_plan_source(plan_source_pin(&target()))
+            .await
+            .unwrap();
+        if base_changes {
+            assert!(result.is_none());
+        } else {
+            let source = result.unwrap();
+            assert_eq!(source.base().as_str(), BASE);
+            assert_eq!(source.head().as_str(), SHA);
+            assert_eq!(source.candidate().as_str(), MERGE);
+            let files = source.into_files();
+            assert_eq!(files.len(), 7);
+            assert_eq!(files["properties.tf"], "pinned candidate bytes");
+            assert!(!files.contains_key("docs"));
+        }
+        fake.finished();
+    }
+}
+
+#[tokio::test]
+async fn hubspot_source_does_not_read_contents_for_a_moved_merge_or_retargeted_pr() {
+    for (field, value) in [
+        ("/merge_commit_sha", json!(BASE_BLOB)),
+        ("/base/ref", json!("dev")),
+    ] {
+        let fake = FakeGitHub::start(|_| {
+            let mut current = pull();
+            *current.pointer_mut(field).unwrap() = value;
+            vec![
+                mint_scoped("pull_requests", "read"),
+                get("pulls/42", current),
+            ]
+        })
+        .await;
+        assert!(
+            fake.app
+                .read_hubspot_plan_source(plan_source_pin(&target()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fake.finished();
+    }
+}
+
+#[tokio::test]
+async fn hubspot_source_rejects_an_extra_auto_loaded_file_a_symlink_and_a_missing_file() {
+    for invalid in [0, 1, 2] {
+        let mut entries = hubspot_root();
+        match invalid {
+            0 => entries.push(
+                json!({"path":"override.tf.json","sha":BASE_BLOB,"type":"blob","mode":"100644"}),
+            ),
+            1 => entries[0]["mode"] = json!("120000"),
+            _ => {
+                entries.pop();
+            }
+        }
+        let fake = FakeGitHub::start(|_| plan_source_steps(pull(), entries)).await;
+        assert!(matches!(
+            fake.app
+                .read_hubspot_plan_source(plan_source_pin(&target()))
+                .await,
+            Err(GitHubAnnotationError::InvalidResponse)
+        ));
+        fake.finished();
+    }
 }
 
 #[tokio::test]
