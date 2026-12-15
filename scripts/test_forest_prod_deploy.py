@@ -35,6 +35,60 @@ def promote():
     deploy.promote(NEW, REPO + DIGEST, RUNTIME, OLD, OLD_ID, PREVIOUS_DIGEST)
 
 
+class NativeReaderTests(unittest.TestCase):
+    def setUp(self):
+        self.server = {
+            "name": "forest", "image": REPO + DIGEST, "repositoryCredentials": {"credentialsParameter": "ghcr"},
+            "environment": [{"name": "S3_BUCKET", "value": "understory-forest-blobs-production"}],
+            "secrets": [{"name": k, "valueFrom": k} for k in ("S3_ACCESS_KEY", "S3_SECRET_KEY", "DATABASE_URL")],
+            "dependsOn": [{"containerName": "otel", "condition": "START"}],
+        }
+        self.task = {"family": "forest", "containerDefinitions": [self.server, {"name": "otel"}]}
+
+    def test_next_promotion_replaces_only_the_installer_and_removes_old_authority(self):
+        deploy.install_reader(self.task, "data-dev", "1800000000:YWJj")
+        self.server["image"] = REPO + RUNTIME
+        deploy.install_reader(self.task, "data-dev", "")
+        server, otel, init = self.task["containerDefinitions"]
+        self.assertEqual(otel, {"name": "otel"})
+        self.assertEqual(init["image"], server["image"])
+        self.assertFalse(init["essential"])
+        self.assertEqual(server["dependsOn"], [{"containerName": "otel", "condition": "START"},
+                                                {"containerName": init["name"], "condition": "SUCCESS"}])
+        self.assertEqual([s["name"] for s in init["secrets"]], ["S3_ACCESS_KEY", "S3_SECRET_KEY"])
+        env = {e["name"]: e["value"] for e in init["environment"]}
+        self.assertEqual(env["DATA_DEV_CLEARANCE"], "")
+        self.assertNotIn("approved", env["RESERVED_ROUTES"])
+        self.assertTrue(all(m["readOnly"] for m in server["mountPoints"]))
+        self.assertEqual({m["sourceVolume"] for m in server["mountPoints"]},
+                         {m["sourceVolume"] for m in init["mountPoints"] if not m["readOnly"]})
+        self.assertNotIn(deploy.ROOT, [m["containerPath"] for m in server["mountPoints"]])
+
+    def test_unconfigured_prod_needs_no_store_and_removes_prior_reader(self):
+        clean = {"family": "forest", "containerDefinitions": [{"name": "forest"}]}
+        deploy.install_reader(clean, "", "")
+        self.assertEqual(clean, {"family": "forest", "containerDefinitions": [{"name": "forest"}]})
+        deploy.install_reader(self.task, "data-dev", "")
+        deploy.install_reader(self.task, "", "expired")
+        self.assertEqual([c["name"] for c in self.task["containerDefinitions"]], ["forest", "otel"])
+        self.assertEqual(self.task["volumes"], [])
+        self.assertEqual(self.server["mountPoints"], [])
+        self.assertEqual(self.server["dependsOn"], [{"containerName": "otel", "condition": "START"}])
+        self.assertEqual([e["name"] for e in self.server["environment"]], ["S3_BUCKET"])
+
+    def test_preserves_an_existing_operator_catalog_by_rejecting_the_deploy(self):
+        self.server["environment"].append({"name": "FOREST_NATIVE_ROUTES", "value": "/operators/catalog"})
+        with self.assertRaises(deploy.DeployError):
+            deploy.install_reader(self.task, "data-dev", "")
+
+    def test_refuses_unpinned_control_and_ambient_store(self):
+        with self.assertRaises(deploy.DeployError):
+            deploy.install_reader(self.task, "data-dev", "latest")
+        self.server["secrets"].pop(0)
+        with self.assertRaises(deploy.DeployError):
+            deploy.install_reader(self.task, "data-dev", "")
+
+
 class ForestPromotionTests(unittest.TestCase):
     def setUp(self):
         for context in (

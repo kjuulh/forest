@@ -1,0 +1,83 @@
+#!/bin/bash
+# The init container alone writes these task-local volumes. Its caller runs
+# the entire installer under one timeout, including verification and unpack.
+set -euo pipefail
+export LC_ALL=C
+
+fetch_mirrors() {
+    # One reviewed object. No endpoint, path or credentials from the project,
+    # command line or clearance. Never follow redirects or log response bodies.
+    local pin=18a8026f12c0425e6fc2761e7b646392794b3cb5c5141b513c73af1bb236c9c6
+    printf 'user = "%s:%s"\n' "$S3_ACCESS_KEY" "$S3_SECRET_KEY" |
+        env -u S3_ACCESS_KEY -u S3_SECRET_KEY curl -q --config - --fail --silent --show-error \
+            --aws-sigv4 aws:amz:eu-west-1:s3 --connect-timeout 5 --max-time 65 \
+            --max-filesize 536870912 --output routes/package.tgz \
+            "https://understory-forest-blobs-production.s3.eu-west-1.amazonaws.com/native-operator/sha256/$pin.tar.gz"
+    unset S3_ACCESS_KEY S3_SECRET_KEY
+    printf '%s  routes/package.tgz\n' "$pin" | sha256sum --check --status
+    tar --no-same-owner --no-overwrite-dir -xzf routes/package.tgz providers git-modules
+    rm routes/package.tgz
+}
+
+# Linux amd64 h1 sums from the reviewed lock. These unpacked packages contain
+# only top-level files. Check world access, not root's effective permissions.
+check_provider() (
+    cd "providers/registry.opentofu.org/$1/linux_amd64"
+    shopt -s dotglob nullglob
+    local binaries=(terraform-provider-*)
+    [[ ${#binaries[@]} == 1 && -f ${binaries[0]} && -z $(find "${binaries[0]}" ! -perm -005 -print -quit) ]]
+    local expected actual
+    expected=$(printf '%s' "$2" | base64 -d | od -An -v -tx1 | tr -d ' \n')
+    actual=$(sha256sum -- * | sha256sum | cut -d' ' -f1)
+    [[ $actual == "$expected" ]]
+)
+
+check_mirrors() {
+    [[ -z $(find providers git-modules \( ! -type d ! -type f -o -name '*.zip' -o ! -uid 0 \
+        -o -perm /222 -o -type d ! -perm -005 -o -type f ! -perm -004 \) -print -quit) ]]
+    [[ -n $(find git-modules -type d -name objects -print -quit) ]]
+    check_provider cloudflare/cloudflare/5.29.0 kq/wD48tBtyPJFzIOErwAadH5JE3xe26T4/iY32mnTk=
+    check_provider hashicorp/aws/6.74.0 1HuvC1vjUgpx9ofCPtFnlXeYnFbcG0YZyQUEI+0QOgI=
+    check_provider hashicorp/random/3.9.1 CEQeHfnUDB3uqAkKoEWfWgbj+kpoQHgcuPbAjPzbh+U=
+    check_provider stripe/stripe/0.3.0 DsrJAwXo+L9jSq56d8Bxt4ucj6xLVP/68PvZQrt6uyA=
+}
+
+install_routes() {
+    # Retain the reservation even on a replacement task after expiry.
+    printf '%s\n' "$RESERVED_ROUTES" > routes/catalog.json
+    [[ -n ${DATA_DEV_CLEARANCE:-} ]] || return 0
+    local cutoff=${DATA_DEV_CLEARANCE%%:*} id dir clearance
+    [[ $cutoff =~ ^[1-9][0-9]{9}$ ]]
+    (( cutoff > EPOCHSECONDS + 120 )) || return 0
+    id=$(jq -er '.[0] | select(.destination == "data-dev") | .destination_id' routes/catalog.json)
+    # Inline non-secret evidence only. Preserve the reviewed bytes exactly;
+    # the operator cannot select a second object or an archive extraction path.
+    printf '%s' "${DATA_DEV_CLEARANCE#*:}" | base64 -d | gzip -dc | head -c 131073 > routes/evidence
+    [[ $(stat -c %s routes/evidence) -le 131072 ]]
+    for dir in previews reader-reviews clearances; do
+        jq -erj --arg dir "$dir" '.[$dir] | strings | select(length > 0)' routes/evidence > "$dir/$id.json"
+    done
+    rm routes/evidence
+    clearance=$(sha256sum "clearances/$id.json" | cut -d' ' -f1)
+    jq -e --argjson cutoff "$cutoff" --slurpfile evidence "reader-reviews/$id.json" '
+        .offline_mirror_exception.decision == "#476" and
+        ([.expires_at, .offline_mirror_exception.expires_at, $evidence[0].expires_at]
+         | map(fromdateiso8601) | min) >= $cutoff
+    ' "clearances/$id.json" >/dev/null
+    jq -e --slurpfile preview "previews/$id.json" --arg clearance "$clearance" '
+        $preview[0] as $p | .[0].approved = {
+            artifact_id: $p.artifact, commit: $p.git_sha, files: $p.files, intake_sha256: $clearance
+        }
+    ' routes/catalog.json > routes/active.json
+    mv routes/active.json routes/catalog.json
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    umask 022
+    cd /native
+    fetch_mirrors
+    chmod -R a-w providers git-modules
+    check_mirrors
+    install_routes
+    chmod -R a-w routes previews reader-reviews clearances
+fi

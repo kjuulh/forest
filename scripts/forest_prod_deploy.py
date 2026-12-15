@@ -143,6 +143,91 @@ def ready(url):
     return result.returncode == 0 and result.stdout == "200"
 
 
+# Reservations have no release authority. The time-limited operator bundle
+# can add a single intake receipt, not choose a different target.
+DATA_DEV = {
+    "organisation": "understory", "project": "infrastructure-data",
+    "project_id": "948669f1-de1a-4ace-ad32-7a91284a3101",
+    "repository": "https://github.com/understory-io/infrastructure-data",
+    "git_ref": "refs/heads/data-dev",
+    "environment": "data-dev", "environment_id": "f398de0a-ccab-4089-82b4-2d5914b3d18c",
+    "destination": "data-dev", "destination_id": "01a27951-c4ab-7db2-aaa4-f3d5d8fec74f",
+    "pipeline_id": "457b8285-c16b-4fee-b9a7-ac15ed5f0712",
+}
+READER = "forest-native-init"
+INSTALL = ["/usr/bin/timeout", "--kill-after=3", "100", "/usr/local/bin/install-native-reader"]
+ROOT = "/usr/local/share/forest"
+MOUNTS = ("providers", "git-modules", "routes", "previews", "reader-reviews", "clearances")
+
+
+def install_reader(task, mode, clearance):
+    if task["family"] != "forest" or mode not in ("", "data-dev"):
+        raise DeployError("Invalid Forest prod reader configuration")
+    server, = (c for c in task["containerDefinitions"] if c["name"] == "forest")
+    # Start from Terraform's shape, even when the latest revision came from CI.
+    remove_reader(task, server)
+    if not mode:
+        return
+    if clearance and (len(clearance) > 24576 or not re.fullmatch(r"[1-9][0-9]{9}:[A-Za-z0-9+/]+=*", clearance)):
+        raise DeployError("Invalid Data dev evidence envelope")
+    settings = {e["name"]: e["value"] for e in server["environment"]}
+    if not pinned_image(server["image"]) or settings.get("S3_BUCKET") != "understory-forest-blobs-production":
+        raise DeployError("Expected the pinned Forest image and production blob store")
+    bindings = [s for s in server["secrets"] if s["name"] in ("S3_ACCESS_KEY", "S3_SECRET_KEY")]
+    if len(bindings) != 2 or bindings[0]["name"] == bindings[1]["name"]:
+        raise DeployError("Missing Forest blob store bindings")
+
+    volumes = task.setdefault("volumes", [])
+    mounts = server.setdefault("mountPoints", [])
+    paths = {f"{ROOT}/{directory}" for directory in MOUNTS}
+    names = {f"native-{d}" for d in MOUNTS}
+    if (any(e["name"] == "FOREST_NATIVE_ROUTES" for e in server["environment"])
+            or any(v["name"] in names for v in volumes)
+            or any(m["containerPath"] in paths | {ROOT} for m in mounts)
+            or any(m["sourceVolume"] in names for c in task["containerDefinitions"]
+                   for m in c.get("mountPoints", []))):
+        raise DeployError("Existing native worker configuration conflicts with the reader")
+
+    init = {
+        "name": READER, "image": server["image"], "essential": False,
+        "repositoryCredentials": server["repositoryCredentials"],
+        "entryPoint": INSTALL, "user": "0:0", "startTimeout": 120,
+        "readonlyRootFilesystem": True, "linuxParameters": {"capabilities": {"drop": ["ALL"]}},
+        "secrets": bindings, "mountPoints": [],
+        "environment": [
+            {"name": "RESERVED_ROUTES", "value": json.dumps([DATA_DEV], separators=(",", ":"))},
+            {"name": "DATA_DEV_CLEARANCE", "value": clearance},
+        ],
+    }
+    for directory in MOUNTS:
+        name = f"native-{directory}"
+        volumes.append({"name": name})
+        mounts.append({"sourceVolume": name, "containerPath": f"{ROOT}/{directory}", "readOnly": True})
+        init["mountPoints"].append({"sourceVolume": name, "containerPath": f"/native/{directory}", "readOnly": False})
+    task["containerDefinitions"].append(init)
+    server.setdefault("dependsOn", []).append({"containerName": READER, "condition": "SUCCESS"})
+    server["environment"].append({"name": "FOREST_NATIVE_ROUTES", "value": f"{ROOT}/routes/catalog.json"})
+
+
+def remove_reader(task, server):
+    init = next((c for c in task["containerDefinitions"] if c["name"] == READER), None)
+    if init is None:
+        return
+    names = {f"native-{d}" for d in MOUNTS}
+    if (init.get("entryPoint") != INSTALL
+            or {m["sourceVolume"] for m in init["mountPoints"]} != names
+            or any(v.get("efsVolumeConfiguration") or v.get("configuredAtLaunch")
+                   for v in task["volumes"] if v["name"] in names)
+            or [e["value"] for e in server["environment"] if e["name"] == "FOREST_NATIVE_ROUTES"]
+            != [f"{ROOT}/routes/catalog.json"]):
+        raise DeployError("Unrecognised native reader overlay")
+    task["containerDefinitions"].remove(init)
+    task["volumes"] = [v for v in task["volumes"] if v["name"] not in names]
+    server["mountPoints"] = [m for m in server["mountPoints"] if m["sourceVolume"] not in names]
+    server["dependsOn"] = [d for d in server["dependsOn"] if d["containerName"] != READER]
+    server["environment"] = [e for e in server["environment"] if e["name"] != "FOREST_NATIVE_ROUTES"]
+
+
 def verify(revision, image_digest, runtime, url, deployment_id=None):
     successes = 0
     streak_id = None
@@ -287,6 +372,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="mode", required=True)
     subcommands.add_parser("preflight")
+    subcommands.add_parser("install-reader").add_argument("definition", type=Path)
     for mode in ("verify-dev", "promote"):
         command = subcommands.add_parser(mode)
         for arg in ("revision", "image", "runtime"):
@@ -295,7 +381,11 @@ def main():
             for arg in ("previous", "previous_id", "previous_digest"):
                 command.add_argument(arg)
     args = parser.parse_args()
-    if args.mode == "preflight":
+    if args.mode == "install-reader":
+        task = json.loads(args.definition.read_text())
+        install_reader(task, os.environ.get("NATIVE_WORKER", ""), os.environ.get("DATA_DEV_CLEARANCE", ""))
+        args.definition.write_text(json.dumps(task))
+    elif args.mode == "preflight":
         preflight()
     elif args.mode == "verify-dev":
         if (not pinned_image(args.image) or forest_container(args.revision)["image"] != args.image

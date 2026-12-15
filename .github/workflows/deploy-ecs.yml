@@ -136,11 +136,14 @@ jobs:
         id: taskdef
         env:
           PROMOTION_ORDER: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && format('{0}.{1}', github.run_number, github.run_attempt) || '' }}
+          NATIVE_WORKER: ${{ vars.FOREST_NATIVE_WORKER }}
+          DATA_DEV_CLEARANCE: ${{ vars.FOREST_NATIVE_DATA_DEV_CLEARANCE }}
         run: |
           # Base the new revision on the family's *latest* revision, not on the
           # one the service happens to be running.
           #
-          # Terraform owns everything in the task definition except the image --
+          # Terraform owns everything except the image, promotion label and
+          # Forest prod's operator-managed native reader overlay --
           # environment, secrets, health checks, `essential`, cpu/memory, roles
           # -- and registers a revision when any of it changes. The service is
           # `ignore_changes = [task_definition]`, so Terraform deliberately does
@@ -165,6 +168,10 @@ jobs:
             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
                   .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
           ' td.json > new-td.json
+
+          if [ -n "$PROMOTION_ORDER" ]; then
+            python3 scripts/forest_prod_deploy.py install-reader new-td.json
+          fi
 
           arn=$(aws ecs register-task-definition \
             --cli-input-json file://new-td.json --region "$AWS_REGION" \

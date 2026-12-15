@@ -115,7 +115,7 @@ ENV TERRAFORM_EXE=tofu
 ARG TOFU_VERSION=1.12.6
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl apt-transport-https gnupg git \
+    ca-certificates curl apt-transport-https gnupg git jq \
     && rm -rf /var/lib/apt/lists/* \
     && install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://get.opentofu.org/opentofu.gpg | tee /etc/apt/keyrings/opentofu.gpg >/dev/null \
@@ -133,6 +133,7 @@ deb-src [signed-by=/etc/apt/keyrings/opentofu.gpg,/etc/apt/keyrings/opentofu-rep
 WORKDIR /app
 
 COPY --from=builder /app/target/release/forest-server /usr/local/bin/forest-server
+COPY --chmod=0555 install-native-reader /usr/local/bin/install-native-reader
 COPY --from=builder /app/target/release/forest-event-migration /usr/local/bin/forest-event-migration
 COPY --from=terraform-provider /out /usr/local/share/forest/terraform-providers
 COPY --from=opentofu-catalog /catalog /usr/local/share/forest/opentofu/linux_amd64
