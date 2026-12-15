@@ -17,7 +17,7 @@ Read only the task's reference, relative to this skill's directory (not the user
 | Depend on a component, `forest run` commands, write `forest.cue` / `forest.component.cue`, `forest validate`, lockfile, upload/external/prebuilt shapes | [references/components.md](references/components.md) |
 | `forest publish`, versions, CI publishing, **component prereleases** | [references/publishing.md](references/publishing.md) |
 | Shared tools: `forest global add/run/update/pin/ban`, **tool prereleases**, shims, shell integration | [references/tools.md](references/tools.md) |
-| Releasing: prepare/annotate/release, environments, destinations, `--set`, promotion, rollback, reading `release show` | [references/releases.md](references/releases.md) |
+| Releasing: prepare/annotate/release, environments, destinations, `--set`, promotion, rollback, reading `release show`, or recovering a retained native preview lock | [references/releases.md](references/releases.md) |
 | Triggers, pipelines, plan approval, policies (soak, branch), release decision policies (`forest policy`, after v0.3.21), presets (org rule sets chosen by project tags) | [references/pipelines-and-policies.md](references/pipelines-and-policies.md) |
 | Organisation secrets: `forest secret set/list/delete`, `secret://` references in destination metadata, moving sensitive metadata into secrets (since v0.3.20) | [references/secrets.md](references/secrets.md) |
 | Deployment markers (Dash0) or other integrations: event sinks (also as Terraform `forest_event_sink`), Rhai mappings, deliveries | [references/integrations.md](references/integrations.md) |
@@ -34,7 +34,7 @@ Read only the task's reference, relative to this skill's directory (not the user
 
 ## Before anything that changes shared state
 
-These commands act immediately on whatever server the active context points at: `publish`, `release create|release|annotate|approve|reject|fail`, `project trigger|pipeline|policy create|update|delete`, `environment|destination create|update|delete`, `destination metadata move-to-secret`, `secret set|delete`, `policy publish|retire`, `organisation …`, `auth token create`. An example in this skill or the docs is not permission to run one; confirm with the user.
+These commands act immediately on whatever server the active context points at: `publish`, `release create|release|annotate|approve|reject|fail`, `project trigger|pipeline|policy create|update|delete`, `environment|destination create|update|delete`, `destination metadata move-to-secret`, `secret set|delete`, `state unlock|release-native-preview-lock`, `policy publish|retire`, `organisation …`, `auth token create`. An example in this skill or the docs is not permission to run one; confirm with the user.
 
 1. **Know the target.** `forest context active` names the context and server; `FOREST_SERVER`/`--forest-server` override the server while the credentials still come from the context. Organisation and project come from `forest.cue` unless `-o`/`-p` are passed.
 2. **Know what a release will actually do.** Read `forest project trigger list`, `forest project pipeline list` and `forest project policy list` for the project first. Names lie: a trigger called `deploy-dev` with `--use-pipeline` runs the *whole* pipeline, prod stages included, and trigger and policy regexes are unanchored (`main` matches `feature/maintenance`).

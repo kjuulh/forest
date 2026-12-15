@@ -1080,6 +1080,25 @@ impl GrpcClient {
             .into_inner())
     }
 
+    pub async fn release_native_preview_lock(
+        &self,
+        request: ReleaseNativePreviewLockRequest,
+    ) -> anyhow::Result<ReleaseNativePreviewLockResponse> {
+        let org = request
+            .state
+            .as_ref()
+            .map(|state| state.organisation.clone())
+            .unwrap_or_default();
+        Ok(self
+            .terraform_state_client()
+            .await?
+            .release_native_preview_lock(request)
+            .await
+            .map_err(|s| state_err(s, &org))
+            .context("release retained native preview lock (grpc)")?
+            .into_inner())
+    }
+
     async fn environment_client(
         &self,
     ) -> anyhow::Result<EnvironmentServiceClient<AuthMiddleware<Channel>>> {

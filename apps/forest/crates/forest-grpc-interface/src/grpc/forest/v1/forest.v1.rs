@@ -5684,6 +5684,29 @@ pub struct ForceUnlockTerraformStateResponse {
     pub removed_lock_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseNativePreviewLockRequest {
+    /// The destination is required; recovery never guesses the owner.
+    #[prost(message, optional, tag="1")]
+    pub state: ::core::option::Option<TerraformStateRef>,
+    #[prost(string, tag="2")]
+    pub release_intent_id: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub lock_id: ::prost::alloc::string::String,
+    /// The original locked Forest state version from the operator's receipt.
+    #[prost(int64, tag="4")]
+    pub expected_head_version: i64,
+    /// The admin has independently verified process and private workspace teardown.
+    #[prost(bool, tag="5")]
+    pub teardown_confirmed: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseNativePreviewLockResponse {
+    #[prost(string, tag="1")]
+    pub state_id: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub removed_lock_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Trigger {
     #[prost(string, tag="1")]
     pub id: ::prost::alloc::string::String,
