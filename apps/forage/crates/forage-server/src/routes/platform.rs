@@ -1204,6 +1204,7 @@ async fn artifact_detail(
             .iter()
             .any(|ri| ri.artifact_id == artifact.artifact_id),
         spec: Some(artifact_spec).filter(|s| !s.is_empty()),
+        plan_js: state.templates.asset_href("js/plan-output.js"),
     };
     let html = crate::views::pages::artifact_detail::render(&page);
 

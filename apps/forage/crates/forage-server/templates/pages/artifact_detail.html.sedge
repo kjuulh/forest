@@ -4,7 +4,7 @@ use forage_ui::layouts::Shell;
 use forage_ui::release::{source_icon, source_label, StageKind};
 use crate::views::models::project_href;
 use crate::views::release::{deploy_href, logs_href, plan_stage_href, policies_passed, release_href, stages_done, user_href};
-props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_admin, release, summary, environments, has_pipeline, stages, release_intent_id, policies, destinations, configured_destinations, has_release_intents, spec };
+props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_admin, release, summary, environments, has_pipeline, stages, release_intent_id, policies, destinations, configured_destinations, has_release_intents, spec, plan_js };
 
 <Shell chrome={chrome}>
   <section class="app-container pt-12 pb-12">
@@ -296,5 +296,6 @@ props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_
   </section>
   <:scripts>
     <script src="/static/js/components/forage-components.js?v={chrome.assets.components_js_hash}"></script>
+    {if stages.iter().any(|s| s.plan_output.is_some()) { <script src={plan_js} defer></script> }}
   </:scripts>
 </Shell>

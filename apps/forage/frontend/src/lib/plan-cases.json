@@ -1,0 +1,264 @@
+[
+  {
+    "name": "each action, coloured by its tone",
+    "text": "  # a will be created\nPlan: 1 to import, 2 to add, 3 to change, 4 to destroy.\n",
+    "summaries": [
+      {
+        "root": null,
+        "counts": [
+          {
+            "count": 1,
+            "action": "import",
+            "tone": "import"
+          },
+          {
+            "count": 2,
+            "action": "add",
+            "tone": "add"
+          },
+          {
+            "count": 3,
+            "action": "change",
+            "tone": "change"
+          },
+          {
+            "count": 4,
+            "action": "destroy",
+            "tone": "destroy"
+          }
+        ]
+      }
+    ],
+    "refresh_lines": 0
+  },
+  {
+    "name": "a zero count is not coloured as its action",
+    "text": "Plan: 0 to add, 0 to change, 1 to destroy.\n",
+    "summaries": [
+      {
+        "root": null,
+        "counts": [
+          {
+            "count": 0,
+            "action": "add",
+            "tone": "none"
+          },
+          {
+            "count": 0,
+            "action": "change",
+            "tone": "none"
+          },
+          {
+            "count": 1,
+            "action": "destroy",
+            "tone": "destroy"
+          }
+        ]
+      }
+    ],
+    "refresh_lines": 0
+  },
+  {
+    "name": "an action without a colour of its own",
+    "text": "Plan: 0 to add, 0 to change, 0 to destroy, 1 to forget.\n",
+    "summaries": [
+      {
+        "root": null,
+        "counts": [
+          {
+            "count": 0,
+            "action": "add",
+            "tone": "none"
+          },
+          {
+            "count": 0,
+            "action": "change",
+            "tone": "none"
+          },
+          {
+            "count": 0,
+            "action": "destroy",
+            "tone": "none"
+          },
+          {
+            "count": 1,
+            "action": "forget",
+            "tone": "other"
+          }
+        ]
+      }
+    ],
+    "refresh_lines": 0
+  },
+  {
+    "name": "No changes. is a summary with nothing to do",
+    "text": "a: Refreshing state... [id=1]\n\nNo changes. Your infrastructure matches the configuration.\n",
+    "summaries": [
+      {
+        "root": null,
+        "counts": []
+      }
+    ],
+    "refresh_lines": 1,
+    "segments": [
+      {
+        "refresh": true,
+        "text": "a: Refreshing state... [id=1]\n\n"
+      },
+      {
+        "refresh": false,
+        "text": "No changes. Your infrastructure matches the configuration.\n"
+      }
+    ]
+  },
+  {
+    "name": "an errored plan has no summary",
+    "text": "Error: Invalid reference\n\n  on main.tf line 3:\n",
+    "summaries": [],
+    "refresh_lines": 0
+  },
+  {
+    "name": "an unexpected format has no summary",
+    "text": "Plan: lots to do.\n",
+    "summaries": [],
+    "refresh_lines": 0
+  },
+  {
+    "name": "a summary without its full stop is not one",
+    "text": "Plan: 1 to add, 0 to change, 0 to destroy\n",
+    "summaries": [],
+    "refresh_lines": 0
+  },
+  {
+    "name": "an indented summary is not one",
+    "text": "  Plan: 1 to add, 0 to change, 0 to destroy.\n",
+    "summaries": [],
+    "refresh_lines": 0
+  },
+  {
+    "name": "a signed count is not a count",
+    "text": "Plan: +1 to add, 0 to change, 0 to destroy.\n",
+    "summaries": [],
+    "refresh_lines": 0
+  },
+  {
+    "name": "two summaries in one root show neither",
+    "text": "Plan: 1 to add, 0 to change, 0 to destroy.\nPlan: 2 to add, 0 to change, 0 to destroy.\n",
+    "summaries": [],
+    "refresh_lines": 0
+  },
+  {
+    "name": "an empty plan has no summary",
+    "text": "",
+    "summaries": [],
+    "refresh_lines": 0,
+    "segments": []
+  },
+  {
+    "name": "each root is labelled when several were planned",
+    "text": "── a ──\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n── b ──\nNo changes. Fine.\n",
+    "summaries": [
+      {
+        "root": "a",
+        "counts": [
+          {
+            "count": 1,
+            "action": "add",
+            "tone": "add"
+          },
+          {
+            "count": 0,
+            "action": "change",
+            "tone": "none"
+          },
+          {
+            "count": 0,
+            "action": "destroy",
+            "tone": "none"
+          }
+        ]
+      },
+      {
+        "root": "b",
+        "counts": []
+      }
+    ],
+    "refresh_lines": 0
+  },
+  {
+    "name": "no summary when any root lacks one",
+    "text": "── a ──\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n── b ──\nError: boom\n",
+    "summaries": [],
+    "refresh_lines": 0
+  },
+  {
+    "name": "refresh lines and the blank lines after them are marked, without changing the text",
+    "text": "a.b: Refreshing state... [id=1]\nc.d: Reading...\nc.d: Read complete after 0s [id=x]\ne.f: Preparing import... [id=y]\n\n  # e.f will be imported\n  resource \"e\" \"f\" {\n      name = \"x: Reading...\"\n  }\ng.h: Still reading... [10s elapsed]\nPlan: 1 to import, 0 to add, 0 to change, 0 to destroy.",
+    "summaries": [
+      {
+        "root": null,
+        "counts": [
+          {
+            "count": 1,
+            "action": "import",
+            "tone": "import"
+          },
+          {
+            "count": 0,
+            "action": "add",
+            "tone": "none"
+          },
+          {
+            "count": 0,
+            "action": "change",
+            "tone": "none"
+          },
+          {
+            "count": 0,
+            "action": "destroy",
+            "tone": "none"
+          }
+        ]
+      }
+    ],
+    "refresh_lines": 5,
+    "segments": [
+      {
+        "refresh": true,
+        "text": "a.b: Refreshing state... [id=1]\nc.d: Reading...\nc.d: Read complete after 0s [id=x]\ne.f: Preparing import... [id=y]\n\n"
+      },
+      {
+        "refresh": false,
+        "text": "  # e.f will be imported\n  resource \"e\" \"f\" {\n      name = \"x: Reading...\"\n  }\n"
+      },
+      {
+        "refresh": true,
+        "text": "g.h: Still reading... [10s elapsed]\n"
+      },
+      {
+        "refresh": false,
+        "text": "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy."
+      }
+    ]
+  },
+  {
+    "name": "blank lines before a refresh line stay visible",
+    "text": "  # a\n\nx: Reading...\n\n\n  # b\n",
+    "summaries": [],
+    "refresh_lines": 1,
+    "segments": [
+      {
+        "refresh": false,
+        "text": "  # a\n\n"
+      },
+      {
+        "refresh": true,
+        "text": "x: Reading...\n\n\n"
+      },
+      {
+        "refresh": false,
+        "text": "  # b\n"
+      }
+    ]
+  }
+]

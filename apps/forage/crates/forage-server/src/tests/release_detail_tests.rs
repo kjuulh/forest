@@ -120,7 +120,7 @@ fn behaviour() -> MockPlatformBehavior {
             destinations: vec![deployed, queued],
         })),
         get_plan_output_result: Some(Ok(PlanOutput {
-            plan_output: "+ ledger_table <new>".into(),
+            plan_output: "ledger.old: Refreshing state... [id=1]\n+ ledger_table <new>\nPlan: 1 to add, 0 to change, 1 to destroy.\n".into(),
             status: "SUCCEEDED".into(),
             outputs: vec![],
         })),
@@ -304,6 +304,47 @@ async fn a_plan_awaiting_approval_posts_to_the_plan_stage_api_and_returns_here()
         html.contains("+ ledger_table &lt;new&gt;"),
         "plan output is escaped text"
     );
+}
+
+#[tokio::test]
+async fn a_plan_shows_its_summary_and_hides_refresh_lines_behind_a_toggle() {
+    let html = page(behaviour()).await;
+    let summary = html
+        .split("<div data-plan-summary")
+        .nth(1)
+        .expect("the plan's summary line is shown");
+    assert!(summary.contains(
+        r#"<span data-plan-action="add" class="text-green-700 font-semibold">1 to add</span>"#
+    ));
+    assert!(summary.contains(
+        r#"<span data-plan-action="destroy" class="text-red-700 font-semibold">1 to destroy</span>"#
+    ));
+    assert!(html.contains("Show 1 refresh line"));
+    assert!(html.contains(
+        "<span data-plan-refresh>ledger.old: Refreshing state... [id=1]\n</span>+ ledger_table &lt;new&gt;\nPlan: 1 to add"
+    ));
+    assert!(
+        regex::Regex::new(
+            r#"<script src="/static/js/plan-output\.js\?v=[0-9a-z]+" defer></script>"#
+        )
+        .unwrap()
+        .is_match(&html),
+        "the full-screen toggle's script is loaded"
+    );
+}
+
+#[tokio::test]
+async fn an_errored_plan_shows_no_summary() {
+    let mut behavior = behaviour();
+    behavior.get_plan_output_result = Some(Ok(PlanOutput {
+        plan_output: "Error: Invalid reference\n\n  on main.tf line 3:\n".into(),
+        status: "FAILED".into(),
+        outputs: vec![],
+    }));
+    let html = page(behavior).await;
+    assert!(html.contains("Error: Invalid reference"));
+    assert!(!html.contains("data-plan-summary"));
+    assert!(!html.contains("refresh line"));
 }
 
 #[tokio::test]
@@ -541,6 +582,7 @@ async fn a_bare_release_renders_no_empty_sections_and_no_none() {
     let leak =
         regex::Regex::new(r#"(?i)>[^<]*\bnone\b[^<]*<|(value|content|title|href)="none""#).unwrap();
     assert!(!leak.is_match(&main), "{main}");
+    assert!(!html.contains("plan-output.js"), "no plan, no plan script");
     for section in [
         "Pipeline</h2>",
         "Policy Requirements",

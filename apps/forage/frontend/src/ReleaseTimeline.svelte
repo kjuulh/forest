@@ -2,6 +2,7 @@
 
 <script>
   import { onMount, onDestroy, tick } from "svelte";
+  import PlanView from "./PlanView.svelte";
   import { fetchTimeline, connectSSE, formatElapsed, timeAgo } from "./lib/api.js";
   import { envColorPair, envChipStyle, orderLanes, envRank } from "./lib/colors.js";
   import {
@@ -1204,11 +1205,19 @@
                                   <span class="rt-mono">{destOutput.destination_name}</span>
                                   <span class="rt-muted">{destOutput.status}</span>
                                 </div>
-                                <pre>{destOutput.plan_output || "(no output)"}</pre>
+                                {#if destOutput.plan_output}
+                                  <PlanView text={destOutput.plan_output} label={`Plan output for ${destOutput.destination_name}`} />
+                                {:else}
+                                  <pre>(no output)</pre>
+                                {/if}
                               </div>
                             {/each}
                           {:else}
-                            <pre>{planData.plan_output || "(no output)"}</pre>
+                            {#if planData.plan_output}
+                              <PlanView text={planData.plan_output} />
+                            {:else}
+                              <pre>(no output)</pre>
+                            {/if}
                           {/if}
                         </li>
                       {/if}

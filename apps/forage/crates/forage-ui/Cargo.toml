@@ -14,3 +14,4 @@ sedge-gen.workspace = true
 
 [dev-dependencies]
 insta = "1"
+serde_json.workspace = true

@@ -265,6 +265,50 @@ try {
     await page.waitForTimeout(200);
   }
 
+  {
+    const before = failures.length;
+    const plan = await browser.newPage({ viewport: { width: 1180, height: 900 } });
+    await plan.goto(new globalThis.URL("plan-box.html", URL).href, { waitUntil: "load" });
+    await plan.waitForSelector("body[data-ready='true']");
+    const toggle = plan.locator("[data-plan-expand]");
+    await toggle.click();
+    const under = await plan.evaluate(() => document.elementFromPoint(10, 10)?.matches("[data-plan-backdrop]"));
+    if (!under) failures.push("plan box: in full screen, the backdrop must sit over the Approve button");
+    await plan.mouse.click(10, 10);
+    const after = await plan.evaluate(() => ({
+      approvals: document.body.dataset.approvals,
+      expanded: document.querySelector("[data-plan-box]").hasAttribute("data-expanded"),
+      backdrop: !document.querySelector("[data-plan-backdrop]").hidden,
+      focus: document.activeElement?.hasAttribute("data-plan-expand"),
+    }));
+    if (after.approvals !== "0") failures.push("plan box: a click on the full-screen backdrop reached the Approve button");
+    if (after.expanded || after.backdrop) failures.push("plan box: a click on the backdrop should leave full screen");
+    if (!after.focus) failures.push("plan box: leaving full screen should put focus back on its toggle");
+    await plan.close();
+
+    const tl = await browser.newPage({ viewport: { width: 1180, height: 900 } });
+    const decisions = [];
+    tl.on("request", (r) => { if (/plan-stages\/[^/]+\/(approve|reject)/.test(r.url())) decisions.push(r.url()); });
+    await tl.route("**/plan-stages/**/output**", (route) =>
+      route.fulfill({ contentType: "application/json", body: JSON.stringify({ status: "AWAITING_APPROVAL", plan_output: "a: Reading...\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n", outputs: [] }) }));
+    await tl.goto(URL, { waitUntil: "load" });
+    await tl.waitForSelector("body[data-gallery-ready='true']");
+    const card = tl.locator('release-timeline[project="awaiting-plan"]').first();
+    const view = card.locator("button", { hasText: "View plan" }).first();
+    await view.evaluate((b) => { b.closest("details").open = true; });
+    await view.click();
+    const box = card.locator(".pv").first();
+    await box.locator("[data-plan-expand]").click();
+    const covered = await tl.evaluate(() => document.elementFromPoint(10, 10)?.classList.contains("pv-backdrop"));
+    if (!covered) failures.push("timeline plan view: in full screen, the backdrop must cover the page");
+    await tl.mouse.click(10, 10);
+    const closed = await box.evaluate((el) => !el.classList.contains("pv-expanded") && !document.querySelector(".pv-backdrop"));
+    if (!closed) failures.push("timeline plan view: a click on the backdrop should leave full screen");
+    if (decisions.length) failures.push(`timeline plan view: a backdrop click reached ${decisions.join(", ")}`);
+    await tl.close();
+    if (failures.length === before) console.log("  ✓ plan box backdrops catch clicks and close full screen");
+  }
+
   for (const f of FIXTURES) {
     const o = observed[f.key];
     if (!o) { failures.push(`${f.key}: not rendered`); continue; }

@@ -22,7 +22,10 @@ fn stage(kind: StageKind, status: RunStatus) -> Stage {
 fn stage_rows() {
     let actions = |out: &mut String| out.push_str("<form></form>");
     let awaiting = Stage {
-        plan_output: Some("+ table <new>".into()),
+        plan_output: Some(
+            "t.old: Refreshing state... [id=1]\n+ table <new>\nPlan: 1 to add, 0 to change, 1 to destroy.\n"
+                .into(),
+        ),
         error_message: Some("short reason".into()),
         ..stage(StageKind::Plan, RunStatus::AwaitingApproval)
     };
@@ -49,6 +52,14 @@ fn stage_rows() {
         out[0].contains("+ table &lt;new&gt;"),
         "plan output is escaped"
     );
+    assert!(out[0].contains(
+        r#"<span data-plan-action="destroy" class="text-red-700 font-semibold">1 to destroy</span>"#
+    ));
+    assert!(
+        out[0]
+            .contains("<span data-plan-refresh>t.old: Refreshing state... [id=1]\n</span>+ table")
+    );
+    assert!(out[0].contains("Show 1 refresh line"));
     assert!(out[0].contains("<form></form>"));
     assert!(out[0].contains("bg-pink-100 text-pink-800\">prod</span>"));
     assert!(out[1].contains("opacity-50") && out[1].contains("Deploy to"));

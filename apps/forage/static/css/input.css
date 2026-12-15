@@ -318,3 +318,35 @@ svg {
   color: inherit;
   font-weight: 600;
 }
+
+[data-plan-box]:not(:has([data-plan-refresh-toggle]:checked)) [data-plan-refresh] {
+  display: none;
+}
+
+[data-plan-backdrop] {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgb(0 0 0 / 0.55);
+  cursor: default;
+}
+[data-plan-box][data-expanded] {
+  position: fixed;
+  inset: 1.5rem;
+  z-index: 51;
+  margin: 0;
+}
+[data-plan-box][data-expanded] pre {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+@media (max-width: 39.999rem) {
+  [data-plan-box][data-expanded] {
+    inset: 0;
+    border-radius: 0;
+  }
+}
+html:has([data-plan-box][data-expanded]) {
+  overflow: hidden;
+}

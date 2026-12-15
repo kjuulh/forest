@@ -27,6 +27,7 @@ pub struct ReleasePage {
     pub configured_destinations: Vec<ConfiguredDestination>,
     pub has_release_intents: bool,
     pub spec: Option<String>,
+    pub plan_js: String,
 }
 
 pub fn stages_done(stages: &[Stage]) -> usize {
