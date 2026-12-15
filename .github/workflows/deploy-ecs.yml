@@ -6,7 +6,7 @@ on:
       forest_verified_image:
         value: ${{ jobs.deploy.outputs.forest_verified_image }}
     inputs:
-      forest_runtime:
+      runtime:
         type: string
         required: false
       forest_verified_image:
@@ -217,7 +217,7 @@ jobs:
           PREVIOUS_ID: ${{ steps.forest_idle.outputs.previous_deployment }}
           PREVIOUS_DIGEST: ${{ steps.forest_idle.outputs.previous_digest }}
           IMAGE: ${{ inputs.image }}
-          RUNTIME: ${{ inputs.forest_runtime }}
+          RUNTIME: ${{ inputs.runtime }}
         run: python3 scripts/forest_prod_deploy.py promote "$REVISION" "$IMAGE" "$RUNTIME" "$PREVIOUS" "$PREVIOUS_ID" "$PREVIOUS_DIGEST"
 
       - name: Deploy that revision
@@ -236,9 +236,10 @@ jobs:
         if: steps.guard.outputs.deploy == 'true' && !(inputs.environment == 'prod' && inputs.service == 'forest')
         env:
           SERVICE: ${{ inputs.service }}
+          ENVIRONMENT: ${{ inputs.environment }}
           REVISION: ${{ steps.taskdef.outputs.arn }}
           IMAGE: ${{ inputs.image }}
-          RUNTIME: ${{ inputs.forest_runtime }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
           set -euo pipefail
           deadline=$(( $(date +%s) + 25 * 60 ))
@@ -269,8 +270,9 @@ jobs:
               healthy=$(jq --arg p "$primary_id" \
                 '[.tasks[] | select(.startedBy == $p)] | length > 0 and all(.healthStatus == "HEALTHY")' <<<"$tasks")
               old=$(jq --arg p "$primary_id" '[.tasks[] | select(.startedBy != $p) | .taskArn]' <<<"$tasks")
-              # ECS can retain empty DRAINING records after the candidate takes over.
-              if [ "$SERVICE" = forest ] && [ -n "$RUNTIME" ] \
+              # Dev still runs both public readiness checks after this proof.
+              # Empty retired records need not block those checks.
+              if [ "$ENVIRONMENT" = dev ] && [ -n "$RUNTIME" ] \
                 && jq -e --arg rev "$REVISION" '
                   .pendingCount == 0 and .runningCount == .desiredCount
                   and all(.deployments[]; if .status == "PRIMARY" then
@@ -278,14 +280,14 @@ jobs:
                   else .runningCount == 0 and .pendingCount == 0 end)
                 ' <<<"$svc" >/dev/null \
                 && jq -e --arg id "$primary_id" --arg rev "$REVISION" --arg digest "${IMAGE#*@}" \
-                  --arg runtime "$RUNTIME" --argjson desired "$desired" '
+                  --arg runtime "$RUNTIME" --argjson desired "$desired" --arg service "$SERVICE" '
                   (.failures | length) == 0 and (.tasks | length) == $desired
                   and all(.tasks[]; .startedBy == $id and .taskDefinitionArn == $rev
                     and .lastStatus == "RUNNING" and .healthStatus == "HEALTHY"
-                    and ([.containers[] | select(.name == "forest" and .lastStatus == "RUNNING"
+                    and ([.containers[] | select(.name == $service and .lastStatus == "RUNNING"
                          and (.imageDigest == $digest or .imageDigest == $runtime))] | length) == 1)
                 ' <<<"$tasks" >/dev/null; then
-                echo "Forest candidate $primary_id is healthy; remaining ECS deployments are empty"
+                echo "$SERVICE candidate $primary_id is healthy; remaining ECS deployments are empty"
                 exit 0
               fi
               if [ "$healthy" = true ] && [ "$(jq length <<<"$old")" -gt 0 ]; then
@@ -318,7 +320,7 @@ jobs:
         env:
           REVISION: ${{ steps.taskdef.outputs.arn }}
           IMAGE: ${{ inputs.image }}
-          RUNTIME: ${{ inputs.forest_runtime }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
           python3 scripts/forest_prod_deploy.py verify-dev "$REVISION" "$IMAGE" "$RUNTIME"
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"

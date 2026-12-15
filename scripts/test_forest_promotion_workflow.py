@@ -97,8 +97,9 @@ class ForestWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             docker = root / "docker"
-            docker.write_text('#!/bin/bash\nif [[ "$4" == --raw ]]; then echo "{}"; else\n'
-                              'echo "$4" >> "$TAG_LOOKUPS"; echo "$BRANCH_DIGEST"; fi\n')
+            docker.write_text('#!/bin/bash\nif [[ "$4" == --raw ]]; then\n'
+                              '  if [[ "$5" == */forage@* ]]; then echo "$FORAGE_MANIFEST"; else echo "{}"; fi\n'
+                              'else echo "$4" >> "$TAG_LOOKUPS"; echo "$BRANCH_DIGEST"; fi\n')
             docker.chmod(0o700)
             outputs = root / "outputs"
             tag_lookups = root / "tag-lookups"
@@ -115,6 +116,22 @@ class ForestWorkflowTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn(f"forest={IMAGE}@{DIGEST}", outputs.read_text().splitlines())
             self.assertFalse(tag_lookups.exists())
+
+            outputs.unlink()
+            forage_manifest = json.dumps({"manifests": [
+                {"platform": {"os": "linux", "architecture": "amd64"}, "digest": DIGEST},
+                {"platform": {"os": "linux", "architecture": "arm64"}, "digest": RUNTIME},
+            ]})
+            run = bash(script, dict(env, BUILT_FORAGE="true", FORAGE_MANIFEST=forage_manifest))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"forage=ghcr.io/understory-io/forage@{RUNTIME}", outputs.read_text().splitlines())
+            self.assertIn(f"forage_runtime={DIGEST}", outputs.read_text().splitlines())
+
+            outputs.unlink()
+            run = bash(script, dict(env, BUILT_FORAGE="true", FORAGE_MANIFEST='{"manifests":[]}'))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"forage=ghcr.io/understory-io/forage@{RUNTIME}", outputs.read_text().splitlines())
+            self.assertNotIn("forage_runtime=", outputs.read_text())
 
     def test_shared_dev_waiter_accepts_empty_retired_deployments_only_on_candidate(self):
         wait = step(self.deploy, "Wait for the deployment")["run"]
@@ -134,11 +151,33 @@ class ForestWorkflowTests(unittest.TestCase):
             sleep = root / "sleep"
             sleep.write_text("#!/bin/bash\nexit 88\n")
             sleep.chmod(0o700)
-            env = dict(os.environ, AWS_REGION="test", ECS_CLUSTER="test", SERVICE="forest", REVISION="rev",
-                       IMAGE=f"{IMAGE}@{DIGEST}", RUNTIME=RUNTIME, SVC=json.dumps(svc),
-                       TASKS=json.dumps({"tasks": [task], "failures": []}), PATH=f"{root}:{os.environ['PATH']}")
-            healthy = bash(wait, env)
-            self.assertEqual(healthy.returncode, 0, healthy.stderr)
-            self.assertIn("remaining ECS deployments are empty", healthy.stdout)
-            wrong = bash(wait, dict(env, REVISION="other-rev"))
-            self.assertEqual(wrong.returncode, 88, wrong.stderr)
+            env = dict(os.environ, AWS_REGION="test", ECS_CLUSTER="test", ENVIRONMENT="dev", REVISION="rev",
+                       RUNTIME=RUNTIME, SVC=json.dumps(svc), PATH=f"{root}:{os.environ['PATH']}")
+
+            def describe(task):
+                return json.dumps({"tasks": [task], "failures": []})
+
+            for service in ("forest", "forage"):
+                with self.subTest(service=service):
+                    container = dict(task["containers"][0], name=service)
+                    candidate = dict(task, containers=[container])
+                    config = dict(env, SERVICE=service, IMAGE=f"ghcr.io/understory-io/{service}@{DIGEST}",
+                                  TASKS=describe(candidate))
+                    healthy = bash(wait, config)
+                    self.assertEqual(healthy.returncode, 0, healthy.stderr)
+                    self.assertIn("remaining ECS deployments are empty", healthy.stdout)
+                    for reason, override in {
+                        "wrong revision": {"REVISION": "other-rev"},
+                        "wrong runtime": {"TASKS": describe(dict(candidate, containers=[dict(container, imageDigest="wrong")]))},
+                        "unhealthy candidate": {"TASKS": describe(dict(candidate, healthStatus="UNHEALTHY"))},
+                        "unknown runtime": {"RUNTIME": ""},
+                        "retired deployment still pending": {"SVC": json.dumps(dict(svc, deployments=[
+                            svc["deployments"][0], dict(svc["deployments"][1], pendingCount=1),
+                        ]))},
+                    }.items():
+                        with self.subTest(reason=reason):
+                            waiting = bash(wait, dict(config, **override))
+                            self.assertEqual(waiting.returncode, 88, waiting.stderr)
+                    if service == "forage":
+                        prod = bash(wait, dict(config, ENVIRONMENT="prod"))
+                        self.assertEqual(prod.returncode, 88, prod.stderr)

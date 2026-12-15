@@ -648,6 +648,7 @@ jobs:
       forest: ${{ steps.resolve.outputs.forest }}
       forest_runtime: ${{ steps.resolve.outputs.forest_runtime }}
       forage: ${{ steps.resolve.outputs.forage }}
+      forage_runtime: ${{ steps.resolve.outputs.forage_runtime }}
     steps:
       - name: Log in to ghcr
         uses: docker/login-action@v3
@@ -699,18 +700,18 @@ jobs:
             fi
             echo "$service=$image@$digest" >> "$GITHUB_OUTPUT"
             echo "resolved $service -> $digest"
-            if [ "$service" = forest ]; then
-              # ECS can report the platform manifest rather than the index digest.
-              if runtime=$(docker buildx imagetools inspect --raw "$image@$digest" | jq -er --arg digest "$digest" '
-                if has("manifests") then
-                  [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest]
-                  | if length == 1 then .[0] else error("Expected one linux/amd64 Forest manifest") end
-                else $digest end
-                | select(test("^sha256:[0-9a-f]{64}$"))'); then
-                echo "forest_runtime=$runtime" >> "$GITHUB_OUTPUT"
-              else
-                echo "::warning::Could not identify the Forest runtime digest; Forest prod cannot promote"
-              fi
+            # ECS can report the platform manifest rather than the index digest.
+            if runtime=$(docker buildx imagetools inspect --raw "$image@$digest" | jq -er --arg digest "$digest" '
+              if has("manifests") then
+                [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest]
+                | if length == 1 then .[0] else error("Expected one linux/amd64 manifest") end
+              else $digest end
+              | select(test("^sha256:[0-9a-f]{64}$"))'); then
+              echo "${service}_runtime=$runtime" >> "$GITHUB_OUTPUT"
+            elif [ "$service" = forest ]; then
+              echo "::warning::Could not identify the Forest runtime digest; Forest prod cannot promote"
+            else
+              echo "::warning::Could not identify the Forage runtime digest; dev will wait for full ECS convergence"
             fi
           done
 
@@ -731,7 +732,7 @@ jobs:
       role_arn_var: PLATFORM_DEV_DEPLOYMENT_ROLE_ARN
       service: ${{ matrix.service }}
       image: ${{ needs.resolve-images.outputs[matrix.service] }}
-      forest_runtime: ${{ needs.resolve-images.outputs.forest_runtime }}
+      runtime: ${{ needs.resolve-images.outputs[format('{0}_runtime', matrix.service)] }}
     secrets: inherit
 
   verify-dev:
@@ -778,5 +779,5 @@ jobs:
       service: ${{ matrix.service }}
       image: ${{ needs.resolve-images.outputs[matrix.service] }}
       forest_verified_image: ${{ needs.deploy-dev.outputs.forest_verified_image }}
-      forest_runtime: ${{ needs.resolve-images.outputs.forest_runtime }}
+      runtime: ${{ needs.resolve-images.outputs[format('{0}_runtime', matrix.service)] }}
     secrets: inherit
