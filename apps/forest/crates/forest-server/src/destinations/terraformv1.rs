@@ -1264,7 +1264,7 @@ impl Intake {
 
     // Only the owner returning a completed comparison can discharge this lock.
     // A disconnected DB session, an aborted future or watchdog expiry cannot
-    // establish that the sandbox and all its descendants have been reaped.
+    // establish that the job group and its private files are gone.
     pub(crate) async fn release_after_teardown(
         self,
         conn: &mut sqlx::PgConnection,
@@ -1410,7 +1410,7 @@ async fn wait_for_intake_child(
                 Ok::<_, anyhow::Error>(())
             };
             let (status, ()) = tokio::try_join!(crate::release_drain::wait_interruptible(child), read)?;
-            anyhow::ensure!(status.success(), "isolated intake command failed");
+            anyhow::ensure!(status.success(), "intake command failed");
             Ok(())
         } => done,
     };
@@ -1874,7 +1874,7 @@ impl TerraformV1Destination {
         run_intake_child(&mut pin, tx, job, intake.cleared_until, preview.init()).await?;
 
         intake.fence(db, job).await?.commit().await?;
-        let mut command = preview.plan();
+        let mut command = preview.plan()?;
         let purpose = format!("native-preview:{}", job.principal());
         for grant in &intake.grants {
             let secret = self
@@ -1896,11 +1896,10 @@ impl TerraformV1Destination {
             intake.fence(db, job).await?,
             job,
             intake.cleared_until,
-            preview.show(),
+            preview.show()?,
         )
         .await?;
         intake.report = preview.compare(&output)?;
-        drop(preview);
         Ok(())
     }
 
@@ -3434,8 +3433,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires Linux bubblewrap and unprivileged user namespaces"]
-    async fn a_lost_monitor_or_aborted_sandbox_cannot_release_an_unconfirmed_worker(
+    async fn a_lost_monitor_or_aborted_plan_cannot_release_an_unconfirmed_worker(
         db: PgPool,
     ) -> anyhow::Result<()> {
         let (proof, job) = intake_fixture(&db).await?;
@@ -3460,27 +3458,9 @@ mod tests {
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(&mut *monitor)
                 .await?;
-            let mut child = tokio::process::Command::new("/usr/bin/bwrap")
+            let mut child = tokio::process::Command::new("/bin/sh")
                 .env_clear()
-                .args([
-                    "--unshare-all",
-                    "--die-with-parent",
-                    "--ro-bind",
-                    "/usr",
-                    "/usr",
-                    "--symlink",
-                    "usr/lib",
-                    "/lib",
-                    "--symlink",
-                    "usr/lib64",
-                    "/lib64",
-                    "--tmpfs",
-                    "/memory",
-                    "--",
-                    "/usr/bin/sh",
-                    "-ec",
-                    "echo test > /memory/review.tfplan; echo ready; exec /usr/bin/sleep 60",
-                ])
+                .args(["-ec", "echo ready; exec /usr/bin/sleep 60"])
                 .kill_on_drop(true)
                 .stdout(Stdio::piped())
                 .spawn()?;
@@ -3591,6 +3571,7 @@ mod tests {
         );
         assert!(!child.try_wait()?.expect("reaped on expiry").success());
         check_child_lease(&mut conn, &job).await?;
+        proof.check_authority(&mut conn, &job).await?;
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use forest_domain::native_route::Route;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{Approval, Input, digest, sandbox};
+use super::{Approval, Input, digest, worker};
 
 const ROOT: &str = "/usr/local/share/forest";
 
@@ -145,7 +145,7 @@ impl Clearance {
 
 pub(super) fn load(destination: Uuid, policy: &str) -> anyhow::Result<(Approval, DateTime<Utc>)> {
     let read = |dir: &str| {
-        sandbox::operator_file(
+        worker::operator_file(
             &Path::new(ROOT)
                 .join(dir)
                 .join(format!("{destination}.json")),

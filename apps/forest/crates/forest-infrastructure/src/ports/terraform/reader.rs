@@ -72,7 +72,7 @@ pub struct Grant {
     name: String,
     version: i64,
     input: Input,
-    workspace: Weak<sandbox::Workspace>,
+    workspace: Weak<worker::Workspace>,
 }
 
 #[derive(Clone, Copy)]
@@ -128,17 +128,17 @@ impl Grant {
             }
             Input::Stripe(variable) => {
                 // A grant can outlive the preview for settlement checks. Never
-                // retain the volume or write through a reused descriptor.
+                // retain the directory or recreate it after cleanup.
                 let workspace = self
                     .workspace
                     .upgrade()
                     .context("preview workspace closed")?;
                 let file = format!("{variable}.tfvars.json");
-                sandbox::private_file(
+                worker::private_file(
                     &workspace.path().join("inputs").join(&file),
                     &serde_json::to_vec(&BTreeMap::from([(variable, value)]))?,
                 )?;
-                command.arg(format!("-var-file=/inputs/{file}"));
+                command.arg(format!("-var-file=../inputs/{file}"));
             }
         }
         Ok(())
@@ -273,9 +273,7 @@ impl Approval {
 
 mod activation;
 mod inventory;
-mod sandbox;
-
-use sandbox::Phase;
+mod worker;
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -285,8 +283,7 @@ pub struct Preview {
     approval: Approval,
     pub grants: Vec<Grant>,
     engine: OpenTofu,
-    work: Arc<sandbox::Workspace>,
-    providers: PathBuf,
+    work: Arc<worker::Workspace>,
 }
 
 impl Preview {
@@ -299,7 +296,7 @@ impl Preview {
         let policy = request.policy_sha256.to_owned();
         let (approval, expiry) = tokio::task::spawn_blocking(move || {
             let cleared = activation::load(destination, &policy)?;
-            sandbox::check_worker()?;
+            worker::check_worker()?;
             anyhow::Ok(cleared)
         })
         .await??;
@@ -339,8 +336,9 @@ impl Preview {
             None
         };
         tokio::task::spawn_blocking(move || {
-            let work = sandbox::workspace()?;
+            let work = worker::workspace()?;
             approval.stage(&work.path().join("source"), files)?;
+            worker::configure_providers(work.path(), Path::new(worker::PROVIDERS))?;
             ensure!(chrono::Utc::now() < expiry, "preview clearance expired");
             super::module_mirror::stage_modules(&work.path().join("source"), mirror.as_ref())?;
             ensure!(chrono::Utc::now() < expiry, "preview clearance expired");
@@ -355,7 +353,6 @@ impl Preview {
                     grants,
                     engine,
                     work,
-                    providers: PathBuf::from("/usr/local/share/forest/providers"),
                 },
                 expiry,
             ))
@@ -374,22 +371,38 @@ impl Preview {
 
     pub fn stage_snapshot(&self, state_id: &str, state: &str) -> anyhow::Result<()> {
         self.check_snapshot(state_id, state)?;
-        sandbox::private_file(
+        worker::private_file(
             &self.work.path().join("terraform.tfstate"),
             state.as_bytes(),
         )
     }
 
+    // Recheck the disposable inputs after each writer, before the next
+    // handoff. A missing snapshot must not turn into an empty-state plan.
+    fn check_files(&self) -> anyhow::Result<()> {
+        for (path, expected) in [
+            ("terraform.tfstate", &self.approval.state_sha256),
+            (
+                "source/.terraform.lock.hcl",
+                &self.approval.files[".terraform.lock.hcl"],
+            ),
+        ] {
+            let mut hash = Sha256::new();
+            std::io::copy(
+                &mut std::fs::File::open(self.work.path().join(path))?,
+                &mut hash,
+            )?;
+            ensure!(
+                format!("{:x}", hash.finalize()) == *expected,
+                "preview snapshot or provider lock changed"
+            );
+        }
+        Ok(())
+    }
+
     pub fn init(&self) -> Command {
-        let mut cmd = self.command(Phase::Init);
-        cmd.args([
-            "--",
-            "/tofu",
-            "init",
-            "-input=false",
-            "-lock=false",
-            "-lockfile=readonly",
-        ]);
+        let mut cmd = self.work.command(self.engine.executable());
+        cmd.args(["init", "-input=false", "-lock=false", "-lockfile=readonly"]);
         // Only a cleared #476 exception may run the offline mirror installer.
         if self.approval.modules.is_none() {
             cmd.arg("-get=false");
@@ -397,34 +410,40 @@ impl Preview {
         cmd
     }
 
-    pub fn plan(&self) -> Command {
-        let mut cmd = self.command(Phase::Plan);
+    pub fn plan(&self) -> anyhow::Result<Command> {
+        self.check_files()?;
+        let mut cmd = self.work.command(self.engine.executable());
         for (name, value) in &self.approval.inputs {
             cmd.env(format!("TF_VAR_{name}"), value);
         }
         cmd.env("TF_VAR_forest_role_arn", self.approval.role_arn());
         cmd.args([
-            "--",
-            "/tofu",
             "plan",
             "-input=false",
             "-refresh=true",
             "-lock=false",
-            "-out=/memory/review.tfplan",
+            "-out=../review.tfplan",
         ]);
-        cmd
+        Ok(cmd)
     }
 
     /// Inspection is a separate child: the server must fence it just like plan.
-    pub fn show(&self) -> Command {
-        let mut cmd = self.command(Phase::Show);
-        cmd.args(["--", "/tofu", "show", "-json", "/memory/review.tfplan"])
+    pub fn show(&self) -> anyhow::Result<Command> {
+        self.check_files()?;
+        std::fs::remove_dir_all(self.work.path().join("inputs"))?;
+        let mut cmd = self.work.command(self.engine.executable());
+        cmd.args(["show", "-json", "../review.tfplan"])
             .stdout(Stdio::piped());
-        cmd
+        Ok(cmd)
     }
 
-    pub fn compare(&self, output: &[u8]) -> anyhow::Result<String> {
-        self.approval.compare(output)
+    /// The caller can only settle a successful comparison after teardown.
+    pub fn compare(self, output: &[u8]) -> anyhow::Result<String> {
+        let report = self.approval.compare(output)?;
+        Arc::try_unwrap(self.work)
+            .map_err(|_| anyhow::anyhow!("preview workspace still in use"))?
+            .close()?;
+        Ok(report)
     }
 }
 
@@ -693,47 +712,104 @@ locals {
             staged,
             config.replace(
                 "backend \"http\" {\n    # defaults from the caller\n  }",
-                "backend \"local\" { path = \"/memory/terraform.tfstate\" }"
+                "backend \"local\" { path = \"../terraform.tfstate\" }"
             )
         );
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires Linux bubblewrap and unprivileged user namespaces"]
-    async fn cancellation_removes_the_entire_workspace_including_staged_state() {
-        let work = sandbox::workspace().unwrap();
-        let dir = work.path().to_owned();
-        let (ready, staged) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            sandbox::private_file(&work.path().join("terraform.tfstate"), b"reviewed").unwrap();
-            ready.send(()).unwrap();
-            std::future::pending::<()>().await;
-        });
-        staged.await.unwrap();
-        assert!(dir.join("terraform.tfstate").is_file());
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(!dir.exists());
+    #[test]
+    fn losing_the_snapshot_or_changing_the_provider_lock_blocks_the_next_command() {
+        let work = worker::workspace().unwrap();
+        let mut approval = approval();
+        let files = files(&mut approval, ROOT_CONFIG);
+        approval.stage(&work.path().join("source"), files).unwrap();
+        let preview = Preview {
+            approval,
+            grants: Vec::new(),
+            engine: OpenTofu {
+                executable: "/usr/bin/tofu".into(),
+                identity: "test".into(),
+            },
+            work,
+        };
+        assert!(preview.plan().is_err());
+        preview.stage_snapshot("dev.example", "reviewed").unwrap();
+        std::fs::write(
+            preview.work.path().join("source/.terraform.lock.hcl"),
+            "# changed",
+        )
+        .unwrap();
+        assert!(preview.plan().is_err());
+        assert!(preview.show().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_matching_plan_cannot_succeed_while_the_private_workspace_is_in_use() {
+        let work = worker::workspace().unwrap();
+        let preview = Preview {
+            approval: approval(),
+            grants: Vec::new(),
+            engine: OpenTofu {
+                executable: "/usr/bin/tofu".into(),
+                identity: "test".into(),
+            },
+            work: Arc::clone(&work),
+        };
+        let report = report().to_string();
+        let error = preview.compare(report.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("workspace still in use"));
+        assert!(!error.to_string().contains("must-not-appear"));
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "requires Linux bubblewrap and FOREST_TEST_OPENTOFU pointing at OpenTofu 1.13.11"]
-    async fn isolated_tofu_returns_only_the_matching_baseline_and_drops_the_private_plan() {
+    async fn cancellation_stops_provider_descendants_and_removes_the_workspace() {
+        use tokio::io::AsyncReadExt;
+
+        let work = worker::workspace().unwrap();
+        let dir = work.path().to_owned();
+        std::fs::create_dir(dir.join("source")).unwrap();
+        worker::private_file(&dir.join("terraform.tfstate"), b"reviewed").unwrap();
+        let mut child = work
+            .command(Path::new("/bin/sh"))
+            .args(["-ec", "sleep 30 & echo ready; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut ready = [0; 6];
+        out.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready\n");
+        let task = tokio::spawn(async move {
+            let result = child.wait().await;
+            drop(work);
+            result
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(3), out.read(&mut ready))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eof, 0);
+        assert!(!dir.try_exists().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "set FOREST_TEST_OPENTOFU to OpenTofu 1.13.11"]
+    async fn tofu_returns_only_the_matching_baseline_after_removing_the_private_plan() {
         use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
 
-        // Observe the descriptor table immediately before the real init, plan
-        // and show. Expose only the executable, not its host directory.
         let sentinel = super::super::sentinel();
         let fixture = tempfile::tempdir().unwrap();
         let providers = fixture.path().join("providers");
         std::fs::create_dir(&providers).unwrap();
-        let tofu = std::env::var_os("FOREST_TEST_OPENTOFU").unwrap();
-        let real = providers.join("tofu");
-        if std::fs::hard_link(std::fs::canonicalize(&tofu).unwrap(), &real).is_err() {
-            std::fs::copy(tofu, &real).unwrap();
-        }
+        let real = fixture.path().join("tofu");
+        std::os::unix::fs::symlink(std::env::var_os("FOREST_TEST_OPENTOFU").unwrap(), &real)
+            .unwrap();
         let wrapper = fixture.path().join("check-fd");
         std::fs::write(
             &wrapper,
@@ -741,21 +817,29 @@ locals {
                 r#"#!/bin/sh
 set -e
 [ ! -e /proc/self/fd/{} ]
+[ -z "$FOREST_TEST_OPENTOFU$TF_HTTP_PASSWORD$TF_HTTP_USERNAME$TF_PLUGIN_CACHE_DIR" ]
 [ -z "$TF_VAR_stripe_es_admin_api_key" ]
+[ "$HOME" = "$(dirname "$PWD")/home" ]
+[ "$TMPDIR" = "$(dirname "$PWD")/tmp" ]
 if [ "$1" = plan ]; then
-    [ -r /inputs/stripe_es_admin_api_key.tfvars.json ]
-    [ ! -w /inputs/stripe_es_admin_api_key.tfvars.json ]
+    [ "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" = test:sample ]
+    [ "$(stat -c %a ../inputs/stripe_es_admin_api_key.tfvars.json)" = 600 ]
 else
-    [ ! -e /inputs ]
+    [ -z "$AWS_ACCESS_KEY_ID$AWS_SECRET_ACCESS_KEY$TF_VAR_forest_role_arn" ]
+    [ ! -e ../inputs/stripe_es_admin_api_key.tfvars.json ]
 fi
-exec /providers/tofu "$@"
+exec "$(dirname "$0")/tofu" "$@"
 "#,
                 sentinel.as_raw_fd()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let work = sandbox::workspace().unwrap();
+        let work = worker::workspace().unwrap();
+        assert_eq!(
+            work.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let mut approval = approval();
         let source = work.path().join("source");
         let config = format!(
@@ -763,6 +847,7 @@ exec /providers/tofu "$@"
         );
         let input = files(&mut approval, &config);
         approval.stage(&source, input).unwrap();
+        worker::configure_providers(work.path(), &providers).unwrap();
         let name = "forest-stripe-es-example-dev-plan";
         approval.versions.insert(name.into(), 2);
         let stripe = Grant {
@@ -791,7 +876,6 @@ exec /providers/tofu "$@"
                 executable: wrapper,
                 identity: "test".into(),
             },
-            providers,
             work,
         };
         let dir = p.work.path().to_owned();
@@ -807,7 +891,20 @@ exec /providers/tofu "$@"
                 .unwrap()
                 .success()
         );
-        let mut plan = p.plan();
+        let mut plan = p.plan().unwrap();
+        let aws = Grant {
+            organisation: p.approval.organisation.clone(),
+            destination: p.approval.destination.clone(),
+            name: "forest-iac-example-dev-plan".into(),
+            version: 1,
+            input: Input::Aws,
+            workspace: Weak::new(),
+        };
+        aws.inject(
+            &mut plan,
+            r#"{"access_key_id":"test","secret_access_key":"sample"}"#,
+        )
+        .unwrap();
         let value = "synthetic-\"input\nmust-not-appear";
         stripe.inject(&mut plan, value).unwrap();
         assert!(stripe.inject(&mut plan, "replacement").is_err());
@@ -825,17 +922,17 @@ exec /providers/tofu "$@"
                 .success()
         );
         drop(plan);
-        let shown = p.show().output().await.unwrap();
+        assert!(dir.join("review.tfplan").is_file());
+        let shown = p.show().unwrap().output().await.unwrap();
         assert!(shown.status.success());
-        let output = p.compare(&shown.stdout).unwrap();
-        assert!(output.contains("terraform_data.example"));
-        assert!(!output.contains("must-not-appear"));
         assert_eq!(
             std::fs::read_to_string(dir.join("terraform.tfstate")).unwrap(),
             state
         );
-        drop(p);
-        assert!(!dir.exists());
+        let output = p.compare(&shown.stdout).unwrap();
+        assert!(output.contains("terraform_data.example"));
+        assert!(!output.contains("must-not-appear"));
+        assert!(!dir.try_exists().unwrap());
         assert!(stripe.inject(&mut Command::new("unused"), value).is_err());
     }
 }
