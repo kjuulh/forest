@@ -847,7 +847,7 @@ impl ShowOutput {
             })
             .collect();
 
-        let destinations: Vec<DestView> = intent_state
+        let steps: Vec<&forest_grpc_interface::ReleaseStepState> = intent_state
             .steps
             .iter()
             .filter(|s| {
@@ -855,6 +855,9 @@ impl ShowOutput {
                     .map(|sf| s.stage_id.as_deref() == Some(sf))
                     .unwrap_or(true)
             })
+            .collect();
+        let destinations: Vec<DestView> = latest_step_per_destination(&steps)
+            .into_iter()
             .map(|s| DestView {
                 destination: s.destination_name.clone(),
                 environment: s.environment.clone(),
@@ -1056,11 +1059,43 @@ fn render_logs_only(plan_outputs: &[PlanView], log_buffers: &BTreeMap<String, Ve
     }
 }
 
+/// One row per destination, chosen the way Forage's release page chooses it: the page and this
+/// command must not disagree about a destination's state, so a step that was assigned but never
+/// started counts by its assignment and equal times keep the first the server sent.
+fn latest_step_per_destination<'a>(
+    steps: &[&'a forest_grpc_interface::ReleaseStepState],
+) -> Vec<&'a forest_grpc_interface::ReleaseStepState> {
+    fn recency(s: &forest_grpc_interface::ReleaseStepState) -> &str {
+        s.completed_at
+            .as_deref()
+            .or(s.started_at.as_deref())
+            .or(s.assigned_at.as_deref())
+            .or(s.queued_at.as_deref())
+            .unwrap_or("")
+    }
+    let mut latest: Vec<&'a forest_grpc_interface::ReleaseStepState> = Vec::new();
+    for &step in steps {
+        match latest.iter_mut().find(|l| {
+            l.environment == step.environment && l.destination_name == step.destination_name
+        }) {
+            Some(l) if recency(step) > recency(l) => *l = step,
+            Some(_) => {}
+            None => latest.push(step),
+        }
+    }
+    latest
+}
+
 fn render_destination(out: &mut String, d: &DestView) {
     use std::fmt::Write;
+    let stage = d
+        .stage_id
+        .as_deref()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "  {icon} [{env}] {dest} [{status}]",
+        "  {icon} [{env}] {dest} [{status}]{stage}",
         icon = stage_icon(&d.status),
         env = d.environment,
         dest = d.destination,
@@ -1407,6 +1442,237 @@ mod tests {
             interruptions: Vec::new(),
             signals,
         }
+    }
+
+    fn step(
+        stage: &str,
+        status: &str,
+        completed_at: &str,
+    ) -> forest_grpc_interface::ReleaseStepState {
+        forest_grpc_interface::ReleaseStepState {
+            completed_at: Some(completed_at.into()),
+            ..unstarted(stage, status)
+        }
+    }
+
+    /// A step the server has not completed, started or assigned.
+    fn unstarted(stage: &str, status: &str) -> forest_grpc_interface::ReleaseStepState {
+        forest_grpc_interface::ReleaseStepState {
+            stage_id: Some(stage.into()),
+            destination_name: "dash0".into(),
+            environment: "prod".into(),
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    fn a_stage(
+        stage_id: &str,
+        status: forest_grpc_interface::PipelineRunStageStatus,
+    ) -> forest_grpc_interface::PipelineStageState {
+        forest_grpc_interface::PipelineStageState {
+            stage_id: stage_id.into(),
+            stage_type: forest_grpc_interface::PipelineRunStageType::Deploy as i32,
+            status: status as i32,
+            ..Default::default()
+        }
+    }
+
+    /// The rows `release show` would print for these steps and stages.
+    fn output_of(
+        steps: Vec<forest_grpc_interface::ReleaseStepState>,
+        stages: Vec<forest_grpc_interface::PipelineStageState>,
+        stages_filter: Option<&str>,
+    ) -> ShowOutput {
+        let mut out = ShowOutput {
+            slug: "comfortingly-worthy-groundhog".into(),
+            release_intent_id: "3f2a9c1b-0000-4000-8000-000000000001".into(),
+            artifact_id: String::new(),
+            project: "understory/crowdin-sync".into(),
+            created_at: String::new(),
+            title: String::new(),
+            description: None,
+            actor: ActorRef {
+                user: None,
+                email: None,
+                source_type: None,
+                run_url: None,
+            },
+            source: SourceRef {
+                commit_sha: None,
+                branch: None,
+                repo_url: None,
+                version: None,
+            },
+            stages: Vec::new(),
+            destinations: Vec::new(),
+            plan_outputs: Vec::new(),
+            logs: Vec::new(),
+            awaiting_approval: Vec::new(),
+            in_progress: false,
+            verbose: false,
+        };
+        out.attach_state(
+            &forest_grpc_interface::ReleaseIntentState {
+                stages,
+                steps,
+                ..Default::default()
+            },
+            &BTreeMap::new(),
+            stages_filter,
+        );
+        out
+    }
+
+    fn shown(out: &ShowOutput) -> Vec<(&str, &str, Option<&str>)> {
+        out.destinations
+            .iter()
+            .map(|d| {
+                (
+                    d.destination.as_str(),
+                    d.status.as_str(),
+                    d.stage_id.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    fn shown_stages(out: &ShowOutput) -> Vec<&str> {
+        out.stages.iter().map(|s| s.stage_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_destination_planned_then_applied_shows_once_with_the_apply_result() {
+        let plan = step("plan-prod", "SUCCEEDED", "2026-12-09T11:03:50+00:00");
+        let deploy = step("deploy-prod", "FAILED", "2026-12-09T11:29:35+00:00");
+        let other = forest_grpc_interface::ReleaseStepState {
+            destination_name: "dash0-dev".into(),
+            ..plan.clone()
+        };
+
+        for steps in [
+            vec![plan.clone(), deploy.clone(), other.clone()],
+            vec![deploy, plan, other],
+        ] {
+            let out = output_of(steps, Vec::new(), None);
+            assert_eq!(
+                shown(&out),
+                [
+                    ("dash0", "FAILED", Some("deploy-prod")),
+                    ("dash0-dev", "SUCCEEDED", Some("plan-prod")),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_stage_filter_picks_the_earlier_step_before_the_collapse() {
+        let plan = step("plan-prod", "SUCCEEDED", "2026-12-09T11:03:50+00:00");
+        let deploy = step("deploy-prod", "FAILED", "2026-12-09T11:29:35+00:00");
+        let stages = vec![
+            a_stage(
+                "plan-prod",
+                forest_grpc_interface::PipelineRunStageStatus::Succeeded,
+            ),
+            a_stage(
+                "deploy-prod",
+                forest_grpc_interface::PipelineRunStageStatus::Failed,
+            ),
+        ];
+
+        let all = output_of(vec![plan.clone(), deploy.clone()], stages.clone(), None);
+        assert_eq!(shown(&all), [("dash0", "FAILED", Some("deploy-prod"))]);
+        assert_eq!(shown_stages(&all), ["plan-prod", "deploy-prod"]);
+
+        let plan_only = output_of(vec![plan, deploy], stages, Some("plan-prod"));
+        assert_eq!(
+            shown(&plan_only),
+            [("dash0", "SUCCEEDED", Some("plan-prod"))]
+        );
+        assert_eq!(shown_stages(&plan_only), ["plan-prod"]);
+    }
+
+    #[test]
+    fn equal_or_missing_times_keep_the_first_step_the_server_sent() {
+        let plan = step("plan-prod", "SUCCEEDED", "2026-12-09T11:03:50+00:00");
+        let same_moment = step("deploy-prod", "FAILED", "2026-12-09T11:03:50+00:00");
+        assert_eq!(
+            shown(&output_of(
+                vec![plan.clone(), same_moment.clone()],
+                Vec::new(),
+                None
+            )),
+            [("dash0", "SUCCEEDED", Some("plan-prod"))]
+        );
+        assert_eq!(
+            shown(&output_of(vec![same_moment, plan], Vec::new(), None)),
+            [("dash0", "FAILED", Some("deploy-prod"))]
+        );
+
+        let undated_plan = unstarted("plan-prod", "SUCCEEDED");
+        let undated_deploy = unstarted("deploy-prod", "FAILED");
+        assert_eq!(
+            shown(&output_of(
+                vec![undated_plan.clone(), undated_deploy.clone()],
+                Vec::new(),
+                None
+            )),
+            [("dash0", "SUCCEEDED", Some("plan-prod"))]
+        );
+        assert_eq!(
+            shown(&output_of(
+                vec![undated_deploy, undated_plan],
+                Vec::new(),
+                None
+            )),
+            [("dash0", "FAILED", Some("deploy-prod"))]
+        );
+    }
+
+    #[test]
+    fn a_step_assigned_but_never_started_is_ordered_by_its_assignment() {
+        let assigned = forest_grpc_interface::ReleaseStepState {
+            queued_at: Some("2026-12-09T11:02:14+00:00".into()),
+            assigned_at: Some("2026-12-09T11:02:30+00:00".into()),
+            ..unstarted("deploy-prod", "QUEUED")
+        };
+        let finished_first = step("plan-prod", "SUCCEEDED", "2026-12-09T11:02:20+00:00");
+
+        for steps in [
+            vec![finished_first.clone(), assigned.clone()],
+            vec![assigned.clone(), finished_first],
+        ] {
+            let out = output_of(steps, Vec::new(), None);
+            assert_eq!(shown(&out), [("dash0", "QUEUED", Some("deploy-prod"))]);
+        }
+
+        let queued_only = forest_grpc_interface::ReleaseStepState {
+            queued_at: Some("2026-12-09T11:02:14+00:00".into()),
+            ..assigned
+        };
+        let out = output_of(
+            vec![unstarted("deploy-prod", "FAILED"), queued_only.clone()],
+            Vec::new(),
+            None,
+        );
+        assert_eq!(shown(&out), [("dash0", "QUEUED", Some("deploy-prod"))]);
+    }
+
+    #[test]
+    fn a_destination_row_names_the_stage_it_shows() {
+        let mut out = String::new();
+        render_destination(
+            &mut out,
+            &DestView {
+                status: "FAILED".into(),
+                stage_id: Some("deploy-prod".into()),
+                ..succeeded_destination(Vec::new())
+            },
+        );
+        assert_eq!(
+            out.lines().next(),
+            Some("  ✗ [prod] flux-prod [FAILED] (deploy-prod)")
+        );
     }
 
     #[test]

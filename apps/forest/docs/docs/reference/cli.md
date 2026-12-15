@@ -345,6 +345,13 @@ attempts for the organisation.
 With a scoped OAuth token, update the server before updating the CLI: older
 servers deny the new read method before they can report it as unsupported.
 
+Under `destinations:` each destination appears once, with the result of the stage that ran last
+and that stage's name, for example `✗ [prod] dash0 [FAILED] (deploy-prod)`. Earlier stages, such as
+the plan, are under `stages:`. `--format json` keeps its schema and each row's `stage_id` and drops
+the earlier rows with the rest, so a script that counted a plan row and a deploy row for one
+destination now counts one; `--stage <STAGE>` selects that stage's steps before the collapse, which
+is how to read the plan row of a destination that has since been deployed.
+
 ---
 
 ## `forest project`
