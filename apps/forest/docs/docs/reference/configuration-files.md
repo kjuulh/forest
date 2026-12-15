@@ -165,6 +165,17 @@ The `FOREST_SECRETS_*` variables configure the [organisation secret store](organ
 
 `FOREST_RUNNER_TOKEN` is the token a remote `forest-runner` must present to register (the runner reads the same variable). A runner receives release tokens and destination credentials for every organisation, so the server refuses every registration while it is unset, and releases run in-process (unless `FOREST_DISABLE_IN_PROCESS=true`, in which case they wait for a runner that cannot register). Give the runner the token through the environment, not `--runner-token`, and use a TLS `FOREST_SERVER_ADDR`: the token travels as a bearer header.
 
+### Restrict a destination to one release project
+
+Set `forest_release_project_id` in destination metadata to a canonical project UUID
+from `forest project id -o ORG -p PROJECT`. Omit it for a shared destination.
+Forest excludes other projects before matching names, regular expressions or
+pipeline environments. Naming a destination explicitly cannot override this.
+Dispatch rechecks queued work, including retries, and drift checks use the same
+restriction. The key is consumed by Forest, not sent to runners. It does not
+grant access, change past releases, move state or replace secret policies.
+An engine version binding by itself does **not** scope a destination.
+
 ### Embedded Terraform runner
 
 After v0.3.21, `forest/terraform@1` destination metadata accepts

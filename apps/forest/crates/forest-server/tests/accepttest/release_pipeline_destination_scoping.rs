@@ -98,6 +98,7 @@ async fn run_typed_stage(
     let org = format!("test-org-{suffix}");
     let target = format!("target-{suffix}");
     let neighbour = format!("neighbour-{suffix}");
+    let scoped = format!("target-{suffix}-prod");
 
     let given = given
         .a_registered_user()
@@ -109,7 +110,13 @@ async fn run_typed_stage(
         .a_destination_of_type(&target, stage_env, types.0)
         .await
         .a_destination_of_type(&neighbour, stage_env, types.1)
+        .await
+        .a_destination_of_type(&scoped, stage_env, types.0)
         .await;
+    // A third destination of the same kind and name prefix is private
+    // to another project, even with no declaration or a wildcard.
+    sqlx::query("UPDATE destinations SET metadata=metadata || jsonb_build_object('forest_release_project_id',gen_random_uuid()) WHERE organisation=$1 AND name=$2")
+        .bind(&org).bind(&scoped).execute(&given.fixture().db).await?;
 
     let given = match declare_for {
         Some((env, declarations)) => {
@@ -206,6 +213,10 @@ async fn run_typed_stage(
 
     let mut scheduled: Vec<String> = rows.into_iter().map(|r| r.name).collect();
     scheduled.sort();
+    assert!(
+        !scheduled.contains(&scoped),
+        "cross-project fan-out: {scheduled:?}"
+    );
 
     let state = sqlx::query!(
         "SELECT stage_states FROM release_intents WHERE id = $1",

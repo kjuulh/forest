@@ -3,6 +3,25 @@ use forest_domain::direct_route::{
     self, DeploymentItem, SelectionNotice, selects, widened_by_new_destination,
 };
 
+pub(crate) const RELEASE_PROJECT: &str = "forest_release_project_id";
+
+/// Routing metadata belongs to the server. Check the current value again
+/// before handing anything to a runner, including previously queued work.
+pub(crate) fn scope_for_execution(
+    dest: &mut forest_models::Destination,
+    project: uuid::Uuid,
+) -> Result<(), &'static str> {
+    if let Some(owner) = dest.metadata.remove(RELEASE_PROJECT)
+        && project
+            .hyphenated()
+            .encode_lower(&mut uuid::Uuid::encode_buffer())
+            != owner.as_str()
+    {
+        return Err("destination is scoped to a different project");
+    }
+    Ok(())
+}
+
 const ITEM_RECORD_SUFFIX: &str = "forest/config.json";
 
 const MAX_SERIALIZED_BYTES: usize = 256 * 1024;
@@ -86,6 +105,7 @@ pub async fn projects_widened_by(
     organisation: &str,
     environment: &str,
     destination_type: &str,
+    release_project: Option<uuid::Uuid>,
 ) -> anyhow::Result<Vec<String>> {
     let rows = sqlx::query!(
         r#"
@@ -95,6 +115,7 @@ pub async fn projects_widened_by(
         FROM projects p
         JOIN annotations a ON a.project_id = p.id
         WHERE p.organisation = $1
+          AND ($3::uuid IS NULL OR p.id = $3)
           AND EXISTS (
             SELECT 1
             FROM release_states rs
@@ -107,6 +128,7 @@ pub async fn projects_widened_by(
         "#,
         organisation,
         environment,
+        release_project,
     )
     .fetch_all(db)
     .await

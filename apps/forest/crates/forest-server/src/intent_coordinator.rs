@@ -1250,7 +1250,9 @@ async fn resolve_stage_destinations(
          JOIN projects p ON p.id = $2
          WHERE e.name = $1
            AND e.organisation = p.organisation
-           AND d.organisation = p.organisation"#,
+           AND d.organisation = p.organisation
+           AND (NOT (d.metadata ? 'forest_release_project_id')
+                OR d.metadata->>'forest_release_project_id' = p.id::text)"#,
         environment,
         project_id,
     )

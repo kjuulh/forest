@@ -76,6 +76,8 @@ pub(crate) async fn check_drift(
                 .get(&row.destination_id)
                 .await?
                 .context("destination no longer exists")?;
+            crate::services::destination_selector::scope_for_execution(&mut dest, project_id)
+                .map_err(anyhow::Error::msg)?;
             let Some(svc) = services.get_destination(
                 &dest.destination_type.organisation,
                 &dest.destination_type.name,

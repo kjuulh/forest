@@ -249,14 +249,20 @@ async fn claimed_job(f: &Fixture) -> (Uuid, JobScope) {
     .unwrap();
     let release = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO release_states
+        "WITH e AS (
+             INSERT INTO environments(organisation,name) VALUES($4,'dev') RETURNING id
+         ), d AS (
+             INSERT INTO destinations(name,environment,organisation,type_organisation,type_name,type_version,metadata,environment_id)
+             SELECT $4,'dev',$4,'forest','noop',1,'{}',id FROM e RETURNING id
+         )
+         INSERT INTO release_states
              (release_id, release_intent_id, project_id, destination_id, artifact_id, status)
-         VALUES ($1, $2, $3, $4, $5, 'QUEUED')",
+         SELECT $1, $2, $3, id, $5, 'QUEUED' FROM d",
     )
     .bind(release)
     .bind(intent)
     .bind(project)
-    .bind(Uuid::new_v4())
+    .bind(&org)
     .bind(Uuid::new_v4())
     .execute(&f.db)
     .await

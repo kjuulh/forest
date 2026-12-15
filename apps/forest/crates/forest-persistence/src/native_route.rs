@@ -3,6 +3,37 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+/// Call after locking the queued release. Hold the destination through commit
+/// so an ownership edit cannot land between validation and assignment.
+pub async fn can_assign(
+    conn: &mut PgConnection,
+    destination: Uuid,
+    project: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT true FROM destinations
+         WHERE id = $1 AND (NOT (metadata ? 'forest_release_project_id')
+                             OR metadata->>'forest_release_project_id' = $2::uuid::text)
+         FOR SHARE",
+    )
+    .bind(destination)
+    .bind(project)
+    .fetch_optional(conn)
+    .await
+    .map(|row| row.unwrap_or(false))
+}
+
+/// A scheduler refusal must not fail work already claimed by another replica.
+pub async fn lock_queued(conn: &mut PgConnection, release: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT true FROM release_states WHERE release_id = $1 AND status = 'QUEUED' FOR UPDATE",
+    )
+    .bind(release)
+    .fetch_optional(conn)
+    .await
+    .map(|row| row.unwrap_or(false))
+}
+
 #[derive(sqlx::FromRow)]
 pub struct Authority {
     pub organisation: String,
@@ -45,6 +76,8 @@ pub async fn authority(
          JOIN release_pipelines rp ON rp.project_id = p.id AND rp.name = d.name AND rp.enabled
          WHERE p.id = $4
            AND d.type_organisation = 'forest' AND d.type_name = 'terraform' AND d.type_version = 1
+           AND (NOT (d.metadata ? 'forest_release_project_id')
+                OR d.metadata->>'forest_release_project_id' = p.id::text)
            AND NOT EXISTS (SELECT 1 FROM annotations other WHERE other.artifact_id = $2 AND other.id <> a.id)
            AND NOT EXISTS (
                SELECT 1 FROM release_pipelines other CROSS JOIN LATERAL jsonb_each(other.stages) node

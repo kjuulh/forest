@@ -26,7 +26,8 @@ use crate::{
         notification_registry::{NotificationRegistry, NotificationRegistryState},
         policy::{PolicyRegistry, PolicyRegistryState, PolicyType},
         release_event_store::{
-            EventPayload, ReleaseEventStore, ReleaseEventStoreState, ReleaseEventType,
+            DestinationUnavailable, EventPayload, InvalidTransition, ReleaseEventStore,
+            ReleaseEventStoreState, ReleaseEventType,
         },
         release_finalizer,
         release_jobs::{
@@ -140,17 +141,8 @@ struct DispatchTarget {
 impl SchedulerInner {
     async fn reject_queued(&self, release_id: Uuid, reason: String) -> anyhow::Result<()> {
         self.release_event_store
-            .emit_event(
-                release_id,
-                ReleaseEventType::Failed,
-                EventPayload {
-                    error_message: Some(reason),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
-        Ok(())
+            .reject_queued(release_id, reason)
+            .await
     }
 
     // Revalidate the queued work, including retries, before either executor
@@ -183,7 +175,15 @@ impl SchedulerInner {
                 return Ok(None);
             }
         };
-        let destination = target.context("failed to find a destination")?;
+        let mut destination = target.context("failed to find a destination")?;
+        if let Err(reason) = crate::services::destination_selector::scope_for_execution(
+            &mut destination,
+            release.project_id,
+        ) {
+            self.reject_queued(release.release_id, reason.to_owned())
+                .await?;
+            return Ok(None);
+        }
         let retry = match self.release_jobs_mode {
             ReleaseJobsMode::On => self.release_jobs.retry_attempt(release.release_id).await?,
             ReleaseJobsMode::Off => None,
@@ -209,7 +209,38 @@ impl SchedulerInner {
         }))
     }
 
+    async fn assign_without_job(&self, release_id: Uuid, runner: String) -> anyhow::Result<bool> {
+        match self
+            .release_event_store
+            .emit_event(
+                release_id,
+                ReleaseEventType::Assigned,
+                EventPayload {
+                    runner_id: Some(runner),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(error) if error.is::<InvalidTransition>() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn handle_release(&self, release_id: Uuid) -> anyhow::Result<()> {
+        match self.try_dispatch(release_id).await {
+            Err(error) if error.is::<DestinationUnavailable>() => {
+                // Both the legacy assignment and the leased job have rolled
+                // back. Fail only if this release is still in the queue.
+                self.reject_queued(release_id, error.to_string()).await
+            }
+            result => result,
+        }
+    }
+
+    async fn try_dispatch(&self, release_id: Uuid) -> anyhow::Result<()> {
         if let Err(closed) = self.drain.accepting_work() {
             tracing::info!(%release_id, "{closed} — leaving release queued for another replica");
             return Ok(());
@@ -392,20 +423,10 @@ impl SchedulerInner {
             && let Some((runner_id, work_sender)) =
                 self.runner_manager.try_assign(&dest_index).await
         {
-            if let Err(e) = self
-                .release_event_store
-                .emit_event(
-                    release_id,
-                    ReleaseEventType::Assigned,
-                    EventPayload {
-                        runner_id: Some(runner_id.clone()),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
+            if !self
+                .assign_without_job(release_id, runner_id.clone())
+                .await?
             {
-                tracing::debug!(%release_id, "skipping release (already transitioned): {e}");
                 return Ok(());
             }
 
@@ -586,20 +607,10 @@ impl SchedulerInner {
                 }
             }
             ReleaseJobsMode::Off => {
-                if let Err(e) = self
-                    .release_event_store
-                    .emit_event(
-                        release_id,
-                        ReleaseEventType::Assigned,
-                        EventPayload {
-                            runner_id: Some("in-process".into()),
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .await
+                if !self
+                    .assign_without_job(release_id, "in-process".into())
+                    .await?
                 {
-                    tracing::debug!(%release_id, "skipping release (already transitioned): {e}");
                     return Ok(());
                 }
 

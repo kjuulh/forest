@@ -62,6 +62,29 @@ async fn require_admin_for_restricted_secrets(
         })
 }
 
+fn release_project(
+    metadata: &std::collections::HashMap<String, String>,
+) -> Result<Option<uuid::Uuid>, tonic::Status> {
+    let Some(value) = metadata.get(crate::services::destination_selector::RELEASE_PROJECT) else {
+        return Ok(None);
+    };
+    uuid::Uuid::parse_str(value)
+        .ok()
+        .filter(|id| {
+            !id.is_nil()
+                && id
+                    .hyphenated()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer())
+                    == value.as_str()
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            tonic::Status::invalid_argument(
+                "forest_release_project_id requires a canonical project UUID",
+            )
+        })
+}
+
 #[async_trait::async_trait]
 impl DestinationService for DestinationServer {
     async fn create_destination(
@@ -97,6 +120,7 @@ impl DestinationService for DestinationServer {
         require_admin_for_restricted_secrets(&self.state, &actor, &req.organisation, &req.metadata)
             .await?;
 
+        let owner = release_project(&req.metadata)?;
         let dest_type: forest_models::DestinationType = req
             .r#type
             .context("destination type is required")
@@ -148,6 +172,7 @@ impl DestinationService for DestinationServer {
             &req.organisation,
             &req.environment,
             &dest_type.qualified(),
+            owner,
         )
         .await
         {
@@ -188,6 +213,7 @@ impl DestinationService for DestinationServer {
             &req.name,
             &req.metadata,
         );
+        release_project(&req.metadata)?;
         let changes_metadata = !(req.merge_metadata && req.metadata.is_empty());
         if changes_metadata || req.set_sensitive_keys {
             let existing = self

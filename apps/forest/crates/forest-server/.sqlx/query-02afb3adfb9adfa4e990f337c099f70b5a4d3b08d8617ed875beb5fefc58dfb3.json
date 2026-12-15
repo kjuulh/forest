@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT DISTINCT d.id, d.name, d.environment,\n                   d.type_organisation || '/' || d.type_name || '@' || d.type_version\n                       AS \"destination_type!\"\n            FROM destinations d\n            LEFT JOIN environments e ON d.environment_id = e.id\n            WHERE d.organisation = $3\n              AND CASE WHEN $4::bool\n                       THEN d.name = ANY($1)\n                       ELSE e.name = ANY($2)\n                  END\n            ",
+  "query": "\n            SELECT DISTINCT d.id, d.name, d.environment,\n                   d.type_organisation || '/' || d.type_name || '@' || d.type_version\n                       AS \"destination_type!\"\n            FROM destinations d\n            LEFT JOIN environments e ON d.environment_id = e.id\n            WHERE d.organisation = $3\n              AND (NOT (d.metadata ? 'forest_release_project_id')\n                   OR d.metadata->>'forest_release_project_id' = $5::uuid::text)\n              AND CASE WHEN $4::bool\n                       THEN d.name = ANY($1)\n                       ELSE e.name = ANY($2)\n                  END\n            ",
   "describe": {
     "columns": [
       {
@@ -48,7 +48,8 @@
         "TextArray",
         "TextArray",
         "Text",
-        "Bool"
+        "Bool",
+        "Uuid"
       ]
     },
     "nullable": [
@@ -58,5 +59,5 @@
       null
     ]
   },
-  "hash": "4d080c504efdd26cc063d093212e6e65dc8c1955cd30791037ee6a909bbf475c"
+  "hash": "02afb3adfb9adfa4e990f337c099f70b5a4d3b08d8617ed875beb5fefc58dfb3"
 }

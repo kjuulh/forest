@@ -71,6 +71,10 @@ pub struct InvalidTransition {
     pub event: &'static str,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("destination was removed or is scoped to a different project")]
+pub(crate) struct DestinationUnavailable;
+
 #[must_use]
 pub struct PostCommit {
     release_id: Uuid,
@@ -291,7 +295,43 @@ impl ReleaseEventStore {
         payload: EventPayload,
         actor: Option<&Actor>,
     ) -> anyhow::Result<()> {
+        self.commit_event(release_id, event_type, payload, actor, false)
+            .await
+    }
+
+    pub(crate) async fn reject_queued(
+        &self,
+        release_id: Uuid,
+        reason: String,
+    ) -> anyhow::Result<()> {
+        self.commit_event(
+            release_id,
+            ReleaseEventType::Failed,
+            EventPayload {
+                error_message: Some(reason),
+                ..Default::default()
+            },
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn commit_event(
+        &self,
+        release_id: Uuid,
+        event_type: ReleaseEventType,
+        payload: EventPayload,
+        actor: Option<&Actor>,
+        only_queued: bool,
+    ) -> anyhow::Result<()> {
         let mut scope = self.events.begin_transaction().await?;
+        if only_queued
+            && !forest_persistence::native_route::lock_queued(scope.tx(), release_id).await?
+        {
+            scope.rollback().await?;
+            return Ok(());
+        }
         let post = self
             .emit_event_in(scope.tx(), release_id, event_type, payload, actor)
             .await?;
@@ -340,6 +380,13 @@ impl ReleaseEventStore {
         let project_id = row.project_id;
         let destination_id = row.destination_id;
         let stage_id = row.stage_id.clone();
+
+        if event_type == ReleaseEventType::Assigned
+            && !forest_persistence::native_route::can_assign(conn, destination_id, project_id)
+                .await?
+        {
+            return Err(DestinationUnavailable.into());
+        }
 
         let actor_id = actor.map(|a| a.actor_id());
         let actor_type = actor.map(|a| a.actor_type());

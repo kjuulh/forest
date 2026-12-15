@@ -395,7 +395,7 @@ impl ReleaseRegistry {
 
             let stages: PipelineStages =
                 serde_json::from_value(pipeline.stages).context("parse pipeline stages")?;
-            self.check_unbound_pipeline(&organisation, artifact_id, &stages)
+            self.check_unbound_pipeline(&organisation, project_id, artifact_id, &stages)
                 .await?;
             return self
                 .release_with_pipeline(
@@ -417,7 +417,13 @@ impl ReleaseRegistry {
             .unwrap_or_default();
 
         let destination_recs = self
-            .resolve_destinations(&organisation, &destinations, &environments, &declared)
+            .resolve_destinations(
+                &organisation,
+                project_id,
+                &destinations,
+                &environments,
+                &declared,
+            )
             .await?;
         self.reject_reserved(&organisation, &destination_recs)
             .await?;
@@ -514,6 +520,7 @@ impl ReleaseRegistry {
     async fn check_unbound_pipeline(
         &self,
         org: &str,
+        project_id: Uuid,
         artifact: &Uuid,
         stages: &PipelineStages,
     ) -> anyhow::Result<()> {
@@ -531,7 +538,9 @@ impl ReleaseRegistry {
                 _ => None,
             })
             .collect();
-        let mut candidates = self.destination_candidates(org, &[], &envs).await?;
+        let mut candidates = self
+            .destination_candidates(org, project_id, &[], &envs)
+            .await?;
         candidates
             .retain(|d| self.routes.reserved(org, d.id, &d.name) || former.contains(d.id, &d.name));
         if candidates.is_empty() {
@@ -678,6 +687,7 @@ impl ReleaseRegistry {
     async fn destination_candidates(
         &self,
         organisation: &str,
+        project_id: Uuid,
         destinations: &[String],
         environments: &[String],
     ) -> anyhow::Result<Vec<DestinationRec>> {
@@ -691,6 +701,8 @@ impl ReleaseRegistry {
             FROM destinations d
             LEFT JOIN environments e ON d.environment_id = e.id
             WHERE d.organisation = $3
+              AND (NOT (d.metadata ? 'forest_release_project_id')
+                   OR d.metadata->>'forest_release_project_id' = $5::uuid::text)
               AND CASE WHEN $4::bool
                        THEN d.name = ANY($1)
                        ELSE e.name = ANY($2)
@@ -700,6 +712,7 @@ impl ReleaseRegistry {
             environments,
             organisation,
             by_name,
+            project_id,
         )
         .fetch_all(&self.db)
         .await
@@ -709,6 +722,7 @@ impl ReleaseRegistry {
     async fn resolve_destinations(
         &self,
         organisation: &str,
+        project_id: Uuid,
         destinations: &[String],
         environments: &[String],
         declared: &[forest_domain::direct_route::DeploymentItem],
@@ -716,7 +730,7 @@ impl ReleaseRegistry {
         use forest_domain::direct_route::{DirectRouteError, Target, select_direct};
 
         let candidates = self
-            .destination_candidates(organisation, destinations, environments)
+            .destination_candidates(organisation, project_id, destinations, environments)
             .await?;
         select_direct(
             candidates,
@@ -768,7 +782,13 @@ impl ReleaseRegistry {
             .unwrap_or_default();
 
         let destination_recs = self
-            .resolve_destinations(&organisation, &destinations, &environments, &declared)
+            .resolve_destinations(
+                &organisation,
+                project_id,
+                &destinations,
+                &environments,
+                &declared,
+            )
             .await?;
         self.reject_reserved(&organisation, &destination_recs)
             .await?;
