@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.24](https://github.com/understory-io/forest/compare/v0.3.23...v0.3.24) (2026-12-15)
+
+
+### Features
+
+* **forage:** add inactive GitHub PR publication surface ([#482](https://github.com/understory-io/forest/issues/482)) ([2aee5f2](https://github.com/understory-io/forest/commit/2aee5f27ba14df71f74128fe007fcc44be061494))
+* **forest:** explain pending trigger matches with the live matcher ([#486](https://github.com/understory-io/forest/issues/486)) ([f3df316](https://github.com/understory-io/forest/commit/f3df316124657b704aedacec403dcbcc00120efc))
+* **forest:** fence PR publication revisions and delivery receipts ([#485](https://github.com/understory-io/forest/issues/485)) ([03c29ad](https://github.com/understory-io/forest/commit/03c29add23cab50d18f99c6c19f38de8399387c3))
+* **forest:** reduce actual OpenTofu apply output to value-free counts ([#484](https://github.com/understory-io/forest/issues/484)) ([478a355](https://github.com/understory-io/forest/commit/478a35590ed42b14cb8a1b106bd620f035e37826))
+* **terraform:** allow a cleared native reader to compare a frozen root without promotion ([#468](https://github.com/understory-io/forest/issues/468)) ([61acafc](https://github.com/understory-io/forest/commit/61acafc73f528b4704ed3b5e4ec52b79d02e4fb9))
+
 ## [0.3.23](https://github.com/understory-io/forest/compare/v0.3.22...v0.3.23) (2026-12-15)
 
 
