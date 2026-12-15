@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use anyhow::{Context, bail};
 use regex::Regex;
@@ -7,7 +7,10 @@ use serde_json::Value;
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
-use forest_domain::triggers::{TriggerPatterns, TriggerTargets};
+use forest_domain::{
+    preset_selection::ProjectSelector,
+    triggers::{TriggerPatterns, TriggerTargets},
+};
 
 use crate::{
     State,
@@ -30,20 +33,6 @@ pub const RESOURCE_RELEASE_PIPELINE: &str = "release_pipeline";
 pub struct OrgRuleSetRegistry {
     db: PgPool,
     state: State,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredProjectSelector {
-    #[serde(default)]
-    pub include_projects: Vec<String>,
-    #[serde(default)]
-    pub exclude_projects: Vec<String>,
-    #[serde(default)]
-    pub name_regex: Option<String>,
-    #[serde(default)]
-    pub metadata_match: BTreeMap<String, String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,7 +77,7 @@ pub struct OrgRuleSetInput {
     pub organisation: String,
     pub name: String,
     pub enabled: bool,
-    pub selector: StoredProjectSelector,
+    pub selector: ProjectSelector,
     pub policies: Vec<StoredOrgPolicyRule>,
     pub triggers: Vec<StoredOrgTriggerRule>,
     pub release_pipelines: Vec<StoredOrgReleasePipelineRule>,
@@ -100,7 +89,7 @@ pub struct OrgRuleSetRecord {
     pub organisation: String,
     pub name: String,
     pub enabled: bool,
-    pub selector: StoredProjectSelector,
+    pub selector: ProjectSelector,
     pub policies: Vec<StoredOrgPolicyRule>,
     pub triggers: Vec<StoredOrgTriggerRule>,
     pub release_pipelines: Vec<StoredOrgReleasePipelineRule>,
@@ -313,7 +302,11 @@ impl OrgRuleSetRegistry {
 
         if rule_set.enabled {
             for project in projects {
-                if !selector_matches(&rule_set.selector, project)? {
+                if !rule_set
+                    .selector
+                    .matches(&project.project, &project.metadata)
+                    .context("invalid selector name_regex")?
+                {
                     continue;
                 }
 
@@ -953,7 +946,7 @@ fn validate_rule_set_input(input: &OrgRuleSetInput) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_selector(selector: &StoredProjectSelector) -> anyhow::Result<()> {
+fn validate_selector(selector: &ProjectSelector) -> anyhow::Result<()> {
     if let Some(pattern) = &selector.name_regex {
         Regex::new(pattern).context("invalid selector name_regex")?;
     }
@@ -1023,76 +1016,6 @@ fn require_name(field: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn selector_matches(
-    selector: &StoredProjectSelector,
-    project: &ProjectSelectionRow,
-) -> anyhow::Result<bool> {
-    if !selector.include_projects.is_empty()
-        && !selector
-            .include_projects
-            .iter()
-            .any(|p| p == &project.project)
-    {
-        return Ok(false);
-    }
-
-    if selector
-        .exclude_projects
-        .iter()
-        .any(|p| p == &project.project)
-    {
-        return Ok(false);
-    }
-
-    if let Some(pattern) = &selector.name_regex {
-        let re = Regex::new(pattern).context("invalid selector name_regex")?;
-        if !re.is_match(&project.project) {
-            return Ok(false);
-        }
-    }
-
-    for (key, expected) in &selector.metadata_match {
-        let Some(actual) = metadata_string(&project.metadata, key) else {
-            return Ok(false);
-        };
-        if actual != expected {
-            return Ok(false);
-        }
-    }
-    if !selector.tags.is_empty() {
-        let tags = metadata_tags(&project.metadata);
-        if !selector.tags.iter().all(|tag| tags.contains(tag.as_str())) {
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
-}
-
-fn metadata_string<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
-    metadata_value_at(metadata, key).and_then(Value::as_str)
-}
-
-fn metadata_value_at<'a>(metadata: &'a Value, key: &str) -> Option<&'a Value> {
-    let mut current = metadata;
-    for part in key.split('.') {
-        current = current.get(part)?;
-    }
-    Some(current)
-}
-
-fn metadata_tags(metadata: &Value) -> BTreeSet<&str> {
-    match metadata.get("tags") {
-        Some(Value::Array(values)) => values.iter().filter_map(Value::as_str).collect(),
-        Some(Value::String(tags)) => tags
-            .split(',')
-            .map(str::trim)
-            .filter(|tag| !tag.is_empty())
-            .collect(),
-        _ => BTreeSet::new(),
-    }
-}
-
 pub trait OrgRuleSetRegistryState {
     fn org_rule_set_registry(&self) -> OrgRuleSetRegistry;
 }
@@ -1100,71 +1023,5 @@ pub trait OrgRuleSetRegistryState {
 impl OrgRuleSetRegistryState for State {
     fn org_rule_set_registry(&self) -> OrgRuleSetRegistry {
         OrgRuleSetRegistry::new(self.clone())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn project(name: &str, metadata: Value) -> ProjectSelectionRow {
-        ProjectSelectionRow {
-            id: Uuid::nil(),
-            project: name.to_string(),
-            metadata,
-        }
-    }
-
-    #[test]
-    fn selector_matches_project_name_metadata_and_tags() {
-        let selector = StoredProjectSelector {
-            name_regex: Some("^api-".into()),
-            metadata_match: BTreeMap::from([("domain".into(), "payments".into())]),
-            tags: vec!["backend".into(), "pci".into()],
-            ..Default::default()
-        };
-
-        assert!(
-            selector_matches(
-                &selector,
-                &project(
-                    "api-orders",
-                    serde_json::json!({
-                        "domain": "payments",
-                        "tags": ["backend", "pci", "critical"]
-                    })
-                ),
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn selector_rejects_excluded_project_even_when_other_terms_match() {
-        let selector = StoredProjectSelector {
-            include_projects: vec!["api-orders".into()],
-            exclude_projects: vec!["api-orders".into()],
-            ..Default::default()
-        };
-
-        assert!(
-            !selector_matches(&selector, &project("api-orders", serde_json::json!({}))).unwrap()
-        );
-    }
-
-    #[test]
-    fn tag_selector_accepts_comma_separated_metadata() {
-        let selector = StoredProjectSelector {
-            tags: vec!["backend".into(), "pci".into()],
-            ..Default::default()
-        };
-
-        assert!(
-            selector_matches(
-                &selector,
-                &project("api-orders", serde_json::json!({"tags": "backend, pci"})),
-            )
-            .unwrap()
-        );
     }
 }

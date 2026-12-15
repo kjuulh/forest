@@ -1,4 +1,5 @@
 use anyhow::Context;
+use forest_domain::preset_selection::ProjectSelector as SvcProjectSelector;
 use forest_grpc_interface::{
     org_policy_rule, org_rule_set_service_server::OrgRuleSetService, pipeline_stage, *,
 };
@@ -13,7 +14,7 @@ use crate::{
             OrgRuleSetInput, OrgRuleSetRecord, OrgRuleSetRegistryState,
             StoredOrgPolicyRule as SvcOrgPolicyRule,
             StoredOrgReleasePipelineRule as SvcOrgReleasePipelineRule,
-            StoredOrgTriggerRule as SvcOrgTriggerRule, StoredProjectSelector as SvcProjectSelector,
+            StoredOrgTriggerRule as SvcOrgTriggerRule,
         },
         policy::ApprovalConfig,
         release_pipeline::{PipelineStages, StageConfig, StageDefinition},
