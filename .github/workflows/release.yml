@@ -1,6 +1,17 @@
 name: Release
 
 on:
+  # PR and tag caches cannot seed other PRs; GitHub restores from main.
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release.yml"
+      - "mise.toml"
+      - "apps/forest/mise.toml"
+      - "apps/forest/Cargo.lock"
+      - "apps/forest/**/Cargo.toml"
+      - "apps/forest/**/rust-toolchain*"
+      - "apps/forest/**/.cargo/config*"
   release:
     types: [published]
   pull_request:
@@ -13,7 +24,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event.pull_request.number || github.ref }}
+  group: release-${{ github.event_name == 'push' && 'cache-main' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -55,12 +66,15 @@ jobs:
       - uses: jdx/mise-action@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          cache_save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Cache the Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ env.CARGO_DIR }}
           key: ${{ matrix.target }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - uses: actions/setup-python@v6
         with:
