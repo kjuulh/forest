@@ -7,9 +7,7 @@ use tonic::Status;
 use forest_domain::identity::Actor;
 
 /// What a feature may ask about who is calling. The server implements it by delegating to
-/// `grpc/authorize.rs` — `extract_actor`, `require_policy_admin` and
-/// `require_org_access(.., OrgRole::Member)` — so the status codes, the messages and the App-token
-/// branch stay exactly where they are.
+/// `grpc/authorize.rs` so the status codes, messages and App-token branches stay where they are.
 ///
 /// The auth layer itself still lives in `forest-server`; this port goes when it moves into
 /// `forest-infrastructure` (docs/architecture/layout.md), and the feature's `grpc.rs` calls stay as
@@ -22,6 +20,13 @@ pub trait AuthorizePort: Send + Sync {
 
     /// `require_policy_admin`: an App token is refused before the organisation admin check.
     async fn require_policy_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
+
+    /// Visibility changes require an organisation admin or service account, never an App token.
+    async fn require_visibility_admin(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<(), Status>;
 
     /// `require_org_access(.., OrgRole::Member)`.
     async fn require_org_member(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
@@ -47,6 +52,14 @@ impl Authorizer {
         self.0.require_policy_admin(actor, organisation).await
     }
 
+    pub async fn require_visibility_admin(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<(), Status> {
+        self.0.require_visibility_admin(actor, organisation).await
+    }
+
     pub async fn require_org_member(
         &self,
         actor: &Actor,
@@ -54,4 +67,15 @@ impl Authorizer {
     ) -> Result<(), Status> {
         self.0.require_org_member(actor, organisation).await
     }
+}
+
+pub fn audit_visibility_change(actor: &Actor, organisation: &str, target: &str, visibility: &str) {
+    tracing::info!(
+        target: "forest_server::grpc::authorize",
+        actor = ?actor,
+        organisation,
+        target,
+        visibility,
+        "visibility changed"
+    );
 }

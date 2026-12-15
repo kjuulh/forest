@@ -215,7 +215,7 @@ impl TerraformPlanStore {
 }
 
 fn stage_is_destroy(stages: &serde_json::Value, stage_id: &str) -> anyhow::Result<bool> {
-    use crate::services::release_pipeline::{PipelineStages, StageConfig};
+    use forest_domain::release_pipelines::{PipelineStages, StageConfig};
 
     let stages: PipelineStages =
         serde_json::from_value(stages.clone()).context("parse the intent's pipeline stages")?;

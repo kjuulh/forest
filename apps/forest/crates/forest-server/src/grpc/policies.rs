@@ -9,7 +9,7 @@ use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize, release_pipelines::require_known_approvers},
     services::{
         event_bus::{EventBusState, EventPayload},
-        org_rules::{self, OrgRuleSetRegistryState},
+        org_rules::OrgRuleSetRegistryState,
         policy::{self as policy_svc, PolicyConfig, PolicyRegistryState, PolicyType},
         policy_aggregate::PolicyAggregateServiceState,
         release_registry::ReleaseRegistryState,
@@ -321,7 +321,7 @@ impl PolicyService for PoliciesServer {
 
         self.state
             .org_rule_set_registry()
-            .detach(org_rules::RESOURCE_POLICY, rec.id)
+            .detach(forest_domain::org_presets::rules::RESOURCE_POLICY, rec.id)
             .await
             .to_internal_error()?;
 

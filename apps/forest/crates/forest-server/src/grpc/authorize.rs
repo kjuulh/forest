@@ -222,16 +222,6 @@ pub async fn can_change_visibility(
     }
 }
 
-pub fn audit_visibility_change(actor: &Actor, organisation: &str, target: &str, visibility: &str) {
-    tracing::info!(
-        actor = ?actor,
-        organisation,
-        target,
-        visibility,
-        "visibility changed"
-    );
-}
-
 pub async fn component_is_public(
     db: &PgPool,
     organisation: &str,
@@ -710,6 +700,14 @@ impl AuthorizePort for ServerAuthorizer {
         organisation: &str,
     ) -> Result<(), tonic::Status> {
         require_policy_admin(&self.db, actor, organisation).await
+    }
+
+    async fn require_visibility_admin(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<(), tonic::Status> {
+        require_visibility_admin(&self.db, actor, organisation).await
     }
 
     async fn require_org_member(

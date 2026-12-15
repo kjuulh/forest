@@ -1,8 +1,10 @@
 use anyhow::bail;
-use mire::{Aggregate, AggregateRoot, EventData};
+use mire::{Aggregate, Command, EventData};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub const RESOURCE_TYPE: &str = "policy";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -71,7 +73,7 @@ impl Aggregate for PolicyAggregate {
     type Event = PolicyEvent;
 
     fn stream_category() -> &'static str {
-        "policy"
+        RESOURCE_TYPE
     }
 
     fn apply(&mut self, event: &PolicyEvent) {
@@ -191,7 +193,7 @@ pub fn validate_policy_config(policy_type: &str, config: &serde_json::Value) -> 
                 Some(v) => serde_json::from_value(v.clone())
                     .map_err(|e| anyhow::anyhow!("approvers must be a list of names: {e}"))?,
             };
-            crate::services::approvers::validate("approval policy", &approvers)?;
+            crate::approvers::validate("approval policy", &approvers)?;
         }
         other => bail!("unknown policy type: {other}"),
     }
@@ -199,6 +201,7 @@ pub fn validate_policy_config(policy_type: &str, config: &serde_json::Value) -> 
 }
 
 pub struct CreatePolicyParams {
+    pub policy_id: Uuid,
     pub project_id: Uuid,
     pub name: String,
     pub policy_type: String,
@@ -210,73 +213,73 @@ pub struct UpdatePolicyConfigParams {
     pub config: serde_json::Value,
 }
 
-impl PolicyAggregate {
-    pub fn create(
-        root: &mut AggregateRoot<Self>,
+pub enum PolicyCommand {
+    Create {
         params: CreatePolicyParams,
-    ) -> anyhow::Result<Uuid> {
-        match root.state.status {
-            PolicyStatus::Active => bail!("policy '{}' already exists", params.name),
-            PolicyStatus::Deleted | PolicyStatus::NonExistent => {}
+        enabled: bool,
+    },
+    Update {
+        enabled: Option<bool>,
+        config: Option<UpdatePolicyConfigParams>,
+    },
+    Delete,
+}
+
+impl Command for PolicyCommand {
+    type Aggregate = PolicyAggregate;
+    type Error = anyhow::Error;
+    type Events = Vec<PolicyEvent>;
+
+    fn handle(self, state: &PolicyAggregate) -> anyhow::Result<Self::Events> {
+        match self {
+            Self::Create { params, enabled } => {
+                if state.status == PolicyStatus::Active {
+                    bail!("policy '{}' already exists", params.name);
+                }
+
+                validate_policy_config(&params.policy_type, &params.config)?;
+                let created = PolicyEvent::Created {
+                    policy_id: params.policy_id,
+                    project_id: params.project_id,
+                    name: params.name,
+                    policy_type: params.policy_type,
+                    config: params.config,
+                };
+                if enabled {
+                    Ok(vec![created])
+                } else {
+                    Ok(vec![created, PolicyEvent::EnabledToggled { enabled }])
+                }
+            }
+            Self::Update { enabled, config } => {
+                let enabled = enabled.filter(|&enabled| enabled != state.enabled);
+                if enabled.is_none() && config.is_none() {
+                    return Ok(Vec::new());
+                }
+                match state.status {
+                    PolicyStatus::NonExistent => bail!("policy does not exist"),
+                    PolicyStatus::Deleted => bail!("policy has been deleted"),
+                    PolicyStatus::Active => {}
+                }
+
+                if let Some(config) = &config {
+                    validate_policy_config(&config.policy_type, &config.config)?;
+                }
+                Ok(enabled
+                    .map(|enabled| PolicyEvent::EnabledToggled { enabled })
+                    .into_iter()
+                    .chain(config.map(|config| PolicyEvent::ConfigUpdated {
+                        policy_type: config.policy_type,
+                        config: config.config,
+                    }))
+                    .collect())
+            }
+            Self::Delete => match state.status {
+                PolicyStatus::NonExistent => bail!("policy does not exist"),
+                PolicyStatus::Deleted => bail!("policy is already deleted"),
+                PolicyStatus::Active => Ok(vec![PolicyEvent::Deleted]),
+            },
         }
-
-        validate_policy_config(&params.policy_type, &params.config)?;
-
-        let policy_id = Uuid::now_v7();
-
-        root.record(PolicyEvent::Created {
-            policy_id,
-            project_id: params.project_id,
-            name: params.name,
-            policy_type: params.policy_type,
-            config: params.config,
-        });
-
-        Ok(policy_id)
-    }
-
-    pub fn update_config(
-        root: &mut AggregateRoot<Self>,
-        params: UpdatePolicyConfigParams,
-    ) -> anyhow::Result<()> {
-        match root.state.status {
-            PolicyStatus::NonExistent => bail!("policy does not exist"),
-            PolicyStatus::Deleted => bail!("policy has been deleted"),
-            PolicyStatus::Active => {}
-        }
-
-        validate_policy_config(&params.policy_type, &params.config)?;
-
-        root.record(PolicyEvent::ConfigUpdated {
-            policy_type: params.policy_type,
-            config: params.config,
-        });
-
-        Ok(())
-    }
-
-    pub fn toggle_enabled(root: &mut AggregateRoot<Self>, enabled: bool) -> anyhow::Result<()> {
-        match root.state.status {
-            PolicyStatus::NonExistent => bail!("policy does not exist"),
-            PolicyStatus::Deleted => bail!("policy has been deleted"),
-            PolicyStatus::Active => {}
-        }
-
-        root.record(PolicyEvent::EnabledToggled { enabled });
-
-        Ok(())
-    }
-
-    pub fn delete(root: &mut AggregateRoot<Self>) -> anyhow::Result<()> {
-        match root.state.status {
-            PolicyStatus::NonExistent => bail!("policy does not exist"),
-            PolicyStatus::Deleted => bail!("policy is already deleted"),
-            PolicyStatus::Active => {}
-        }
-
-        root.record(PolicyEvent::Deleted);
-
-        Ok(())
     }
 }
 
@@ -317,19 +320,43 @@ mod tests {
 
     fn default_params() -> CreatePolicyParams {
         CreatePolicyParams {
-            project_id: Uuid::now_v7(),
+            policy_id: Uuid::from_u128(1),
+            project_id: Uuid::from_u128(2),
             name: "my-policy".into(),
             policy_type: "soak_time".into(),
             config: soak_time_config(),
         }
     }
 
+    fn record(
+        root: &mut AggregateRoot<PolicyAggregate>,
+        command: PolicyCommand,
+    ) -> anyhow::Result<()> {
+        let events = command.handle(&root.state)?;
+        root.record_many(events);
+        Ok(())
+    }
+
+    fn create(
+        root: &mut AggregateRoot<PolicyAggregate>,
+        params: CreatePolicyParams,
+    ) -> anyhow::Result<()> {
+        record(
+            root,
+            PolicyCommand::Create {
+                params,
+                enabled: true,
+            },
+        )
+    }
+
     #[test]
     fn create_policy_records_event() {
         let mut root = new_root();
-        let id = PolicyAggregate::create(&mut root, default_params()).unwrap();
+        let params = default_params();
+        let id = params.policy_id;
+        create(&mut root, params).unwrap();
 
-        assert!(id != Uuid::nil());
         assert_eq!(root.state.status, PolicyStatus::Active);
         assert_eq!(root.state.policy_id, Some(id));
         assert_eq!(root.state.name, "my-policy");
@@ -347,20 +374,20 @@ mod tests {
         ] {
             let mut root = AggregateRoot::new(&format!("x/{pt}"));
             let params = CreatePolicyParams {
-                project_id: Uuid::now_v7(),
                 name: pt.into(),
                 policy_type: pt.into(),
                 config: cfg,
+                ..default_params()
             };
-            assert!(PolicyAggregate::create(&mut root, params).is_ok());
+            assert!(create(&mut root, params).is_ok());
         }
     }
 
     #[test]
     fn create_rejects_if_already_exists() {
         let mut root = new_root();
-        PolicyAggregate::create(&mut root, default_params()).unwrap();
-        let err = PolicyAggregate::create(&mut root, default_params());
+        create(&mut root, default_params()).unwrap();
+        let err = create(&mut root, default_params());
         assert!(err.unwrap_err().to_string().contains("already exists"));
     }
 
@@ -371,7 +398,7 @@ mod tests {
             config: serde_json::json!({"source_environment": "", "target_environment": "prod", "duration_seconds": 100}),
             ..default_params()
         };
-        assert!(PolicyAggregate::create(&mut root, params).is_err());
+        assert!(create(&mut root, params).is_err());
     }
 
     #[test]
@@ -382,7 +409,7 @@ mod tests {
             config: serde_json::json!({"target_environment": "prod", "branch_pattern": "[invalid"}),
             ..default_params()
         };
-        assert!(PolicyAggregate::create(&mut root, params).is_err());
+        assert!(create(&mut root, params).is_err());
     }
 
     #[test]
@@ -393,85 +420,100 @@ mod tests {
             config: serde_json::json!({}),
             ..default_params()
         };
-        assert!(PolicyAggregate::create(&mut root, params).is_err());
+        assert!(create(&mut root, params).is_err());
+    }
+
+    fn branch_update(enabled: Option<bool>) -> PolicyCommand {
+        PolicyCommand::Update {
+            enabled,
+            config: Some(UpdatePolicyConfigParams {
+                policy_type: "branch_restriction".into(),
+                config: branch_config(),
+            }),
+        }
     }
 
     #[test]
     fn update_config_changes_type_and_config() {
         let mut root = new_root();
-        PolicyAggregate::create(&mut root, default_params()).unwrap();
+        create(&mut root, default_params()).unwrap();
 
-        PolicyAggregate::update_config(
-            &mut root,
-            UpdatePolicyConfigParams {
-                policy_type: "branch_restriction".into(),
-                config: branch_config(),
-            },
-        )
-        .unwrap();
+        record(&mut root, branch_update(None)).unwrap();
 
         assert_eq!(root.state.policy_type, "branch_restriction");
+        assert_eq!(root.state.config, branch_config());
         assert_eq!(root.pending_count(), 2);
     }
 
     #[test]
     fn update_config_rejects_non_existent() {
         let mut root = new_root();
-        let err = PolicyAggregate::update_config(
-            &mut root,
-            UpdatePolicyConfigParams {
-                policy_type: "soak_time".into(),
-                config: soak_time_config(),
-            },
-        );
+        let err = record(&mut root, branch_update(None));
         assert!(err.unwrap_err().to_string().contains("does not exist"));
     }
 
     #[test]
-    fn toggle_enabled() {
+    fn a_disabled_policy_starts_disabled_and_can_be_enabled() {
         let mut root = new_root();
-        PolicyAggregate::create(&mut root, default_params()).unwrap();
-        assert!(root.state.enabled);
-
-        PolicyAggregate::toggle_enabled(&mut root, false).unwrap();
+        record(
+            &mut root,
+            PolicyCommand::Create {
+                params: default_params(),
+                enabled: false,
+            },
+        )
+        .unwrap();
         assert!(!root.state.enabled);
 
-        PolicyAggregate::toggle_enabled(&mut root, true).unwrap();
+        record(
+            &mut root,
+            PolicyCommand::Update {
+                enabled: Some(true),
+                config: None,
+            },
+        )
+        .unwrap();
         assert!(root.state.enabled);
     }
 
     #[test]
     fn delete_transitions_to_deleted() {
         let mut root = new_root();
-        PolicyAggregate::create(&mut root, default_params()).unwrap();
-        PolicyAggregate::delete(&mut root).unwrap();
+        create(&mut root, default_params()).unwrap();
+        record(&mut root, PolicyCommand::Delete).unwrap();
         assert_eq!(root.state.status, PolicyStatus::Deleted);
     }
 
     #[test]
     fn create_after_delete_starts_a_new_policy() {
         let mut root = new_root();
-        let first = PolicyAggregate::create(&mut root, default_params()).unwrap();
-        PolicyAggregate::delete(&mut root).unwrap();
+        let first = default_params();
+        let second = CreatePolicyParams {
+            policy_id: Uuid::from_u128(3),
+            ..default_params()
+        };
+        let second_id = second.policy_id;
+        create(&mut root, first).unwrap();
+        record(&mut root, PolicyCommand::Delete).unwrap();
 
-        let second = PolicyAggregate::create(&mut root, default_params()).unwrap();
-        assert_ne!(first, second);
+        create(&mut root, second).unwrap();
+        assert_eq!(root.state.policy_id, Some(second_id));
         assert_eq!(root.state.status, PolicyStatus::Active);
     }
 
     #[test]
     fn delete_rejects_non_existent() {
         let mut root = new_root();
-        assert!(PolicyAggregate::delete(&mut root).is_err());
+        assert!(record(&mut root, PolicyCommand::Delete).is_err());
     }
 
     #[test]
     fn delete_rejects_already_deleted() {
         let mut root = new_root();
-        PolicyAggregate::create(&mut root, default_params()).unwrap();
-        PolicyAggregate::delete(&mut root).unwrap();
+        create(&mut root, default_params()).unwrap();
+        record(&mut root, PolicyCommand::Delete).unwrap();
         assert!(
-            PolicyAggregate::delete(&mut root)
+            record(&mut root, PolicyCommand::Delete)
                 .unwrap_err()
                 .to_string()
                 .contains("already deleted")
@@ -481,17 +523,9 @@ mod tests {
     #[test]
     fn hydrate_full_lifecycle() {
         let mut root = new_root();
-        PolicyAggregate::create(&mut root, default_params()).unwrap();
-        PolicyAggregate::toggle_enabled(&mut root, false).unwrap();
-        PolicyAggregate::update_config(
-            &mut root,
-            UpdatePolicyConfigParams {
-                policy_type: "branch_restriction".into(),
-                config: branch_config(),
-            },
-        )
-        .unwrap();
-        PolicyAggregate::delete(&mut root).unwrap();
+        create(&mut root, default_params()).unwrap();
+        record(&mut root, branch_update(Some(false))).unwrap();
+        record(&mut root, PolicyCommand::Delete).unwrap();
 
         let events: Vec<_> = root
             .take_pending()
@@ -505,7 +539,7 @@ mod tests {
                 data: serde_json::to_value(&e).unwrap(),
                 metadata: serde_json::json!({}),
                 transaction_id: (i as i64 + 1) as u64,
-                created_at: chrono::Utc::now(),
+                created_at: chrono::DateTime::UNIX_EPOCH,
             })
             .collect();
 
@@ -527,8 +561,8 @@ mod tests {
     fn event_serde_roundtrip() {
         let events = vec![
             PolicyEvent::Created {
-                policy_id: Uuid::now_v7(),
-                project_id: Uuid::now_v7(),
+                policy_id: Uuid::from_u128(1),
+                project_id: Uuid::from_u128(2),
                 name: "test".into(),
                 policy_type: "soak_time".into(),
                 config: soak_time_config(),
@@ -561,15 +595,13 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_policy_keeps_its_approvers_and_refuses_a_duplicate() {
+    fn an_approval_policy_accepts_distinct_approvers_and_refuses_a_duplicate() {
         let cfg = serde_json::json!({
             "target_environment": "prod",
             "required_approvals": 1,
             "approvers": ["kjuulh", "admins"]
         });
         validate_policy_config("approval", &cfg).expect("valid");
-        let parsed: crate::services::policy::ApprovalConfig = serde_json::from_value(cfg).unwrap();
-        assert_eq!(parsed.approvers, ["kjuulh", "admins"]);
 
         let dup = serde_json::json!({
             "target_environment": "prod",
@@ -577,14 +609,5 @@ mod tests {
             "approvers": ["kjuulh", "kjuulh"]
         });
         assert!(validate_policy_config("approval", &dup).is_err());
-    }
-
-    #[test]
-    fn an_approval_policy_saved_before_approvers_reads_unchanged() {
-        let cfg = serde_json::json!({"target_environment": "prod", "required_approvals": 2});
-        let parsed: crate::services::policy::ApprovalConfig =
-            serde_json::from_value(cfg.clone()).unwrap();
-        assert!(parsed.approvers.is_empty());
-        assert_eq!(serde_json::to_value(&parsed).unwrap(), cfg);
     }
 }

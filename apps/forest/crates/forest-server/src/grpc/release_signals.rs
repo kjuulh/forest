@@ -83,7 +83,7 @@ impl SignalService for SignalServer {
         let status = proto_status_to_string(signal.status).ok_or_else(|| {
             tonic::Status::invalid_argument(format!(
                 "signal.status must be one of {:?}, got {}",
-                release_signals::VALID_STATUSES,
+                forest_domain::release_signals::VALID_STATUSES,
                 signal.status,
             ))
         })?;
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn every_status_round_trips_through_the_wire_and_back() {
-        for status in release_signals::VALID_STATUSES {
+        for status in forest_domain::release_signals::VALID_STATUSES {
             let wire = status_string_to_proto(status);
             assert_eq!(
                 proto_status_to_string(wire),

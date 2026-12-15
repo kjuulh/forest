@@ -4,9 +4,12 @@ use crate::repositories::error::DbError;
 use crate::services::artifact_staging_registry::{
     ArtifactStagingRegistry, ArtifactStagingRegistryState,
 };
-use crate::services::release_pipeline::PipelineStages;
 use anyhow::Context;
-use forest_domain::native_route::{Catalog, QueuedTarget, Refused, Route};
+use forest_domain::{
+    native_route::{Catalog, QueuedTarget, Refused, Route},
+    projects::{ProjectMetadata, ProjectRecord},
+    release_pipelines::{PipelineStages, StageConfig, StageType, init_stage_states},
+};
 use forest_models::{Destination, OrganisationName, ProjectName, ReleaseStatus};
 use forest_persistence::native_route;
 use serde::{Deserialize, Serialize};
@@ -36,79 +39,6 @@ pub struct ReleaseRegistry {
 pub enum Routing {
     Explicit(bool),
     Trigger(bool),
-}
-
-#[derive(Debug, Clone)]
-pub struct ProjectRecord {
-    pub id: Uuid,
-    pub organisation: String,
-    pub project: String,
-    pub readme: String,
-    pub description: String,
-    pub metadata: ProjectMetadata,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectMetadata {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub git_url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub homepage: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub docs_url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub support_url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub domain: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub owner: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-}
-
-impl ProjectMetadata {
-    pub fn is_empty(&self) -> bool {
-        self.git_url.is_empty()
-            && self.homepage.is_empty()
-            && self.docs_url.is_empty()
-            && self.support_url.is_empty()
-            && self.domain.is_empty()
-            && self.owner.is_empty()
-            && self.tags.is_empty()
-    }
-}
-
-fn validate_metadata(m: &ProjectMetadata) -> anyhow::Result<()> {
-    const URL_MAX: usize = 512;
-    const TEXT_MAX: usize = 256;
-    let url_field = |name: &str, value: &str| -> anyhow::Result<()> {
-        if value.chars().count() > URL_MAX {
-            anyhow::bail!(
-                "metadata.{name} exceeds {URL_MAX} chars ({} actual)",
-                value.chars().count()
-            );
-        }
-        Ok(())
-    };
-    let text_field = |name: &str, value: &str| -> anyhow::Result<()> {
-        if value.chars().count() > TEXT_MAX {
-            anyhow::bail!(
-                "metadata.{name} exceeds {TEXT_MAX} chars ({} actual)",
-                value.chars().count()
-            );
-        }
-        Ok(())
-    };
-    url_field("git_url", &m.git_url)?;
-    url_field("homepage", &m.homepage)?;
-    url_field("docs_url", &m.docs_url)?;
-    url_field("support_url", &m.support_url)?;
-    text_field("domain", &m.domain)?;
-    text_field("owner", &m.owner)?;
-    for tag in &m.tags {
-        text_field("tags[]", tag)?;
-    }
-    Ok(())
 }
 
 enum PipelineSelection<'a> {
@@ -524,7 +454,6 @@ impl ReleaseRegistry {
         artifact: &Uuid,
         stages: &PipelineStages,
     ) -> anyhow::Result<()> {
-        use crate::services::release_pipeline::StageConfig;
         let former = native_route::intake_targets(&self.db, org).await?;
         if !self.routes.protects_org(org) && former.is_empty() {
             return Ok(());
@@ -887,8 +816,6 @@ impl ReleaseRegistry {
         event_store: &crate::services::release_event_store::ReleaseEventStore,
         selection: PipelineSelection<'_>,
     ) -> anyhow::Result<CreatedReleaseIntent> {
-        use crate::services::release_pipeline::init_stage_states;
-
         let mut scope = event_store.events.begin_transaction().await?;
         let guarded = matches!(selection, PipelineSelection::Native(_));
         let (stages_json, stage_states) = match selection {
@@ -1240,183 +1167,6 @@ impl ReleaseRegistry {
         }))
     }
 
-    pub async fn update_project_readme(
-        &self,
-        organisation: &str,
-        project: &str,
-        readme: &str,
-    ) -> anyhow::Result<ProjectRecord> {
-        const MAX_README_BYTES: usize = 64 * 1024;
-        if readme.len() > MAX_README_BYTES {
-            anyhow::bail!(
-                "readme exceeds {MAX_README_BYTES} bytes ({} actual)",
-                readme.len()
-            );
-        }
-
-        let rec = sqlx::query!(
-            r#"UPDATE projects
-               SET readme = $3, updated = now()
-               WHERE organisation = $1 AND project = $2
-               RETURNING id, organisation, project, readme, description,
-                         metadata as "metadata: sqlx::types::Json<ProjectMetadata>""#,
-            organisation,
-            project,
-            readme,
-        )
-        .fetch_optional(&self.db)
-        .await
-        .context("update project readme")?;
-
-        let rec = rec.context("project not found")?;
-        Ok(ProjectRecord {
-            id: rec.id,
-            organisation: rec.organisation,
-            project: rec.project,
-            readme: rec.readme,
-            description: rec.description,
-            metadata: rec.metadata.0,
-        })
-    }
-
-    pub async fn update_project_description(
-        &self,
-        organisation: &str,
-        project: &str,
-        description: &str,
-    ) -> anyhow::Result<ProjectRecord> {
-        const MAX_DESCRIPTION_CHARS: usize = 4096;
-        if description.chars().count() > MAX_DESCRIPTION_CHARS {
-            anyhow::bail!(
-                "description exceeds {MAX_DESCRIPTION_CHARS} chars ({} actual)",
-                description.chars().count()
-            );
-        }
-
-        let rec = sqlx::query!(
-            r#"UPDATE projects
-               SET description = $3, updated = now()
-               WHERE organisation = $1 AND project = $2
-               RETURNING id, organisation, project, readme, description,
-                         metadata as "metadata: sqlx::types::Json<ProjectMetadata>""#,
-            organisation,
-            project,
-            description,
-        )
-        .fetch_optional(&self.db)
-        .await
-        .context("update project description")?;
-
-        let rec = rec.context("project not found")?;
-        Ok(ProjectRecord {
-            id: rec.id,
-            organisation: rec.organisation,
-            project: rec.project,
-            readme: rec.readme,
-            description: rec.description,
-            metadata: rec.metadata.0,
-        })
-    }
-
-    pub async fn update_project_metadata(
-        &self,
-        organisation: &str,
-        project: &str,
-        metadata: ProjectMetadata,
-    ) -> anyhow::Result<ProjectRecord> {
-        validate_metadata(&metadata)?;
-
-        let rec = sqlx::query!(
-            r#"UPDATE projects
-               SET metadata = $3, updated = now()
-               WHERE organisation = $1 AND project = $2
-               RETURNING id, organisation, project, readme, description,
-                         metadata as "metadata: sqlx::types::Json<ProjectMetadata>""#,
-            organisation,
-            project,
-            sqlx::types::Json(&metadata) as _,
-        )
-        .fetch_optional(&self.db)
-        .await
-        .context("update project metadata")?;
-
-        let rec = rec.context("project not found")?;
-        Ok(ProjectRecord {
-            id: rec.id,
-            organisation: rec.organisation,
-            project: rec.project,
-            readme: rec.readme,
-            description: rec.description,
-            metadata: rec.metadata.0,
-        })
-    }
-
-    pub async fn update_project_fields(
-        &self,
-        organisation: &str,
-        project: &str,
-        readme: Option<&str>,
-        description: Option<&str>,
-        metadata: Option<ProjectMetadata>,
-        visibility: Option<ProjectVisibility>,
-    ) -> anyhow::Result<ProjectRecord> {
-        const MAX_README_BYTES: usize = 64 * 1024;
-        const MAX_DESCRIPTION_CHARS: usize = 4096;
-
-        if let Some(r) = readme {
-            if r.len() > MAX_README_BYTES {
-                anyhow::bail!(
-                    "readme exceeds {MAX_README_BYTES} bytes ({} actual)",
-                    r.len()
-                );
-            }
-        }
-        if let Some(d) = description {
-            if d.chars().count() > MAX_DESCRIPTION_CHARS {
-                anyhow::bail!(
-                    "description exceeds {MAX_DESCRIPTION_CHARS} chars ({} actual)",
-                    d.chars().count()
-                );
-            }
-        }
-        if let Some(m) = &metadata {
-            validate_metadata(m)?;
-        }
-
-        let metadata_json = metadata.map(sqlx::types::Json);
-
-        let rec = sqlx::query!(
-            r#"UPDATE projects
-               SET readme = COALESCE($3, readme),
-                   description = COALESCE($4, description),
-                   metadata = COALESCE($5, metadata),
-                   visibility = COALESCE($6, visibility),
-                   updated = now()
-               WHERE organisation = $1 AND project = $2
-               RETURNING id, organisation, project, readme, description,
-                         metadata as "metadata: sqlx::types::Json<ProjectMetadata>""#,
-            organisation,
-            project,
-            readme,
-            description,
-            metadata_json as _,
-            visibility.map(ProjectVisibility::as_str),
-        )
-        .fetch_optional(&self.db)
-        .await
-        .context("update project fields")?;
-
-        let rec = rec.context("project not found")?;
-        Ok(ProjectRecord {
-            id: rec.id,
-            organisation: rec.organisation,
-            project: rec.project,
-            readme: rec.readme,
-            description: rec.description,
-            metadata: rec.metadata.0,
-        })
-    }
-
     pub async fn get_project_id(&self, organisation: &str, project: &str) -> anyhow::Result<Uuid> {
         let rec = sqlx::query!(
             "SELECT id FROM projects WHERE organisation = $1 AND project = $2",
@@ -1741,7 +1491,7 @@ pub struct CreatedReleaseIntent {
 
 pub struct ActivatedStage {
     pub stage_id: String,
-    pub stage_type: crate::services::release_pipeline::StageType,
+    pub stage_type: StageType,
 }
 
 pub struct CreatedRelease {
@@ -1992,7 +1742,7 @@ mod project_metadata_tests {
 
     #[test]
     fn validate_metadata_accepts_empty() {
-        validate_metadata(&ProjectMetadata::default()).unwrap();
+        ProjectMetadata::default().validate().unwrap();
     }
 
     #[test]
@@ -2006,7 +1756,7 @@ mod project_metadata_tests {
             owner: "platform-team".into(),
             tags: vec!["backend".into()],
         };
-        validate_metadata(&m).unwrap();
+        m.validate().unwrap();
     }
 
     #[test]
@@ -2015,7 +1765,7 @@ mod project_metadata_tests {
             git_url: "not a url".into(),
             ..Default::default()
         };
-        validate_metadata(&m).unwrap();
+        m.validate().unwrap();
     }
 
     #[test]
@@ -2024,7 +1774,7 @@ mod project_metadata_tests {
             git_url: "x".repeat(513),
             ..Default::default()
         };
-        let err = validate_metadata(&m).unwrap_err().to_string();
+        let err = m.validate().unwrap_err().to_string();
         assert!(err.contains("git_url"), "{err}");
         assert!(err.contains("exceeds"), "{err}");
     }
@@ -2035,7 +1785,7 @@ mod project_metadata_tests {
             owner: "x".repeat(257),
             ..Default::default()
         };
-        let err = validate_metadata(&m).unwrap_err().to_string();
+        let err = m.validate().unwrap_err().to_string();
         assert!(err.contains("owner"), "{err}");
     }
 
@@ -2049,30 +1799,5 @@ mod project_metadata_tests {
         assert_eq!(json, r#"{"git_url":"https://x"}"#);
         let back: ProjectMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectVisibility {
-    Public,
-    Private,
-}
-
-impl ProjectVisibility {
-    pub fn parse(value: &str) -> Result<Self, tonic::Status> {
-        match value {
-            "public" => Ok(Self::Public),
-            "private" => Ok(Self::Private),
-            other => Err(tonic::Status::invalid_argument(format!(
-                "visibility must be \"public\" or \"private\", got {other:?}"
-            ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Private => "private",
-        }
     }
 }

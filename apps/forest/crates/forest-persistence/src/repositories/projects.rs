@@ -7,8 +7,11 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use sqlx::PgPool;
+use forest_domain::projects::{ProjectFieldUpdate, ProjectRecord, ProjectVisibility};
+use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
+
+use super::org_presets::PresetProject;
 
 /// The project named by a request does not exist. The payload is the whole sentence a client reads,
 /// as `release_registry::get_project_id` produced it: `project not found: organisation/project`.
@@ -62,4 +65,56 @@ impl ProjectReads for PgProjects {
         .map(|rec| rec.id);
         Ok(id)
     }
+}
+
+#[derive(sqlx::FromRow)]
+pub struct UpdatedProject {
+    #[sqlx(flatten)]
+    pub preset: PresetProject,
+    organisation: String,
+    readme: String,
+    description: String,
+}
+
+impl UpdatedProject {
+    pub fn into_record(self) -> anyhow::Result<ProjectRecord> {
+        Ok(ProjectRecord {
+            id: self.preset.id,
+            organisation: self.organisation,
+            project: self.preset.project,
+            readme: self.readme,
+            description: self.description,
+            metadata: serde_json::from_value(self.preset.metadata)
+                .context("decode project metadata")?,
+        })
+    }
+}
+
+/// The UPDATE locks the project until the caller commits. The returned metadata includes
+/// fields omitted by the request, so selection cannot use a stale copy from a racing update.
+pub async fn update_fields_in(
+    conn: &mut PgConnection,
+    organisation: &str,
+    project: &str,
+    update: ProjectFieldUpdate<'_>,
+) -> anyhow::Result<Option<UpdatedProject>> {
+    sqlx::query_as(
+        "UPDATE projects
+         SET readme = COALESCE($3, readme),
+             description = COALESCE($4, description),
+             metadata = COALESCE($5, metadata),
+             visibility = COALESCE($6, visibility),
+             updated = now()
+         WHERE organisation = $1 AND project = $2
+         RETURNING id, organisation, project, readme, description, metadata",
+    )
+    .bind(organisation)
+    .bind(project)
+    .bind(update.readme)
+    .bind(update.description)
+    .bind(update.metadata.map(Json))
+    .bind(update.visibility.map(ProjectVisibility::as_str))
+    .fetch_optional(conn)
+    .await
+    .context("update project fields")
 }

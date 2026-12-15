@@ -1,6 +1,8 @@
 use std::{marker::PhantomData, sync::Arc};
 
-use mire::{Aggregate, AggregateRoot, Command, HandledEvent, TransactionalEventHandler};
+use mire::{
+    Aggregate, AggregateRoot, Command, HandledEvent, TransactionScope, TransactionalEventHandler,
+};
 use sqlx::PgConnection;
 
 use crate::{CommandPipeline, PipelineError};
@@ -79,16 +81,70 @@ impl CommandPipeline {
         // would move every call site when it does.
         let _ = (command, partition_key);
 
-        let mut root = self.store().load_or_default::<A>(name).await?;
+        let root = self.store().load_or_default::<A>(name).await?;
         let events = match decide(&root) {
             Ok(events) if events.is_empty() => return Ok(Outcome::Unchanged(root.state)),
             Ok(events) => events,
             Err(refused) => return Ok(Outcome::Refused(refused)),
         };
+        let mut batch = self.batch().await?;
+        let state = batch.append(root, events, project).await?;
+        batch.commit().await?;
+        Ok(Outcome::Recorded(state))
+    }
+
+    pub async fn batch(&self) -> Result<CommandBatch<'_>, PipelineError> {
+        Ok(CommandBatch {
+            scope: self.store().begin_transaction().await?,
+        })
+    }
+}
+
+/// One atomic command spanning several streams and application rows in the same PostgreSQL database.
+/// Like the underlying SQL transaction, it rolls back on drop unless explicitly committed.
+pub struct CommandBatch<'a> {
+    scope: TransactionScope<'a>,
+}
+
+impl CommandBatch<'_> {
+    pub fn connection(&mut self) -> &mut PgConnection {
+        self.scope.tx()
+    }
+
+    pub async fn record_in<A, E>(
+        &mut self,
+        _command: &'static str,
+        name: &str,
+        _partition_key: Option<&str>,
+        decide: impl FnOnce(&AggregateRoot<A>) -> Result<Vec<A::Event>, E>,
+        project: impl TransactionalEventHandler<Aggregate = A>,
+    ) -> Result<Outcome<A, E>, PipelineError>
+    where
+        A: Aggregate,
+        A::Event: Clone,
+    {
+        let root = self.scope.load_or_default::<A>(name).await?;
+        let events = match decide(&root) {
+            Ok(events) if events.is_empty() => return Ok(Outcome::Unchanged(root.state)),
+            Ok(events) => events,
+            Err(refused) => return Ok(Outcome::Refused(refused)),
+        };
+        let state = self.append(root, events, project).await?;
+        Ok(Outcome::Recorded(state))
+    }
+
+    async fn append<A: Aggregate>(
+        &mut self,
+        mut root: AggregateRoot<A>,
+        events: Vec<A::Event>,
+        project: impl TransactionalEventHandler<Aggregate = A>,
+    ) -> Result<A, PipelineError>
+    where
+        A::Event: Clone,
+    {
         root.record_many(events.clone());
-        let mut scope = self.store().begin_transaction().await?;
-        scope.save(&mut root).await?;
-        let mut recorded = scope.take_committed_events().into_iter();
+        self.scope.save(&mut root).await?;
+        let mut recorded = self.scope.take_committed_events().into_iter();
         for event in events {
             let recorded = recorded
                 .next()
@@ -99,13 +155,17 @@ impl CommandPipeline {
                         event,
                         recorded: Arc::new(recorded),
                     },
-                    scope.tx(),
+                    self.scope.tx(),
                 )
                 .await
                 .map_err(PipelineError::Project)?;
         }
-        scope.commit().await?;
-        Ok(Outcome::Recorded(root.state))
+        Ok(root.state)
+    }
+
+    pub async fn commit(self) -> Result<(), PipelineError> {
+        self.scope.commit().await?;
+        Ok(())
     }
 }
 

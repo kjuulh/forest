@@ -9,7 +9,7 @@ use forest_persistence::{
     projections::triggers::TriggerRows,
     repositories::{projects::Projects, triggers::TriggersError},
 };
-use forest_pipeline::{CommandPipeline, Outcome, handled};
+use forest_pipeline::{CommandBatch, CommandPipeline, Outcome, handled};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -46,18 +46,31 @@ impl DeleteTrigger {
         name: &str,
     ) -> Result<(), TriggersError> {
         let project_id = self.projects.id(organisation, project).await?;
-        self.handle_in_project(project_id, name).await
+        let partition = project_id.to_string();
+        let outcome = self
+            .pipeline
+            .record_in(
+                "delete_trigger",
+                &stream_key(&project_id, name),
+                Some(&partition),
+                |root| handled(TriggerCommand::Delete, root),
+                TriggerRows,
+            )
+            .await?;
+        match outcome {
+            Outcome::Refused(refused) => Err(refused.into()),
+            Outcome::Recorded(_) | Outcome::Unchanged(_) => Ok(()),
+        }
     }
 
-    /// The entry a materialiser uses: it already holds the project id.
-    pub async fn handle_in_project(
-        &self,
+    /// Deletes a trigger in the caller's transaction without starting another reconciliation.
+    pub async fn handle_in_batch(
+        batch: &mut CommandBatch<'_>,
         project_id: Uuid,
         name: &str,
     ) -> Result<(), TriggersError> {
         let partition = project_id.to_string();
-        let outcome = self
-            .pipeline
+        let outcome = batch
             .record_in(
                 "delete_trigger",
                 &stream_key(&project_id, name),

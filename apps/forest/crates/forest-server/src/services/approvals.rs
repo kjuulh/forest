@@ -12,8 +12,8 @@ use crate::domains::approval::{
     Approval, ApprovalCommand, ApprovalEvent, ApprovalKind, ApprovalRequest, CloseReason,
     plan_stream_id, policy_stream_id,
 };
-use crate::services::approvers::ADMINS;
-use crate::services::release_pipeline::{
+use forest_domain::approvers::ADMINS;
+use forest_domain::release_pipelines::{
     ApprovalStatus, PipelineStages, StageConfig, StageState, StageStates, StageStatus,
 };
 

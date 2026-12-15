@@ -1,21 +1,27 @@
-use crate::event_store::EventStoreExt;
 use anyhow::Context;
+use forest_domain::policies::aggregate::{
+    CreatePolicyParams, PolicyAggregate, PolicyCommand, UpdatePolicyConfigParams, stream_key,
+};
+use forest_persistence::projections::policies::PolicyRows;
+use forest_pipeline::{CommandPipeline, Outcome, handled};
 use mire::EventStore;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domains::policy::{self, CreatePolicyParams, PolicyAggregate, UpdatePolicyConfigParams};
 use crate::services::policy::PolicyRecord;
 
 #[derive(Clone)]
 pub struct PolicyAggregateService {
-    event_store: EventStore,
+    pipeline: CommandPipeline,
     db: PgPool,
 }
 
 impl PolicyAggregateService {
     pub fn new(event_store: EventStore, db: PgPool) -> Self {
-        Self { event_store, db }
+        Self {
+            pipeline: CommandPipeline::new(event_store),
+            db,
+        }
     }
 
     pub async fn create(
@@ -25,43 +31,25 @@ impl PolicyAggregateService {
         policy_type: String,
         config: serde_json::Value,
     ) -> anyhow::Result<PolicyRecord> {
-        let key = policy::stream_key(&project_id, &name);
-        let mut root = self
-            .event_store
-            .load_or_default::<PolicyAggregate>(&key)
-            .await?;
-
-        let policy_id = PolicyAggregate::create(
-            &mut root,
-            CreatePolicyParams {
+        let key = stream_key(&project_id, &name);
+        let command = PolicyCommand::Create {
+            params: CreatePolicyParams {
+                policy_id: Uuid::now_v7(),
                 project_id,
-                name: name.clone(),
-                policy_type: policy_type.clone(),
-                config: config.clone(),
+                name,
+                policy_type,
+                config,
             },
-        )?;
-
-        self.event_store
-            .save_with(&mut root, move |tx| {
-                Box::pin(async move {
-                    sqlx::query(
-                        "INSERT INTO policies (id, project_id, name, policy_type, config)
-                         VALUES ($1, $2, $3, $4, $5)",
-                    )
-                    .bind(policy_id)
-                    .bind(project_id)
-                    .bind(&name)
-                    .bind(&policy_type)
-                    .bind(&config)
-                    .execute(&mut **tx)
-                    .await
-                    .context("insert policy projection")?;
-                    Ok(())
-                })
-            })
-            .await?;
-
-        self.get_by_name(&project_id, &root.state.name)
+            enabled: true,
+        };
+        let state = match self
+            .record("create_policy", &project_id, &key, command)
+            .await?
+        {
+            Outcome::Recorded(state) | Outcome::Unchanged(state) => state,
+            Outcome::Refused(error) => return Err(error),
+        };
+        self.get_by_name(&project_id, &state.name)
             .await?
             .context("policy projection not found after create")
     }
@@ -73,99 +61,54 @@ impl PolicyAggregateService {
         enabled: Option<bool>,
         config: Option<(String, serde_json::Value)>,
     ) -> anyhow::Result<PolicyRecord> {
-        let key = policy::stream_key(project_id, name);
-        let mut root = self
-            .event_store
-            .load_or_default::<PolicyAggregate>(&key)
-            .await?;
-
-        if let Some(enabled) = enabled
-            && enabled != root.state.enabled
-        {
-            PolicyAggregate::toggle_enabled(&mut root, enabled)?;
-        }
-
-        if let Some((policy_type, config_json)) = config {
-            PolicyAggregate::update_config(
-                &mut root,
-                UpdatePolicyConfigParams {
-                    policy_type,
-                    config: config_json,
-                },
-            )?;
-        }
-
-        if !root.has_pending() {
-            return self
-                .get_by_name(project_id, name)
-                .await?
-                .context("policy not found");
-        }
-
-        let project_id_owned = *project_id;
-        let name_owned = name.to_string();
-        let enabled = root.state.enabled;
-        let policy_type = root.state.policy_type.clone();
-        let config_val = root.state.config.clone();
-
-        self.event_store
-            .save_with(&mut root, move |tx| {
-                Box::pin(async move {
-                    sqlx::query(
-                        "UPDATE policies SET
-                            enabled = $3, policy_type = $4, config = $5, updated_at = now()
-                        WHERE project_id = $1 AND name = $2",
-                    )
-                    .bind(project_id_owned)
-                    .bind(&name_owned)
-                    .bind(enabled)
-                    .bind(&policy_type)
-                    .bind(&config_val)
-                    .execute(&mut **tx)
-                    .await
-                    .context("update policy projection")?;
-                    Ok(())
-                })
-            })
-            .await?;
-
-        self.get_by_name(project_id, name)
+        let command = PolicyCommand::Update {
+            enabled,
+            config: config.map(|(policy_type, config)| UpdatePolicyConfigParams {
+                policy_type,
+                config,
+            }),
+        };
+        let key = stream_key(project_id, name);
+        let missing = match self
+            .record("update_policy", project_id, &key, command)
             .await?
-            .context("policy not found after update")
+        {
+            Outcome::Recorded(_) => "policy not found after update",
+            Outcome::Unchanged(_) => "policy not found",
+            Outcome::Refused(error) => return Err(error),
+        };
+        self.get_by_name(project_id, name).await?.context(missing)
     }
 
     pub async fn delete(&self, project_id: &Uuid, name: &str) -> anyhow::Result<()> {
-        let key = policy::stream_key(project_id, name);
-        let mut root = self
-            .event_store
-            .load_or_default::<PolicyAggregate>(&key)
-            .await?;
+        let key = stream_key(project_id, name);
+        match self
+            .record("delete_policy", project_id, &key, PolicyCommand::Delete)
+            .await?
+        {
+            Outcome::Recorded(_) | Outcome::Unchanged(_) => Ok(()),
+            Outcome::Refused(error) => Err(error),
+        }
+    }
 
-        PolicyAggregate::delete(&mut root)?;
-
-        let project_id_owned = *project_id;
-        let name_owned = name.to_string();
-
-        self.event_store
-            .save_with(&mut root, move |tx| {
-                Box::pin(async move {
-                    let res =
-                        sqlx::query("DELETE FROM policies WHERE project_id = $1 AND name = $2")
-                            .bind(project_id_owned)
-                            .bind(&name_owned)
-                            .execute(&mut **tx)
-                            .await
-                            .context("delete policy projection")?;
-
-                    if res.rows_affected() != 1 {
-                        anyhow::bail!("policy projection not found for delete");
-                    }
-                    Ok(())
-                })
-            })
-            .await?;
-
-        Ok(())
+    async fn record(
+        &self,
+        label: &'static str,
+        project_id: &Uuid,
+        key: &str,
+        command: PolicyCommand,
+    ) -> anyhow::Result<Outcome<PolicyAggregate, anyhow::Error>> {
+        let partition_key = project_id.to_string();
+        Ok(self
+            .pipeline
+            .record_in(
+                label,
+                key,
+                Some(&partition_key),
+                |root| handled(command, root),
+                PolicyRows,
+            )
+            .await?)
     }
 
     async fn get_by_name(

@@ -377,13 +377,13 @@ impl GenericV1Destination {
                 }
                 Some(Event::Signal(sig)) => {
                     let status = sig.status.trim().to_ascii_uppercase();
-                    if !crate::services::release_signals::is_valid_status(&status) {
+                    if !forest_domain::release_signals::is_valid_status(&status) {
                         logger.log_stderr(&format!(
                             "provider reported signal '{}' with unknown status '{}'; ignoring \
                              (expected one of {:?})",
                             sig.name,
                             sig.status,
-                            crate::services::release_signals::VALID_STATUSES,
+                            forest_domain::release_signals::VALID_STATUSES,
                         ));
                         continue;
                     }

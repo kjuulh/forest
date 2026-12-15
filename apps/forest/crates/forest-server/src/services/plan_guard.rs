@@ -10,7 +10,7 @@ use crate::destinations::terraform_plans::PLAN_RETENTION_DAYS;
 use crate::services::policy::{PolicyRegistry, SupersedePendingConfig};
 use crate::services::release_event_store::ReleaseState;
 use crate::services::release_logs_registry::{LogChannel, LogLine, ReleaseLogsRegistry};
-use crate::services::release_pipeline::{
+use forest_domain::release_pipelines::{
     ApprovalStatus, PipelineStages, StageConfig, StageState, StageStates, StageStatus,
 };
 
@@ -771,7 +771,7 @@ async fn defer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::release_pipeline::{StageDefinition, StageState};
+    use forest_domain::release_pipelines::{StageDefinition, StageState};
 
     fn at(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap()

@@ -1,10 +1,12 @@
-use forest_domain::triggers::{TriggerAggregate, TriggerStatus};
+use forest_domain::{
+    policies::aggregate::{PolicyAggregate, PolicyStatus},
+    triggers::{TriggerAggregate, TriggerStatus},
+};
 use forest_server::domains::{
     app::AppAggregate,
     component::{ComponentAggregate, VersionState},
     destination::DestinationAggregate,
     device_login::DeviceGrantAggregate,
-    policy::PolicyAggregate,
 };
 use mire::{Aggregate, EventStore};
 use sqlx::{PgPool, Row};
@@ -235,11 +237,7 @@ async fn replayed_lifecycle_matches_live_projections() {
         DESTINATION_SQL,
         forest_server::domains::destination::DestinationStatus::Active
     );
-    compare_lifecycle!(
-        PolicyAggregate,
-        POLICY_SQL,
-        forest_server::domains::policy::PolicyStatus::Active
-    );
+    compare_lifecycle!(PolicyAggregate, POLICY_SQL, PolicyStatus::Active);
     compare_lifecycle!(TriggerAggregate, TRIGGER_SQL, TriggerStatus::Active);
 
     let mut grants = 0;

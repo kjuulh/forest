@@ -12,8 +12,8 @@ use crate::{
     domains::release_intent_display::{IntentKey, stream_id},
     persistence::repositories::release_intents::{DETAIL_JSON_MAX, Intent},
     queries::get_release_intent::{Scope, Seek},
-    services::release_pipeline::{PipelineStages, StageConfig, StageStates, StageStatus},
 };
+use forest_domain::release_pipelines::{PipelineStages, StageConfig, StageStates, StageStatus};
 
 pub(crate) const BATCH: i64 = 16;
 const MAX_STEPS: i64 = 1024;
@@ -39,7 +39,7 @@ struct StageFact {
     environment: Option<String>,
     depends_on: Vec<String>,
     status: StageStatus,
-    approval_status: Option<crate::services::release_pipeline::ApprovalStatus>,
+    approval_status: Option<forest_domain::release_pipelines::ApprovalStatus>,
     queued_at: Option<String>,
     started_at: Option<String>,
     completed_at: Option<String>,
@@ -455,7 +455,7 @@ fn stage_facts(source: &SourceIntent) -> anyhow::Result<Vec<StageFact>> {
         .map(|(stage_id, def)| {
             let state = states
                 .remove(&stage_id)
-                .unwrap_or_else(crate::services::release_pipeline::StageState::pending);
+                .unwrap_or_else(forest_domain::release_pipelines::StageState::pending);
             let (stage_type, environment, auto_approve, duration_seconds) = match def.config {
                 StageConfig::Deploy { environment } => ("deploy", Some(environment), None, None),
                 StageConfig::Wait { duration_seconds } => {

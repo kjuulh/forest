@@ -34,7 +34,6 @@ forest-server/src/domains/event_sink_tests.rs
 forest-server/src/domains/mod.rs
 forest-server/src/domains/org_secret.rs
 forest-server/src/domains/org_secret_tests.rs
-forest-server/src/domains/policy.rs
 forest-server/src/domains/policy_decision.rs
 forest-server/src/domains/release_integration.rs
 forest-server/src/domains/release_integration_tests.rs

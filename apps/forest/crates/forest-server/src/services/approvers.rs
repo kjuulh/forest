@@ -3,32 +3,10 @@ use std::collections::{BTreeSet, HashSet};
 use anyhow::Context;
 use sqlx::PgPool;
 
-use crate::services::release_pipeline::{PipelineStages, StageConfig};
-
-pub const ADMINS: &str = "admins";
-
-pub const MAX_APPROVERS: usize = 32;
-
-pub fn validate(owner: &str, approvers: &[String]) -> anyhow::Result<()> {
-    if approvers.len() > MAX_APPROVERS {
-        anyhow::bail!(
-            "{owner} names {} approvers; the limit is {MAX_APPROVERS}",
-            approvers.len()
-        );
-    }
-    let mut seen = HashSet::new();
-    for name in approvers {
-        if name.trim().is_empty() || name.trim() != name {
-            anyhow::bail!(
-                "{owner} names approver '{name}'; an approver is a username or '{ADMINS}'"
-            );
-        }
-        if !seen.insert(name.as_str()) {
-            anyhow::bail!("{owner} names approver '{name}' twice");
-        }
-    }
-    Ok(())
-}
+use forest_domain::{
+    approvers::ADMINS,
+    release_pipelines::{PipelineStages, StageConfig},
+};
 
 pub fn of_stages(stages: &PipelineStages) -> Vec<(String, &[String])> {
     let mut owners: Vec<(String, &[String])> = stages
@@ -108,6 +86,7 @@ pub fn unknown_message(organisation: &str, owner: &str, unknown: &[String]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forest_domain::approvers::{MAX_APPROVERS, validate};
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| s.to_string()).collect()

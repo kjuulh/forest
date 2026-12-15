@@ -15,7 +15,7 @@ use crate::services::policy_decisions::{
 use crate::services::release_event_store::{
     check_approval_policies, check_branch_policies, check_soak_time_policies,
 };
-use crate::services::release_pipeline::{
+use forest_domain::release_pipelines::{
     ApprovalStatus, GateTimeout, PipelineStages, SignalRequirement, StageConfig, StageState,
     StageStates, StageStatus, find_ready_stages, has_failed_dependency, has_skipped_dependency,
     has_superseded_dependency, init_stage_states, is_pipeline_complete,

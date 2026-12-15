@@ -421,7 +421,7 @@ impl PolicyRegistry {
                 if c.required_approvals < 1 {
                     anyhow::bail!("required_approvals must be >= 1 for approval policy");
                 }
-                crate::services::approvers::validate("approval policy", &c.approvers)?;
+                forest_domain::approvers::validate("approval policy", &c.approvers)?;
             }
             PolicyConfig::SupersedePending(c) => {
                 if c.target_environment.is_empty() {
@@ -824,6 +824,25 @@ pub fn branch_restriction_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_policy_keeps_its_approvers() {
+        let config = serde_json::json!({
+            "target_environment": "prod",
+            "required_approvals": 1,
+            "approvers": ["kjuulh", "admins"]
+        });
+        let parsed: ApprovalConfig = serde_json::from_value(config).unwrap();
+        assert_eq!(parsed.approvers, ["kjuulh", "admins"]);
+    }
+
+    #[test]
+    fn an_approval_policy_saved_before_approvers_reads_unchanged() {
+        let config = serde_json::json!({"target_environment": "prod", "required_approvals": 2});
+        let parsed: ApprovalConfig = serde_json::from_value(config.clone()).unwrap();
+        assert!(parsed.approvers.is_empty());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), config);
+    }
 
     #[test]
     fn an_artifact_is_soaked_at_the_exact_elapsed_boundary() {

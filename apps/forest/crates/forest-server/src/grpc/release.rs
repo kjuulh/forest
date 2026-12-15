@@ -14,8 +14,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Response;
 use uuid::Uuid;
 
-use forest_domain::triggers::AnnotationMatchData;
-use forest_features::EvaluateTriggers;
+use forest_domain::{
+    release_pipelines::{ApprovalStatus, PipelineStages, StageConfig, StageStates},
+    triggers::AnnotationMatchData,
+};
+use forest_features::{EvaluateTriggers, UpdateProject};
+use forest_grpc_mapping::projects as projects_wire;
 
 use crate::{
     actor::Actor,
@@ -45,9 +49,12 @@ use crate::{
 
 pub struct ReleaseServer {
     pub state: State,
-    /// Built once at the mount: annotating a release evaluates triggers on every call, and rebuilding
-    /// the trigger group for each one would rebuild five handlers and both port adapters.
+    pub features: ReleaseFeatures,
+}
+
+pub struct ReleaseFeatures {
     pub evaluate: EvaluateTriggers,
+    pub update_project: UpdateProject,
 }
 
 impl ReleaseServer {
@@ -332,7 +339,12 @@ impl ReleaseService for ReleaseServer {
             }
         };
 
-        match self.evaluate.handle(&project_id, &match_data).await {
+        match self
+            .features
+            .evaluate
+            .handle(&project_id, &match_data)
+            .await
+        {
             Ok(trigger_matches) => {
                 tracing::debug!(count = trigger_matches.len(), "triggers evaluated");
                 for trigger_match in trigger_matches {
@@ -870,10 +882,6 @@ impl ReleaseService for ReleaseServer {
                     && let (Some(stages_json), Some(stage_states_json)) =
                         (&intent_row.stages, &intent_row.stage_states)
                 {
-                    use crate::services::release_pipeline::{
-                        PipelineStages, StageConfig, StageStates,
-                    };
-
                     if let (Ok(stages), Ok(stage_states)) = (
                         serde_json::from_value::<PipelineStages>(stages_json.clone()),
                         serde_json::from_value::<StageStates>(stage_states_json.clone()),
@@ -1283,7 +1291,7 @@ impl ReleaseService for ReleaseServer {
 
         Ok(Response::new(GetProjectResponse {
             project_id: rec.id.to_string(),
-            project: Some(project_record_to_proto(rec)),
+            project: Some(projects_wire::to_proto(rec)),
         }))
     }
 
@@ -1291,69 +1299,7 @@ impl ReleaseService for ReleaseServer {
         &self,
         request: tonic::Request<UpdateProjectRequest>,
     ) -> std::result::Result<tonic::Response<UpdateProjectResponse>, tonic::Status> {
-        let actor = authorize::extract_actor(&request)?;
-        let req = request.into_inner();
-
-        let visibility = req
-            .visibility
-            .as_deref()
-            .map(release_registry::ProjectVisibility::parse)
-            .transpose()?;
-
-        authorize::require_org_access(
-            &self.state.db,
-            &actor,
-            &req.organisation,
-            authorize::OrgRole::Member,
-        )
-        .await?;
-        if visibility.is_some() {
-            authorize::require_visibility_admin(&self.state.db, &actor, &req.organisation).await?;
-        }
-
-        let metadata = req.metadata.map(proto_metadata_to_record);
-        let rec = self
-            .state
-            .release_registry()
-            .update_project_fields(
-                &req.organisation,
-                &req.project,
-                req.readme.as_deref(),
-                req.description.as_deref(),
-                metadata,
-                visibility,
-            )
-            .await
-            .map_err(|e| {
-                let msg = format!("{e:#}");
-                if msg.contains("exceeds") {
-                    tonic::Status::invalid_argument(msg)
-                } else if msg.contains("project not found") {
-                    tonic::Status::not_found(msg)
-                } else {
-                    tonic::Status::internal(msg)
-                }
-            })?;
-
-        if let Some(visibility) = visibility {
-            authorize::audit_visibility_change(
-                &actor,
-                &req.organisation,
-                &req.project,
-                visibility.as_str(),
-            );
-        }
-
-        self.state
-            .org_rule_set_registry()
-            .reconcile_project(&req.organisation, &req.project)
-            .await
-            .context("reconcile org rule sets for project")
-            .to_internal_error()?;
-
-        Ok(Response::new(UpdateProjectResponse {
-            project: Some(project_record_to_proto(rec)),
-        }))
+        self.features.update_project.grpc(request).await
     }
 
     async fn get_destination_states(
@@ -1552,10 +1498,6 @@ impl ReleaseService for ReleaseServer {
         &self,
         request: tonic::Request<ApprovePlanStageRequest>,
     ) -> Result<Response<ApprovePlanStageResponse>, tonic::Status> {
-        use crate::services::release_pipeline::{
-            ApprovalStatus, PipelineStages, StageConfig, StageStates,
-        };
-
         let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
         let intent_id: Uuid = req
@@ -1717,10 +1659,6 @@ impl ReleaseService for ReleaseServer {
         &self,
         request: tonic::Request<RejectPlanStageRequest>,
     ) -> Result<Response<RejectPlanStageResponse>, tonic::Status> {
-        use crate::services::release_pipeline::{
-            ApprovalStatus, PipelineStages, StageConfig, StageStates,
-        };
-
         let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
         let intent_id: Uuid = req
@@ -1899,8 +1837,6 @@ impl ReleaseService for ReleaseServer {
         &self,
         request: tonic::Request<GetPlanOutputRequest>,
     ) -> Result<Response<GetPlanOutputResponse>, tonic::Status> {
-        use crate::services::release_pipeline::{PipelineStages, StageConfig, StageStates};
-
         let actor = authorize::extract_actor(&request)?;
         let req = request.into_inner();
         let intent_id: Uuid = req
@@ -2084,49 +2020,9 @@ fn policy_decision_to_proto(
     })
 }
 
-fn project_record_to_proto(rec: crate::services::release_registry::ProjectRecord) -> Project {
-    Project {
-        organisation: rec.organisation,
-        project: rec.project,
-        readme: rec.readme,
-        description: rec.description,
-        metadata: Some(record_metadata_to_proto(rec.metadata)),
-    }
-}
-
-fn record_metadata_to_proto(
-    m: crate::services::release_registry::ProjectMetadata,
-) -> forest_grpc_interface::ProjectMetadata {
-    forest_grpc_interface::ProjectMetadata {
-        git_url: m.git_url,
-        homepage: m.homepage,
-        docs_url: m.docs_url,
-        support_url: m.support_url,
-        domain: m.domain,
-        owner: m.owner,
-        tags: m.tags,
-    }
-}
-
-fn proto_metadata_to_record(
-    m: forest_grpc_interface::ProjectMetadata,
-) -> crate::services::release_registry::ProjectMetadata {
-    crate::services::release_registry::ProjectMetadata {
-        git_url: m.git_url,
-        homepage: m.homepage,
-        docs_url: m.docs_url,
-        support_url: m.support_url,
-        domain: m.domain,
-        owner: m.owner,
-        tags: m.tags,
-    }
-}
-
 fn pipeline_run_to_proto(
     row: crate::services::release_event_store::PipelineRunRow,
 ) -> anyhow::Result<forest_grpc_interface::PipelineRunState> {
-    use crate::services::release_pipeline::{PipelineStages, StageStates};
-
     let stages: PipelineStages = row
         .stages
         .map(serde_json::from_value)

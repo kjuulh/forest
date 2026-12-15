@@ -318,7 +318,10 @@ mod tests {
             },
         ] {
             let (status, _) = reconcile_signal(&outcome).unwrap();
-            assert!(release_signals::is_valid_status(status), "{status}");
+            assert!(
+                forest_domain::release_signals::is_valid_status(status),
+                "{status}"
+            );
         }
     }
 }

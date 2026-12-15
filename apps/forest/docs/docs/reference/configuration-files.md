@@ -32,6 +32,8 @@ commands: sdk.#ForestProjectCommands & {
 }
 ```
 
+`project.metadata.tags` is a list of strings. A [preset](../concepts/presets.md) selects the project when all of the preset's selector tags match. `UpdateProject` replaces metadata when it is present and keeps it when omitted. After forest-server v0.3.24, validation or materialization failure returns `Internal` with `reconcile org rule sets for project` and leaves the fields and preset resources unchanged. Older servers could commit some changes before returning this error.
+
 ### Native OpenTofu root
 
 Check `forest release prepare --help` for `--native` and `--environment`. Local inspection only. A standalone `forest.cue` declares one project and one pinned `forest/deployment` dependency. Each environment has its own exact destination (`^name$`, lowercase slug) of type `forest/terraform@1`. Its only config is `terraform: {root: ".", include: [...], exclude: [...]}`; both lists default to empty. No component or registry import is needed.

@@ -53,3 +53,4 @@ mod terraform_state_auth;
 mod terraform_state_locks;
 mod terraform_state_per_destination;
 mod terraform_state_protected;
+mod update_project_presets;

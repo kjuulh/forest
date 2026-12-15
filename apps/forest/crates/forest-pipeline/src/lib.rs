@@ -18,16 +18,14 @@ mod unit_of_work;
 
 use mire::EventStore;
 
-pub use unit_of_work::{Outcome, handled};
+pub use unit_of_work::{CommandBatch, Outcome, handled};
 
-/// A command write that changed nothing: it either lost a race or a projection failed. The
-/// transaction is rolled back by the time this is returned.
+/// A command write failed. The caller must discard its batch on this error.
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
     #[error(transparent)]
     Store(#[from] mire::EventStoreError),
-    /// The inline projection refused; the transaction was rolled back. Transparent, so the error
-    /// chain a store reports today is the chain its caller sees now.
+    /// The inline projection refused. Preserve the underlying error chain.
     #[error(transparent)]
     Project(#[from] anyhow::Error),
 }

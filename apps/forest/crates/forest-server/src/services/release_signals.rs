@@ -13,13 +13,6 @@ pub struct SignalRow {
     pub observed_at: chrono::DateTime<chrono::Utc>,
 }
 
-pub const VALID_STATUSES: [&str; 5] =
-    ["HEALTHY", "PROGRESSING", "DEGRADED", "UNHEALTHY", "MISSING"];
-
-pub fn is_valid_status(status: &str) -> bool {
-    VALID_STATUSES.contains(&status)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn report(
     db: &PgPool,
@@ -122,15 +115,21 @@ mod tests {
 
     #[test]
     fn every_health_status_is_accepted() {
-        for status in VALID_STATUSES {
-            assert!(is_valid_status(status), "{status} should be valid");
+        for status in forest_domain::release_signals::VALID_STATUSES {
+            assert!(
+                forest_domain::release_signals::is_valid_status(status),
+                "{status} should be valid"
+            );
         }
     }
 
     #[test]
     fn an_unknown_status_is_rejected() {
         for status in ["", "healthy", "OK", "UNSPECIFIED", "HEALTHY "] {
-            assert!(!is_valid_status(status), "{status:?} should be rejected");
+            assert!(
+                !forest_domain::release_signals::is_valid_status(status),
+                "{status:?} should be rejected"
+            );
         }
     }
 }

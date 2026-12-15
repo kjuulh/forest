@@ -1,20 +1,23 @@
 use anyhow::Context;
+use forest_domain::release_pipelines::{
+    ApprovalPolicyMode, GateTimeout, PipelineStages, SignalRequirement, StageConfig,
+    StageDefinition,
+};
 use forest_grpc_interface::{
     DeployStageConfig, GateStageConfig, GateTimeoutBehaviour, HealthStatus, PipelineStage,
     PlanStageConfig, SignalRequirement as ProtoSignalRequirement, WaitStageConfig, pipeline_stage,
     release_pipeline_service_server::ReleasePipelineService, *,
 };
+use forest_persistence::repositories::release_pipelines::PipelineRecord;
 use tonic::Response;
 
 use crate::{
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
         approvers,
-        org_rules::{self, OrgRuleSetRegistryState},
+        org_rules::OrgRuleSetRegistryState,
         release_pipeline::{
-            ApprovalPolicyMode, CreatePipelineParams, GateTimeout, PipelineStages,
-            ReleasePipelineRegistryState, SignalRequirement, StageConfig, StageDefinition,
-            UpdatePipelineParams,
+            CreatePipelineParams, ReleasePipelineRegistryState, UpdatePipelineParams,
         },
         release_registry::ReleaseRegistryState,
     },
@@ -107,7 +110,7 @@ pub(crate) async fn require_known_approvers(
     owners: &[(String, &[String])],
 ) -> Result<(), tonic::Status> {
     for (owner, names) in owners {
-        approvers::validate(owner, names)
+        forest_domain::approvers::validate(owner, names)
             .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
     }
     if let Some((owner, unknown)) = approvers::first_unknown(db, organisation, owners)
@@ -267,10 +270,8 @@ fn stages_from_proto(proto_stages: Vec<PipelineStage>) -> anyhow::Result<Pipelin
     Ok(stages)
 }
 
-fn record_to_grpc(
-    r: crate::services::release_pipeline::PipelineRecord,
-) -> anyhow::Result<ReleasePipeline> {
-    let stages = r.parse_stages()?;
+fn record_to_grpc(r: PipelineRecord) -> anyhow::Result<ReleasePipeline> {
+    let stages = serde_json::from_value(r.stages).context("parse pipeline stages from DB")?;
     Ok(ReleasePipeline {
         id: r.id.to_string(),
         name: r.name,
@@ -401,7 +402,10 @@ impl ReleasePipelineService for ReleasePipelinesServer {
 
         self.state
             .org_rule_set_registry()
-            .detach(org_rules::RESOURCE_RELEASE_PIPELINE, rec.id)
+            .detach(
+                forest_domain::org_presets::rules::RESOURCE_RELEASE_PIPELINE,
+                rec.id,
+            )
             .await
             .to_internal_error()?;
 

@@ -1,4 +1,6 @@
 use forest_grpc_interface::{organisation_service_server::OrganisationService, *};
+use forest_grpc_mapping::projects as projects_wire;
+use forest_infrastructure::runtime::authorize::audit_visibility_change;
 use uuid::Uuid;
 
 use super::error;
@@ -275,8 +277,7 @@ impl OrganisationService for OrganisationsServer {
         let actor = crate::grpc::authorize::extract_actor(&request)?;
         let req = request.into_inner();
 
-        let visibility =
-            crate::services::release_registry::ProjectVisibility::parse(&req.visibility)?;
+        let visibility = projects_wire::visibility(&req.visibility)?;
 
         crate::grpc::authorize::require_visibility_admin(&self.state.db, &actor, &req.organisation)
             .await?;
@@ -291,7 +292,7 @@ impl OrganisationService for OrganisationsServer {
                 tonic::Status::internal("failed to set organisation visibility")
             })?;
 
-        crate::grpc::authorize::audit_visibility_change(
+        audit_visibility_change(
             &actor,
             &req.organisation,
             "organisation",

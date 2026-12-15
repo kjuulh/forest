@@ -28,7 +28,14 @@ use status::StatusServer;
 use tokio_util::sync::CancellationToken;
 
 use connectrpc::{Encodable, RequestContext, Router, ServiceRequest, ServiceResult};
-use forest_infrastructure::runtime::connect::{ConnectAdapter, ConnectService};
+use forest_features::{
+    UpdateProject, commands::reconcile_project_presets::ReconcileProjectPresets,
+};
+use forest_infrastructure::runtime::{
+    authorize::Authorizer,
+    connect::{ConnectAdapter, ConnectService},
+};
+use forest_pipeline::CommandPipeline;
 use forest_release_intents_proto::forest::v1 as connect_wire;
 
 use crate::queries::get_release_intent::ReleaseIntentQueryState;
@@ -38,7 +45,10 @@ use crate::state::{
 };
 use crate::{
     grpc::{
-        artifacts::ArtifactServer, destinations::DestinationServer, release::ReleaseServer,
+        artifacts::ArtifactServer,
+        authorize::ServerAuthorizer,
+        destinations::DestinationServer,
+        release::{ReleaseFeatures, ReleaseServer},
         users::UsersServer,
     },
     runner_manager::RunnerManager,
@@ -86,6 +96,10 @@ impl GrpcServer {
         tracing::info!("serving grpc on {}", self.host);
 
         let (_health_reporter, health_service) = tonic_health::server::health_reporter();
+        let triggers = self.state.trigger_features();
+        let pipeline = CommandPipeline::new(self.state.event_store.clone());
+        let presets = ReconcileProjectPresets::new(pipeline.clone());
+        let auth = Authorizer::new(ServerAuthorizer::new(self.state.db.clone()));
 
         let (routes, telemetry) = telemetry::Routes::new(self.meter.as_ref())
             .add_service(health_service)
@@ -99,8 +113,11 @@ impl GrpcServer {
                 state: self.state.clone(),
             }))
             .add_service(ReleaseServiceServer::new(ReleaseServer {
-                evaluate: self.state.trigger_features().evaluate,
                 state: self.state.clone(),
+                features: ReleaseFeatures {
+                    evaluate: triggers.evaluate.clone(),
+                    update_project: UpdateProject::new(pipeline, presets, auth),
+                },
             }))
             .add_service(crate::infrastructure::runtime::release_intent_rpc::adapter(
                 self.state.release_intent_query(),
@@ -137,7 +154,7 @@ impl GrpcServer {
                 },
             ))
             .add_service(TriggerServiceServer::new(triggers::TriggersServer {
-                features: self.state.trigger_features(),
+                features: triggers,
             }))
             .add_service(PolicyServiceServer::new(policies::PoliciesServer {
                 state: self.state.clone(),

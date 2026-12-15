@@ -1,6 +1,8 @@
 mod grpc;
 
-use forest_domain::triggers::{TriggerCommand, TriggerPatterns, TriggerTargets, stream_key};
+use forest_domain::triggers::{
+    TriggerCommand, TriggerPatterns, TriggerStatus, TriggerTargets, stream_key,
+};
 use forest_infrastructure::{
     ports::{org_events::OrgEvents, org_rule_sets::OrgRuleSets},
     runtime::authorize::Authorizer,
@@ -12,7 +14,7 @@ use forest_persistence::{
         triggers::{TriggerRecord, Triggers, TriggersError},
     },
 };
-use forest_pipeline::{CommandPipeline, Outcome, handled};
+use forest_pipeline::{CommandBatch, CommandPipeline, Outcome, handled};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -58,37 +60,7 @@ impl UpdateTrigger {
         use_pipeline: Option<bool>,
     ) -> Result<TriggerRecord, TriggersError> {
         let project_id = self.projects.id(organisation, project).await?;
-        self.handle_in_project(
-            project_id,
-            name,
-            enabled,
-            patterns,
-            targets,
-            force_release,
-            use_pipeline,
-        )
-        .await
-    }
-
-    /// The entry a materialiser uses: it already holds the project id.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn handle_in_project(
-        &self,
-        project_id: Uuid,
-        name: &str,
-        enabled: Option<bool>,
-        patterns: Option<TriggerPatterns>,
-        targets: Option<TriggerTargets>,
-        force_release: Option<bool>,
-        use_pipeline: Option<bool>,
-    ) -> Result<TriggerRecord, TriggersError> {
-        let command = TriggerCommand::Update {
-            enabled,
-            patterns,
-            targets,
-            force_release,
-            use_pipeline,
-        };
+        let command = Self::command(enabled, patterns, targets, force_release, use_pipeline);
         let partition = project_id.to_string();
         let outcome = self
             .pipeline
@@ -100,29 +72,66 @@ impl UpdateTrigger {
                 TriggerRows,
             )
             .await?;
-        match outcome {
+        let missing = match outcome {
             Outcome::Refused(refused) => return Err(refused.into()),
-            // read-after-write: the legacy command took this path, read the projection back under the
-            // same "trigger not found" it reported then, and never opened a transaction.
-            Outcome::Unchanged(_) => {
-                return self
-                    .triggers
-                    .get_by_name(&project_id, name)
-                    .await?
-                    .ok_or_else(|| TriggersError::Internal(anyhow::anyhow!("trigger not found")));
-            }
-            Outcome::Recorded(_) => {}
-        }
+            Outcome::Unchanged(_) => "trigger not found",
+            Outcome::Recorded(_) => "trigger projection not found after update",
+        };
 
-        // read-after-write: the row this transaction just wrote is what the API answers with, which
-        // only holds while the projection runs in that transaction.
+        // The RPC still replies with the committed projection, including on a no-op.
         self.triggers
             .get_by_name(&project_id, name)
             .await?
-            .ok_or_else(|| {
-                TriggersError::Internal(anyhow::anyhow!(
-                    "trigger projection not found after update"
-                ))
-            })
+            .ok_or_else(|| TriggersError::Internal(anyhow::anyhow!(missing)))
+    }
+
+    /// Updates a trigger in the caller's transaction without detaching it from its rule set.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_in_batch(
+        batch: &mut CommandBatch<'_>,
+        project_id: Uuid,
+        name: &str,
+        enabled: Option<bool>,
+        patterns: Option<TriggerPatterns>,
+        targets: Option<TriggerTargets>,
+        force_release: Option<bool>,
+        use_pipeline: Option<bool>,
+    ) -> Result<(), TriggersError> {
+        let command = Self::command(enabled, patterns, targets, force_release, use_pipeline);
+        let partition = project_id.to_string();
+        let outcome = batch
+            .record_in(
+                "update_trigger",
+                &stream_key(&project_id, name),
+                Some(&partition),
+                |root| handled(command, root),
+                TriggerRows,
+            )
+            .await?;
+        match outcome {
+            Outcome::Refused(refused) => Err(refused.into()),
+            // A no-op decision does not check existence. Use the transaction's aggregate instead
+            // of reading the projection back through the pool.
+            Outcome::Unchanged(trigger) if trigger.status != TriggerStatus::Active => Err(
+                TriggersError::Internal(anyhow::anyhow!("trigger not found")),
+            ),
+            Outcome::Recorded(_) | Outcome::Unchanged(_) => Ok(()),
+        }
+    }
+
+    fn command(
+        enabled: Option<bool>,
+        patterns: Option<TriggerPatterns>,
+        targets: Option<TriggerTargets>,
+        force_release: Option<bool>,
+        use_pipeline: Option<bool>,
+    ) -> TriggerCommand {
+        TriggerCommand::Update {
+            enabled,
+            patterns,
+            targets,
+            force_release,
+            use_pipeline,
+        }
     }
 }

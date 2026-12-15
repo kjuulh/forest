@@ -5,4 +5,3 @@ forest-server/src/features/get_release_intent/rpc.rs
 forest-server/src/infrastructure/runtime/release_intent_rpc.rs
 forest-server/src/services/component_aggregate.rs
 forest-server/src/services/component_registry.rs
-forest-server/src/services/release_registry.rs

@@ -9,14 +9,19 @@
 //! no clock: the time, the ids and the actor arrive as values on the command. The rules are in
 //! `docs/architecture/layout.md`; `tests/no_io_dependencies.rs` guards them.
 
+pub mod approvers;
 pub mod direct_route;
 pub mod identity;
 pub mod native_route;
+pub mod org_presets;
 pub mod pipeline_graph;
 pub mod policies;
 pub mod pr_publication;
 pub mod preset_selection;
+pub mod projects;
 pub mod protected_terraform_state;
+pub mod release_pipelines;
+pub mod release_signals;
 pub mod releases;
 pub mod terraform_state;
 pub mod triggers;

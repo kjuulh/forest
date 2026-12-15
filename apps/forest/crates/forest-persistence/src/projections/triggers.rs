@@ -3,7 +3,11 @@ use mire::{Aggregate, HandledEvent, TransactionalEventHandler};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use forest_domain::triggers::{TriggerAggregate, TriggerEvent, TriggerPatterns, TriggerTargets};
+use forest_domain::triggers::{
+    RESOURCE_TYPE, TriggerAggregate, TriggerEvent, TriggerPatterns, TriggerTargets,
+};
+
+use crate::repositories::org_presets;
 
 const SET_ENABLED: &str =
     "UPDATE triggers SET enabled = $3, updated_at = now() WHERE project_id = $1 AND name = $2";
@@ -230,5 +234,30 @@ impl TransactionalEventHandler for TriggerRows {
         conn: &mut PgConnection,
     ) -> anyhow::Result<()> {
         Self::apply(&event.event, event.stream_id(), conn).await
+    }
+}
+
+pub struct TriggerCreateRows(pub Uuid);
+
+impl TransactionalEventHandler for TriggerCreateRows {
+    type Aggregate = TriggerAggregate;
+
+    async fn handle(
+        &self,
+        event: HandledEvent<TriggerEvent>,
+        conn: &mut PgConnection,
+    ) -> anyhow::Result<()> {
+        TriggerRows::apply(&event.event, event.stream_id(), conn).await?;
+        if let TriggerEvent::Created {
+            trigger_id,
+            project_id,
+            name,
+            ..
+        } = event.event
+        {
+            org_presets::record_owner(conn, self.0, project_id, RESOURCE_TYPE, &name, trigger_id)
+                .await?;
+        }
+        Ok(())
     }
 }

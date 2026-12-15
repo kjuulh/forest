@@ -20,6 +20,8 @@ project: sdk.#ForestProject & {
 
 A selector can also include or exclude projects by name, match a name pattern or match other metadata. Tags are the usual way in, because the project owns the choice.
 
+On forest-server releases after v0.3.24, a project update saves the fields and their preset changes together. If Forest cannot validate or apply the presets, the previous fields and resources stay in place. `forest release annotate` logs a metadata sync failure and continues with the registered configuration. Older servers could leave a partially applied change after the same warning.
+
 ## What a project gets
 
 For each matching project, Forest creates the preset's triggers, pipelines and policies as ordinary project resources with the preset's names. They show up in `forest project trigger list` and the UI like any other. When the preset changes, Forest updates every project's copy.

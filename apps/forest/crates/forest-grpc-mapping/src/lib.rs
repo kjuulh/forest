@@ -9,4 +9,5 @@
 
 pub mod policy_scripts;
 pub mod projection_settings;
+pub mod projects;
 pub mod triggers;

@@ -30,9 +30,9 @@ impl ReleaseIntentDisplayState for State {
 }
 
 pub(crate) fn stage_status_to_proto(
-    status: &crate::services::release_pipeline::StageStatus,
+    status: &forest_domain::release_pipelines::StageStatus,
 ) -> forest_grpc_interface::PipelineRunStageStatus {
-    use crate::services::release_pipeline::StageStatus;
+    use forest_domain::release_pipelines::StageStatus;
     match status {
         StageStatus::Pending => forest_grpc_interface::PipelineRunStageStatus::Pending,
         StageStatus::Active => forest_grpc_interface::PipelineRunStageStatus::Active,
@@ -45,9 +45,9 @@ pub(crate) fn stage_status_to_proto(
 }
 
 pub(crate) fn stage_def_to_type_fields(
-    config: &crate::services::release_pipeline::StageConfig,
+    config: &forest_domain::release_pipelines::StageConfig,
 ) -> (i32, Option<String>, Option<i64>, Option<bool>) {
-    use crate::services::release_pipeline::StageConfig;
+    use forest_domain::release_pipelines::StageConfig;
     match config {
         StageConfig::Deploy { environment } => (
             forest_grpc_interface::PipelineRunStageType::Deploy as i32,
@@ -174,7 +174,7 @@ pub(crate) async fn intent_to_stage_states(
     intent: &ReleaseIntentRow,
     cache: &mut PolicyBlockerCache,
 ) -> Vec<forest_grpc_interface::PipelineStageState> {
-    use crate::services::release_pipeline::{
+    use forest_domain::release_pipelines::{
         PipelineStages, StageConfig, StageStates, find_ready_stages,
     };
 
