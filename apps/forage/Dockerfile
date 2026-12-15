@@ -18,12 +18,14 @@ ENV SQLX_OFFLINE=true
 
 FROM chef AS planner
 
+COPY --from=forest-plan-summary-src . /mnt/forest/crates/forest-plan-summary
 COPY . .
 
 RUN --mount=type=ssh cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
 
+COPY --from=planner /mnt/forest /mnt/forest
 COPY --from=planner /mnt/src/recipe.json recipe.json
 
 RUN --mount=type=ssh cargo chef cook --release -p forage-server --recipe-path recipe.json

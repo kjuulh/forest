@@ -9,6 +9,8 @@ use rsa::signature::{SignatureEncoding, Signer};
 use serde::Deserialize;
 use sha2::Sha256;
 
+pub mod github_annotations;
+
 pub const SLACK_API_BASE: &str = "https://slack.com/api";
 pub const SLACK_AUTHORIZE_URL: &str = "https://slack.com/oauth/v2/authorize";
 

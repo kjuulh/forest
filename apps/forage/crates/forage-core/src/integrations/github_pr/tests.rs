@@ -1,0 +1,667 @@
+use std::collections::BTreeMap;
+
+use serde_json::json;
+
+use forest_plan_summary::summarize_plan;
+
+use super::*;
+
+const SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+fn target() -> PrTarget {
+    PrTarget::new(
+        RepositoryTarget::new(1, 2, "Forest".into(), "example.repo".into()).unwrap(),
+        3,
+        SHA.to_ascii_uppercase(),
+        4,
+    )
+    .unwrap()
+}
+
+fn label(text: &str) -> Label<'_> {
+    Label::new(text).unwrap()
+}
+
+fn id(text: &str) -> ForestId<'_> {
+    ForestId::new(text).unwrap()
+}
+
+fn project() -> ProjectRef<'static> {
+    ProjectRef {
+        organisation: id("example"),
+        project: id("infra"),
+    }
+}
+
+fn scope() -> Scope<'static> {
+    Scope {
+        project: project(),
+        environment: label("production"),
+        destination: label("cluster"),
+        root: Some(label("root-a")),
+    }
+}
+
+fn render_trusted<'a>(
+    route: RouteComparison<'a>,
+    rollout: Rollout<'a>,
+) -> RenderedAnnotation<'static> {
+    static TARGET: std::sync::LazyLock<PrTarget> = std::sync::LazyLock::new(target);
+    render(
+        &TARGET,
+        &AnnotationView::Trusted {
+            origin: &ForestOrigin::new("https://forest.example:8443/").unwrap(),
+            project: project(),
+            route,
+            rollout,
+        },
+    )
+    .unwrap()
+}
+
+fn route<'a>(candidate: RouteSnapshot<'a>) -> RouteComparison<'a> {
+    RouteComparison {
+        target_branch: label("main"),
+        base_sha: CommitSha::parse(SHA).unwrap(),
+        resolved_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+        before: RouteSnapshot::NoMatch,
+        candidate,
+        registered: None,
+    }
+}
+
+#[test]
+fn invalid_path_segments_and_lifecycle_ids_never_form_github_targets() {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "a%2fb",
+        "a?b",
+        "a#b",
+        "a\nb",
+        "é",
+        &"a".repeat(101),
+    ] {
+        assert!(
+            RepositoryTarget::new(1, 2, bad.into(), "ok".into()).is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            RepositoryTarget::new(1, 2, "ok".into(), bad.into()).is_err(),
+            "{bad:?}"
+        );
+    }
+    let t = target();
+    assert!(RepositoryTarget::new(0, 2, "ok".into(), "ok".into()).is_err());
+    assert!(RepositoryTarget::new(1, 0, "ok".into(), "ok".into()).is_err());
+    for (number, sha, generation) in [
+        (0, SHA, 4),
+        (3, SHA, 0),
+        (3, "abcd", 4),
+        (3, "gbcdef0123456789abcdef0123456789abcdef01", 4),
+    ] {
+        assert!(PrTarget::new(t.repository().clone(), number, sha.into(), generation).is_err());
+    }
+}
+
+#[test]
+fn sticky_comment_identity_survives_head_and_generation_changes_but_check_identity_does_not() {
+    let t = target();
+    let next_head = PrTarget::new(t.repository().clone(), 3, "0".repeat(40), 4).unwrap();
+    let next_generation = PrTarget::new(t.repository().clone(), 3, SHA.into(), 5).unwrap();
+    let other_pr = PrTarget::new(t.repository().clone(), 9, SHA.into(), 4).unwrap();
+    assert_eq!(t.head_sha(), SHA);
+    assert_eq!(t.check_name(), "Forest / PR #3 rollout");
+    assert_eq!(t.comment_marker(), "<!-- forest:pr-annotation:v1:1:2:3 -->");
+    assert_eq!(
+        t.external_id(),
+        format!("forest/pr-annotation/v1/1/2/3/{SHA}/4")
+    );
+    let rendered = render(&t, &AnnotationView::Untrusted).unwrap();
+    assert_eq!(rendered.target(), &t);
+    for next in [next_head, next_generation] {
+        assert_ne!(rendered.target(), &next);
+        assert_eq!(t.comment_marker(), next.comment_marker());
+        assert_ne!(t.external_id(), next.external_id());
+    }
+    assert_ne!(t.check_name(), other_pr.check_name());
+    assert_ne!(t.comment_marker(), other_pr.comment_marker());
+}
+
+#[test]
+fn untrusted_view_has_one_sticky_marker_but_no_forest_details_or_plan_counts() {
+    let t = target();
+    let result = render(&t, &AnnotationView::Untrusted).unwrap();
+    assert_eq!(
+        result.comment_body().matches(&t.comment_marker()).count(),
+        1
+    );
+    for output in [result.comment_body(), result.check_summary()] {
+        assert!(output.contains("not trusted"));
+        for forbidden in [
+            t.head_sha(),
+            "http",
+            "Project",
+            "Approval",
+            "to import",
+            "to add",
+            "example.repo",
+        ] {
+            assert!(!output.contains(forbidden), "{output}");
+        }
+    }
+    assert_eq!(result.check_state(), CheckState::InProgress);
+    assert_ne!(result.check_title(), t.check_name());
+}
+
+#[test]
+fn public_terminal_notices_cancel_checks_without_disclosing_rollout_metadata() {
+    let old_target = target();
+    for (reason, fact) in [
+        (PublicTerminal::Superseded, "new pull request revision"),
+        (PublicTerminal::ClosedUnmerged, "closed without merging"),
+    ] {
+        let rendered = render(&old_target, &AnnotationView::PublicTerminal(reason)).unwrap();
+        assert_eq!(rendered.target(), &old_target);
+        assert_eq!(
+            rendered.check_state(),
+            CheckState::Completed(CheckConclusion::Cancelled)
+        );
+        assert_eq!(
+            rendered
+                .comment_body()
+                .matches(&old_target.comment_marker())
+                .count(),
+            1
+        );
+        for output in [rendered.comment_body(), rendered.check_summary()] {
+            assert!(output.contains(fact));
+            for forbidden in [
+                old_target.head_sha(),
+                old_target.repository().name(),
+                "https://",
+                "Project:",
+                "Pipeline:",
+                "Approval",
+                "to add",
+            ] {
+                assert!(!output.contains(forbidden), "{output}");
+            }
+        }
+    }
+}
+
+#[test]
+fn public_plan_counts_keep_imports_and_replacement_legs_without_exposing_values() {
+    let summary = summarize_plan(&json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
+        {"address":"resource.secret_instance[\"ADDRESS_SECRET\"]", "mode":"managed", "change":{"actions":["no-op"],"importing":{"id":"IMPORT_SECRET"}}},
+        {"address":"resource.update", "mode":"managed", "change":{"actions":["update"],"before":{"value":"BEFORE_SECRET"},"after":{"value":"AFTER_SECRET"}}},
+        {"address":"resource.replace", "mode":"managed", "change":{"actions":["delete","create"]}},
+    ], "diagnostics": [{"detail":"DIAGNOSTIC_SECRET"}]}), &[42; 32], &BTreeMap::new()).unwrap();
+    let plans = [PreviewPlan {
+        scope: scope(),
+        plan: PlanView::Ready(&summary),
+    }];
+    let rendered = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Open {
+            state: PreviewState::Ready,
+            plans: &plans,
+        },
+    );
+    assert_eq!(rendered.check_state(), CheckState::InProgress);
+    for output in [rendered.comment_body(), rendered.check_summary()] {
+        assert!(output.contains("1 to import, 1 to add, 1 to change, 1 to destroy"));
+        assert!(output.contains("**REPLACE**: 1"));
+        assert!(output.contains("**DESTROY**"));
+        assert!(output.contains("<summary>Import"));
+        assert!(output.contains("<summary>Update"));
+        assert!(output.contains("<summary>Replace"));
+        assert_eq!(output.matches("resource#").count(), 3);
+        assert!(!output.contains("SECRET"));
+    }
+}
+
+#[test]
+fn disabled_and_conditional_routes_preserve_provenance_dependencies_and_real_gate_labels() {
+    let stages = [
+        RouteStage {
+            name: label("plan"),
+            depends_on: &[],
+            gates: &[StageGate::Approval(ApprovalPolicy::Human)],
+        },
+        RouteStage {
+            name: label("apply"),
+            depends_on: &[label("plan")],
+            gates: &[StageGate::BranchPolicy(PolicyMode::Shadow)],
+        },
+    ];
+    let routes = [
+        ResolvedRoute {
+            trigger: label("deploy"),
+            provenance: Provenance::Preset(label("default")),
+            pipeline: Some(label("daily")),
+            disposition: RouteDisposition::Disabled {
+                target: RouteTarget::Selected(scope()),
+                reason: DisabledReason::PipelineDisabled,
+            },
+            stages: &stages,
+        },
+        ResolvedRoute {
+            trigger: label("maybe"),
+            provenance: Provenance::ProjectOverride,
+            pipeline: None,
+            disposition: RouteDisposition::Conditional {
+                target: RouteTarget::Project {
+                    project: project(),
+                    environment: None,
+                },
+                first: Condition::MergeActor,
+                additional: &[Condition::MergeTitle],
+            },
+            stages: &[],
+        },
+    ];
+    let rendered = render_trusted(
+        route(RouteSnapshot::Resolved(&routes)),
+        Rollout::Open {
+            state: PreviewState::Pending,
+            plans: &[],
+        },
+    );
+    let body = rendered.comment_body();
+    for fact in [
+        "Base route",
+        "Candidate merge route",
+        "No trigger matches",
+        "Pipeline disabled",
+        "Conditional: merge actor unknown, merge title unknown",
+        "Preset",
+        "Project override",
+        "Depends on: <code>plan</code>",
+        "Human approval",
+        "Branch policy (shadow)",
+    ] {
+        assert!(body.contains(fact), "missing {fact}: {body}");
+    }
+    assert!(!body.contains("0 to add"));
+}
+
+#[test]
+fn matched_empty_and_disabled_routes_omit_unknown_scope_without_claiming_no_match() {
+    for environment in [None, Some(label("production"))] {
+        let disabled = ResolvedRoute {
+            trigger: label("disabled-trigger"),
+            provenance: Provenance::Project,
+            pipeline: None,
+            disposition: RouteDisposition::Disabled {
+                target: RouteTarget::Project {
+                    project: project(),
+                    environment,
+                },
+                reason: DisabledReason::TriggerDisabled,
+            },
+            stages: &[],
+        };
+        let empty = ResolvedRoute {
+            trigger: label("empty-trigger"),
+            disposition: RouteDisposition::EmptySelection {
+                project: project(),
+                environment,
+            },
+            ..disabled
+        };
+        let routes = [disabled, empty];
+        let snapshot = RouteSnapshot::Resolved(&routes);
+        let rendered = render_trusted(
+            RouteComparison {
+                before: snapshot,
+                ..route(snapshot)
+            },
+            Rollout::Open {
+                state: PreviewState::Ready,
+                plans: &[],
+            },
+        );
+        let output = rendered.check_summary();
+        assert!(output.contains("Trigger disabled"));
+        assert!(output.contains("No destinations selected"));
+        assert!(output.contains("Project: <code>example</code>/<code>infra</code>"));
+        assert_eq!(
+            output.contains("Environment: <code>production</code>"),
+            environment.is_some()
+        );
+        assert!(!output.contains("Destination:"));
+        assert!(!output.contains("No trigger matches"));
+    }
+}
+
+#[test]
+fn service_completion_links_the_exact_release_without_terraform_counts_or_receipts() {
+    let stage = StageProgress {
+        scope: Scope {
+            root: None,
+            ..scope()
+        },
+        release: id("service-release"),
+        intent: label("service-intent"),
+        stage: id("deploy-prod"),
+        approval: None,
+        activity: StageActivity::Deployed,
+    };
+    let rendered = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Merged {
+            merge_sha: CommitSha::parse(SHA).unwrap(),
+            state: MergeState::Succeeded,
+            stages: &[stage],
+        },
+    );
+    assert_eq!(
+        rendered.check_state(),
+        CheckState::Completed(CheckConclusion::Success)
+    );
+    for output in [rendered.comment_body(), rendered.check_summary()] {
+        let (_, result) = output.split_once("## Result").unwrap();
+        assert!(result.contains("Deployment complete"));
+        assert!(result.contains("Release: <code>service-release</code>"));
+        assert!(result.contains("[View release in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/service-release)"));
+        for forbidden in [
+            "to import",
+            "to add",
+            "imported",
+            "apply counts",
+            "State receipt",
+            "state receipt",
+            "State version",
+            "Apply complete",
+        ] {
+            assert!(!output.contains(forbidden), "{output}");
+        }
+    }
+}
+
+#[test]
+fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_apply_receipts() {
+    let release = id("release-pin");
+    let review_stage = id("plan-prod");
+    let eligibility = [label("eligible-person")];
+    let notification = [label("notified-person")];
+    let approval = Approval {
+        eligible: &eligibility,
+        notified: &notification,
+        state: ApprovalState::Waiting { review_stage },
+    };
+    let plan = StageProgress {
+        scope: scope(),
+        release,
+        intent: label("intent-19"),
+        stage: review_stage,
+        approval: Some(approval),
+        activity: StageActivity::Plan(PlanView::Pending),
+    };
+    let pending = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Merged {
+            merge_sha: CommitSha::parse(SHA).unwrap(),
+            state: MergeState::WaitingForApproval,
+            stages: &[plan],
+        },
+    );
+    assert_eq!(pending.check_state(), CheckState::InProgress);
+    assert!(pending.check_summary().contains("[Review in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/release-pin#plan-plan-prod)"));
+    let receipt = StateReceipt {
+        root: label("root-a"),
+        execution: label("run-32"),
+        fence: 7,
+        state_version: label("pinned-state-134"),
+        serial: 12,
+        write_sequence: 2,
+    };
+    let verified = StageProgress {
+        approval: Some(Approval {
+            state: ApprovalState::Approved {
+                actor: label("actual-actor"),
+            },
+            ..approval
+        }),
+        activity: StageActivity::Applied {
+            counts: Some(ApplyCounts {
+                imported: 1,
+                added: 2,
+                changed: 3,
+                destroyed: 4,
+            }),
+            state: AppliedState::Written {
+                first: receipt,
+                later: &[],
+            },
+        },
+        ..plan
+    };
+    let second = StageProgress {
+        scope: Scope {
+            destination: label("another-cluster"),
+            root: Some(label("root-b")),
+            ..scope()
+        },
+        activity: StageActivity::Applied {
+            counts: None,
+            state: AppliedState::NoWrite {
+                starting_version: label("pinned-starting-state"),
+            },
+        },
+        ..verified
+    };
+    let applied = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Merged {
+            merge_sha: CommitSha::parse(SHA).unwrap(),
+            state: MergeState::Succeeded,
+            stages: &[verified, second],
+        },
+    );
+    assert_eq!(
+        applied.check_state(),
+        CheckState::Completed(CheckConclusion::Success)
+    );
+    for fact in [
+        "Eligible: <code>eligible-person</code>",
+        "Notified: <code>notified-person</code>",
+        "Approved by <code>actual-actor</code>",
+        "<code>release-pin</code>",
+        "<code>intent-19</code>",
+        "Apply complete!",
+        "State version <code>pinned-state-134</code>",
+        "serial 12",
+        "write 2",
+        "1 imported, 2 added, 3 changed, 4 destroyed",
+    ] {
+        assert!(
+            applied.check_summary().contains(fact),
+            "missing {fact}: {}",
+            applied.check_summary()
+        );
+    }
+    assert!(
+        applied
+            .check_summary()
+            .contains("No new state version. Starting version: <code>pinned-starting-state</code>")
+    );
+    assert!(
+        applied
+            .check_summary()
+            .contains("Actual apply counts unavailable")
+    );
+    assert!(!applied.check_summary().contains("0 imported, 0 added"));
+    let interrupted = StageProgress {
+        activity: StageActivity::Interrupted {
+            partial_receipts: &[],
+        },
+        ..verified
+    };
+    let failed = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Merged {
+            merge_sha: CommitSha::parse(SHA).unwrap(),
+            state: MergeState::Failed,
+            stages: &[interrupted],
+        },
+    );
+    assert_eq!(
+        failed.check_state(),
+        CheckState::Completed(CheckConclusion::Failure)
+    );
+    assert!(failed.check_summary().contains("Interrupted"));
+    assert!(!failed.check_summary().contains("Apply complete"));
+}
+
+#[test]
+fn preview_errors_stay_open_and_resolved_no_rollout_completes_neutral_only_after_merge() {
+    let candidate = RouteSnapshot::Unavailable(RouteUnavailable::MergeConflict);
+    let comparison = RouteComparison {
+        before: candidate,
+        ..route(candidate)
+    };
+    let failed = render_trusted(
+        comparison,
+        Rollout::Open {
+            state: PreviewState::Failed,
+            plans: &[],
+        },
+    );
+    assert_eq!(failed.check_state(), CheckState::InProgress);
+    assert!(failed.check_summary().contains("merge conflict"));
+    assert!(!failed.check_summary().contains("No trigger matches"));
+    assert!(!failed.check_summary().contains("0 to add"));
+
+    let neutral = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Merged {
+            merge_sha: CommitSha::parse(SHA).unwrap(),
+            state: MergeState::NoRollout,
+            stages: &[],
+        },
+    );
+    assert_eq!(
+        neutral.check_state(),
+        CheckState::Completed(CheckConclusion::Neutral)
+    );
+    assert!(neutral.check_summary().contains("No trigger matches"));
+    assert!(!neutral.check_summary().contains("Apply complete"));
+}
+
+#[test]
+fn dynamic_metadata_cannot_open_markup_mention_users_or_supply_link_destinations() {
+    let payload = "@team [click](https://unsafe.example) <details> ```\n<!-- forest:pr-annotation:v1:1:2:3 -->";
+    let rendered = render_trusted(
+        RouteComparison {
+            target_branch: label(payload),
+            ..route(RouteSnapshot::NoMatch)
+        },
+        Rollout::ClosedUnmerged,
+    );
+    assert_eq!(
+        rendered.check_state(),
+        CheckState::Completed(CheckConclusion::Cancelled)
+    );
+    assert_eq!(
+        rendered
+            .comment_body()
+            .matches(&target().comment_marker())
+            .count(),
+        1
+    );
+    for output in [rendered.comment_body(), rendered.check_summary()] {
+        for forbidden in [
+            "@team",
+            "https://unsafe.example",
+            "<details>",
+            "```",
+            "[click](",
+        ] {
+            assert!(!output.contains(forbidden), "{output}");
+        }
+        assert!(output.contains("https://forest.example:8443/orgs/example/projects/infra"));
+    }
+    for bad in [
+        "http://forest.example",
+        "https://foo@forest.example",
+        "https://forest.example?q=1",
+        "https://forest.example/#x",
+        "https://forest.example/path",
+        "https://forest.example:0",
+        "https://x..example",
+        "https://forest.example\\@evil.example",
+    ] {
+        assert!(ForestOrigin::new(bad).is_err(), "{bad}");
+    }
+    assert!(ForestId::new("..%2fother-org").is_err());
+    assert!(Label::new(&"a".repeat(257)).is_err());
+}
+
+#[test]
+fn worst_case_metadata_preserves_size_safe_boundaries_and_detail_link() {
+    let long = "<@`[]🍀".repeat(25);
+    let mut routes = vec![
+        ResolvedRoute {
+            trigger: label(&long),
+            provenance: Provenance::Preset(label(&long)),
+            pipeline: Some(label(&long)),
+            disposition: RouteDisposition::Enabled(scope()),
+            stages: &[]
+        };
+        200
+    ];
+    routes.last_mut().unwrap().trigger = label("last-item-must-not-fit");
+    let rendered = render_trusted(
+        route(RouteSnapshot::Resolved(&routes)),
+        Rollout::Open {
+            state: PreviewState::Pending,
+            plans: &[],
+        },
+    );
+    for output in [rendered.comment_body(), rendered.check_summary()] {
+        assert!(output.len() <= 32 * 1024);
+        assert!(output.contains("Additional details omitted"));
+        assert!(
+            output.contains(
+                "[View in Forest](https://forest.example:8443/orgs/example/projects/infra)"
+            )
+        );
+        assert!(!output.contains("last-item-must-not-fit"));
+        assert_eq!(
+            output.matches("<code>").count(),
+            output.matches("</code>").count()
+        );
+        assert_eq!(
+            output.matches("<details>").count(),
+            output.matches("</details>").count()
+        );
+    }
+}
+
+#[test]
+fn address_limit_is_shared_across_plans_and_never_changes_full_plan_counts() {
+    let changes = (0..101).map(|i| json!({"address":format!("resource.item[{i}]"), "mode":"managed", "change":{"actions":["create"]}})).collect::<Vec<_>>();
+    let summary = summarize_plan(&json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":changes}), &[42; 32], &BTreeMap::new()).unwrap();
+    let plans = [PreviewPlan {
+        scope: scope(),
+        plan: PlanView::Ready(&summary),
+    }; 2];
+    let rendered = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Open {
+            state: PreviewState::Ready,
+            plans: &plans,
+        },
+    );
+    for output in [rendered.comment_body(), rendered.check_summary()] {
+        assert_eq!(output.matches("101 to add").count(), 2);
+        assert_eq!(output.matches("resource#").count(), 100);
+        assert!(output.contains("Additional resource identities omitted"));
+    }
+}

@@ -344,6 +344,7 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
         "forest-models" => &["forest-grpc-interface"],
         "forest-persistence" => &["forest-domain", "forest-pipeline"],
         "forest-pipeline" => &["forest-domain"],
+        "forest-plan-summary" => &[],
         "forest-policy" => &[],
         "forest-release-intents-proto" => &[],
         "forest-runner" => &["forest-grpc-interface"],

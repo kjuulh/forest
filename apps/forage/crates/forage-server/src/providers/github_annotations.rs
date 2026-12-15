@@ -1,0 +1,455 @@
+//! Inactive PR publication effects. The caller owns consent, binding checks,
+//! one-writer fencing and reconciliation after an ambiguous write.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
+use forage_core::integrations::github_pr::{
+    CheckConclusion, CheckState, PrTarget, RenderedAnnotation, RepositoryTarget,
+};
+use reqwest::header::HeaderValue;
+use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use super::GitHubApp;
+
+mod transport;
+
+pub use transport::{GitHubAnnotationError, RateLimit, RateLimitKind};
+use transport::{client_for, github_headers, has_next_link, mutate, read_json, read_response};
+
+const PAGE_SIZE: usize = 100;
+const MAX_PAGES: usize = 5;
+
+#[derive(Clone, Copy)]
+enum Permission {
+    PullRequests,
+    Checks,
+}
+
+impl Permission {
+    fn key(self) -> &'static str {
+        match self {
+            Self::PullRequests => "pull_requests",
+            Self::Checks => "checks",
+        }
+    }
+
+    fn accepts(self, permissions: &BTreeMap<String, String>) -> bool {
+        let required = self.key();
+        permissions
+            .get(required)
+            .is_some_and(|value| value == "write")
+            && permissions
+                .iter()
+                .all(|(key, value)| key == required || (key == "metadata" && value == "read"))
+    }
+}
+
+#[derive(Deserialize)]
+struct InstallationToken {
+    token: String,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    permissions: BTreeMap<String, String>,
+    repositories: Vec<TokenRepository>,
+}
+
+#[derive(Deserialize)]
+struct TokenRepository {
+    id: NonZeroU64,
+    full_name: String,
+}
+
+impl InstallationToken {
+    fn into_authorization(
+        self,
+        repo: &RepositoryTarget,
+        permission: Permission,
+    ) -> Result<HeaderValue, GitHubAnnotationError> {
+        let [token_repo] = self.repositories.as_slice() else {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        };
+        if token_repo.id.get() != repo.repository_id()
+            || !token_repo.full_name.eq_ignore_ascii_case(&format!(
+                "{}/{}",
+                repo.owner(),
+                repo.name()
+            ))
+            || !permission.accepts(&self.permissions)
+        {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        if self.expires_at <= chrono::Utc::now()
+            || self.token.is_empty()
+            || !self.token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.token))
+            .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
+        auth.set_sensitive(true);
+        Ok(auth)
+    }
+}
+
+struct AnnotationSession<'a> {
+    client: &'static Client,
+    api_base: &'a str,
+    app_id: NonZeroU64,
+    // The header is marked sensitive at construction and never logged.
+    auth: HeaderValue,
+    repo_path: String,
+}
+
+impl GitHubApp {
+    /// Upsert a sticky issue comment on the PR conversation, not a review comment.
+    pub async fn upsert_pr_comment(
+        &self,
+        target: &PrTarget,
+        rendered: &RenderedAnnotation<'_>,
+    ) -> Result<NonZeroU64, GitHubAnnotationError> {
+        let session = self
+            .annotation_session(target, rendered, Permission::PullRequests)
+            .await?;
+        let issue_path = format!("{}/issues/{}", session.repo_path, target.number());
+        let issue_url = format!("{}{issue_path}", session.api_base);
+        let comments_path = format!("{issue_path}/comments");
+        let marker = target.comment_marker();
+        let found = session
+            .find_comment(&comments_path, &issue_url, &marker)
+            .await?;
+        let body = rendered.comment_body();
+        let (request, expected_status, expected_id) = match found {
+            Some(found) if found.body == body => return Ok(found.id),
+            Some(found) => (
+                session.request(
+                    Method::PATCH,
+                    &format!("{}/issues/comments/{}", session.repo_path, found.id),
+                ),
+                StatusCode::OK,
+                Some(found.id),
+            ),
+            None => (
+                session.request(Method::POST, &comments_path),
+                StatusCode::CREATED,
+                None,
+            ),
+        };
+        let posted: IssueComment = mutate(
+            request.json(&serde_json::json!({"body": body})),
+            expected_status,
+        )
+        .await?;
+        if expected_id.is_some_and(|id| id != posted.id)
+            || !posted.belongs_to(&issue_url)
+            || !posted.owned_by(session.app_id, &marker)
+            || posted.body != body
+        {
+            return Err(GitHubAnnotationError::AmbiguousWrite);
+        }
+        Ok(posted.id)
+    }
+
+    /// Upsert a check on this head and generation. Completed runs are immutable.
+    pub async fn upsert_pr_check(
+        &self,
+        target: &PrTarget,
+        rendered: &RenderedAnnotation<'_>,
+    ) -> Result<NonZeroU64, GitHubAnnotationError> {
+        let session = self
+            .annotation_session(target, rendered, Permission::Checks)
+            .await?;
+        let external_id = target.external_id();
+        let head = target.head_sha();
+        let desired = CheckOutput::from_rendered(rendered);
+        let check_path = format!("{}/check-runs", session.repo_path);
+        let found = session.find_check(head, &external_id).await?;
+        let (posted, expected_id): (CheckRun, _) = if let Some(found) = found {
+            if !found.needs_update(&desired)? {
+                return Ok(found.id);
+            }
+            let request = session.request(Method::PATCH, &format!("{check_path}/{}", found.id));
+            (
+                mutate(request.json(&desired), StatusCode::OK).await?,
+                Some(found.id),
+            )
+        } else {
+            let request = session.request(Method::POST, &check_path).json(&NewCheck {
+                head_sha: head,
+                name: &target.check_name(),
+                external_id: &external_id,
+                update: &desired,
+            });
+            (mutate(request, StatusCode::CREATED).await?, None)
+        };
+        if expected_id.is_some_and(|id| id != posted.id)
+            || !posted.owned_by(session.app_id, head, &external_id)
+            || !posted.matches_output(&desired)
+        {
+            return Err(GitHubAnnotationError::AmbiguousWrite);
+        }
+        Ok(posted.id)
+    }
+
+    async fn annotation_session<'a>(
+        &'a self,
+        target: &PrTarget,
+        rendered: &RenderedAnnotation<'_>,
+        permission: Permission,
+    ) -> Result<AnnotationSession<'a>, GitHubAnnotationError> {
+        if rendered.target() != target {
+            return Err(GitHubAnnotationError::RenderTargetMismatch);
+        }
+        let app_id = self
+            .app_id
+            .parse::<NonZeroU64>()
+            .map_err(|_| GitHubAnnotationError::InvalidAppId)?;
+        let client = client_for(&self.api_base)?;
+        let repo = target.repository();
+        let scope = permission.key();
+        let token_path = format!(
+            "/app/installations/{}/access_tokens",
+            repo.installation_id()
+        );
+        let request = github_headers(client.post(format!("{}{token_path}", self.api_base)))
+            .bearer_auth(self.app_jwt())
+            .json(&serde_json::json!({ "repository_ids": [repo.repository_id()], "permissions": { (scope): "write" } }));
+        let token: InstallationToken =
+            read_json(read_response(request, StatusCode::CREATED).await?).await?;
+        let auth = token.into_authorization(repo, permission)?;
+        Ok(AnnotationSession {
+            client,
+            api_base: &self.api_base,
+            app_id,
+            auth,
+            repo_path: format!(
+                "/repos/{}/{}",
+                urlencoding::encode(repo.owner()),
+                urlencoding::encode(repo.name())
+            ),
+        })
+    }
+}
+
+impl AnnotationSession<'_> {
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        github_headers(
+            self.client
+                .request(method, format!("{}{path}", self.api_base)),
+        )
+        .header(reqwest::header::AUTHORIZATION, self.auth.clone())
+    }
+
+    async fn find_comment(
+        &self,
+        path: &str,
+        issue_url: &str,
+        marker: &str,
+    ) -> Result<Option<IssueComment>, GitHubAnnotationError> {
+        scan_pages(
+            self,
+            path,
+            &[],
+            |entries: Vec<IssueComment>| (entries, None),
+            |comment| {
+                if !comment.belongs_to(issue_url) {
+                    return Err(GitHubAnnotationError::InvalidResponse);
+                }
+                Ok(comment.owned_by(self.app_id, marker))
+            },
+        )
+        .await
+    }
+
+    async fn find_check(
+        &self,
+        head: &str,
+        external_id: &str,
+    ) -> Result<Option<CheckRun>, GitHubAnnotationError> {
+        // GitHub defaults to `latest`, which can hide the intended generation.
+        let path = format!("{}/commits/{head}/check-runs", self.repo_path);
+        scan_pages(
+            self,
+            &path,
+            &[("filter", "all")],
+            |page: CheckPage| (page.check_runs, Some(page.total_count)),
+            |run| Ok(run.owned_by(self.app_id, head, external_id)),
+        )
+        .await
+    }
+}
+
+#[derive(Deserialize)]
+struct AppRef {
+    id: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+struct IssueComment {
+    id: NonZeroU64,
+    issue_url: String,
+    body: String,
+    performed_via_github_app: Option<AppRef>,
+}
+
+impl IssueComment {
+    fn belongs_to(&self, issue_url: &str) -> bool {
+        self.issue_url.eq_ignore_ascii_case(issue_url)
+    }
+
+    fn owned_by(&self, app_id: NonZeroU64, marker: &str) -> bool {
+        self.performed_via_github_app
+            .as_ref()
+            .is_some_and(|app| app.id == app_id)
+            && self.body.lines().any(|line| line == marker)
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckRun {
+    id: NonZeroU64,
+    head_sha: String,
+    #[serde(deserialize_with = "nullable")]
+    external_id: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    app: Option<AppRef>,
+    status: String,
+    #[serde(deserialize_with = "nullable")]
+    conclusion: Option<String>,
+    output: Option<PublishedOutput>,
+}
+
+#[derive(Deserialize)]
+struct PublishedOutput {
+    title: Option<String>,
+    summary: Option<String>,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    data: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(data)
+}
+
+impl CheckRun {
+    fn owned_by(&self, app_id: NonZeroU64, head_sha: &str, external_id: &str) -> bool {
+        self.app.as_ref().is_some_and(|app| app.id == app_id)
+            && self.head_sha == head_sha
+            && self.external_id.as_deref() == Some(external_id)
+    }
+
+    fn needs_update(&self, desired: &CheckOutput<'_>) -> Result<bool, GitHubAnnotationError> {
+        if self.matches_output(desired) {
+            return Ok(false);
+        }
+        match self.status.as_str() {
+            "completed" => Err(GitHubAnnotationError::CompletedCheck),
+            "queued" | "in_progress" | "waiting" | "pending" | "requested"
+                if self.conclusion.is_none() =>
+            {
+                Ok(true)
+            }
+            _ => Err(GitHubAnnotationError::InvalidResponse),
+        }
+    }
+
+    fn matches_output(&self, desired: &CheckOutput<'_>) -> bool {
+        self.status == desired.status
+            && self.conclusion.as_deref() == desired.conclusion
+            && self.output.as_ref().is_some_and(|output| {
+                output.title.as_deref() == Some(desired.output.title)
+                    && output.summary.as_deref() == Some(desired.output.summary)
+            })
+    }
+}
+
+#[derive(Serialize)]
+struct NewCheck<'a> {
+    head_sha: &'a str,
+    name: &'a str,
+    external_id: &'a str,
+    #[serde(flatten)]
+    update: &'a CheckOutput<'a>,
+}
+
+#[derive(Serialize)]
+struct CheckOutput<'a> {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conclusion: Option<&'static str>,
+    output: OutputText<'a>,
+}
+
+#[derive(Serialize)]
+struct OutputText<'a> {
+    title: &'a str,
+    summary: &'a str,
+}
+
+impl<'a> CheckOutput<'a> {
+    fn from_rendered(rendered: &'a RenderedAnnotation<'_>) -> Self {
+        let (status, conclusion) = match rendered.check_state() {
+            CheckState::InProgress => ("in_progress", None),
+            CheckState::Completed(conclusion) => (
+                "completed",
+                Some(match conclusion {
+                    CheckConclusion::Success => "success",
+                    CheckConclusion::Failure => "failure",
+                    CheckConclusion::Neutral => "neutral",
+                    CheckConclusion::Cancelled => "cancelled",
+                }),
+            ),
+        };
+        Self {
+            status,
+            conclusion,
+            output: OutputText {
+                title: rendered.check_title(),
+                summary: rendered.check_summary(),
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckPage {
+    total_count: usize,
+    check_runs: Vec<CheckRun>,
+}
+
+async fn scan_pages<T, P: DeserializeOwned>(
+    session: &AnnotationSession<'_>,
+    path: &str,
+    query: &[(&str, &str)],
+    unpack: impl Fn(P) -> (Vec<T>, Option<usize>),
+    owns: impl Fn(&T) -> Result<bool, GitHubAnnotationError>,
+) -> Result<Option<T>, GitHubAnnotationError> {
+    let mut seen = 0;
+    for page in 1..=MAX_PAGES {
+        let request = session
+            .request(Method::GET, path)
+            .query(query)
+            .query(&[("per_page", PAGE_SIZE), ("page", page)]);
+        let response = read_response(request, StatusCode::OK).await?;
+        let next = has_next_link(response.headers())?;
+        let (entries, total_count) = unpack(read_json(response).await?);
+        let count = entries.len();
+        seen += count;
+        if count > PAGE_SIZE || total_count.is_some_and(|total| total < seen) {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        for entry in entries {
+            if owns(&entry)? {
+                return Ok(Some(entry));
+            }
+        }
+        if !next && total_count.map_or(count < PAGE_SIZE, |total| total == seen) {
+            return Ok(None);
+        }
+    }
+    Err(GitHubAnnotationError::ReconciliationLimit)
+}
+
+#[cfg(test)]
+mod tests;

@@ -4,6 +4,7 @@ pub mod baseline;
 pub mod direct;
 pub mod email;
 pub mod event_sink;
+pub mod github_pr;
 pub mod nats;
 pub mod router;
 pub mod signing;

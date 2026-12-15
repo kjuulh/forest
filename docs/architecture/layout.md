@@ -43,6 +43,8 @@ An arrow is a permitted dependency. `forest-grpc-interface` is generated, and it
 
 `forest-state-envelope`, the Terraform state codec with its optional AWS KMS adapter, is a leaf outside the order: it depends on no workspace crate, and only `forest-infrastructure` and `forest-server` may depend on it. Its KMS adapter is the codec's own transport, not a port.
 
+`forest-plan-summary` is a pure leaf shared across the Forest and Forage workspaces. It reduces Terraform plan JSON to value-free counts and bounded, keyed resource identities. It depends on no workspace crate, and its manifest must resolve without the Forest workspace manifest because the Forage image builds it in isolation.
+
 ## Where a change goes
 
 | The change | Goes in |

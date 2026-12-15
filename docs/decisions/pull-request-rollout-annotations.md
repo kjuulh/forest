@@ -1,11 +1,11 @@
 ---
 type: Decision
 title: Pull requests show the resolved rollout and follow their plans and applies
-description: Proposed. Forest resolves the merge rollout with its release resolver, and Forage keeps one GitHub check per PR revision and one sticky comment with value-free plans, approvals and apply outcomes.
+description: Forest resolves the merge rollout with its release resolver, and Forage keeps one GitHub check per PR revision and one sticky comment with value-free plans, approvals and apply outcomes.
 resource: https://github.com/understory-io/forest/tree/main/apps/forage/crates/forage-core/src/integrations
 tags: [github, pull-requests, pipelines, plans, approvals, security]
-status: draft
-generated: { by: claude-code/openai-codex-gpt-6.1-sol, at: 2026-12-15T11:47:53Z }
+status: stable
+generated: { by: claude-code/openai-codex-gpt-6.1-sol, at: 2026-12-15T13:38:27Z }
 sources:
   - id: github-checks
     title: GitHub REST check runs
@@ -18,11 +18,11 @@ sources:
     resource: https://developer.hashicorp.com/terraform/internals/machine-readable-ui
 ---
 
-**A PR should show Forest's resolved merge route, then follow that PR's actual release. GitHub receives only a safe projection; Forest remains the authority for plans, approvals and state.** Requested by Kasper on 15 December 2026. This is a proposal, not shipped behavior.
+**A PR should show Forest's resolved merge route, then follow that PR's actual release. GitHub receives only a safe projection; Forest remains the authority for plans, approvals and state.** Requested and approved by Kasper on 15 December 2026 through tf-restore-orchestrator. This is the accepted contract, not shipped behavior; implementation remains inactive until its rollout gates pass.
 
 ## Existing foundations and changed scope
 
-The accepted [approval and PR decision](/decisions/approval-notifications-and-pr-pipelines.md) proposed a sticky comment that stops at merge and deferred check runs. This proposal replaces only that PR scope: checks, speculative plans, before/after routing and post-merge progress are included. Approval DMs and digest scope do not change.
+The accepted [approval and PR decision](/decisions/approval-notifications-and-pr-pipelines.md) proposed a sticky comment that stops at merge and deferred check runs. This decision replaces only that PR scope: checks, speculative plans, before/after routing and post-merge progress are included. Approval DMs and digest scope do not change.
 
 At source revision `040206e0c6a549aaf018f0b864ffb3a9083f834f`:
 - Annotate evaluates every matching trigger and branch restriction (`apps/forest/crates/forest-server/src/grpc/release.rs`, `services/trigger_aggregate.rs`). Presets materialize project triggers, pipelines and policies (`services/org_rules.rs`); project overrides win. There is no complete read-only merge-route preview to call today.
@@ -65,7 +65,7 @@ A new head cancels the old preview and marks its check/plan stale. The sticky co
 
 A PR plan is a dedicated **plan-only preview execution**, pinned to candidate/base and a state version. It cannot create a deploy intent, dispatch apply, obtain deploy credentials, sync tags, run merge triggers, create state bindings, acquire active-state writer leases or publish refreshed active state. The ordinary plan/drift wrapper is not reused as-is: it creates bindings, clears locks and has writable backend wiring. Use lookup-only state resolution and an immutable snapshot, with no active lock-table mutations; absent/ambiguous state is unavailable, never an empty-state plan. Replanning after merge uses current state and normal approval; a preview is never promoted into the apply-plan store. Superseded jobs are fenced and state movement marks the preview stale. Full details use separately authorised, expiring preview storage, not the active apply store.
 
-Opt-in requires a trusted repository, registered native root/component path and a trusted commit/actor policy. No privileged `pull_request_target` checkout. Forks, unknown repositories, untrusted authors or unreviewed privilege-changing code get no plan job, provider credentials or state. Same-repository code can exfiltrate through providers/data sources: isolation alone is not trust. Use approved pinned components/modules/providers and phase-approved credentials, normally read-only. An explicitly approved write-capable plan credential (the HubSpot pilot is one) remains a root-specific recorded exception, never a default or permission to apply. Run in a separate executor without inherited service/cloud identity, writable shared caches or GitHub token; restrict egress. Provider env auth/ephemeral variables keep tokens out of saved previews, with a value-free absence check. An untrusted PR gets only independently public-safe routing or a generic “preview requires trust”.
+Opt-in requires a trusted repository, registered native root/component path and a trusted commit/actor policy. No privileged `pull_request_target` checkout. Forks, unknown repositories, untrusted authors or unreviewed privilege-changing code get no plan job, provider credentials or state. Same-repository code can exfiltrate through providers/data sources: isolation alone is not trust. Use approved pinned components/modules/providers and phase-approved credentials, normally read-only. An explicitly approved write-capable plan credential (the HubSpot pilot is one) remains a root-specific recorded exception, never a default or permission to apply. Run without inherited service/cloud identity, writable shared caches or GitHub token. Dedicated workers and egress isolation are the default outside explicit exceptions. On 15 December Kasper accepted normal Forest workers, existing egress and plaintext state/saved-plan storage for the enumerated plaintext-intake pilot scopes; those gates are not prerequisites for those scopes. This exception does not authorise another repository, untrusted code, broader credentials, plan promotion or a token in a saved plan. Provider env auth/ephemeral variables keep tokens out of saved previews, with a value-free absence check. An untrusted PR gets only independently public-safe routing or a generic “preview requires trust”.
 
 Create a typed, value-free publication summary in Forest and make it the only input accepted by the GitHub renderer:
 - Counts, action kinds, safe/redacted addresses, exact stage/intent IDs, stable error codes, approval audit identity and authenticated links only.
@@ -80,7 +80,7 @@ Publication safety is tested before a byte reaches the outbox, events or GitHub 
 
 Use `understory-forest`, installation `182641193`, with operator secret references for its private key/webhook secret; never export them to jobs or read them into design artifacts. Bind repository **numeric ID** and installation to the Forest organisation before looking up `git_url` mappings within that organisation. Normalise ssh/https names but do not use a free-form URL, branch or PR number as global authority. One repository can map to multiple projects; aggregate them into the one comment.
 
-Repository permissions requested (owner acceptance required):
+Repository permissions accepted by Kasper and verified on installation `182641193` by tf-restore-orchestrator on 15 December 2026:
 
 | Permission | Access | Purpose |
 | --- | --- | --- |
@@ -107,9 +107,9 @@ Deliver as small reviewed PRs, in coordination with `forest-features-overseer` a
 1. Shared effective resolver and read-only route preview; parity fixtures for real release/preview, preset overrides, changed tags, branch denials, multiple/disabled/no-match/conditional routes and stage DAGs.
 2. Public-safe structured plan/apply summaries, including imports/replacements and exact state receipts, plus a trusted plan-only preview path. Negative fixtures prove no raw data reaches publication and no preview can dispatch an apply.
 3. Forest-owned annotation state and installation-bound Forage adapter; deterministic fake-GitHub tests cover two orgs, two projects, retries, rate limits, ambiguous creates, lost leases, deleted comments and out-of-order heads/events.
-4. Check/comment rendering and live stage/approval reconciliation, including the authenticated CI producer migration and final per-root receipt producer above. Cover authorisation versus notification, approval/rejection/supersession and both merge/identity arrival orders. Update the Forest skill and Diataxis reference/guide pages with shipped behavior, not this proposal's promises.
+4. Check/comment rendering and live stage/approval reconciliation, including the authenticated CI producer migration and final per-root receipt producer above. Cover authorisation versus notification, approval/rejection/supersession and both merge/identity arrival orders. Update the Forest skill and Diataxis reference/guide pages with shipped behavior, not unimplemented parts of this decision.
 
-Run codebench base versus head before **each merge**, post key rows in that PR, and obtain an independent review. Preserve `FOREST_PROD_HOLD`; coordinate releases rather than cause a forest-server prod deployment. Draft design is not approval to enable a real repository.
+Run codebench base versus head before **each merge**, post key rows in that PR, and obtain an independent review. Preserve `FOREST_PROD_HOLD`; coordinate releases rather than cause a forest-server prod deployment. Design approval is not approval to enable a real repository.
 
 End-to-end gate is `understory-io/forest-test` only: open a trusted PR, observe route and speculative counts in check/comment, push a new SHA and prove the same comment ID plus stale old check, change tags/base to show before/after, merge, observe plan → named approval → approved-by → apply → final pinned state version/serial. Also demonstrate no-match/disabled pipeline, rejected/superseded plans, a failed plan, and a fork/untrusted PR receiving no job/secret. Capture actual GitHub rendering and authenticated Forest links; local tests alone are not end-to-end proof. Only then ask Kasper **through tf-restore-orchestrator** to enable `infrastructure-hubspot`; data/platform/finance and other services remain disabled until approved. No Slack messages or production applies are part of this test.
 

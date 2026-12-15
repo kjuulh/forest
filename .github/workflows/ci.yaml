@@ -44,6 +44,7 @@ jobs:
               - '.github/workflows/ci.yaml'
             forage:
               - 'apps/forage/**'
+              - 'apps/forest/crates/forest-plan-summary/**'
               - '.github/workflows/ci.yaml'
             terraform_provider:
               - 'apps/terraform-provider-forest/**'
@@ -407,9 +408,10 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.context }}/Dockerfile
-          # Only forest's Dockerfile reads it: the bundled Terraform provider.
+          # App-local Dockerfiles consume only their declared sibling sources.
           build-contexts: |
             terraform-provider-src=apps/terraform-provider-forest
+            forest-plan-summary-src=apps/forest/crates/forest-plan-summary
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.image_tags.outputs.tags }}
           build-args: |

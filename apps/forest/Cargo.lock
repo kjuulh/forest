@@ -1941,7 +1941,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "forest-policy",
- "hmac 0.12.1",
  "mire",
  "serde",
  "serde_json",
@@ -2111,6 +2110,16 @@ dependencies = [
  "mire",
  "sqlx",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "forest-plan-summary"
+version = "0.1.0"
+dependencies = [
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
