@@ -91,8 +91,16 @@ impl Evidence {
                 && self.vendor_permissions.len() + 1 == self.versions.len()
                 && self.vendor_permissions.iter().all(|(name, permissions)| {
                     self.versions.contains_key(name)
-                        && !matches!(approval.input(name), Some(Input::Aws))
-                        && permissions == "read-only"
+                        && match approval.input(name) {
+                            // Only the two Core dev plan grants have this exception.
+                            Some(Input::Vercel | Input::Algolia) => {
+                                permissions == "write-capable-accepted"
+                            }
+                            Some(Input::Cloudflare | Input::Stripe(_) | Input::CoreInputs) => {
+                                permissions == "read-only"
+                            }
+                            Some(Input::Aws) | None => false,
+                        }
                 }),
             "reader evidence does not establish restricted effective permissions"
         );
@@ -386,6 +394,49 @@ mod tests {
     }
 
     #[test]
+    fn only_core_vendor_plan_versions_may_attest_the_write_risk() {
+        let mut docs = Documents::new();
+        docs.approval.destination = "core-dev".into();
+        docs.approval.environment = "dev".into();
+        docs.approval.account_id = "115578597962".into();
+        docs.approval
+            .inputs
+            .insert("aws_account_id".into(), docs.approval.account_id.clone());
+        docs.approval
+            .inputs
+            .insert("ALGOLIA_APP_ID".into(), "app".into());
+        let vercel = "forest-vercel-core-dev-plan";
+        let algolia = "forest-algolia-core-dev-plan";
+        let vars = "forest-core-dev-inputs-plan";
+        docs.approval.versions = ["forest-iac-core-dev-plan", vercel, algolia, vars]
+            .into_iter()
+            .map(|name| (name.into(), 1))
+            .collect();
+        docs.evidence["versions"] = json!(docs.approval.versions);
+        docs.evidence["destination"] = json!("core-dev");
+        docs.evidence["environment"] = json!("dev");
+        docs.evidence["bootstrap_assume_only"] = json!(docs.approval.role_arn());
+        docs.evidence["vendor_permissions"] = json!({
+            (vercel):"write-capable-accepted", (algolia):"write-capable-accepted", (vars):"read-only"
+        });
+        docs.approval.check_policy().unwrap();
+        let mut evidence: Evidence = serde_json::from_value(docs.evidence).unwrap();
+        evidence.verify(&docs.approval).unwrap();
+        for (key, wrong) in [
+            (vercel, "read-only"),
+            (algolia, "read-only"),
+            (vars, "write-capable-accepted"),
+        ] {
+            let prior = evidence
+                .vendor_permissions
+                .insert(key.into(), wrong.into())
+                .unwrap();
+            assert!(evidence.verify(&docs.approval).is_err());
+            evidence.vendor_permissions.insert(key.into(), prior);
+        }
+    }
+
+    #[test]
     fn repinning_cannot_authorize_stale_broad_or_unrelated_reader_privileges() {
         for (field, bad) in [
             ("expires_at", json!(NOW)),
@@ -401,6 +452,10 @@ mod tests {
             ("role_permissions", json!("writer")),
             ("vendor_permissions", json!({})),
             ("vendor_permissions", json!({(VENDOR): "writer"})),
+            (
+                "vendor_permissions",
+                json!({(VENDOR): "write-capable-accepted"}),
+            ),
             (
                 "versions",
                 json!({"forest-iac-data-dev-plan":3, (VENDOR):8}),

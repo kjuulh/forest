@@ -68,8 +68,13 @@ impl Approval {
                 && report.checks.iter().all(|c| c.status == "pass"),
             "unsupported, failed or incomplete preview"
         );
+        let core_dev = self.destination == super::core_dev::DESTINATION;
         let mut changes = BTreeMap::new();
         for row in report.resource_changes {
+            ensure!(
+                !core_dev || !super::core_dev::skipped(&row.address),
+                "Core preview contains an accepted unmanaged address"
+            );
             ensure!(
                 row.previous_address.is_none()
                     && row.deposed.is_none()
@@ -114,8 +119,13 @@ impl Approval {
                 && changes == self.changes,
             "refresh differs from approved inventory or changes; no deployable plan was saved"
         );
+        let skipped = if core_dev {
+            " 6 accepted skips (2 Upstash databases, 4 Vercel variables; not imported)."
+        } else {
+            ""
+        };
         Ok(format!(
-            "Preview only: {managed} managed; approved inventory and actions matched. No saved plan.\n{}",
+            "Preview only: {managed} managed; approved inventory and actions matched.{skipped} No saved plan.\n{}",
             serde_json::to_string(&self.changes)?
         ))
     }

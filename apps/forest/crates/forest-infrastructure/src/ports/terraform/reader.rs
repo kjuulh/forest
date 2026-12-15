@@ -23,6 +23,9 @@ pub fn reserved(name: &str) -> bool {
         "forest-stripe-es-",
         "forest-stripe-dk-",
         "forest-linear-agents-",
+        "forest-core-dev-",
+        "forest-vercel-core-",
+        "forest-algolia-core-",
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
@@ -79,6 +82,9 @@ pub struct Grant {
 enum Input {
     Aws,
     Cloudflare,
+    Vercel,
+    Algolia,
+    CoreInputs,
     Stripe(&'static str),
 }
 
@@ -126,21 +132,41 @@ impl Grant {
             Input::Cloudflare => {
                 command.env("CLOUDFLARE_API_TOKEN", value);
             }
+            Input::Vercel => {
+                command.env("VERCEL_API_TOKEN", value);
+            }
+            Input::Algolia => {
+                command.env("ALGOLIA_API_KEY", value);
+            }
+            Input::CoreInputs => {
+                core_dev::validate_inputs(value)?;
+                self.private_inputs(command, "core-dev", value.as_bytes())?;
+            }
             Input::Stripe(variable) => {
-                // A grant can outlive the preview for settlement checks. Never
-                // retain the directory or recreate it after cleanup.
-                let workspace = self
-                    .workspace
-                    .upgrade()
-                    .context("preview workspace closed")?;
-                let file = format!("{variable}.tfvars.json");
-                worker::private_file(
-                    &workspace.path().join("inputs").join(&file),
+                self.private_inputs(
+                    command,
+                    variable,
                     &serde_json::to_vec(&BTreeMap::from([(variable, value)]))?,
                 )?;
-                command.arg(format!("-var-file=../inputs/{file}"));
             }
         }
+        Ok(())
+    }
+
+    fn private_inputs(
+        &self,
+        command: &mut Command,
+        name: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        // A grant may outlive the workspace for settlement checks.
+        let workspace = self
+            .workspace
+            .upgrade()
+            .context("preview workspace closed")?;
+        let file = format!("{name}.tfvars.json");
+        worker::private_file(&workspace.path().join("inputs").join(&file), bytes)?;
+        command.arg(format!("-var-file=../inputs/{file}"));
         Ok(())
     }
 }
@@ -194,6 +220,9 @@ impl Approval {
     }
 
     fn input(&self, name: &str) -> Option<Input> {
+        if self.destination == core_dev::DESTINATION {
+            return core_dev::input(name);
+        }
         let plan = name.strip_suffix("-plan");
         let kind = plan
             .unwrap_or(name)
@@ -215,6 +244,9 @@ impl Approval {
     }
 
     fn check_policy(&self) -> anyhow::Result<()> {
+        if self.destination == core_dev::DESTINATION {
+            core_dev::check(self)?;
+        }
         ensure!(
             self.state_version > 0
                 && self.reader_review_sha256.len() == 64
@@ -257,6 +289,17 @@ impl Approval {
         Ok(())
     }
 
+    fn plan_inputs(&self, command: &mut Command) {
+        for (name, value) in &self.inputs {
+            if self.destination == core_dev::DESTINATION && name == "ALGOLIA_APP_ID" {
+                command.env("ALGOLIA_APP_ID", value);
+            } else {
+                command.env(format!("TF_VAR_{name}"), value);
+            }
+        }
+        command.env("TF_VAR_forest_role_arn", self.role_arn());
+    }
+
     fn role_arn(&self) -> String {
         let mut arn = format!("arn:aws:iam::{}:role/ForestNative", self.account_id);
         for part in self.destination.split('-') {
@@ -272,6 +315,7 @@ impl Approval {
 }
 
 mod activation;
+mod core_dev;
 mod inventory;
 mod worker;
 
@@ -343,7 +387,7 @@ impl Preview {
             super::module_mirror::stage_modules(&work.path().join("source"), mirror.as_ref())?;
             ensure!(chrono::Utc::now() < expiry, "preview clearance expired");
             for grant in &mut grants {
-                if matches!(grant.input, Input::Stripe(_)) {
+                if matches!(grant.input, Input::Stripe(_) | Input::CoreInputs) {
                     grant.workspace = Arc::downgrade(&work);
                 }
             }
@@ -371,6 +415,9 @@ impl Preview {
 
     pub fn stage_snapshot(&self, state_id: &str, state: &str) -> anyhow::Result<()> {
         self.check_snapshot(state_id, state)?;
+        if self.approval.destination == core_dev::DESTINATION {
+            core_dev::check_seed(state)?;
+        }
         worker::private_file(
             &self.work.path().join("terraform.tfstate"),
             state.as_bytes(),
@@ -413,10 +460,7 @@ impl Preview {
     pub fn plan(&self) -> anyhow::Result<Command> {
         self.check_files()?;
         let mut cmd = self.work.command(self.engine.executable());
-        for (name, value) in &self.approval.inputs {
-            cmd.env(format!("TF_VAR_{name}"), value);
-        }
-        cmd.env("TF_VAR_forest_role_arn", self.approval.role_arn());
+        self.approval.plan_inputs(&mut cmd);
         cmd.args([
             "plan",
             "-input=false",
@@ -615,7 +659,7 @@ output "snapshot" { value = "reviewed" }
         assert!(a.stage(root.path(), input).is_err());
     }
 
-    fn report() -> serde_json::Value {
+    pub(super) fn report() -> serde_json::Value {
         json!({
             "format_version": "1.2",
             "terraform_version": "1.13.11",

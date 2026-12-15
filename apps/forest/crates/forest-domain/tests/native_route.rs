@@ -104,7 +104,7 @@ fn intake_pins_the_approval_and_never_admits_a_writer_or_an_approval() {
 }
 
 #[test]
-fn approval_cannot_extend_the_plaintext_exception_to_a_sixth_route_or_a_fork() {
+fn approval_cannot_extend_the_plaintext_exception_to_another_route_or_a_fork() {
     let mut rows = bindings();
     for row in rows.as_array_mut().unwrap() {
         row["approved"]["intake_sha256"] = json!("d".repeat(64));
@@ -136,6 +136,20 @@ fn approval_cannot_extend_the_plaintext_exception_to_a_sixth_route_or_a_fork() {
             .unwrap()
             .remove("intake_sha256");
         catalog(&json!([other])).unwrap();
+    }
+}
+
+#[test]
+fn core_dev_intake_never_selects_the_production_or_restore_branch() {
+    let mut row = bindings()[2].clone();
+    row["approved"]["intake_sha256"] = json!("d".repeat(64));
+    row["project"] = json!("infrastructure-core");
+    row["repository"] = json!("https://github.com/understory-io/infrastructure-core");
+    row["destination"] = json!("core-dev");
+    catalog(&json!([row])).unwrap();
+    for branch in ["prod", "restore/dev"] {
+        row["git_ref"] = json!(format!("refs/heads/{branch}"));
+        assert!(catalog(&json!([row])).is_err());
     }
 }
 
