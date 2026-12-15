@@ -9,6 +9,7 @@ description = "Effect ports and their live adapters, plus the runtime hosts (pro
 anyhow.workspace = true
 async-nats.workspace = true
 async-trait.workspace = true
+base64 = "0.22"
 chrono = "0.4"
 connectrpc.workspace = true
 forest-domain.workspace = true
@@ -16,6 +17,7 @@ hcl-rs = "0.20.2"
  http.workspace = true
  libc = "0.2"
  mire.workspace = true
+ring = "0.17"
 rustix = { version = "1", features = ["fs", "process"] }
 semver.workspace = true
 serde = { version = "1", features = ["derive"] }
