@@ -1974,13 +1974,24 @@ dependencies = [
 name = "forest-features"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "forest-domain",
  "forest-grpc-interface",
  "forest-grpc-mapping",
  "forest-infrastructure",
  "forest-persistence",
  "forest-pipeline",
+ "futures",
+ "mire",
+ "opentelemetry",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-util",
  "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2020,11 +2031,14 @@ dependencies = [
  "chrono",
  "forest-domain",
  "http 1.4.0",
+ "mire",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tonic",
  "uuid",
@@ -2071,8 +2085,11 @@ dependencies = [
  "forest-domain",
  "forest-pipeline",
  "mire",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

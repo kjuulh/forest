@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE forest_outbox\n                  SET lease = NULL,\n                      last_error = $2,\n                      next_attempt_at = clock_timestamp()\n                          + make_interval(secs => least(300, power(2, least(attempts, 9)))::float8)\n                WHERE lease = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c537a1836cd7a6e41e183e46e36f099e56861adad040871843876f7b47495c6f"
+}

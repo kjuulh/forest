@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE forest_outbox SET observed_version = $2 WHERE lease = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6baf9373b1cb072ce3226a39de5f919598af689a9c699d891c76bf30d2ad51f9"
+}

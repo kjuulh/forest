@@ -319,6 +319,10 @@ jobs:
         working-directory: apps/forest/crates/forest-server
         run: cargo sqlx prepare --check -- --all-targets
 
+      - name: Check the forest-persistence sqlx offline cache is current
+        working-directory: apps/forest/crates/forest-persistence
+        run: cargo sqlx prepare --check -- --all-targets
+
       - name: Install OpenTofu
         uses: opentofu/setup-opentofu@v1
         with:

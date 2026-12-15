@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH staged AS (\n               INSERT INTO forest_outbox\n                   (id, tenant_id, partition_key, stream, category, expected_version, event_type, payload)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n               ON CONFLICT (id) DO NOTHING\n               RETURNING 1\n           )\n           SELECT pg_notify($9, '') FROM staged",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pg_notify",
+        "type_info": "Void",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "934ae24b731570fe17d7142e9d2f1f589845a9ccf3bf0422f63d0a8720098355"
+}

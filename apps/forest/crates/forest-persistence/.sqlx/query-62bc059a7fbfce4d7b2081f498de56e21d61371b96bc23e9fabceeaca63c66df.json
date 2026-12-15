@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE forest_outbox\n                  SET parked_at = NULL, attempts = 0, next_attempt_at = clock_timestamp()\n                WHERE stream = $1 AND parked_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "62bc059a7fbfce4d7b2081f498de56e21d61371b96bc23e9fabceeaca63c66df"
+}

@@ -4,6 +4,10 @@ edition = "2024"
 version.workspace = true
 description = "Forest's PostgreSQL side: read models as a struct over a trait, one projection per read model, and the migration folder"
 
+
+[features]
+testing = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -11,5 +15,10 @@ chrono = "0.4"
 forest-domain.workspace = true
 forest-pipeline.workspace = true
 mire.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+uuid = { version = "1.7.0", features = ["v7"] }
+
+[dev-dependencies]
+tokio.workspace = true

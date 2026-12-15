@@ -41,6 +41,7 @@ One unit of work per command:
 - Stream ids are injective. Use `{org}/{name}` only where `/` cannot occur in either part, otherwise a UUID. Categories are named `<app>-<thing>` (`forest-org-secret`, `forest-release-integration`, `forage-event-delivery`).
 - A stream that grows without bound implements `mire::Snapshot` from day one. A bounded stream says why in its doc comment.
 - Most forest-server projections are inline. The [release display projection](/decisions/release-intent-shadow-projection.md) uses a `ProjectionRunner` and a durable scan cursor per generation.
+- A change committed in a plain SQLx transaction that must also land on a stream stages it in the [shared outbox](/decisions/transactional-outbox.md); a relay appends it in staged order under the fact's id.
 - Changes to the legacy release display append [transactional notices](/decisions/release-intent-display-notices.md). The notice is an invalidation, not an aggregate event: rebuilding the display requires the authoritative rows as well as the stream.
 
 ## Read-after-write inventory
@@ -69,6 +70,7 @@ The event log is append-only and replayed forever. **Secrets, credentials, ciphe
 | `org_events` | The existing per-organisation feed and audit log behind durable subscriptions. It is append-only already, and secret use (`resolved`) is audited here rather than growing an aggregate stream per use |
 | Lease and claim columns (`event_deliveries.leased_until`) | Ephemeral queue mechanics on a projection; not rebuilt from events |
 | `release_jobs.leased_until` and the watchdog's guarded expiry `UPDATE` | A release job's lease, moved by heartbeats without an event. The expiry marks the row before the `Interrupted` event is projected, in the same transaction. A rebuild derives the lease from the claim time, so rebuild only with no job claimed |
+| `forest_outbox` | Facts staged in a plain SQLx transaction on their way to a mire stream, deleted once mire has them ([shared outbox](/decisions/transactional-outbox.md)). It is never a source of truth: a row that is gone is on its stream |
 | `release_states` / `release_events`, `terraform_plans`, sessions and tokens | Pre-mire stores. They are debt, to move stream by stream; don't extend them with new state |
 
 ## PostgreSQL rules

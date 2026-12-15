@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT stream,\n                      count(*) AS \"pending!\",\n                      extract(epoch FROM clock_timestamp() - min(created_at))::float8 AS \"oldest_pending_seconds!\",\n                      bool_or(parked_at IS NOT NULL) AS \"parked!\"\n                 FROM forest_outbox\n                GROUP BY stream\n                ORDER BY min(created_at)\n                LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stream",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forest_outbox",
+            "name": "stream"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pending!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "oldest_pending_seconds!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "parked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "28b192a7a27736902a5b8b9fdbad189b11f77866a15171531093dd40c167b618"
+}

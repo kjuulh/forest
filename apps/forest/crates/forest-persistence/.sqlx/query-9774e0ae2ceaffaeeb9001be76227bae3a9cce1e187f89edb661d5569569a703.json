@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE forest_outbox SET next_attempt_at = clock_timestamp() WHERE partition_key = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9774e0ae2ceaffaeeb9001be76227bae3a9cce1e187f89edb661d5569569a703"
+}

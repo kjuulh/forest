@@ -4,11 +4,26 @@ edition = "2024"
 version.workspace = true
 description = "Forest's use cases: one folder per command, query and saga, each with the transport entry it actually has"
 
+
 [dependencies]
+anyhow.workspace = true
 forest-domain.workspace = true
 forest-grpc-interface.workspace = true
 forest-grpc-mapping.workspace = true
 forest-infrastructure.workspace = true
 forest-persistence.workspace = true
 forest-pipeline.workspace = true
+opentelemetry = "0.31"
+tokio.workspace = true
+tokio-util = { version = "0.7.15", features = ["rt"] }
 tonic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+forest-persistence = { workspace = true, features = ["testing"] }
+futures.workspace = true
+mire.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid = { version = "1.7.0", features = ["v7"] }

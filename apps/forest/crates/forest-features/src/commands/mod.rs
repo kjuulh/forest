@@ -2,6 +2,7 @@
 //! `grpc.rs`/`http.rs` entry.
 
 pub mod publish_policy_script;
+pub mod relay_outbox;
 pub mod retire_policy_script;
 
 pub use publish_policy_script::*;

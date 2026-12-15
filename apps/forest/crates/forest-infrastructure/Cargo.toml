@@ -4,19 +4,23 @@ edition = "2024"
 version.workspace = true
 description = "Effect ports and their live adapters, plus the runtime hosts (projection runner, read-model freshness, gRPC auth and telemetry, drain and lifecycle)"
 
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
 chrono = "0.4"
 forest-domain.workspace = true
 http.workspace = true
+mire.workspace = true
 semver.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
+thiserror.workspace = true
 tokio.workspace = true
 tonic.workspace = true
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v7"] }
 
 [dev-dependencies]
+sqlx.workspace = true
 tempfile = "3"

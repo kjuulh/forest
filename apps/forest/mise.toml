@@ -137,8 +137,10 @@ run = "cargo run -p forest-server --bin forest-event-migration -- audit --strict
 
 [tasks."db:prepare"]
 depends = ["db:migrate"]
-dir = "./crates/forest-server"
-run = "cargo sqlx prepare -- --all-targets"
+run = [
+  "cd crates/forest-server && cargo sqlx prepare -- --all-targets",
+  "cd crates/forest-persistence && cargo sqlx prepare -- --all-targets",
+]
 
 [tasks."k8s:up"]
 run = "./scripts/k3d-manager.sh create"

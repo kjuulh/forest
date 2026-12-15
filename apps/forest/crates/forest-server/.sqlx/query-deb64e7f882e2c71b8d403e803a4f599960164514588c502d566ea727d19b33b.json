@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE forest_outbox\n                  SET lease = NULL,\n                      last_error = CASE WHEN id = $2 THEN $3 ELSE last_error END,\n                      parked_at = CASE WHEN id = $2 THEN clock_timestamp() ELSE parked_at END\n                WHERE lease = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "deb64e7f882e2c71b8d403e803a4f599960164514588c502d566ea727d19b33b"
+}
