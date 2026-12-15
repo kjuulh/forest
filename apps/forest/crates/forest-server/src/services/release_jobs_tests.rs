@@ -712,6 +712,96 @@ async fn an_expired_job_requeues_its_release_with_the_next_attempt_offered() {
     assert_eq!(jobs.retry_attempt(release).await.unwrap(), None);
 }
 
+async fn queued_native_plan(jobs: &ReleaseJobs, intake: bool) -> Uuid {
+    let release = queued_release(jobs).await;
+    let mut plan = serde_json::json!({"type": "plan", "native_receipt": "a".repeat(64)});
+    if intake {
+        plan["native_intake"] = serde_json::json!("b".repeat(64));
+    }
+    sqlx::query(
+        "WITH r AS (
+             UPDATE release_states SET mode = 'plan', stage_id = 'plan-site'
+             WHERE release_id = $1 RETURNING release_intent_id
+         )
+         UPDATE release_intents SET stages = $2 FROM r WHERE id = r.release_intent_id",
+    )
+    .bind(release)
+    .bind(serde_json::json!({"plan-site": plan}))
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+    release
+}
+
+#[tokio::test]
+async fn a_scheduler_racing_intake_recovery_never_gets_a_second_execution_lease() {
+    let jobs = retrying().await;
+    for reason in [InterruptReason::Drained, InterruptReason::LeaseExpired] {
+        let release = queued_native_plan(&jobs, true).await;
+        // B has passed dispatch's retry check before A claims the intake.
+        assert_eq!(jobs.retry_attempt(release).await.unwrap(), None);
+        let first = jobs
+            .offer_and_claim(release, JobKind::Plan, "embedded:a", "in-process")
+            .await
+            .unwrap()
+            .expect("first intake claim");
+        let lock = lock_for(&jobs, release, &first.principal()).await;
+        let recover = async {
+            match reason {
+                InterruptReason::Drained => jobs
+                    .interrupt(&first, reason, TofuExit::Graceful)
+                    .await
+                    .unwrap()
+                    .expect("interrupted"),
+                InterruptReason::LeaseExpired => expire_now(&jobs, &first).await,
+            }
+        };
+        let (after, stale_claim) = tokio::join!(
+            recover,
+            jobs.offer_and_claim(release, JobKind::Plan, "embedded:b", "in-process"),
+        );
+        assert_eq!(stale_claim.unwrap(), None);
+        assert!(matches!(after, AfterInterrupt::Failed { .. }));
+        assert_eq!(status(&jobs, release).await, "FAILED");
+        assert!(!lock_exists(&jobs, &lock).await);
+        assert!(jobs.releases.requeues(&[release]).await.unwrap().is_empty());
+        assert_eq!(
+            jobs_of(&jobs, release).await,
+            vec![(1, "interrupted".into())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stale_scheduler_cannot_claim_an_intake_requeued_by_an_older_replica() {
+    let jobs = retrying().await;
+    for intake in [true, false] {
+        let release = queued_native_plan(&jobs, intake).await;
+        let first = jobs
+            .offer_and_claim(release, JobKind::Plan, "embedded:a", "in-process")
+            .await
+            .unwrap()
+            .expect("first plan claim");
+        let after = expire_now(&jobs, &first).await;
+        let claim = || jobs.offer_and_claim(release, JobKind::Plan, "embedded:b", "in-process");
+        if !intake {
+            // A native receipt alone does not make an ordinary plan single-use.
+            assert_eq!(after, AfterInterrupt::Requeued { attempt: 2 });
+            assert_eq!(claim().await.unwrap().unwrap().job_id, job_id(release, 2));
+            continue;
+        }
+        // Simulate both forms of a legacy requeue. A fresh scheduler might
+        // spot the open retry, but a stale scheduler goes straight to claim.
+        requeue(&jobs, release).await;
+        assert_eq!(claim().await.unwrap(), None);
+        offer_attempt(&jobs, release, 2).await;
+        assert_eq!(claim().await.unwrap(), None);
+        assert_eq!(state_of(&jobs, &job_id(release, 2)).await, "offered");
+        assert_eq!(claimed_jobs(&jobs, release).await, 0);
+        retire(&jobs, release).await;
+    }
+}
+
 #[tokio::test]
 async fn without_retries_an_expired_job_fails_its_release_as_before() {
     let jobs = jobs().await;

@@ -778,6 +778,102 @@ impl Org {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn preview_rejects_an_ordinary_reference_before_resolving_it() {
+    let org = an_org().await;
+    org.set_secret("region", "eu-west-1").await;
+    org.create_destination(
+        "tf-preview",
+        terraform_type(),
+        HashMap::from([
+            ("forest_native_preview".into(), "required".into()),
+            ("aws_region".into(), format!("secret://{}/region", org.name)),
+        ]),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let intent = org.terraform_release("tf-preview").await;
+    let (status, error) = org.wait_terminal(intent).await;
+    assert_eq!(status, "FAILED");
+    assert!(error.unwrap().contains("native preview metadata"));
+    assert!(org.resolves().await.is_empty());
+    assert!(org.denials().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_key_on_a_non_terraform_destination_stops_dispatch_before_resolution() {
+    let org = an_org().await;
+    org.set_secret("region", "eu-west-1").await;
+    org.create_destination(
+        "noop-preview",
+        DestinationType {
+            organisation: "forest".into(),
+            name: "noop".into(),
+            version: 1,
+            ..Default::default()
+        },
+        HashMap::from([
+            ("forest_native_preview".into(), "required".into()),
+            ("region".into(), format!("secret://{}/region", org.name)),
+        ]),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let artifact = org
+        .upload(vec![(
+            "noop-preview".into(),
+            "deployment.yaml".into(),
+            "kind: ConfigMap\n".into(),
+        )])
+        .await;
+    let intent = org.release(&artifact, "noop-preview").await;
+    let (status, error) = org.wait_terminal(intent).await;
+    assert_eq!(status, "FAILED", "{error:?}");
+    assert!(
+        error
+            .unwrap()
+            .contains("invalid native preview destination")
+    );
+    assert!(org.resolves().await.is_empty());
+    assert!(org.denials().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exact_policy_cannot_turn_a_reader_pair_into_a_generic_destination_field() {
+    let org = an_org().await;
+    let name = "forest-iac-data-dev-plan";
+    org.set_secret(
+        name,
+        r#"{"access_key_id":"test","secret_access_key":"sample"}"#,
+    )
+    .await;
+    org.set_policy(name, &["destination:data-dev"]).await;
+    org.create_destination(
+        "data-dev",
+        terraform_type(),
+        HashMap::from([(
+            "forest_token".into(),
+            format!("secret://{}/{name}#secret_access_key", org.name),
+        )]),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let intent = org.terraform_release("data-dev").await;
+    let (status, error) = org.wait_terminal(intent).await;
+    assert_eq!(status, "FAILED", "{error:?}");
+    assert!(org.resolves().await.is_empty());
+    let denials = org.denials().await;
+    assert_eq!(denials.len(), 1);
+    assert_eq!(denials[0]["name"], name);
+    assert!(!denials[0].to_string().contains("sample"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_destination_outside_the_secrets_policy_fails_before_terraform_starts() {
     let org = an_org().await;
     org.set_secret("forest-runs-token", VALUE).await;

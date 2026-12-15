@@ -47,6 +47,99 @@ fn bindings() -> Value {
 }
 
 #[test]
+fn intake_pins_the_approval_and_never_admits_a_writer_or_an_approval() {
+    let mut rows = bindings();
+    rows[0]["approved"]["intake_sha256"] = json!("d".repeat(64));
+    let routes = catalog(&rows).unwrap();
+    let route = routes
+        .select(Uuid::from_u128(1), &["data-dev".into()], &[], true)
+        .unwrap();
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    assert!(route.intake_clearance(now).is_err());
+    let verified = Catalog::load::<forest_domain::native_route::Refused>(
+        &serde_json::to_vec(&rows).unwrap(),
+        |_| Ok(now),
+    )
+    .unwrap();
+    let cleared = verified
+        .select(Uuid::from_u128(1), &["data-dev".into()], &[], true)
+        .unwrap();
+    assert!(
+        cleared
+            .intake_clearance(now - chrono::Duration::seconds(1))
+            .is_ok()
+    );
+    assert!(cleared.intake_clearance(now).is_err());
+    let plan = "plan-data-dev";
+    let deploy = "deploy-data-dev";
+    let mut stages = json!({(plan): {"type":"plan","environment":"data-dev","auto_approve":false,"destroy":false,"depends_on":[]}});
+    let snapshot = route.snapshot(&stages).unwrap();
+    assert_eq!(
+        forest_domain::native_route::intake_stage(&snapshot),
+        Some(plan)
+    );
+    assert_eq!(snapshot[plan]["native_intake"], "d".repeat(64));
+    stages[deploy] = json!({"type":"deploy","environment":"data-dev","depends_on":[plan]});
+    assert!(route.snapshot(&stages).is_err());
+    let release = Uuid::now_v7();
+    let mut states = json!({(plan):{"status":"ACTIVE","release_ids":[release]}});
+    route
+        .check_dispatch("plan", Some(plan), &states, release)
+        .unwrap();
+    states[plan]["approval_status"] = json!("APPROVED");
+    assert!(
+        route
+            .check_dispatch("plan", Some(plan), &states, release)
+            .is_err()
+    );
+    states[plan]["status"] = json!("SUCCEEDED");
+    states[deploy] = json!({"status":"ACTIVE","release_ids":[release]});
+    assert!(
+        route
+            .check_dispatch("deploy", Some(deploy), &states, release)
+            .is_err()
+    );
+    rows[0]["approved"]["intake_sha256"] = json!("short");
+    assert!(catalog(&rows).is_err());
+}
+
+#[test]
+fn approval_cannot_extend_the_plaintext_exception_to_a_sixth_route_or_a_fork() {
+    let mut rows = bindings();
+    for row in rows.as_array_mut().unwrap() {
+        row["approved"]["intake_sha256"] = json!("d".repeat(64));
+    }
+    catalog(&rows).unwrap();
+    let mut row = rows[0].clone();
+    row["project"] = json!("infrastructure-finance");
+    row["environment"] = json!("finance");
+    row["destination"] = json!("finance");
+    row["repository"] = json!("https://github.com/understory-io/infrastructure-finance");
+    row["git_ref"] = json!("refs/heads/main");
+    catalog(&json!([row])).unwrap();
+    for (field, value) in [
+        ("organisation", "another"),
+        ("destination", "finance-archive"),
+        ("environment", "prod"),
+        ("project", "infrastructure-core"),
+        (
+            "repository",
+            "https://github.com/fork/infrastructure-finance",
+        ),
+        ("git_ref", "refs/heads/unreviewed"),
+    ] {
+        let mut other = row.clone();
+        other[field] = json!(value);
+        assert!(catalog(&json!([other])).is_err(), "{field}");
+        other["approved"]
+            .as_object_mut()
+            .unwrap()
+            .remove("intake_sha256");
+        catalog(&json!([other])).unwrap();
+    }
+}
+
+#[test]
 fn a_shared_project_accepts_only_the_selected_protected_build() {
     let rows = bindings();
     let routes = catalog(&rows).unwrap();

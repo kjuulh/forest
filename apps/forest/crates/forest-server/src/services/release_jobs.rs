@@ -198,8 +198,8 @@ impl ReleaseJobs {
         }
     }
 
-    /// With retries an interrupted job requeues its release for another
-    /// attempt (`FOREST_RELEASE_JOBS=on`); without, it fails the release.
+    /// With retries an interrupted job may requeue its release for another
+    /// attempt (`FOREST_RELEASE_JOBS=on`). Intake always fails on interruption.
     pub fn with_retries(mut self, retries: bool) -> Self {
         self.retries = retries;
         self
@@ -213,7 +213,7 @@ impl ReleaseJobs {
     /// highest, else attempt 1, so a server that does not retry still claims
     /// an attempt a retrying one queued. Also moves the release to ASSIGNED
     /// and RUNNING in the same transaction. `None` when the release has left
-    /// the queue meanwhile.
+    /// the queue meanwhile or its one intake claim has already been used.
     pub async fn offer_and_claim(
         &self,
         release_id: Uuid,
@@ -255,6 +255,15 @@ impl ReleaseJobs {
         .context("release not found")?;
 
         let mut root = scope.load_or_default::<ReleaseJob>(&id).await?;
+        // A stale scheduler can arrive after recovery, even with no open
+        // offer. A released first attempt also retains its previous fence.
+        if (attempt != 1 || root.state.fence.is_some())
+            && is_intake_in(&mut *scope.tx(), release_id).await?
+        {
+            scope.rollback().await?;
+            tracing::debug!(%release_id, attempt, "skipping an already claimed intake");
+            return Ok(None);
+        }
         let base = root.version;
         root.execute(ReleaseJobCommand::Offer {
             organisation: release.organisation,
@@ -357,6 +366,25 @@ impl ReleaseJobs {
         outcome: Outcome,
         error: Option<String>,
     ) -> anyhow::Result<Completion> {
+        self.complete_checked(job, outcome, error, None).await
+    }
+
+    pub(crate) async fn complete_intake(
+        &self,
+        job: &JobScope,
+        intake: crate::destinations::terraformv1::Intake,
+    ) -> anyhow::Result<Completion> {
+        self.complete_checked(job, Outcome::Succeeded, None, Some(intake))
+            .await
+    }
+
+    async fn complete_checked(
+        &self,
+        job: &JobScope,
+        outcome: Outcome,
+        error: Option<String>,
+        intake: Option<crate::destinations::terraformv1::Intake>,
+    ) -> anyhow::Result<Completion> {
         let mut scope = self.events.begin_transaction().await?;
         let row = sqlx::query!(
             r#"SELECT release_state_id, state, fence, now() AS "now!"
@@ -401,6 +429,20 @@ impl ReleaseJobs {
         let post = self
             .transition_in(&mut scope, row.release_state_id, event, payload)
             .await?;
+        if let Some(intake) = intake {
+            let conn = &mut **scope.tx();
+            if post.is_some() {
+                intake.check(conn, job).await?;
+                sqlx::query!(
+                    "UPDATE release_states SET plan_output = $2 WHERE release_id = $1",
+                    row.release_state_id,
+                    intake.report,
+                )
+                .execute(&mut *conn)
+                .await?;
+                intake.release_after_teardown(conn, job).await?;
+            }
+        }
         if outcome == Outcome::Failed {
             release_locks_in(&mut *scope.tx(), job).await?;
             discard_plan_in(&mut *scope.tx(), row.release_state_id).await?;
@@ -709,7 +751,7 @@ impl ReleaseJobs {
         project_all(&job.job_id, base, &events, &mut *scope.tx()).await?;
         lock_target(&mut *scope.tx(), release_id).await?;
 
-        let decision = if self.retries {
+        let decision = if self.retries && !is_intake_in(&mut *scope.tx(), release_id).await? {
             let attempt = sqlx::query!(
                 r#"SELECT j.kind, j.attempt, j.organisation, j.destination_id,
                           j.apply_started_at IS NOT NULL AS "apply_started!",
@@ -951,6 +993,20 @@ async fn lock_target(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Resul
     Ok(())
 }
 
+/// Both claim and recovery hold the target lock. Only the frozen intent
+/// defines single use; a route or destination can change after admission.
+async fn is_intake_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(jsonb_path_exists(i.stages, '$.*.native_intake'), false)
+         FROM release_states r JOIN release_intents i ON i.id = r.release_intent_id
+         WHERE r.release_id = $1",
+    )
+    .bind(release_id)
+    .fetch_one(conn)
+    .await
+    .context("read the frozen purpose of the release")
+}
+
 async fn open_retry_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Result<Option<i32>> {
     Ok(sqlx::query_scalar!(
         r#"SELECT max(attempt) FROM release_jobs
@@ -1037,7 +1093,7 @@ async fn discard_plan_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::R
 
 async fn release_locks_in(conn: &mut PgConnection, job: &JobScope) -> anyhow::Result<u64> {
     Ok(sqlx::query!(
-        "DELETE FROM terraform_state_locks WHERE principal = $1",
+        "DELETE FROM terraform_state_locks WHERE principal = $1 AND operation <> 'native-preview'",
         job.principal(),
     )
     .execute(&mut *conn)

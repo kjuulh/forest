@@ -131,18 +131,37 @@ impl ArtifactStagingRegistry {
         artifact: uuid::Uuid,
         env: &str,
     ) -> anyhow::Result<Vec<(PathBuf, String)>> {
-        let receipt =
+        let (project, receipt) =
             forest_persistence::native_route::execution_receipt(&self.db, release, artifact)
                 .await?;
         let Some(receipt) = receipt else {
-            return self.get_files_for_release(&artifact, env).await;
+            return self.get_files_for_release(&artifact, project, env).await;
         };
         let route = self.routes.execution_route(artifact, env, &receipt)?;
+        if route.intake().is_some() {
+            return Err(forest_domain::native_route::Refused(
+                "intake cannot use the normal executor",
+            )
+            .into());
+        }
         let files = self.verified_deployment(artifact, route).await?;
         Ok(files
             .into_iter()
             .map(|f| (PathBuf::from(f.file_name), f.content))
             .collect())
+    }
+
+    pub(crate) async fn intake_route(
+        &self,
+        release: uuid::Uuid,
+        artifact: uuid::Uuid,
+        env: &str,
+    ) -> anyhow::Result<&forest_domain::native_route::Route> {
+        let (_, receipt) =
+            forest_persistence::native_route::execution_receipt(&self.db, release, artifact)
+                .await?;
+        let receipt = receipt.context("missing intake receipt")?;
+        Ok(self.routes.execution_route(artifact, env, &receipt)?)
     }
 
     pub(crate) async fn verified_deployment(
@@ -167,6 +186,7 @@ impl ArtifactStagingRegistry {
     pub async fn get_files_for_release(
         &self,
         id: &uuid::Uuid,
+        project: uuid::Uuid,
         env: &str,
     ) -> anyhow::Result<Vec<(PathBuf, String)>> {
         let rec = sqlx::query!("SELECT artifact_id FROM artifacts WHERE id = $1", id)
@@ -174,6 +194,12 @@ impl ArtifactStagingRegistry {
             .await
             .context("get artifact id")?;
         let artifact_id = rec.artifact_id;
+        let scope = forest_persistence::native_route::require_unconsumed(
+            &self.db,
+            artifact_id,
+            Some(project),
+        )
+        .await?;
 
         let recs = sqlx::query!(
             "SELECT file_name, env, destination
@@ -193,6 +219,20 @@ impl ArtifactStagingRegistry {
             {
                 result.push((PathBuf::from(r.file_name), content));
             }
+        }
+        if let Some(org) = scope {
+            use sha2::{Digest, Sha256};
+            let hashes: Vec<_> = result
+                .iter()
+                .map(|(_, content)| format!("{:x}", Sha256::digest(content)))
+                .collect();
+            forest_persistence::native_route::reject_intake_copy(
+                &self.db,
+                &org,
+                artifact_id,
+                Some(&hashes),
+            )
+            .await?;
         }
         Ok(result)
     }
@@ -288,6 +328,9 @@ impl ArtifactStagingRegistry {
     }
 
     pub async fn commit_staging(&self, id: &StagingArtifactID) -> anyhow::Result<ArtifactID> {
+        // Refuse re-publication before touching file attribution. An alias
+        // created before or concurrently with intake is fenced at admission.
+        forest_persistence::native_route::require_unconsumed(&self.db, *id.id(), None).await?;
         if let Err(e) = self.reattribute_deployment_files(id).await {
             return Err(e.context("attribute this artifact's deployment files"));
         }

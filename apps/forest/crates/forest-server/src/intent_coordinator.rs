@@ -112,6 +112,31 @@ async fn sweep_active_intents(state: &State) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// All plan jobs succeeded. Intake terminates without an approval event;
+/// an ordinary manual plan parks until someone actually makes a decision.
+fn finish_plan(stage: &mut StageState, intake: bool, auto: bool, now: &str) -> bool {
+    if auto && !intake {
+        stage.approval_status = Some(ApprovalStatus::Approved);
+        stage.approval_at = Some(now.to_owned());
+    }
+    match (intake, stage.approval_status) {
+        (true, _) | (false, Some(ApprovalStatus::Approved)) => {
+            stage.status = StageStatus::Succeeded;
+        }
+        (false, Some(ApprovalStatus::Rejected)) => {
+            stage.status = StageStatus::Failed;
+            stage.error_message = Some("plan rejected".into());
+        }
+        (false, Some(ApprovalStatus::AwaitingApproval)) => return false,
+        (false, None) => {
+            stage.approval_status = Some(ApprovalStatus::AwaitingApproval);
+            return true;
+        }
+    }
+    stage.completed_at = Some(now.to_owned());
+    true
+}
+
 pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     let mut scope = state.event_store.begin_transaction().await?;
     let tx = scope.tx();
@@ -135,8 +160,9 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let stages: PipelineStages =
-        serde_json::from_value(intent.stages.unwrap()).context("parse pipeline stages")?;
+    let frozen = intent.stages.unwrap();
+    let intake = forest_domain::native_route::intake_stage(&frozen).map(str::to_owned);
+    let stages: PipelineStages = serde_json::from_value(frozen).context("parse pipeline stages")?;
 
     let mut stage_states: StageStates = intent
         .stage_states
@@ -385,36 +411,14 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     }
                     stage_states.insert(stage_id.clone(), updated);
                     changed = true;
-                } else if *auto_approve {
-                    updated.status = StageStatus::Succeeded;
-                    updated.completed_at = Some(now_str.clone());
-                    updated.approval_status = Some(ApprovalStatus::Approved);
-                    updated.approval_at = Some(now_str.clone());
+                } else if finish_plan(
+                    &mut updated,
+                    intake.as_ref() == Some(stage_id),
+                    *auto_approve,
+                    &now_str,
+                ) {
                     stage_states.insert(stage_id.clone(), updated);
                     changed = true;
-                } else {
-                    match current.approval_status {
-                        Some(ApprovalStatus::Approved) => {
-                            updated.status = StageStatus::Succeeded;
-                            updated.completed_at = Some(now_str.clone());
-                            stage_states.insert(stage_id.clone(), updated);
-                            changed = true;
-                        }
-                        Some(ApprovalStatus::Rejected) => {
-                            updated.status = StageStatus::Failed;
-                            updated.completed_at = Some(now_str.clone());
-                            updated.error_message = Some("plan rejected".into());
-                            stage_states.insert(stage_id.clone(), updated);
-                            changed = true;
-                        }
-                        _ => {
-                            if current.approval_status.is_none() {
-                                updated.approval_status = Some(ApprovalStatus::AwaitingApproval);
-                                stage_states.insert(stage_id.clone(), updated);
-                                changed = true;
-                            }
-                        }
-                    }
                 }
             }
         }

@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
+use forest_infrastructure::ports::terraform::reader;
 use forest_models::{Destination, SecretReference, secret_policy::SecretUse};
 use zeroize::Zeroizing;
 
@@ -123,6 +124,34 @@ fn reference_for(
     Ok(Some(reference))
 }
 
+/// Check the raw destination, before dispatch or any substitution. A generic
+/// reference could otherwise produce the same text as an approved literal.
+pub(crate) fn validate_preview(destination: &Destination) -> anyhow::Result<()> {
+    if !destination.metadata.contains_key(reader::KEY) {
+        return Ok(());
+    }
+    let kind = &destination.destination_type;
+    anyhow::ensure!(
+        kind.organisation == "forest" && kind.name == "terraform" && kind.version == 1,
+        "invalid native preview destination"
+    );
+    validate_preview_metadata(&destination.metadata)
+}
+
+pub(crate) fn validate_preview_metadata(metadata: &HashMap<String, String>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        metadata
+            .get(reader::KEY)
+            .is_some_and(|mode| mode == "required"),
+        "invalid native preview destination"
+    );
+    anyhow::ensure!(
+        !metadata.values().any(|v| SecretReference::is_reference(v)),
+        "native preview metadata must not contain secret references"
+    );
+    Ok(())
+}
+
 /// Overwrites each referenced metadata value in place with the plaintext, and
 /// audits every resolve under `purpose`. `project` is checked against the
 /// secrets' `project:` selectors; `None` matches none of them.
@@ -132,6 +161,14 @@ pub async fn resolve_destination(
     project: Option<&str>,
     purpose: &str,
 ) -> anyhow::Result<Resolved> {
+    if destination.metadata.contains_key(reader::KEY) {
+        validate_preview(destination)?;
+        return Ok(Resolved {
+            masks: Masks::default(),
+            keys: vec![],
+            used: vec![],
+        });
+    }
     let used_by = SecretUse {
         destination: Some(destination.name.clone()),
         environment: Some(destination.environment.clone()),

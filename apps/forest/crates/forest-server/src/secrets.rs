@@ -16,7 +16,8 @@ pub use crate::domains::org_secret::SecretSettings;
 use crate::domains::org_secret::{
     self, OrgSecret, OrgSecretCommand, OrgSecretError, OrgSecretEvent, OrgSecretStatus,
 };
-use forest_models::secret_policy::{SecretUse, Selector};
+use forest_infrastructure::ports::terraform::reader;
+use forest_models::secret_policy::{SecretUse, Selector, SelectorKind};
 pub use keys::KeyConfig;
 use keys::{KeyWrapper, WrappedKey};
 
@@ -99,6 +100,114 @@ pub struct SecretUsage {
 pub struct ResolvedSecret {
     pub value: Zeroizing<String>,
     pub version: i64,
+}
+
+#[derive(Clone, Copy)]
+struct ReaderPin<'a> {
+    organisation: &'a str,
+    destination: &'a str,
+    name: &'a str,
+    version: i64,
+}
+
+impl<'a> From<&'a reader::Grant> for ReaderPin<'a> {
+    fn from(grant: &'a reader::Grant) -> Self {
+        Self {
+            organisation: grant.organisation(),
+            destination: grant.destination(),
+            name: grant.name(),
+            version: grant.version(),
+        }
+    }
+}
+
+enum Resolution<'a> {
+    Generic {
+        name: &'a str,
+        used_by: &'a SecretUse,
+    },
+    Reader(ReaderPin<'a>),
+}
+
+impl ReaderPin<'_> {
+    fn check_organisation(self, organisation: &str) -> Result<(), SecretError> {
+        if self.organisation != organisation {
+            return Err(SecretError::NotFound(self.name.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn check_version(self, version: i64) -> Result<(), SecretError> {
+        if version != self.version {
+            return Err(SecretError::Invalid(format!(
+                "secret '{}' is not at approved version {}",
+                self.name, self.version
+            )));
+        }
+        Ok(())
+    }
+
+    async fn check(
+        self,
+        conn: &mut sqlx::PgConnection,
+        organisation: &str,
+    ) -> Result<(), SecretError> {
+        self.check_organisation(organisation)?;
+        // Require the current sealed value AND its version record. A missing
+        // disable record must not be interpreted as an enabled version.
+        let (version, policy, disabled): (i64, Vec<String>, bool) = sqlx::query_as(
+            "SELECT s.version, s.policy, v.disabled_at IS NOT NULL
+             FROM org_secrets s
+             JOIN org_secret_versions v USING (organisation, name, version)
+             JOIN org_secret_values val USING (organisation, name, version)
+             WHERE s.organisation = $1 AND s.name = $2 AND s.status = 'active'
+             FOR SHARE OF s, v, val",
+        )
+        .bind(organisation)
+        .bind(self.name)
+        .fetch_optional(conn)
+        .await
+        .context("check native preview secret")?
+        .ok_or_else(|| SecretError::NotFound(self.name.to_owned()))?;
+
+        if disabled {
+            return Err(SecretError::Disabled {
+                name: self.name.to_owned(),
+                version,
+            });
+        }
+        self.check_version(version)?;
+        if reader::reserved(self.name)
+            && let [only] = policy.as_slice()
+            && let Ok(selector) = Selector::parse(only)
+            && selector.kind == SelectorKind::Destination
+            && selector.pattern == self.destination
+            && !selector.pattern.contains('*')
+        {
+            return Ok(());
+        }
+        Err(SecretError::Denied {
+            name: self.name.to_owned(),
+            used_by: format!("destination:{}", self.destination),
+            policy,
+        })
+    }
+}
+
+/// Fence both spawn and publication in their caller's transaction. A revoke
+/// cannot retract credentials from an already running process, but a revoked
+/// grant at publication invalidates its result. Never hold these locks across
+/// KMS or the plan itself.
+pub(crate) async fn check_reader_grants(
+    conn: &mut sqlx::PgConnection,
+    organisation: &str,
+    grants: &[reader::Grant],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!grants.is_empty(), "missing native preview grants");
+    for grant in grants {
+        ReaderPin::from(grant).check(conn, organisation).await?;
+    }
+    Ok(())
 }
 
 struct Sealed {
@@ -484,6 +593,33 @@ impl SecretStore {
         purpose: &str,
         used_by: &SecretUse,
     ) -> Result<ResolvedSecret, SecretError> {
+        self.resolve_for(organisation, purpose, Resolution::Generic { name, used_by })
+            .await
+    }
+
+    pub(crate) async fn resolve_reader(
+        &self,
+        organisation: &str,
+        purpose: &str,
+        grant: &reader::Grant,
+    ) -> Result<ResolvedSecret, SecretError> {
+        self.resolve_for(organisation, purpose, Resolution::Reader(grant.into()))
+            .await
+    }
+
+    async fn resolve_for(
+        &self,
+        organisation: &str,
+        purpose: &str,
+        resolution: Resolution<'_>,
+    ) -> Result<ResolvedSecret, SecretError> {
+        let (name, used_by) = match resolution {
+            Resolution::Generic { name, used_by } => (name, used_by.to_string()),
+            Resolution::Reader(pin) => {
+                pin.check_organisation(organisation)?;
+                (pin.name, format!("destination:{}", pin.destination))
+            }
+        };
         validate_name(name)?;
         let keys = self.keys()?;
         let stored = read_value(&self.db, organisation, name)
@@ -491,28 +627,49 @@ impl SecretStore {
             .ok_or_else(|| SecretError::NotFound(name.to_string()))?;
         let purpose: String = purpose.chars().take(MAX_PURPOSE_CHARS).collect();
 
-        let (policy, disabled) = projection::access(&self.db, organisation, name, stored.version)
-            .await?
-            .ok_or_else(|| SecretError::NotFound(name.to_string()))?;
-        let refusal = if disabled {
-            Some(SecretError::Disabled {
-                name: name.to_string(),
-                version: stored.version,
-            })
-        } else {
-            let selectors: Vec<Selector> = policy
-                .iter()
-                .filter_map(|s| Selector::parse(s).ok())
-                .collect();
-            (!used_by.allowed_by(&selectors) || selectors.len() != policy.len()).then(|| {
-                SecretError::Denied {
-                    name: name.to_string(),
-                    used_by: used_by.to_string(),
-                    policy: policy.clone(),
+        let access = match resolution {
+            Resolution::Reader(pin) => {
+                // A rotation between the two reads must not authorize old
+                // ciphertext under a newer approval.
+                match pin.check_version(stored.version) {
+                    Err(e) => Err(e),
+                    Ok(()) => {
+                        let mut conn = self.db.acquire().await.context("acquire")?;
+                        pin.check(&mut conn, organisation).await
+                    }
                 }
-            })
+            }
+            Resolution::Generic { used_by: usage, .. } => {
+                let (policy, disabled) =
+                    projection::access(&self.db, organisation, name, stored.version)
+                        .await?
+                        .ok_or_else(|| SecretError::NotFound(name.to_owned()))?;
+                if disabled {
+                    Err(SecretError::Disabled {
+                        name: name.to_owned(),
+                        version: stored.version,
+                    })
+                } else if reader::reserved(name)
+                    || !policy
+                        .iter()
+                        .map(|s| Selector::parse(s))
+                        .collect::<Result<Vec<_>, _>>()
+                        .is_ok_and(|selectors| usage.allowed_by(&selectors))
+                {
+                    Err(SecretError::Denied {
+                        name: name.to_owned(),
+                        used_by: used_by.clone(),
+                        policy,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
         };
-        if let Some(refusal) = refusal {
+        if let Err(refusal) = access {
+            if matches!(refusal, SecretError::Internal(_)) {
+                return Err(refusal);
+            }
             let mut conn = self.db.acquire().await.context("acquire")?;
             insert_audit(
                 &mut conn,
@@ -523,7 +680,7 @@ impl SecretStore {
                     "name": name,
                     "version": stored.version.to_string(),
                     "purpose": purpose,
-                    "used_by": used_by.to_string(),
+                    "used_by": used_by,
                     "reason": refusal.to_string(),
                 }),
             )
@@ -560,7 +717,7 @@ impl SecretStore {
                 "name": name,
                 "version": stored.version.to_string(),
                 "purpose": purpose,
-                "used_by": used_by.to_string(),
+                "used_by": used_by,
             }),
         )
         .await?;
@@ -770,4 +927,177 @@ async fn insert_audit(
     .await
     .context("audit secret")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIN: ReaderPin<'static> = ReaderPin {
+        organisation: "example",
+        destination: "data-dev",
+        name: "forest-iac-data-dev-plan",
+        version: 1,
+    };
+
+    fn settings(selectors: &[&str]) -> SecretSettings {
+        SecretSettings {
+            policy: Some(selectors.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    async fn store(db: PgPool) -> SecretStore {
+        let events = EventStore::new(db.clone());
+        events.migrate().await.unwrap();
+        sqlx::query(
+            "INSERT INTO organisations (id, name)
+             VALUES (gen_random_uuid(), 'example'), (gen_random_uuid(), 'other')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let store = SecretStore::new(
+            db,
+            events,
+            Some(KeyConfig::Local {
+                master_key: Zeroizing::new(vec![1; 32]),
+            }),
+        );
+        for org in ["example", "other"] {
+            store
+                .set_with(
+                    org,
+                    PIN.name,
+                    org,
+                    settings(&["destination:data-dev"]),
+                    "test",
+                )
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    async fn resolve(
+        store: &SecretStore,
+        org: &str,
+        pin: ReaderPin<'_>,
+    ) -> Result<ResolvedSecret, SecretError> {
+        store
+            .resolve_for(org, "native-preview:test", Resolution::Reader(pin))
+            .await
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_reader_requires_its_own_tenant_and_a_single_literal_destination(db: PgPool) {
+        let store = store(db).await;
+        assert!(matches!(
+            resolve(&store, "other", PIN).await,
+            Err(SecretError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve(
+                &store,
+                "example",
+                ReaderPin {
+                    destination: "data-prod",
+                    ..PIN
+                }
+            )
+            .await,
+            Err(SecretError::Denied { .. })
+        ));
+        let allowed = resolve(&store, "example", PIN).await.unwrap();
+        assert_eq!(allowed.value.as_str(), "example");
+        for policy in [
+            &[][..],
+            &["destination:data-*"],
+            &["destination:data-dev", "project:billing"],
+            &["destination:data-prod"],
+        ] {
+            store
+                .configure("example", PIN.name, settings(policy), "test")
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    resolve(&store, "example", PIN).await,
+                    Err(SecretError::Denied { .. })
+                ),
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn rotation_and_disable_invalidate_a_previously_resolved_reader(db: PgPool) {
+        let store = store(db.clone()).await;
+        let next = ReaderPin { version: 2, ..PIN };
+        assert!(matches!(
+            resolve(&store, "example", next).await,
+            Err(SecretError::Invalid(_))
+        ));
+        assert_eq!(resolve(&store, "example", PIN).await.unwrap().version, 1);
+
+        // A writer cannot commit a revoke between the fence and publication.
+        let mut tx = db.begin().await.unwrap();
+        PIN.check(&mut tx, "example").await.unwrap();
+        let locked = sqlx::query(
+            "SELECT name FROM org_secrets WHERE organisation = $1 AND name = $2 FOR UPDATE NOWAIT",
+        )
+        .bind(PIN.organisation)
+        .bind(PIN.name)
+        .execute(&db)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            locked.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+        tx.commit().await.unwrap();
+
+        store.set("example", PIN.name, "new", "test").await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        assert!(matches!(
+            PIN.check(&mut conn, "example").await,
+            Err(SecretError::Invalid(_))
+        ));
+        assert!(matches!(
+            resolve(&store, "example", PIN).await,
+            Err(SecretError::Invalid(_))
+        ));
+        assert_eq!(
+            resolve(&store, "example", next)
+                .await
+                .unwrap()
+                .value
+                .as_str(),
+            "new"
+        );
+
+        store
+            .disable_version("example", PIN.name, 2, "test")
+            .await
+            .unwrap();
+        assert!(matches!(
+            next.check(&mut conn, "example").await,
+            Err(SecretError::Disabled { version: 2, .. })
+        ));
+        assert!(matches!(
+            resolve(&store, "example", next).await,
+            Err(SecretError::Disabled { version: 2, .. })
+        ));
+
+        sqlx::query("DELETE FROM org_secret_versions WHERE organisation = $1 AND name = $2")
+            .bind(PIN.organisation)
+            .bind(PIN.name)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolve(&store, "example", next).await,
+            Err(SecretError::NotFound(_))
+        ));
+    }
 }

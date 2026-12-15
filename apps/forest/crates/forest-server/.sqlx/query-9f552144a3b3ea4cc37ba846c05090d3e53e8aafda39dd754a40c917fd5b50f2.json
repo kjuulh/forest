@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                DELETE FROM terraform_state_locks\n                WHERE state_id = $1 AND lock_id = $2\n                  AND operation <> 'native-preview'\n                  AND ($3::text IS NULL OR principal = $3)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9f552144a3b3ea4cc37ba846c05090d3e53e8aafda39dd754a40c917fd5b50f2"
+}

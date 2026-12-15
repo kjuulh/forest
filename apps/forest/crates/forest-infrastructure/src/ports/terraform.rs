@@ -11,8 +11,40 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+mod module_mirror;
+pub mod reader;
+pub use module_mirror::{MODULE_CATALOG, MODULE_MIRROR_KEY, ModuleMirror};
+
 pub const PROFILE_KEY: &str = "forest_opentofu_versions";
 pub const CATALOG: &str = "/usr/local/share/forest/opentofu/linux_amd64";
+
+fn worker_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_clear();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: the post-fork child only issues syscalls and reads errno.
+        // Mark, rather than close, so spawn can still report an exec failure.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+                    || libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,8 +130,7 @@ impl OpenTofu {
             format!("{:x}", hash.finalize()) == digest,
             "OpenTofu catalog SHA-256 mismatch"
         );
-        let output = std::process::Command::new(&executable)
-            .env_clear()
+        let output = worker_command(&executable)
             .env("CHECKPOINT_DISABLE", "1")
             .current_dir("/")
             .arg("version")
@@ -146,6 +177,16 @@ pub fn approved_plan<'a>(bytes: &'a [u8], engine: Option<&OpenTofu>) -> anyhow::
             .context("OpenTofu version or digest changed; plan again"),
         _ => anyhow::bail!("OpenTofu selection changed; plan again"),
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn sentinel() -> std::os::fd::OwnedFd {
+    use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+
+    // Keep clear of the shell's own low-numbered script and pipe descriptors.
+    let fd = fcntl_dupfd_cloexec(File::open("/dev/null").unwrap(), 100).unwrap();
+    fcntl_setfd(&fd, FdFlags::empty()).unwrap();
+    fd
 }
 
 #[cfg(test)]
@@ -245,6 +286,28 @@ mod tests {
                 .contains("SHA-256 mismatch")
         );
         assert!(other().await.unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn version_probe_cannot_inherit_a_worker_descriptor() {
+        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+
+        let sentinel = sentinel();
+        let script = format!(
+            "#!/bin/sh\n[ ! -e /proc/self/fd/{} ] || exit 1\necho 'OpenTofu v1.13.11'\necho 'on linux_amd64'\n",
+            sentinel.as_raw_fd()
+        );
+        let catalog = tempfile::tempdir().unwrap();
+        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+        let release = catalog.path().join("sha256").join(&digest);
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir(catalog.path().join("versions")).unwrap();
+        std::fs::write(catalog.path().join("versions/1.13.11"), digest).unwrap();
+        let executable = release.join("tofu");
+        std::fs::write(&executable, script).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        OpenTofu::verify(catalog.path(), Version::new(1, 13, 11)).unwrap();
     }
 
     #[tokio::test]

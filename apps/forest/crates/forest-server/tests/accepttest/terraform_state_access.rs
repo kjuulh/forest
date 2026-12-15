@@ -549,6 +549,26 @@ async fn force_unlock_reports_what_it_removed() {
         .unwrap()
         .into_inner();
     assert_eq!(unlocked.removed_lock_id, "crashed-apply");
+    sqlx::query(
+        "INSERT INTO terraform_state_locks(state_id,lock_id,operation)
+                 VALUES($1,'cleanup-pending','native-preview')",
+    )
+    .bind(&state_id)
+    .execute(&f.db)
+    .await
+    .unwrap();
+    let pending = f
+        .terraform_state()
+        .force_unlock_terraform_state(authed(
+            &w.token,
+            ForceUnlockTerraformStateRequest {
+                state: state_ref(&w, ""),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(pending.code(), tonic::Code::FailedPrecondition);
+    assert!(pending.message().starts_with("intake_teardown_pending:"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

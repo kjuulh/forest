@@ -176,6 +176,51 @@ async fn an_admin_sets_a_secret_that_is_stored_sealed_and_listed_without_its_val
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_reader_and_writer_material_is_not_a_generic_secret_even_without_a_policy() {
+    let org = an_org().await;
+    for name in [
+        "forest-iac-example-plan",
+        "forest-iac-example-apply",
+        "forest-stripe-es-ingest-example",
+        "forest-cloudflare-example-plan",
+        "forest-stripe-dk-example-plan",
+        "forest-linear-agents-example-plan",
+    ] {
+        org.set(&org.admin, name, VALUE).await.unwrap();
+        let error = resolve_as(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, &org.name, name)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matching_integration_policy_does_not_authorise_a_reserved_plan_secret() {
+    let org = an_org().await;
+    let name = "forest-iac-data-dev-plan";
+    org.set(&org.admin, name, VALUE).await.unwrap();
+    org.update(
+        &org.admin,
+        name,
+        UpdateSecretRequest {
+            use_policy: policy(&["integration:billing"]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let err = org.resolve_for(name, "billing").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    let audit = org.audit().await;
+    assert!(!audit.iter().any(|(action, _)| action == "resolved"));
+    assert!(audit.iter().any(|(action, event)| {
+        action == "denied" && event["used_by"] == "integration:billing"
+    }));
+    assert!(!format!("{audit:?}").contains(VALUE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_the_service_account_resolves_a_value_and_each_resolve_is_audited() {
     let org = an_org().await;
     org.set(&org.admin, "DASH0_TOKEN", VALUE).await.unwrap();

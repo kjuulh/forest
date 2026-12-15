@@ -324,9 +324,13 @@ impl TerraformStateService for TerraformStateServer {
             .state
             .terraform_state_store()
             .force_unlock(&state_id)
-            .await
-            .to_internal_error()?
-            .unwrap_or_default();
+            .await;
+        if let Err(error) = &removed
+            && error.is::<crate::destinations::terraformv1::IntakeHeld>()
+        {
+            return Err(tonic::Status::failed_precondition(error.to_string()));
+        }
+        let removed = removed.to_internal_error()?.unwrap_or_default();
 
         self.audit(
             &actor,

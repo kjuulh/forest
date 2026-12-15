@@ -91,6 +91,7 @@ impl DestinationService {
     pub fn new_terraform_v1(state: &State, release_logs_registry: ReleaseLogsRegistry) -> Self {
         Self::new(
             TerraformV1Destination {
+                secrets: state.secret_store.clone(),
                 temp: state.temp_directories(),
                 artifact_files: state.artifact_staging_registry(),
                 tf_state: state.terraform_state_store(),
@@ -162,6 +163,14 @@ impl DestinationService {
         tracing::debug!(id =% staged_release.id, destination =% self.name(), "running plan");
 
         self.inner.plan(logger, staged_release, destination).await
+    }
+
+    pub(crate) async fn intake(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<terraformv1::Intake> {
+        self.inner.intake(release, destination).await
     }
 
     pub fn supports_plan(&self) -> bool {
@@ -238,6 +247,14 @@ pub trait DestinationEdge {
         destination: &Destination,
     ) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+
+    async fn intake(
+        &self,
+        _release: &ReleaseItem,
+        _destination: &Destination,
+    ) -> anyhow::Result<terraformv1::Intake> {
+        anyhow::bail!("this destination cannot run native intake")
     }
 
     fn supports_plan(&self) -> bool {

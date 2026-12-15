@@ -35,6 +35,10 @@ pub struct Route {
     pub pipeline_id: Uuid,
     // Absent while enrolled but awaiting an independently verified build.
     approved: Option<Build>,
+    // Never accepted from the catalog itself. Filled by the trusted loader
+    // after it independently verifies prerequisites for this exact build.
+    #[serde(skip)]
+    cleared_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,6 +47,16 @@ struct Build {
     artifact_id: Uuid,
     commit: String,
     files: BTreeMap<String, String>,
+    // Omit when absent to preserve the receipt of existing promotion routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intake_sha256: Option<String>,
+}
+
+pub fn intake_stage(stages: &Value) -> Option<&str> {
+    stages
+        .as_object()?
+        .iter()
+        .find_map(|(id, stage)| stage.get("native_intake").map(|_| id.as_str()))
 }
 
 fn exact(name: &str) -> bool {
@@ -73,6 +87,19 @@ impl Catalog {
             }
         }
         Ok(Self(routes.into()))
+    }
+
+    pub fn load<E: From<Refused>>(
+        bytes: &[u8],
+        verify: impl Fn(&Route) -> Result<chrono::DateTime<chrono::Utc>, E>,
+    ) -> Result<Self, E> {
+        let mut catalog = Self::parse(bytes)?;
+        for route in Arc::get_mut(&mut catalog.0).expect("freshly parsed catalog") {
+            if route.intake().is_some() {
+                route.cleared_until = Some(verify(route)?);
+            }
+        }
+        Ok(catalog)
     }
 
     pub fn enrolled(&self, id: Uuid, org: &str, project: &str) -> bool {
@@ -205,6 +232,34 @@ impl Route {
         }
         if let Some(build) = &self.approved {
             build.validate()?;
+            if build.intake_sha256.is_some() {
+                self.check_plaintext_pilot()?;
+            }
+        }
+        Ok(())
+    }
+
+    // A valid operator route by itself is not a plaintext exception. These
+    // names are additional to the catalog's exact live UUID and receipt checks.
+    fn check_plaintext_pilot(&self) -> Result<()> {
+        let (project, environment, branch) = match self.destination.as_str() {
+            "data-dev" => ("infrastructure-data", "data-dev", "data-dev"),
+            "data-prod" => ("infrastructure-data", "data", "data"),
+            "platform-dev" => ("infrastructure-platform", "dev", "dev"),
+            "platform-prod" => ("infrastructure-platform", "prod", "prod"),
+            "finance" => ("infrastructure-finance", "finance", "main"),
+            _ => return Err(Refused("not a plaintext pilot destination")),
+        };
+        if self.organisation != "understory"
+            || self.project != project
+            || self.environment != environment
+            || self
+                .repository
+                .strip_prefix("https://github.com/understory-io/")
+                != Some(project)
+            || self.git_ref.strip_prefix("refs/heads/") != Some(branch)
+        {
+            return Err(Refused("not a plaintext pilot binding"));
         }
         Ok(())
     }
@@ -292,17 +347,46 @@ impl Route {
         Ok(())
     }
 
+    pub fn approved_artifact(&self) -> Option<Uuid> {
+        self.approved.as_ref().map(|build| build.artifact_id)
+    }
+
+    pub fn intake_clearance(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<chrono::DateTime<chrono::Utc>> {
+        self.cleared_until
+            .filter(|until| *until > now)
+            .ok_or(Refused("missing or expired independent intake clearance"))
+    }
+
+    pub fn intake(&self) -> Option<(&str, &str)> {
+        let build = self.approved.as_ref()?;
+        Some((&build.commit, build.intake_sha256.as_deref()?))
+    }
+
     /// Canonical StageDefinition serialization. Keep the receipt on the frozen plan,
     /// not in the mutable stage states. The coordinator ignores unknown fields.
     pub fn snapshot(&self, stages: &Value) -> Result<Value> {
         let plan = format!("plan-{}", self.destination);
         let deploy = format!("deploy-{}", self.destination);
         let mut expected = json!({
-            (plan.clone()): {"type":"plan","environment":self.environment,"auto_approve":false,"destroy":false,"depends_on":[]},
-            (deploy): {"type":"deploy","environment":self.environment,"depends_on":[plan]}
+            (plan.clone()): {"type":"plan","environment":self.environment,"auto_approve":false,"destroy":false,"depends_on":[]}
         });
+        if self.intake().is_none() {
+            expected[deploy] =
+                json!({"type":"deploy","environment":self.environment,"depends_on":[plan]});
+        }
         if stages != &expected {
-            return Err(Refused("expected a manual plan followed by its one deploy"));
+            return Err(Refused(
+                "pipeline does not match the reviewed native purpose",
+            ));
+        }
+        if let Some(build) = &self.approved
+            && let Some(digest) = &build.intake_sha256
+        {
+            expected[&plan]["native_intake"] = json!(digest);
+            expected[&plan]["native_files"] = json!(build.files);
         }
         expected[plan]["native_receipt"] = Value::String(self.receipt());
         Ok(expected)
@@ -329,6 +413,11 @@ impl Route {
             return Err(Refused("queued release is not the active native stage"));
         }
         let plan = &states[format!("plan-{}", self.destination)];
+        if self.intake().is_some() && (mode != "plan" || !plan["approval_status"].is_null()) {
+            return Err(Refused(
+                "intake is a terminal plan, never an approval or deploy",
+            ));
+        }
         if mode == "deploy"
             && (plan["approval_status"] != "APPROVED" || plan["status"] != "SUCCEEDED")
         {
@@ -342,6 +431,7 @@ impl Build {
     fn validate(&self) -> Result<()> {
         if self.artifact_id.is_nil()
             || !hex(&self.commit, 40)
+            || self.intake_sha256.as_ref().is_some_and(|pin| !hex(pin, 64))
             || !self.files.contains_key(".terraform.lock.hcl")
             || !self.files.contains_key("forest/config.json")
         {

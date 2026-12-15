@@ -131,6 +131,12 @@ impl Scheduler {
     }
 }
 
+struct DispatchTarget {
+    destination: forest_models::Destination,
+    branch: Option<String>,
+    retry: Option<i32>,
+}
+
 impl SchedulerInner {
     async fn reject_queued(&self, release_id: Uuid, reason: String) -> anyhow::Result<()> {
         self.release_event_store
@@ -145,6 +151,62 @@ impl SchedulerInner {
             )
             .await?;
         Ok(())
+    }
+
+    // Revalidate the queued work, including retries, before either executor
+    // can claim it. Return None only after recording the terminal refusal.
+    async fn dispatch_target(
+        &self,
+        release: &crate::services::release_event_store::ReleaseState,
+    ) -> anyhow::Result<Option<DispatchTarget>> {
+        let target = self
+            .destination_registry
+            .get(&release.destination_id)
+            .await?;
+        if let Some(dest) = &target
+            && let Err(error) = secret_refs::validate_preview(dest)
+        {
+            self.reject_queued(release.release_id, error.to_string())
+                .await?;
+            return Ok(None);
+        }
+        let branch = match self
+            .release_registry
+            .dispatch_branch(release, target.as_ref())
+            .await
+        {
+            Ok(branch) => branch,
+            Err(error) => {
+                let reason = error.downcast::<forest_domain::native_route::Refused>()?;
+                self.reject_queued(release.release_id, reason.to_string())
+                    .await?;
+                return Ok(None);
+            }
+        };
+        let destination = target.context("failed to find a destination")?;
+        let retry = match self.release_jobs_mode {
+            ReleaseJobsMode::On => self.release_jobs.retry_attempt(release.release_id).await?,
+            ReleaseJobsMode::Off => None,
+        };
+        if destination
+            .metadata
+            .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
+            && (retry.is_some()
+                || self.release_jobs_mode != ReleaseJobsMode::On
+                || self.disable_in_process)
+        {
+            self.reject_queued(
+                release.release_id,
+                "intake requires one leased local attempt".into(),
+            )
+            .await?;
+            return Ok(None);
+        }
+        Ok(Some(DispatchTarget {
+            destination,
+            branch,
+            retry,
+        }))
     }
 
     async fn handle_release(&self, release_id: Uuid) -> anyhow::Result<()> {
@@ -173,28 +235,13 @@ impl SchedulerInner {
 
         tracing::info!(%release_id, project_id = %release_state.project_id, destination_id = %release_state.destination_id, "processing queued release");
 
-        let target = self
-            .destination_registry
-            .get(&release_state.destination_id)
-            .await?;
-
-        // Every attempt, including a retry, must still have its admission authority.
-        let branch = match self
-            .release_registry
-            .dispatch_branch(&release_state, target.as_ref())
-            .await
-        {
-            Ok(branch) => branch,
-            Err(error) => {
-                let reason = error.downcast::<forest_domain::native_route::Refused>()?;
-                return self.reject_queued(release_id, reason.to_string()).await;
-            }
-        };
-
-        let mut dest = target.context("failed to find a destination")?;
-        let retry = match self.release_jobs_mode {
-            ReleaseJobsMode::On => self.release_jobs.retry_attempt(release_id).await?,
-            ReleaseJobsMode::Off => None,
+        let Some(DispatchTarget {
+            destination: mut dest,
+            branch,
+            retry,
+        }) = self.dispatch_target(&release_state).await?
+        else {
+            return Ok(());
         };
         if let Some(attempt) = retry {
             tracing::info!(
@@ -338,7 +385,13 @@ impl SchedulerInner {
             }
         };
 
-        if let Some((runner_id, work_sender)) = self.runner_manager.try_assign(&dest_index).await {
+        // Remote assignments do not carry the local reader's admission and lease checks.
+        if !dest
+            .metadata
+            .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
+            && let Some((runner_id, work_sender)) =
+                self.runner_manager.try_assign(&dest_index).await
+        {
             if let Err(e) = self
                 .release_event_store
                 .emit_event(
@@ -794,6 +847,13 @@ impl SchedulerInner {
         let work = release_jobs::with_job(Some(current), async {
             let resolved = resolved?;
             secret_refs::log_used(&logger, &resolved);
+            if dest
+                .metadata
+                .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
+            {
+                anyhow::ensure!(is_plan_mode, "intake requires plan mode");
+                return dest_svc.intake(&release_item, &dest).await.map(Some);
+            }
             if is_plan_mode {
                 if !dest_svc.supports_plan() {
                     dest_svc.prepare(&logger, &release_item, &dest).await?;
@@ -828,7 +888,7 @@ impl SchedulerInner {
                     tracing::warn!(%release_id, error = %e, "failed to seed health observation");
                 }
             }
-            Ok::<(), anyhow::Error>(())
+            Ok(None)
         });
         let result = self.drain.run_release_stoppable(work, stop).await;
 
@@ -853,7 +913,7 @@ impl SchedulerInner {
         &self,
         job: &JobScope,
         keeper: LeaseKeeper,
-        result: anyhow::Result<()>,
+        result: anyhow::Result<Option<crate::destinations::terraformv1::Intake>>,
         capped: bool,
         release_item: &ReleaseItem,
         logger: &DestinationLogger,
@@ -894,6 +954,21 @@ impl SchedulerInner {
             return Ok(());
         }
 
+        let result = match result {
+            Ok(Some(intake)) if !capped => {
+                match self.release_jobs.complete_intake(job, intake).await {
+                    Ok(Completion::Released) => {
+                        self.notify_outcome(release_item, ReleaseStatus::Succeeded, None)
+                            .await;
+                        return Ok(());
+                    }
+                    Ok(_) => return Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(Some(_)) => Err(anyhow::anyhow!("intake exceeded the run cap")),
+            other => other.map(|_| ()),
+        };
         let (outcome, error) = match &result {
             Ok(()) => (Outcome::Succeeded, None),
             Err(e) if capped => (

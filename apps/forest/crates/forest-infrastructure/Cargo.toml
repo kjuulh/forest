@@ -12,8 +12,11 @@ async-trait.workspace = true
 chrono = "0.4"
 connectrpc.workspace = true
 forest-domain.workspace = true
-http.workspace = true
-mire.workspace = true
+hcl-rs = "0.20.2"
+ http.workspace = true
+ libc = "0.2"
+ mire.workspace = true
+rustix = { version = "1", features = ["fs", "process"] }
 semver.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,11 +27,11 @@ tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 uuid = { version = "1", features = ["serde", "v7"] }
+tempfile = "3"
 
 [dev-dependencies]
 bytes.workspace = true
 forest-release-intents-proto.workspace = true
 http-body-util = "0.1"
 sqlx.workspace = true
-tempfile = "3"
 tower = { workspace = true, features = ["util"] }

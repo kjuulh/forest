@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM terraform_state_locks WHERE state_id = $1 RETURNING lock_id",
+  "query": "SELECT lock_id FROM terraform_state_locks\n               WHERE state_id = $1 AND operation <> 'native-preview' FOR SHARE",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "2bb90cbb41de394b5b1c6a9d7bc36ac9429312bcb58767014d77bd3f60ca4c5b"
+  "hash": "e2aa8a058a105c8590ee5eb1c1c6d141e099b4af5cfa285dc5cf007ca6f376f2"
 }

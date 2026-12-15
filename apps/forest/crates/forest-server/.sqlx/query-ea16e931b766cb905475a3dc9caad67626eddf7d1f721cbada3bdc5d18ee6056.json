@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM terraform_state_locks WHERE principal = $1 AND operation <> 'native-preview'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ea16e931b766cb905475a3dc9caad67626eddf7d1f721cbada3bdc5d18ee6056"
+}

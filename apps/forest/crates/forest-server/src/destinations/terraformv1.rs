@@ -9,7 +9,7 @@ use axum::{
 use axum::{response::IntoResponse, routing::get};
 use forest_domain::terraform_state::{Operation, Scope};
 use forest_infrastructure::ports::terraform::{
-    CATALOG, OpenTofu, PROFILE_KEY, approved_plan, read_plan,
+    CATALOG, OpenTofu, PROFILE_KEY, approved_plan, read_plan, reader,
 };
 use forest_models::Destination;
 
@@ -111,7 +111,8 @@ impl TerraformStateStore {
         }
 
         let lock = sqlx::query_scalar!(
-            r#"SELECT lock_id FROM terraform_state_locks WHERE state_id = $1 FOR SHARE"#,
+            r#"SELECT lock_id FROM terraform_state_locks
+               WHERE state_id = $1 AND operation <> 'native-preview' FOR SHARE"#,
             project_id,
         )
         .fetch_optional(&mut *tx)
@@ -314,6 +315,14 @@ impl TerraformStateStore {
         state_id: &str,
         version: i64,
     ) -> anyhow::Result<Option<(i64, chrono::DateTime<chrono::Utc>, String)>> {
+        Self::version_in(&mut *self.db.acquire().await?, state_id, version).await
+    }
+
+    async fn version_in(
+        conn: &mut sqlx::PgConnection,
+        state_id: &str,
+        version: i64,
+    ) -> anyhow::Result<Option<(i64, chrono::DateTime<chrono::Utc>, String)>> {
         let row = sqlx::query!(
             r#"
                 SELECT id, created_at, content
@@ -325,7 +334,7 @@ impl TerraformStateStore {
             state_id,
             version,
         )
-        .fetch_optional(&self.db)
+        .fetch_optional(conn)
         .await
         .context("read terraform state version")?;
         Ok(row.map(|r| (r.id, r.created_at, r.content)))
@@ -487,12 +496,21 @@ impl TerraformStateStore {
 
     pub async fn force_unlock(&self, state_id: &str) -> anyhow::Result<Option<String>> {
         let removed = sqlx::query_scalar!(
-            r#"DELETE FROM terraform_state_locks WHERE state_id = $1 RETURNING lock_id"#,
+            r#"DELETE FROM terraform_state_locks WHERE state_id = $1
+               AND operation <> 'native-preview' RETURNING lock_id"#,
             state_id,
         )
         .fetch_optional(&self.db)
         .await
         .context("force-unlock terraform state")?;
+        if removed.is_none()
+            && self
+                .current_lock(state_id)
+                .await?
+                .is_some_and(|lock| lock.operation == INTAKE_OPERATION)
+        {
+            return Err(IntakeHeld.into());
+        }
         Ok(removed)
     }
 
@@ -615,7 +633,7 @@ impl TerraformStateStore {
                 let removed = sqlx::query!(
                     r#"
                         DELETE FROM terraform_state_locks
-                        WHERE state_id = $1 AND lock_id = $2
+                        WHERE state_id = $1 AND lock_id = $2 AND operation <> 'native-preview'
                     "#,
                     state_id,
                     lock.lock_id,
@@ -668,7 +686,12 @@ impl TerraformStateStore {
         let replica = holder.replica().map(str::to_string);
         let mut tx = self.db.begin().await.context("begin lock tx")?;
         if let Some(job) = job_scope(principal) {
-            match job.check(&mut tx).await {
+            let authority = if info.operation == INTAKE_OPERATION {
+                job.check_leased(&mut tx).await
+            } else {
+                job.check(&mut tx).await
+            };
+            match authority {
                 Ok(()) => {}
                 Err(e) if release_jobs::is_fenced(&e) => return Ok(LockState::Fenced),
                 Err(e) => return Err(e),
@@ -721,8 +744,77 @@ impl TerraformStateStore {
             }
         };
 
+        if info.operation == INTAKE_OPERATION {
+            let job = job_scope(principal).context("intake needs a release job")?;
+            Intake::check_deadline(&mut tx, &job).await?;
+        }
         tx.commit().await.context("commit lock tx")?;
         Ok(outcome)
+    }
+
+    // Pilot receipts are for a pre-existing, explicitly bound legacy locator.
+    // Never claim an alias, infer an owner or fall back from protected storage.
+    async fn require_plaintext(
+        conn: &mut sqlx::PgConnection,
+        state_id: &str,
+        organisation: &str,
+        destination: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "SELECT 1 FROM terraform_state_bindings
+             WHERE state_id=$1 AND organisation=$2 AND destination=$3 FOR SHARE",
+        )
+        .bind(state_id)
+        .bind(organisation)
+        .bind(destination)
+        .fetch_optional(&mut *conn)
+        .await?
+        .context("missing plaintext pilot binding")?;
+        // A mixed fleet must stop on the protected-store schema, even before
+        // all replicas have its enrollment-aware state store.
+        let legacy_only: bool = sqlx::query_scalar(
+            "SELECT to_regclass('terraform_protected_scopes') IS NULL
+                AND to_regclass('terraform_protected_locators') IS NULL",
+        )
+        .fetch_one(conn)
+        .await?;
+        anyhow::ensure!(legacy_only, "protected state store requires classification");
+        Ok(())
+    }
+
+    // Same lock as the ordinary backend. A missing lock is *not* success for an
+    // intake: the exact owner must still protect the original version.
+    async fn check_intake_lock(
+        conn: &mut sqlx::PgConnection,
+        job: &JobScope,
+        intake: &Intake,
+    ) -> anyhow::Result<()> {
+        Self::require_plaintext(
+            conn,
+            &intake.state_id,
+            &intake.organisation,
+            &intake.destination,
+        )
+        .await?;
+        sqlx::query_scalar::<_, String>(
+            "SELECT lock_id FROM terraform_state_locks
+             WHERE state_id=$1 AND lock_id=$2 AND principal=$3 AND operation='native-preview'
+             FOR SHARE NOWAIT",
+        )
+        .bind(&intake.state_id)
+        .bind(&intake.lock_id)
+        .bind(job.principal())
+        .fetch_optional(&mut *conn)
+        .await?
+        .context("intake no longer owns the state lock")?;
+        let head: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM terraform_states WHERE state_id=$1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&intake.state_id)
+        .fetch_optional(conn)
+        .await?;
+        anyhow::ensure!(head == Some(intake.version), "intake state version changed");
+        Ok(())
     }
 
     async fn attempt_unlock(
@@ -745,6 +837,7 @@ impl TerraformStateStore {
             r#"
                 DELETE FROM terraform_state_locks
                 WHERE state_id = $1 AND lock_id = $2
+                  AND operation <> 'native-preview'
                   AND ($3::text IS NULL OR principal = $3)
             "#,
             project_id,
@@ -961,7 +1054,7 @@ impl TerraformV1Server {
     ) -> Result<axum::response::Response, ApiError> {
         let verified = Self::authorise(&state, &state_id, &headers, Operation::Lock)?;
         let info: LockInfo = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
-        if info.id.is_empty() {
+        if info.id.is_empty() || info.operation == INTAKE_OPERATION {
             return Err(ApiError::BadRequest);
         }
         tracing::info!(
@@ -1127,7 +1220,211 @@ impl TerraformV1ServerState for State {
     }
 }
 
+const INTAKE_OPERATION: &str = "native-preview";
+
+#[derive(Debug, thiserror::Error)]
+#[error("intake_teardown_pending: fence the worker and confirm cleanup before recovery")]
+pub(crate) struct IntakeHeld;
+
+/// Only the local, fenced intake job constructs this. No state or plan bytes.
+pub struct Intake {
+    state_id: String,
+    lock_id: String,
+    version: i64,
+    organisation: String,
+    destination: String,
+    release: uuid::Uuid,
+    git_sha: String,
+    policy_sha256: String,
+    cleared_until: chrono::DateTime<chrono::Utc>,
+    grants: Vec<reader::Grant>,
+    pub(crate) report: String,
+}
+
+impl Intake {
+    pub(crate) async fn check(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        job: &JobScope,
+    ) -> anyhow::Result<()> {
+        let admitted_until =
+            crate::services::release_registry::check_live_intake(conn, self.release).await?;
+        anyhow::ensure!(
+            self.cleared_until <= admitted_until,
+            "intake clearance shortened"
+        );
+        self.check_authority(conn, job).await?;
+        crate::secrets::check_reader_grants(conn, &self.organisation, &self.grants).await?;
+        anyhow::ensure!(
+            self.cleared_until > chrono::Utc::now(),
+            "intake clearance expired"
+        );
+        Self::check_deadline(conn, job).await
+    }
+
+    // Only the owner returning a completed comparison can discharge this lock.
+    // A disconnected DB session, an aborted future or watchdog expiry cannot
+    // establish that the sandbox and all its descendants have been reaped.
+    pub(crate) async fn release_after_teardown(
+        self,
+        conn: &mut sqlx::PgConnection,
+        job: &JobScope,
+    ) -> anyhow::Result<()> {
+        let released = sqlx::query(
+            "DELETE FROM terraform_state_locks
+             WHERE state_id=$1 AND lock_id=$2 AND principal=$3 AND operation='native-preview'",
+        )
+        .bind(self.state_id)
+        .bind(self.lock_id)
+        .bind(job.principal())
+        .execute(conn)
+        .await?;
+        anyhow::ensure!(released.rows_affected() == 1, "intake lost its state lock");
+        Ok(())
+    }
+
+    async fn check_authority(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        job: &JobScope,
+    ) -> anyhow::Result<()> {
+        // The job row is already locked. Check the live intent and the approved
+        // annotation, not a branch label supplied by the child.
+        let current: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT r.release_id FROM release_states r
+             JOIN release_intents i ON i.id=r.release_intent_id AND i.artifact=r.artifact_id
+             JOIN annotations a ON a.id=i.annotation_id AND a.artifact_id=i.artifact
+             JOIN release_jobs j ON j.release_state_id=r.release_id
+             WHERE r.release_id=$1 AND i.status='ACTIVE' AND r.mode='plan'
+               AND r.status IN ('RUNNING','SUCCEEDED') AND j.id=$2 AND j.fence=$3 AND j.attempt=1
+               AND i.stages->r.stage_id->>'native_intake'=$4 AND a.ref->>'commit_sha'=$5
+               AND NOT EXISTS (SELECT 1 FROM annotations a2 WHERE a2.artifact_id=i.artifact AND a2.id<>a.id)
+             FOR SHARE OF r,i,a"
+        ).bind(self.release).bind(&job.job_id).bind(job.fence).bind(&self.policy_sha256)
+            .bind(&self.git_sha).fetch_optional(&mut *conn).await?;
+        anyhow::ensure!(current.is_some(), "intake authority changed");
+        TerraformStateStore::check_intake_lock(conn, job, self).await
+    }
+
+    async fn fence<'a>(
+        &self,
+        db: &'a PgPool,
+        job: &JobScope,
+    ) -> anyhow::Result<sqlx::Transaction<'a, sqlx::Postgres>> {
+        let mut tx = db.begin().await?;
+        job.check_leased(&mut tx).await?;
+        self.check(&mut tx, job).await?;
+        Ok(tx)
+    }
+
+    async fn check_deadline(conn: &mut sqlx::PgConnection, job: &JobScope) -> anyhow::Result<()> {
+        let live: bool = sqlx::query_scalar(
+            "SELECT leased_until > clock_timestamp() FROM release_jobs WHERE id=$1",
+        )
+        .bind(&job.job_id)
+        .fetch_one(conn)
+        .await?;
+        anyhow::ensure!(live, "intake lease expired");
+        Ok(())
+    }
+}
+
+// Leave enough lease for the next probe, a database timeout and teardown.
+// A long plan can span many renewals, but may never run on an assumed renewal.
+async fn check_child_lease(conn: &mut sqlx::PgConnection, job: &JobScope) -> anyhow::Result<()> {
+    use release_jobs::{HEARTBEAT_EVERY, HEARTBEAT_TIMEOUT, KILL_MARGIN};
+    let remaining = HEARTBEAT_EVERY + HEARTBEAT_TIMEOUT + KILL_MARGIN;
+    let check = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM release_jobs WHERE id=$1 AND fence=$2
+         AND state='claimed' AND attempt=1
+         AND leased_until > clock_timestamp() + make_interval(secs => $3))",
+    )
+    .bind(&job.job_id)
+    .bind(job.fence)
+    .bind(remaining.as_secs_f64())
+    .fetch_one(conn);
+    anyhow::ensure!(
+        tokio::time::timeout(HEARTBEAT_TIMEOUT, check).await??,
+        "intake child lost its lease"
+    );
+    Ok(())
+}
+
+async fn run_intake_child(
+    pin: &mut sqlx::PgConnection,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &JobScope,
+    cleared_until: chrono::DateTime<chrono::Utc>,
+    mut command: tokio::process::Command,
+) -> anyhow::Result<Vec<u8>> {
+    check_child_lease(&mut tx, job).await?;
+    crate::release_drain::ensure_not_interrupted()?;
+    let deadline = child_deadline(cleared_until)?;
+    let mut child = command.kill_on_drop(true).spawn()?;
+    drop(command);
+    let commit_by = deadline.min(tokio::time::Instant::now() + release_jobs::HEARTBEAT_TIMEOUT);
+    if let Err(error) = tokio::time::timeout_at(commit_by, tx.commit())
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(Into::into))
+    {
+        child.kill().await?;
+        return Err(error);
+    }
+    wait_for_intake_child(pin, job, deadline, &mut child).await
+}
+
+fn child_deadline(until: chrono::DateTime<chrono::Utc>) -> anyhow::Result<tokio::time::Instant> {
+    let now = tokio::time::Instant::now();
+    let remaining = until - chrono::Utc::now();
+    anyhow::ensure!(
+        remaining > chrono::Duration::zero(),
+        "intake clearance expired"
+    );
+    Ok(now + remaining.to_std()?)
+}
+
+async fn wait_for_intake_child(
+    pin: &mut sqlx::PgConnection,
+    job: &JobScope,
+    deadline: tokio::time::Instant,
+    child: &mut tokio::process::Child,
+) -> anyhow::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout.take();
+    let mut output = Vec::new();
+    let result = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("intake clearance expired")),
+        lost = async {
+            loop {
+                check_child_lease(pin, job).await?;
+                tokio::time::sleep(release_jobs::HEARTBEAT_EVERY).await;
+            }
+        } => lost,
+        done = async {
+            let read = async {
+                if let Some(stdout) = &mut stdout {
+                    stdout.read_to_end(&mut output).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (status, ()) = tokio::try_join!(crate::release_drain::wait_interruptible(child), read)?;
+            anyhow::ensure!(status.success(), "isolated intake command failed");
+            Ok(())
+        } => done,
+    };
+    if let Err(error) = result {
+        if child.id().is_some() {
+            child.kill().await?;
+        }
+        return Err(error);
+    }
+    Ok(output)
+}
+
 pub struct TerraformV1Destination {
+    pub(crate) secrets: crate::secrets::SecretStore,
     pub temp: TempDirectories,
     pub artifact_files: ArtifactStagingRegistry,
     pub tf_state: TerraformStateStore,
@@ -1170,6 +1467,14 @@ async fn work_dirs(
     }
 
     legacy_work_dirs(temp_dir, destination).await
+}
+
+fn refuse_preview_execution(destination: &Destination) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !destination.metadata.contains_key(reader::KEY),
+        "native preview destinations allow only a leased plan"
+    );
+    Ok(())
 }
 
 fn ensure_one_root(dirs: &[std::path::PathBuf], destination: &Destination) -> anyhow::Result<()> {
@@ -1428,6 +1733,171 @@ impl TerraformV1Destination {
             Some(current) => matches!(current.jobs.apply_started(&current.job).await, Ok(false)),
             None => false,
         }
+    }
+
+    async fn preview(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Intake> {
+        use crate::services::destination_selector::parse_items;
+        let job = release_jobs::current()
+            .context("preview requires a leased plan job")?
+            .job;
+        anyhow::ensure!(
+            crate::domains::release_job::parse_job_id(&job.job_id)
+                .is_some_and(|(id, attempt)| id == release.id && attempt == 1)
+                && !self.plans.is_destroy_plan(release.id).await?,
+            "preview requires this release's normal plan job"
+        );
+        let route = self
+            .artifact_files
+            .intake_route(release.id, release.artifact, &destination.environment)
+            .await?;
+        let (git_sha, policy_sha256) = route.intake().context("missing intake purpose")?;
+        let mut tx = self.tf_state.db.begin().await?;
+        job.check_leased(&mut tx).await?;
+        let admitted_until =
+            crate::services::release_registry::check_live_intake(&mut tx, release.id).await?;
+        tx.commit().await?;
+        let catalog_until = route.intake_clearance(chrono::Utc::now())?;
+        let mut files: Vec<_> = self
+            .artifact_files
+            .verified_deployment(release.artifact, route)
+            .await?
+            .into_iter()
+            .map(|file| (std::path::PathBuf::from(file.file_name), file.content))
+            .collect();
+        let items = parse_items(&files)?;
+        let [item] = items.as_slice() else {
+            anyhow::bail!("preview requires one native root")
+        };
+        anyhow::ensure!(
+            item.item.env == destination.environment
+                && item.item.destination == format!("^{}$", destination.name)
+                && item.item.destination_type == "forest/terraform@1",
+            "preview destination mismatch"
+        );
+        for (path, _) in &mut files {
+            *path = path
+                .strip_prefix(&item.root)
+                .context("file outside native root")?
+                .to_owned();
+        }
+        let (preview, cleared_until) = reader::Preview::prepare(
+            reader::Request {
+                organisation: &destination.organisation,
+                project_id: release.project_id,
+                destination_id: release.destination_id,
+                destination: &destination.name,
+                environment: &destination.environment,
+                artifact: release.artifact,
+                git_sha,
+                policy_sha256,
+                metadata: &destination.metadata,
+            },
+            files,
+            admitted_until.min(catalog_until),
+        )
+        .await?;
+        let state_id = TerraformStateStore::legacy_state_id(
+            &destination.environment,
+            &release.project_id.to_string(),
+        );
+        TerraformStateStore::require_plaintext(
+            &mut *self.tf_state.db.acquire().await?,
+            &state_id,
+            &destination.organisation,
+            &destination.name,
+        )
+        .await?;
+        let owner = Verified {
+            principal: job.principal(),
+            scope: Scope::Plan,
+            // Internal operation, never signed or converted into a bearer.
+            expires_at: 0,
+        };
+        let lock = LockInfo {
+            id: uuid::Uuid::new_v4().to_string(),
+            operation: INTAKE_OPERATION.into(),
+            ..Default::default()
+        };
+        anyhow::ensure!(
+            matches!(
+                self.tf_state
+                    .attempt_lock(state_id.clone(), &lock, &owner)
+                    .await?,
+                LockState::Held
+            ),
+            "preview could not acquire the state lock"
+        );
+        // Retain this durable lock on every uncertain exit, including a lost
+        // database connection. Only a verified result discharges it automatically.
+        let mut intake = Intake {
+            version: preview.state_version(),
+            state_id,
+            lock_id: lock.id,
+            organisation: destination.organisation.clone(),
+            destination: destination.name.clone(),
+            release: release.id,
+            git_sha: git_sha.to_owned(),
+            policy_sha256: policy_sha256.to_owned(),
+            cleared_until,
+            grants: Vec::new(),
+            report: String::new(),
+        };
+        self.locked_preview(preview, &job, &mut intake).await?;
+        Ok(intake)
+    }
+
+    async fn locked_preview(
+        &self,
+        mut preview: reader::Preview,
+        job: &JobScope,
+        intake: &mut Intake,
+    ) -> anyhow::Result<()> {
+        intake.grants = std::mem::take(&mut preview.grants);
+        let db = &self.tf_state.db;
+        let mut pin = db.acquire().await?;
+
+        let mut tx = intake.fence(db, job).await?;
+        let (_, _, snapshot) =
+            TerraformStateStore::version_in(&mut tx, &intake.state_id, intake.version)
+                .await?
+                .context("missing approved preview version")?;
+        preview.stage_snapshot(&intake.state_id, &snapshot)?;
+        drop(snapshot);
+        run_intake_child(&mut pin, tx, job, intake.cleared_until, preview.init()).await?;
+
+        intake.fence(db, job).await?.commit().await?;
+        let mut command = preview.plan();
+        let purpose = format!("native-preview:{}", job.principal());
+        for grant in &intake.grants {
+            let secret = self
+                .secrets
+                .resolve_reader(&intake.organisation, &purpose, grant)
+                .await?;
+            grant.inject(&mut command, &secret.value)?;
+        }
+        run_intake_child(
+            &mut pin,
+            intake.fence(db, job).await?,
+            job,
+            intake.cleared_until,
+            command,
+        )
+        .await?;
+        let output = run_intake_child(
+            &mut pin,
+            intake.fence(db, job).await?,
+            job,
+            intake.cleared_until,
+            preview.show(),
+        )
+        .await?;
+        intake.report = preview.compare(&output)?;
+        drop(preview);
+        Ok(())
     }
 
     async fn plan_and_save(
@@ -2675,6 +3145,7 @@ impl DestinationEdge for TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<()> {
+        refuse_preview_execution(destination)?;
         if !self
             .plans
             .load(release.release_intent_id, release.destination_id)
@@ -2699,6 +3170,7 @@ impl DestinationEdge for TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<()> {
+        refuse_preview_execution(destination)?;
         let (intent, dest) = (release.release_intent_id, release.destination_id);
         let saved = self.plans.load(intent, dest).await?;
 
@@ -2740,6 +3212,7 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<Option<usize>> {
         let (intent, dest) = (release.release_intent_id, release.destination_id);
+        refuse_preview_execution(destination)?;
         let destroy = self.plans.intent_destroys(intent, dest).await?;
         let env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
@@ -2769,12 +3242,21 @@ impl DestinationEdge for TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Option<String>> {
+        refuse_preview_execution(destination)?;
         let output = self
             .plan_and_save(logger, release, destination)
             .await
             .context("terraform plan failed")?;
 
         Ok(Some(output))
+    }
+
+    async fn intake(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Intake> {
+        self.preview(release, destination).await
     }
 
     fn supports_plan(&self) -> bool {
@@ -2787,6 +3269,7 @@ impl DestinationEdge for TerraformV1Destination {
         deployed: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Option<Vec<DriftReport>>> {
+        refuse_preview_execution(destination)?;
         let env = self.backend_env(deployed, destination).await?;
         let staged = self.stage(deployed, destination).await?;
         let reports = drift_roots(logger, destination, &env, &staged.root, &staged.dirs).await?;
@@ -2892,6 +3375,342 @@ async fn write_aws_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn intake_fixture(db: &PgPool) -> anyhow::Result<(Intake, JobScope)> {
+        let release = uuid::Uuid::now_v7();
+        let job = JobScope {
+            job_id: crate::domains::release_job::job_id(release, 1),
+            fence: 3,
+        };
+        let proof = Intake {
+            state_id: "dev.fixture".into(),
+            lock_id: "owned".into(),
+            version: 1,
+            organisation: "example".into(),
+            destination: "example-dev".into(),
+            release,
+            git_sha: "a".repeat(40),
+            policy_sha256: "d".repeat(64),
+            cleared_until: chrono::Utc::now() + chrono::Duration::minutes(10),
+            grants: Vec::new(),
+            report: "matched".into(),
+        };
+        let mut conn = db.acquire().await?;
+        sqlx::query("WITH a AS (
+            INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
+            VALUES('fixture',$1,'{}','{}','{}',gen_random_uuid(),jsonb_build_object('commit_sha',$2::text)) RETURNING *
+        ), i AS (
+            INSERT INTO release_intents(artifact,annotation_id,project_id,stages)
+            SELECT artifact_id,id,project_id,jsonb_build_object('plan',jsonb_build_object('native_intake',$3::text)) FROM a RETURNING *
+        ), r AS (
+            INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id)
+            SELECT $1,id,project_id,gen_random_uuid(),artifact,'RUNNING','plan','plan' FROM i RETURNING *
+        )
+        INSERT INTO release_jobs(id,organisation,release_state_id,attempt,destination_id,kind,state,fence,leased_until,stream_version)
+        SELECT $4,'example',release_id,1,destination_id,'plan','claimed',3,now()+interval '1 minute',3 FROM r")
+            .bind(release).bind(&proof.git_sha).bind(&proof.policy_sha256).bind(&job.job_id)
+            .execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO terraform_state_bindings(state_id,organisation,destination) VALUES($1,$2,$3)")
+            .bind(&proof.state_id).bind(&proof.organisation).bind(&proof.destination).execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (1,$1,'{}')")
+            .bind(&proof.state_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO terraform_state_locks(state_id,lock_id,operation,principal,release_id)
+                     VALUES($1,'owned','native-preview',$2,$3)",
+        )
+        .bind(&proof.state_id)
+        .bind(job.principal())
+        .bind(release)
+        .execute(&mut *conn)
+        .await?;
+        Ok((proof, job))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires Linux bubblewrap and unprivileged user namespaces"]
+    async fn a_lost_monitor_or_aborted_sandbox_cannot_release_an_unconfirmed_worker(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        let (proof, job) = intake_fixture(&db).await?;
+        let store = TerraformStateStore {
+            db: db.clone(),
+            key: CredentialKey::derive(b"isolated test"),
+            stale_lock_after: std::time::Duration::ZERO,
+            replica_gone_after: std::time::Duration::ZERO,
+            external_url: String::new(),
+        };
+        let other = Verified {
+            scope: Scope::ReadWrite,
+            principal: "operator:other".into(),
+            expires_at: 0,
+        };
+        let lock = LockInfo {
+            id: "competing".into(),
+            ..Default::default()
+        };
+        for abort in [false, true] {
+            let mut monitor = db.acquire().await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *monitor)
+                .await?;
+            let mut child = tokio::process::Command::new("/usr/bin/bwrap")
+                .env_clear()
+                .args([
+                    "--unshare-all",
+                    "--die-with-parent",
+                    "--ro-bind",
+                    "/usr",
+                    "/usr",
+                    "--symlink",
+                    "usr/lib",
+                    "/lib",
+                    "--symlink",
+                    "usr/lib64",
+                    "/lib64",
+                    "--tmpfs",
+                    "/memory",
+                    "--",
+                    "/usr/bin/sh",
+                    "-ec",
+                    "echo test > /memory/review.tfplan; echo ready; exec /usr/bin/sleep 60",
+                ])
+                .kill_on_drop(true)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .await?;
+            assert_eq!(ready, "ready\n");
+            if abort {
+                let owner = job.clone();
+                let task = tokio::spawn(async move {
+                    wait_for_intake_child(
+                        &mut monitor,
+                        &owner,
+                        child_deadline(proof.cleared_until)?,
+                        &mut child,
+                    )
+                    .await
+                });
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                let closed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 2000)")
+                    .bind(pid)
+                    .fetch_one(&db)
+                    .await?;
+                assert!(closed);
+                assert!(
+                    store
+                        .force_unlock(&proof.state_id)
+                        .await
+                        .unwrap_err()
+                        .is::<IntakeHeld>()
+                );
+                assert!(child.try_wait()?.is_none());
+                assert!(
+                    wait_for_intake_child(
+                        &mut monitor,
+                        &job,
+                        child_deadline(proof.cleared_until)?,
+                        &mut child
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(child.try_wait()?.is_some());
+            }
+            assert!(
+                store
+                    .force_unlock(&proof.state_id)
+                    .await
+                    .unwrap_err()
+                    .is::<IntakeHeld>()
+            );
+            assert!(matches!(
+                store
+                    .attempt_lock(proof.state_id.clone(), &lock, &other)
+                    .await?,
+                LockState::Wait
+            ));
+            let report: Option<String> =
+                sqlx::query_scalar("SELECT plan_output FROM release_states WHERE release_id=$1")
+                    .bind(proof.release)
+                    .fetch_one(&db)
+                    .await?;
+            assert!(report.is_none());
+        }
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_live_lease_cannot_extend_a_worker_clearance(db: PgPool) -> anyhow::Result<()> {
+        let (proof, job) = intake_fixture(&db).await?;
+        let mut conn = db.acquire().await?;
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("launched");
+        let mut command = tokio::process::Command::new("touch");
+        command.arg(&marker);
+        let expired = run_intake_child(
+            &mut conn,
+            db.begin().await?,
+            &job,
+            chrono::Utc::now(),
+            command,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            expired.to_string().contains("clearance expired"),
+            "{expired}"
+        );
+        assert!(!marker.exists());
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()?;
+        let worker_until = chrono::Utc::now() + chrono::Duration::milliseconds(100);
+        let deadline = child_deadline(proof.cleared_until.min(worker_until))?;
+        let expired = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            wait_for_intake_child(&mut conn, &job, deadline, &mut child),
+        )
+        .await?
+        .unwrap_err();
+        assert!(
+            expired.to_string().contains("clearance expired"),
+            "{expired}"
+        );
+        assert!(!child.try_wait()?.expect("reaped on expiry").success());
+        check_child_lease(&mut conn, &job).await?;
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn intake_proof_dies_with_the_lock_head_lease_or_approved_commit(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        let (proof, job) = intake_fixture(&db).await?;
+        let mut conn = db.acquire().await?;
+        proof.check_authority(&mut conn, &job).await?;
+        Intake::check_deadline(&mut conn, &job).await?;
+        let mut pin = db.begin().await?;
+        TerraformStateStore::check_intake_lock(&mut pin, &job, &proof).await?;
+        let mut competing = db.begin().await?;
+        let refused =
+            sqlx::query("SELECT 1 FROM terraform_state_locks WHERE state_id=$1 FOR UPDATE NOWAIT")
+                .bind(&proof.state_id)
+                .execute(&mut *competing)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            refused.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+        competing.rollback().await?;
+        let (_, _, content) =
+            TerraformStateStore::version_in(&mut pin, &proof.state_id, proof.version)
+                .await?
+                .unwrap();
+        assert_eq!(content, "{}");
+        assert!(
+            TerraformStateStore::version_in(&mut pin, &proof.state_id, proof.version + 1)
+                .await?
+                .is_none()
+        );
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()?;
+        sqlx::query("UPDATE release_jobs SET leased_until=clock_timestamp() WHERE id=$1")
+            .bind(&job.job_id)
+            .execute(&mut *conn)
+            .await?;
+        let lost = wait_for_intake_child(
+            &mut pin,
+            &job,
+            child_deadline(proof.cleared_until)?,
+            &mut child,
+        )
+        .await
+        .unwrap_err();
+        assert!(lost.to_string().contains("lost its lease"), "{lost}");
+        assert!(!child.try_wait()?.expect("reaped before unlock").success());
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("launched");
+        let mut command = tokio::process::Command::new("touch");
+        command.arg(&marker);
+        let refused = run_intake_child(
+            &mut pin,
+            db.begin().await?,
+            &job,
+            proof.cleared_until,
+            command,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("lost its lease"));
+        assert!(!marker.exists());
+        pin.rollback().await?;
+        sqlx::query("UPDATE release_jobs SET leased_until=clock_timestamp()+interval '1 minute' WHERE id=$1")
+            .bind(&job.job_id).execute(&mut *conn).await?;
+        let missing =
+            crate::secrets::check_reader_grants(&mut conn, &proof.organisation, &proof.grants)
+                .await
+                .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("missing native preview grants")
+        );
+        for (change, expected) in [
+            ("DELETE FROM terraform_state_bindings", "missing plaintext"),
+            (
+                "UPDATE terraform_state_bindings SET organisation='other'",
+                "missing plaintext",
+            ),
+            (
+                "CREATE TEMP TABLE terraform_protected_locators(state_id TEXT PRIMARY KEY)",
+                "protected state",
+            ),
+            ("UPDATE release_jobs SET attempt=2", "authority changed"),
+            ("DELETE FROM terraform_state_locks", "no longer owns"),
+            (
+                "UPDATE terraform_state_locks SET principal='someone else'",
+                "no longer owns",
+            ),
+            (
+                "INSERT INTO terraform_states(id,state_id,content) VALUES (2,'dev.fixture','{}')",
+                "version changed",
+            ),
+            (
+                "UPDATE release_jobs SET leased_until=clock_timestamp()",
+                "lease expired",
+            ),
+            ("UPDATE annotations SET ref='{}'", "authority changed"),
+            (
+                "UPDATE release_intents SET status='CANCELLED'",
+                "authority changed",
+            ),
+        ] {
+            use sqlx::Acquire;
+            let mut tx = conn.begin().await?;
+            sqlx::query(change).execute(&mut *tx).await?;
+            let error = async {
+                proof.check_authority(&mut tx, &job).await?;
+                Intake::check_deadline(&mut tx, &job).await
+            }
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            tx.rollback().await?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_re_plan_counts_resource_and_output_changes_but_not_no_ops_or_reads() {

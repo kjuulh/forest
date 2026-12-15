@@ -165,8 +165,11 @@ pub async fn execute(
             .native_routes
             .map(|path| {
                 let bytes = std::fs::read(path).context("read FOREST_NATIVE_ROUTES")?;
-                forest_domain::native_route::Catalog::parse(&bytes)
-                    .context("validate FOREST_NATIVE_ROUTES")
+                forest_domain::native_route::Catalog::load(
+                    &bytes,
+                    forest_infrastructure::ports::terraform::reader::check_activation,
+                )
+                .context("validate FOREST_NATIVE_ROUTES and independent intake clearance")
             })
             .transpose()?
             .unwrap_or_default(),
