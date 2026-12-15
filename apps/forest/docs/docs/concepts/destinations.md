@@ -109,6 +109,9 @@ HTTP backend on `FOREST_TERRAFORM_V1_HOST` (internal-only in production). Every
 request to it must carry a credential signed for that one state; runs get one
 automatically.
 
+The v2 encryption library is not connected to this backend yet. Adding the
+library does not convert state or plans or protect existing backups.
+
 | Server variable | |
 |---|---|
 | `FOREST_TERRAFORM_STATE_SIGNING_KEY` | Base64, at least 32 bytes. Signs state credentials. Its own secret, so rotating `ACCESS_TOKEN_SECRET_KEY` does not revoke state credentials and rotating this does not sign anybody out. **Optional:** unset, forest derives the key from `ACCESS_TOKEN_SECRET_KEY` and logs a warning at startup. Rotating it revokes every outstanding state credential, including a running apply's, so rotate when nothing is applying. |

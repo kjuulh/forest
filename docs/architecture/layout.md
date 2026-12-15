@@ -40,6 +40,8 @@ flowchart TB
 
 An arrow is a permitted dependency. `forest-grpc-interface` is generated, and it sits outside the order: within the layer crates only `forest-grpc-mapping` and a feature's `grpc.rs` entry may use it, and `forest-infrastructure` may use tonic (the auth layer and the telemetry middleware) but never the generated types. Outside the layer crates, `forest-server` itself, the CLI (`forest`), `forest-models` and `forest-runner` use the generated types by policy, which the crate table in `crates/forest-server/tests/module_dependencies.rs` records.
 
+`forest-state-envelope`, the Terraform state codec with its optional AWS KMS adapter, is a leaf outside the order: it depends on no workspace crate, and only `forest-infrastructure` and `forest-server` may depend on it. Its KMS adapter is the codec's own transport, not a port.
+
 ## Where a change goes
 
 | The change | Goes in |
