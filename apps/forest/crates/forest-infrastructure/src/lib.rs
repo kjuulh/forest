@@ -7,3 +7,7 @@
 //!
 //! It knows the domain and the pipeline, never the features and never the server's composition.
 //! A feature asks for a port; only the server decides which adapter it gets.
+
+pub mod ports {
+    pub mod terraform;
+}

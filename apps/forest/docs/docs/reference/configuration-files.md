@@ -133,6 +133,40 @@ The `FOREST_SECRETS_*` variables configure the [organisation secret store](organ
 
 `FOREST_RUNNER_TOKEN` is the token a remote `forest-runner` must present to register (the runner reads the same variable). A runner receives release tokens and destination credentials for every organisation, so the server refuses every registration while it is unset, and releases run in-process (unless `FOREST_DISABLE_IN_PROCESS=true`, in which case they wait for a runner that cannot register). Give the runner the token through the environment, not `--runner-token`, and use a TLS `FOREST_SERVER_ADDR`: the token travels as a bearer header.
 
+### Embedded Terraform runner
+
+After v0.3.21, `forest/terraform@1` destination metadata accepts
+`forest_opentofu_versions`, a JSON list of exact [engine bindings](../concepts/destinations.md#terraform-engine):
+
+```json
+[{"project_id":"7ef13de6-f3fb-4204-a888-243325c05195","environment":"dev","version":"1.13.11"}]
+```
+
+`project_id` is the Forest project UUID, not the destination or state ID.
+`environment` matches the destination's environment. A matching entry
+requires a committed lock even under `warn`. Use a stable `major.minor.patch`
+release, not a range, path or URL. Invalid JSON, duplicate matches or a
+missing or mismatched release fail the job. Empty, unset or no matching entry
+uses the existing `TERRAFORM_EXE` or executable search. This metadata key is
+not forwarded to Terraform. HashiCorp Terraform is not in this catalog.
+
+The operator mounts a trusted mirror read-only at
+`/usr/local/share/forest/opentofu/linux_amd64` on each eligible runner.
+The mirror is independent of Forest images and of provider caches:
+
+| Relative path | Content |
+|---|---|
+| `sha256/<digest>/tofu` | Immutable Linux amd64 executable. The digest is the lowercase SHA-256 of the binary, not the release archive. |
+| `versions/<version>` | The 64-character digest, with an optional trailing newline. |
+
+The publisher verifies the official signed release checksums and archive
+before extracting the executable. Publish the immutable binary first, then
+atomically publish the version file. Never modify a digest directory or
+allow a job to write the mirror. No runner downloads an engine. The
+operator's mirror is the trust anchor; Forest checks the binary against it,
+not against an upstream signature. A version must be present on every
+replica before a project selects it.
+
 ### `docker-compose.yaml`
 
 Located at `templates/docker-compose.yaml`. Starts PostgreSQL and NATS for local development:

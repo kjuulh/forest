@@ -1,0 +1,262 @@
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, ensure};
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+pub const PROFILE_KEY: &str = "forest_opentofu_versions";
+pub const CATALOG: &str = "/usr/local/share/forest/opentofu/linux_amd64";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    project_id: Uuid,
+    environment: String,
+    // A bad version must not interrupt a different project on this destination.
+    #[serde(default)]
+    version: serde_json::Value,
+}
+
+#[derive(Debug)]
+pub struct OpenTofu {
+    executable: PathBuf,
+    identity: String,
+}
+
+impl OpenTofu {
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Resolve once per job. Only the operator can publish the read-only mirror;
+    /// the binding supplies neither a path nor a digest.
+    pub async fn select(
+        catalog: &Path,
+        bindings: Option<&str>,
+        project_id: Uuid,
+        environment: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(raw) = bindings.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let bindings: Vec<Binding> = serde_json::from_str(raw)
+            .map_err(|_| anyhow::anyhow!("invalid {PROFILE_KEY}: expected project_id, environment and an exact version per binding"))?;
+        let mut matches = bindings
+            .into_iter()
+            .filter(|b| b.project_id == project_id && b.environment == environment);
+        let Some(binding) = matches.next() else {
+            return Ok(None);
+        };
+        ensure!(matches.next().is_none(), "duplicate {PROFILE_KEY} binding");
+        let version = binding
+            .version
+            .as_str()
+            .and_then(|value| Version::parse(value).ok())
+            .with_context(|| format!("{PROFILE_KEY} requires an exact version"))?;
+        ensure!(
+            version.pre.is_empty() && version.build.is_empty(),
+            "{PROFILE_KEY} requires a stable release"
+        );
+        ensure!(
+            cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            "the OpenTofu catalog requires linux_amd64"
+        );
+        let root = catalog.to_owned();
+        tokio::task::spawn_blocking(move || Self::verify(&root, version))
+            .await?
+            .map(Some)
+    }
+
+    fn verify(catalog: &Path, version: Version) -> anyhow::Result<Self> {
+        let index = catalog.join("versions").join(version.to_string());
+        let expected = std::fs::read_to_string(index).with_context(|| {
+            format!("OpenTofu {version} is not available in the runner catalog")
+        })?;
+        let digest = expected.trim();
+        ensure!(
+            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid OpenTofu catalog SHA-256"
+        );
+        let executable = catalog.join("sha256").join(digest).join("tofu");
+        let mut hash = Sha256::new();
+        io::copy(
+            &mut File::open(&executable).context("open mirrored OpenTofu")?,
+            &mut hash,
+        )?;
+        ensure!(
+            format!("{:x}", hash.finalize()) == digest,
+            "OpenTofu catalog SHA-256 mismatch"
+        );
+        let output = std::process::Command::new(&executable)
+            .env_clear()
+            .env("CHECKPOINT_DISABLE", "1")
+            .current_dir("/")
+            .arg("version")
+            .output()?;
+        let report = std::str::from_utf8(&output.stdout)?;
+        ensure!(
+            output.status.success()
+                && report.lines().next() == Some(format!("OpenTofu v{version}").as_str())
+                && report.lines().nth(1) == Some("on linux_amd64"),
+            "catalog binary is not OpenTofu {version} for linux_amd64"
+        );
+        Ok(Self {
+            executable,
+            identity: format!("opentofu-{version} linux_amd64 sha256:{digest}"),
+        })
+    }
+}
+
+// The policy digest already covers these bytes. Legacy plans stay byte-for-byte
+// unchanged. A catalog plan cannot be restored under a different or absent pin.
+const PLAN_PREFIX: &[u8] = b"forest-opentofu-v1\0";
+
+pub async fn read_plan(path: &Path, engine: Option<&OpenTofu>) -> anyhow::Result<Vec<u8>> {
+    let Some(engine) = engine else {
+        return Ok(tokio::fs::read(path).await?);
+    };
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::with_capacity(
+        PLAN_PREFIX.len() + engine.identity.len() + 1 + file.metadata().await?.len() as usize,
+    );
+    bytes.extend_from_slice(PLAN_PREFIX);
+    bytes.extend_from_slice(engine.identity.as_bytes());
+    bytes.push(0);
+    file.read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}
+
+pub fn approved_plan<'a>(bytes: &'a [u8], engine: Option<&OpenTofu>) -> anyhow::Result<&'a [u8]> {
+    match (bytes.strip_prefix(PLAN_PREFIX), engine) {
+        (None, None) => Ok(bytes),
+        (Some(data), Some(engine)) => data
+            .strip_prefix(engine.identity.as_bytes())
+            .and_then(|rest| rest.strip_prefix(&[0]))
+            .context("OpenTofu version or digest changed; plan again"),
+        _ => anyhow::bail!("OpenTofu selection changed; plan again"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BINDING: &str = r#"[{"project_id":"00000000-0000-0000-0000-000000000000","environment":"hubspot","version":"1.13.11"}]"#;
+
+    #[tokio::test]
+    async fn other_projects_and_environments_keep_the_default_without_a_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        for (project, env) in [(Uuid::max(), "hubspot"), (Uuid::nil(), "other")] {
+            assert!(
+                OpenTofu::select(root.path(), Some(BINDING), project, env)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for invalid in ["latest", "../tofu", "1.13", "1.2.3-beta", "1.2.3+build"] {
+            let bindings = BINDING.replace("1.13.11", invalid);
+            for (project, env) in [(Uuid::max(), "hubspot"), (Uuid::nil(), "other")] {
+                assert!(
+                    OpenTofu::select(root.path(), Some(&bindings), project, env)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let err = OpenTofu::select(root.path(), Some(&bindings), Uuid::nil(), "hubspot")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(PROFILE_KEY));
+        }
+        let malformed = BINDING.replace("\"1.13.11\"", "null");
+        assert!(
+            OpenTofu::select(root.path(), Some(&malformed), Uuid::max(), "hubspot")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            OpenTofu::select(root.path(), Some(&malformed), Uuid::nil(), "hubspot")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("exact version")
+        );
+        let duplicate = format!(
+            "[{},{}]",
+            &BINDING[1..BINDING.len() - 1],
+            &BINDING[1..BINDING.len() - 1]
+        );
+        assert!(
+            OpenTofu::select(root.path(), Some(&duplicate), Uuid::nil(), "hubspot")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn missing_and_substituted_releases_never_fall_back_to_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let select = || OpenTofu::select(root, Some(BINDING), Uuid::nil(), "hubspot");
+        assert!(
+            select()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not available")
+        );
+        std::fs::create_dir(root.join("versions")).unwrap();
+        let index = root.join("versions/1.13.11");
+        std::fs::write(&index, "../other").unwrap();
+        assert!(select().await.unwrap_err().to_string().contains("invalid"));
+        let digest = "0".repeat(64);
+        std::fs::write(index, &digest).unwrap();
+        let release = root.join("sha256").join(digest);
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("tofu"), "different binary").unwrap();
+        assert!(
+            select()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256 mismatch")
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_the_digest_or_adding_or_removing_a_pin_requires_a_new_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan");
+        std::fs::write(&path, b"PK\x03\x04payload").unwrap();
+        let mut engine = OpenTofu {
+            executable: dir.path().join("tofu"),
+            identity: "opentofu-1.13.11 linux_amd64 sha256:aaa".into(),
+        };
+        let legacy = read_plan(&path, None).await.unwrap();
+        let pinned = read_plan(&path, Some(&engine)).await.unwrap();
+        assert_eq!(approved_plan(&pinned, Some(&engine)).unwrap(), legacy);
+        assert!(approved_plan(&legacy, Some(&engine)).is_err());
+        assert!(approved_plan(&pinned, None).is_err());
+        engine.identity = engine.identity.replace("1.13.11", "1.12.6");
+        assert!(approved_plan(&pinned, Some(&engine)).is_err());
+        engine.identity = engine.identity.replace("1.12.6", "1.13.11");
+        engine.identity = engine.identity.replace("aaa", "bbb");
+        assert!(approved_plan(&pinned, Some(&engine)).is_err());
+    }
+}

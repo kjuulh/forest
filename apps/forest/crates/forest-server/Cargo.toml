@@ -11,6 +11,7 @@ buffa = "=0.9.2"
 buffa-types = "=0.9.2"
 forest-manifest.workspace = true
 forest-models.workspace = true
+forest-infrastructure.workspace = true
 forest-policy.workspace = true
 forest-ecs-task.workspace = true
 forest-lifecycle.workspace = true

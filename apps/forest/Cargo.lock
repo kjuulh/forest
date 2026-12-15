@@ -1982,6 +1982,16 @@ version = "0.1.0"
 [[package]]
 name = "forest-infrastructure"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "forest-lifecycle"
@@ -2122,6 +2132,7 @@ dependencies = [
  "ed25519-dalek",
  "forest-ecs-task",
  "forest-grpc-interface",
+ "forest-infrastructure",
  "forest-lifecycle",
  "forest-manifest",
  "forest-models",

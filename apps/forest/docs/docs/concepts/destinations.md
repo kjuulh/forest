@@ -61,6 +61,26 @@ AWS access comes from the destination's metadata:
 
 A destination with none of these gets no AWS credentials. Through v0.3.19, every run inherited the server's whole environment, including its AWS identity. A destination that relied on that now needs `aws_role_arn`, or `aws_credentials = "server"`.
 
+## Terraform engine
+
+The embedded runner normally uses the server's default executable. After v0.3.21,
+a destination can select a mirrored OpenTofu release for one project and
+environment. The [binding](../reference/configuration-files.md#embedded-terraform-runner)
+matches the project UUID and environment exactly. Other projects sharing the
+same destination keep the server default and their existing provider lock policy.
+
+Operators publish approved versions on a read-only mount. Adding a version
+does not require a Forest release. The runner checks the executable against
+the operator's digest and verifies its engine, version and platform before
+use. A matching pin requires a committed provider lock. The same executable
+runs the job, including drift checks and refresh after apply. A deployment
+checks the saved plan's version and digest again. Changing, adding or removing
+the pin requires a fresh plan.
+
+Upgrade every replica before setting a binding. Older servers ignore the
+selector. Verify `forest: verified engine` and the expected version and
+digest in the log. Drain pending plans before rolling back.
+
 ## Terraform lock files
 
 After v0.3.21, a `forest/terraform@1` destination holds each root to its committed

@@ -7,6 +7,9 @@ use axum::{
     routing::post,
 };
 use axum::{response::IntoResponse, routing::get};
+use forest_infrastructure::ports::terraform::{
+    CATALOG, OpenTofu, PROFILE_KEY, approved_plan, read_plan,
+};
 use forest_models::Destination;
 
 use http::StatusCode;
@@ -1270,6 +1273,12 @@ pub fn report_stale_lock_check(
     }
 }
 
+#[derive(Default)]
+struct RunEnv {
+    backend: Vec<(&'static str, String)>,
+    engine: Option<OpenTofu>,
+}
+
 const PLAN_FILE: &str = "forest.tfplan";
 const LOCK_FILE: &str = ".terraform.lock.hcl";
 
@@ -1278,12 +1287,12 @@ impl TerraformV1Destination {
         &self,
         release: &ReleaseItem,
         destination: &Destination,
-    ) -> anyhow::Result<Vec<(&'static str, String)>> {
+    ) -> anyhow::Result<RunEnv> {
         let state_id = self
             .tf_state
             .resolve_state_id(destination, &release.project_id.to_string())
             .await?;
-        Ok(self.env_for(&state_id, destination, release))
+        self.env_for(&state_id, destination, release).await
     }
 
     async fn backend_env_clearing_stale_lock(
@@ -1291,7 +1300,7 @@ impl TerraformV1Destination {
         logger: &DestinationLogger,
         release: &ReleaseItem,
         destination: &Destination,
-    ) -> anyhow::Result<Vec<(&'static str, String)>> {
+    ) -> anyhow::Result<RunEnv> {
         let state_id = self
             .tf_state
             .resolve_state_id(destination, &release.project_id.to_string())
@@ -1301,15 +1310,22 @@ impl TerraformV1Destination {
             &state_id,
             self.tf_state.check_stale_lock(&state_id, release).await,
         );
-        Ok(self.env_for(&state_id, destination, release))
+        self.env_for(&state_id, destination, release).await
     }
 
-    fn env_for(
+    async fn env_for(
         &self,
         state_id: &str,
         destination: &Destination,
         release: &ReleaseItem,
-    ) -> Vec<(&'static str, String)> {
+    ) -> anyhow::Result<RunEnv> {
+        let engine = OpenTofu::select(
+            std::path::Path::new(CATALOG),
+            destination.metadata.get(PROFILE_KEY).map(String::as_str),
+            release.project_id,
+            &destination.environment,
+        )
+        .await?;
         let password = match release_jobs::current() {
             Some(current) => self.tf_state.job_credential(state_id, &current.job),
             None => self
@@ -1317,12 +1333,15 @@ impl TerraformV1Destination {
                 .in_process_credential(state_id, destination, release.id),
         };
         let (base, lock, unlock) = self.tf_state.addresses(state_id);
-        vec![
-            ("TF_HTTP_LOCK_ADDRESS", lock),
-            ("TF_HTTP_UNLOCK_ADDRESS", unlock),
-            ("TF_HTTP_ADDRESS", base),
-            ("TF_HTTP_PASSWORD", password),
-        ]
+        Ok(RunEnv {
+            engine,
+            backend: vec![
+                ("TF_HTTP_LOCK_ADDRESS", lock),
+                ("TF_HTTP_UNLOCK_ADDRESS", unlock),
+                ("TF_HTTP_ADDRESS", base),
+                ("TF_HTTP_PASSWORD", password),
+            ],
+        })
     }
 
     async fn stage(
@@ -1484,7 +1503,7 @@ impl TerraformV1Destination {
         logger: &DestinationLogger,
         release: &ReleaseItem,
         destination: &Destination,
-        env: &[(&str, String)],
+        env: &RunEnv,
         dirs: &[std::path::PathBuf],
         saved: &[SavedPlan],
         destroy: bool,
@@ -1615,7 +1634,7 @@ impl TerraformV1Destination {
 async fn replan_roots(
     logger: &DestinationLogger,
     destination: &Destination,
-    env: &[(&str, String)],
+    env: &RunEnv,
     dirs: &[std::path::PathBuf],
     destroy: bool,
 ) -> anyhow::Result<usize> {
@@ -1682,7 +1701,7 @@ fn pending_changes(plan: &serde_json::Value) -> usize {
 async fn plan_roots(
     logger: &DestinationLogger,
     destination: &Destination,
-    env: &[(&str, String)],
+    env: &RunEnv,
     root: &std::path::Path,
     dirs: &[std::path::PathBuf],
     destroy: bool,
@@ -1714,10 +1733,15 @@ async fn plan_roots(
             other => anyhow::bail!("terraform plan failed: {other}"),
         };
 
-        let plan = tokio::fs::read(dir.join(PLAN_FILE))
+        let plan = read_plan(&dir.join(PLAN_FILE), env.engine.as_ref())
             .await
             .context("read the saved plan")?;
-        let lock_file = tokio::fs::read_to_string(dir.join(LOCK_FILE)).await.ok();
+        let lock_file = tokio::fs::read_to_string(dir.join(LOCK_FILE)).await;
+        let lock_file = if env.engine.is_some() {
+            Some(lock_file.context("read the pinned plan's provider lock")?)
+        } else {
+            lock_file.ok()
+        };
 
         let key = root_key(root, dir);
         outputs.push((key.clone(), output));
@@ -1735,7 +1759,7 @@ async fn plan_roots(
 async fn apply_roots(
     logger: &DestinationLogger,
     destination: &Destination,
-    env: &[(&str, String)],
+    env: &RunEnv,
     root: &std::path::Path,
     dirs: &[std::path::PathBuf],
     saved: &[SavedPlan],
@@ -1749,7 +1773,7 @@ async fn apply_roots(
 async fn stage_saved_roots(
     logger: &DestinationLogger,
     destination: &Destination,
-    env: &[(&str, String)],
+    env: &RunEnv,
     root: &std::path::Path,
     dirs: &[std::path::PathBuf],
     saved: &[SavedPlan],
@@ -1775,18 +1799,23 @@ async fn stage_saved_roots(
             .find(|p| p.work_dir == key)
             .expect("checked above");
 
+        let bytes = approved_plan(&plan.plan, env.engine.as_ref())?;
         if let Some(lock) = &plan.lock_file {
             tokio::fs::write(dir.join(LOCK_FILE), lock)
                 .await
                 .context("restore lock file")?;
         }
-        tokio::fs::write(dir.join(PLAN_FILE), &plan.plan)
+        tokio::fs::write(dir.join(PLAN_FILE), bytes)
             .await
             .context("restore saved plan")?;
 
         let args: &[&str] = if plan.lock_file.is_some() {
             &["init", "-input=false", "-lockfile=readonly"]
         } else {
+            anyhow::ensure!(
+                env.engine.is_none(),
+                "the saved plan has no provider lock for the pinned engine; plan again"
+            );
             &["init", "-input=false"]
         };
         run_command(logger, destination, dir, env, args)
@@ -1802,7 +1831,7 @@ async fn stage_saved_roots(
 async fn apply_staged_roots(
     logger: &DestinationLogger,
     destination: &Destination,
-    env: &[(&str, String)],
+    env: &RunEnv,
     root: &std::path::Path,
     dirs: &[std::path::PathBuf],
 ) -> anyhow::Result<()> {
@@ -1836,7 +1865,7 @@ async fn refresh_state(
     logger: &DestinationLogger,
     destination: &Destination,
     dir: &std::path::Path,
-    env: &[(&str, String)],
+    env: &RunEnv,
     key: &str,
 ) {
     if crate::release_drain::ensure_not_interrupted().is_err() {
@@ -1906,7 +1935,7 @@ async fn record_refreshed_state(
     logger: &DestinationLogger,
     destination: &Destination,
     dir: &std::path::Path,
-    env: &[(&str, String)],
+    env: &RunEnv,
 ) -> anyhow::Result<Refreshed> {
     let (code, _) = run_command_status(
         logger,
@@ -1983,7 +2012,7 @@ pub fn saved_plans_digest(saved: &[SavedPlan]) -> String {
 
 async fn reduce_saved_roots(
     destination: &Destination,
-    env: &[(&str, String)],
+    env: &RunEnv,
     dirs: &[std::path::PathBuf],
     saved: &[SavedPlan],
 ) -> anyhow::Result<forest_policy::Plan> {
@@ -2002,7 +2031,7 @@ async fn reduce_saved_roots(
 async fn show_plan(
     destination: &Destination,
     dir: &std::path::Path,
-    env: &[(&str, String)],
+    env: &RunEnv,
 ) -> anyhow::Result<serde_json::Value> {
     crate::release_drain::ensure_not_interrupted()?;
 
@@ -2027,7 +2056,7 @@ async fn run_command_capture(
     logger: &DestinationLogger,
     destination: &Destination,
     path: &std::path::Path,
-    tf_envs: &[(&str, String)],
+    tf_envs: &RunEnv,
     args: &[&str],
 ) -> anyhow::Result<String> {
     let (code, output) = run_command_status(logger, destination, path, tf_envs, args).await?;
@@ -2041,7 +2070,7 @@ async fn run_command_status(
     logger: &DestinationLogger,
     destination: &Destination,
     path: &std::path::Path,
-    tf_envs: &[(&str, String)],
+    tf_envs: &RunEnv,
     args: &[&str],
 ) -> anyhow::Result<(i32, String)> {
     run_command_captured(logger, destination, path, tf_envs, args, false).await
@@ -2051,7 +2080,7 @@ async fn run_command_captured(
     logger: &DestinationLogger,
     destination: &Destination,
     path: &std::path::Path,
-    tf_envs: &[(&str, String)],
+    tf_envs: &RunEnv,
     args: &[&str],
     capture_stderr: bool,
 ) -> anyhow::Result<(i32, String)> {
@@ -2059,11 +2088,8 @@ async fn run_command_captured(
 
     crate::release_drain::ensure_not_interrupted()?;
 
-    let mut cmd = command(destination, path, tf_envs).await;
-
-    let mut proc = cmd
-        .args(args)
-        .arg("-no-color")
+    let mut proc = logged_command(logger, destination, path, tf_envs, args)
+        .await
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2124,7 +2150,7 @@ async fn run_command_captured(
 async fn drift_roots(
     logger: &DestinationLogger,
     destination: &Destination,
-    env: &[(&str, String)],
+    env: &RunEnv,
     root: &std::path::Path,
     dirs: &[std::path::PathBuf],
 ) -> anyhow::Result<Vec<DriftReport>> {
@@ -2206,7 +2232,7 @@ async fn init_readonly(
     logger: &DestinationLogger,
     destination: &Destination,
     dir: &std::path::Path,
-    env: &[(&str, String)],
+    env: &RunEnv,
 ) -> anyhow::Result<ReadonlyInit> {
     let (code, output) = run_command_captured(
         logger,
@@ -2231,9 +2257,14 @@ async fn init(
     logger: &DestinationLogger,
     destination: &Destination,
     dir: &std::path::Path,
-    env: &[(&str, String)],
+    env: &RunEnv,
 ) -> anyhow::Result<()> {
     let policy = lock_file_policy(destination)?;
+    let policy = if env.engine.is_some() {
+        LockFilePolicy::Require
+    } else {
+        policy
+    };
     let committed = tokio::fs::try_exists(dir.join(LOCK_FILE))
         .await
         .unwrap_or(false);
@@ -2282,18 +2313,15 @@ async fn run_command(
     logger: &DestinationLogger,
     destination: &Destination,
     path: &std::path::Path,
-    tf_envs: &[(&str, String)],
+    tf_envs: &RunEnv,
     args: &[&str],
 ) -> anyhow::Result<()> {
     tracing::debug!(path =% path.display(), "running terraform {}", args.join(" "));
 
     crate::release_drain::ensure_not_interrupted()?;
 
-    let mut cmd = command(destination, path, tf_envs).await;
-
-    let mut proc = cmd
-        .args(args)
-        .arg("-no-color")
+    let mut proc = logged_command(logger, destination, path, tf_envs, args)
+        .await
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2333,14 +2361,33 @@ async fn run_command(
     Ok(())
 }
 
+async fn logged_command(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    path: &std::path::Path,
+    tf_envs: &RunEnv,
+    args: &[&str],
+) -> tokio::process::Command {
+    let mut cmd = command(destination, path, tf_envs).await;
+    if args.first() == Some(&"init")
+        && let Some(engine) = &tf_envs.engine
+    {
+        logger.log_stdout(&format!("forest: verified engine {}", engine.identity()));
+    }
+    cmd.args(args).arg("-no-color");
+    cmd
+}
+
 async fn command(
     destination: &Destination,
     path: &std::path::Path,
-    tf_envs: &[(&str, String)],
+    tf_envs: &RunEnv,
 ) -> tokio::process::Command {
-    let exe = resolve_terraform_exe();
-
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = if let Some(profile) = &tf_envs.engine {
+        tokio::process::Command::new(profile.executable())
+    } else {
+        tokio::process::Command::new(resolve_terraform_exe())
+    };
     cmd.env_clear().envs(inherited_env(std::env::vars()));
     cmd.current_dir(path)
         .env("NO_COLOR", "1")
@@ -2351,7 +2398,7 @@ async fn command(
         .env("TF_HTTP_RETRY_MAX", "10")
         .env("TF_HTTP_RETRY_WAIT_MAX", "30")
         .env("CI", "true");
-    for (k, v) in tf_envs {
+    for (k, v) in &tf_envs.backend {
         cmd.env(k, v);
     }
 
@@ -2382,7 +2429,9 @@ async fn command(
     }
 
     for (k, v) in &destination.metadata {
-        cmd.env(format!("TF_VAR_{}", k), v);
+        if k != PROFILE_KEY {
+            cmd.env(format!("TF_VAR_{}", k), v);
+        }
     }
 
     cmd
@@ -2565,6 +2614,18 @@ impl DestinationEdge for TerraformV1Destination {
                 description: "Set to \"server\" to let this destination's Terraform run as \
                               forest-server's own AWS identity. Unset, it gets AWS credentials \
                               only from aws_role_arn or its own keys."
+                    .into(),
+                required: false,
+                field_type: "text".into(),
+                default_value: String::new(),
+                sensitive: false,
+            },
+            forest_models::MetadataFieldSchema {
+                name: PROFILE_KEY.into(),
+                label: "OpenTofu versions".into(),
+                description: "JSON list of project_id, environment and exact version from the \
+                    operator catalog. Matching roots require a provider lock. Unmatched \
+                    projects and environments keep the server default."
                     .into(),
                 required: false,
                 field_type: "text".into(),
@@ -2888,6 +2949,93 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn a_mirrored_engine_plans_applies_and_checks_drift_with_the_approved_lock() {
+        use sha2::{Digest, Sha256};
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        let mirror = tempfile::tempdir().unwrap();
+        let tofu = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("tofu"))
+            .find(|path| path.is_file())
+            .expect("tofu on PATH");
+        let mut hash = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(&tofu).unwrap(), &mut hash).unwrap();
+        let digest = format!("{:x}", hash.finalize());
+        let release = mirror.path().join("sha256").join(&digest);
+        std::fs::create_dir_all(&release).unwrap();
+        std::os::unix::fs::symlink(tofu.canonicalize().unwrap(), release.join("tofu")).unwrap();
+        let output = std::process::Command::new(&tofu)
+            .args(["version", "-json"])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let version = report["terraform_version"].as_str().unwrap();
+        let versions = mirror.path().join("versions");
+        std::fs::create_dir(&versions).unwrap();
+        std::fs::write(versions.join(version), &digest).unwrap();
+        let id = uuid::Uuid::now_v7();
+        let pin =
+            serde_json::json!([{"project_id":id, "environment":"platform-dev", "version":version}])
+                .to_string();
+        let dest = destination_with(&[(PROFILE_KEY, &pin)]);
+        let engine = OpenTofu::select(mirror.path(), Some(&pin), id, &dest.environment)
+            .await
+            .unwrap();
+        assert!(engine.is_some());
+        let env = RunEnv {
+            engine,
+            ..Default::default()
+        };
+        let logger = DestinationLogger::detached();
+        let state = tempfile::tempdir().unwrap();
+        let (root, dirs) = lay_out(state.path(), "approved");
+        let err = init(&logger, &dest, &dirs[0], &env).await.unwrap_err();
+        assert!(err.to_string().contains("has no .terraform.lock.hcl"));
+        let lock = "# no providers\n";
+        std::fs::write(dirs[0].join(LOCK_FILE), lock).unwrap();
+        let (_, mut saved) = plan_roots(&logger, &dest, &env, root.path(), &dirs, false)
+            .await
+            .unwrap();
+        assert_eq!(saved[0].lock_file.as_deref(), Some(lock));
+        let plan = show_plan(&dest, &dirs[0], &env).await.unwrap();
+        assert_eq!(plan["terraform_version"], version);
+
+        let (target, roots) = lay_out(state.path(), "approved");
+        let mismatch = apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            target.path(),
+            &roots,
+            &saved,
+        )
+        .await
+        .unwrap_err();
+        assert!(mismatch.to_string().contains("selection changed"));
+        assert!(!roots[0].join(PLAN_FILE).exists());
+        let approved_lock = saved[0].lock_file.take();
+        let err = apply_roots(&logger, &dest, &env, target.path(), &roots, &saved)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no provider lock"));
+        assert_eq!(state_output(state.path()), None);
+
+        saved[0].lock_file = approved_lock;
+        apply_roots(&logger, &dest, &env, target.path(), &roots, &saved)
+            .await
+            .unwrap();
+        assert_eq!(state_output(state.path()).as_deref(), Some("approved"));
+        let reports = drift_roots(&logger, &dest, &env, target.path(), &roots)
+            .await
+            .unwrap();
+        assert!(!reports[0].drifted);
+        assert_eq!(
+            std::fs::read_to_string(roots[0].join(LOCK_FILE)).unwrap(),
+            lock
+        );
+    }
+
     #[test]
     fn the_lock_file_policy_defaults_to_warn_and_refuses_anything_unknown() {
         let policy = |v: &[(&str, &str)]| lock_file_policy(&destination_with(v));
@@ -2934,7 +3082,7 @@ mod tests {
             &DestinationLogger::detached(),
             &destination_with(REQUIRE),
             root.path(),
-            &[],
+            &RunEnv::default(),
         )
         .await
         .expect_err("no lock file");
@@ -2955,7 +3103,7 @@ mod tests {
             &DestinationLogger::detached(),
             &destination_with(REQUIRE),
             root.path(),
-            &[],
+            &RunEnv::default(),
         )
         .await
         .expect_err("a lock init would change");
@@ -2980,7 +3128,7 @@ mod tests {
             &DestinationLogger::detached(),
             &destination_with(REQUIRE),
             root.path(),
-            &[],
+            &RunEnv::default(),
         )
         .await
         .expect("a matching lock initialises");
@@ -2995,15 +3143,29 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
 
         let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
-        let (_, mut saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
-            .await
-            .expect("plan");
+        let (_, mut saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            plan_root.path(),
+            &plan_dirs,
+            false,
+        )
+        .await
+        .expect("plan");
         saved[0].lock_file = Some(STALE_LOCK.to_string());
 
         let (apply_root, apply_dirs) = lay_out(state.path(), "approved");
-        stage_saved_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
-            .await
-            .expect_err("a lock the plan stage did not use");
+        stage_saved_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            apply_root.path(),
+            &apply_dirs,
+            &saved,
+        )
+        .await
+        .expect_err("a lock the plan stage did not use");
         assert_eq!(state_output(state.path()), None, "nothing was applied");
     }
 
@@ -3017,7 +3179,7 @@ mod tests {
                 &DestinationLogger::detached(),
                 &destination_with(&[]),
                 root.path(),
-                &[],
+                &RunEnv::default(),
             )
             .await
             .expect("warn never fails init over the lock file");
@@ -3425,18 +3587,32 @@ output "o" {{
         let state = tempfile::tempdir().unwrap();
 
         let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
-        let (outputs, saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
-            .await
-            .expect("plan");
+        let (outputs, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            plan_root.path(),
+            &plan_dirs,
+            false,
+        )
+        .await
+        .expect("plan");
         assert!(outputs[0].1.contains("will be created"), "{}", outputs[0].1);
         assert_eq!(saved.len(), 1);
         assert!(!saved[0].plan.is_empty());
         assert!(saved[0].has_changes, "creating a resource is a change");
 
         let (apply_root, apply_dirs) = lay_out(state.path(), "changed");
-        apply_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
-            .await
-            .expect("apply the saved plan");
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            apply_root.path(),
+            &apply_dirs,
+            &saved,
+        )
+        .await
+        .expect("apply the saved plan");
 
         assert_eq!(state_output(state.path()).as_deref(), Some("approved"));
     }
@@ -3470,11 +3646,18 @@ resource "terraform_data" "x" {{
         )
         .unwrap();
         let dirs = vec![dir];
-        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
-            .await
-            .expect("plan");
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            false,
+        )
+        .await
+        .expect("plan");
 
-        let plan = reduce_saved_roots(&dest, &[], &dirs, &saved)
+        let plan = reduce_saved_roots(&dest, &RunEnv::default(), &dirs, &saved)
             .await
             .expect("reduce");
 
@@ -3591,12 +3774,26 @@ resource "terraform_data" "probe" {
         .unwrap();
         let dirs = vec![dir.clone()];
 
-        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
-            .await
-            .expect("plan");
-        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
-            .await
-            .expect("apply");
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            false,
+        )
+        .await
+        .expect("plan");
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            &saved,
+        )
+        .await
+        .expect("apply");
 
         let seen = std::fs::read_to_string(dir.join("seen.env")).unwrap();
         assert!(seen.lines().any(|l| l.starts_with("PATH=")));
@@ -3615,14 +3812,28 @@ resource "terraform_data" "probe" {
         let state = tempfile::tempdir().unwrap();
 
         let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
-        let (_, saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
-            .await
-            .expect("plan");
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            plan_root.path(),
+            &plan_dirs,
+            false,
+        )
+        .await
+        .expect("plan");
 
         let (apply_root, apply_dirs) = lay_out(state.path(), "approved");
-        let plans = stage_saved_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
-            .await
-            .expect("stage");
+        let plans = stage_saved_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            apply_root.path(),
+            &apply_dirs,
+            &saved,
+        )
+        .await
+        .expect("stage");
 
         let evidence = change_evidence::classify(&plans);
         assert_eq!(evidence.resources.len(), 1);
@@ -3645,18 +3856,38 @@ resource "terraform_data" "probe" {
         let state = tempfile::tempdir().unwrap();
 
         let (first_root, first_dirs) = lay_out(state.path(), "same");
-        let (_, first) = plan_roots(&logger, &dest, &[], first_root.path(), &first_dirs, false)
-            .await
-            .expect("plan");
-        apply_roots(&logger, &dest, &[], first_root.path(), &first_dirs, &first)
-            .await
-            .expect("apply");
+        let (_, first) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            first_root.path(),
+            &first_dirs,
+            false,
+        )
+        .await
+        .expect("plan");
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            first_root.path(),
+            &first_dirs,
+            &first,
+        )
+        .await
+        .expect("apply");
 
         let (again_root, again_dirs) = lay_out(state.path(), "same");
-        let (outputs, again) =
-            plan_roots(&logger, &dest, &[], again_root.path(), &again_dirs, false)
-                .await
-                .expect("plan again");
+        let (outputs, again) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            again_root.path(),
+            &again_dirs,
+            false,
+        )
+        .await
+        .expect("plan again");
 
         assert!(outputs[0].1.contains("No changes"), "{}", outputs[0].1);
         assert!(!again[0].has_changes);
@@ -3671,16 +3902,23 @@ resource "terraform_data" "probe" {
         let state = tempfile::tempdir().unwrap();
 
         let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
-        let (_, saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, false)
-            .await
-            .expect("plan");
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            plan_root.path(),
+            &plan_dirs,
+            false,
+        )
+        .await
+        .expect("plan");
 
         let (other_root, other_dirs) = lay_out(state.path(), "someone-else");
         run_command(
             &logger,
             &dest,
             &other_dirs[0],
-            &[],
+            &RunEnv::default(),
             &["init", "-input=false"],
         )
         .await
@@ -3689,7 +3927,7 @@ resource "terraform_data" "probe" {
             &logger,
             &dest,
             &other_dirs[0],
-            &[],
+            &RunEnv::default(),
             &["apply", "-input=false", "-auto-approve"],
         )
         .await
@@ -3697,9 +3935,16 @@ resource "terraform_data" "probe" {
         drop(other_root);
 
         let (apply_root, apply_dirs) = lay_out(state.path(), "approved");
-        let error = apply_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
-            .await
-            .expect_err("a stale plan must not apply");
+        let error = apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            apply_root.path(),
+            &apply_dirs,
+            &saved,
+        )
+        .await
+        .expect_err("a stale plan must not apply");
 
         assert!(format!("{error:#}").contains("stale"), "{error:#}");
         assert_eq!(
@@ -3718,18 +3963,39 @@ resource "terraform_data" "probe" {
         let state = tempfile::tempdir().unwrap();
 
         let (live_root, live_dirs) = lay_out(state.path(), "live");
-        let (_, saved) = plan_roots(&logger, &dest, &[], live_root.path(), &live_dirs, false)
-            .await
-            .unwrap();
-        apply_roots(&logger, &dest, &[], live_root.path(), &live_dirs, &saved)
-            .await
-            .unwrap();
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            live_root.path(),
+            &live_dirs,
+            false,
+        )
+        .await
+        .unwrap();
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            live_root.path(),
+            &live_dirs,
+            &saved,
+        )
+        .await
+        .unwrap();
         assert_eq!(state_output(state.path()).as_deref(), Some("live"));
 
         let (plan_root, plan_dirs) = lay_out(state.path(), "live");
-        let (outputs, saved) = plan_roots(&logger, &dest, &[], plan_root.path(), &plan_dirs, true)
-            .await
-            .unwrap();
+        let (outputs, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            plan_root.path(),
+            &plan_dirs,
+            true,
+        )
+        .await
+        .unwrap();
         assert!(
             outputs[0].1.contains("will be destroyed"),
             "{}",
@@ -3737,9 +4003,16 @@ resource "terraform_data" "probe" {
         );
 
         let (apply_root, apply_dirs) = lay_out(state.path(), "live");
-        apply_roots(&logger, &dest, &[], apply_root.path(), &apply_dirs, &saved)
-            .await
-            .unwrap();
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            apply_root.path(),
+            &apply_dirs,
+            &saved,
+        )
+        .await
+        .unwrap();
 
         let state: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(state.path().join("terraform.tfstate")).unwrap(),
@@ -3790,16 +4063,30 @@ resource "local_file" "x" {{
         };
 
         let (root, dirs) = lay_out_file();
-        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
-            .await
-            .unwrap();
-        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
-            .await
-            .unwrap();
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            false,
+        )
+        .await
+        .unwrap();
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            &saved,
+        )
+        .await
+        .unwrap();
         assert!(file.exists());
 
         let (root, dirs) = lay_out_file();
-        let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+        let reports = drift_roots(&logger, &dest, &RunEnv::default(), root.path(), &dirs)
             .await
             .unwrap();
         assert!(
@@ -3811,7 +4098,7 @@ resource "local_file" "x" {{
         std::fs::remove_file(&file).unwrap();
 
         let (root, dirs) = lay_out_file();
-        let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+        let reports = drift_roots(&logger, &dest, &RunEnv::default(), root.path(), &dirs)
             .await
             .unwrap();
         assert!(reports[0].drifted, "{}", reports[0].output);
@@ -3871,16 +4158,30 @@ resource "terraform_data" "mover" {{
         );
 
         let (root, dirs) = lay_out_config(&config);
-        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
-            .await
-            .unwrap();
-        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
-            .await
-            .unwrap();
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            false,
+        )
+        .await
+        .unwrap();
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            &saved,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "moved");
 
         let (root, dirs) = lay_out_config(&config);
-        let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+        let reports = drift_roots(&logger, &dest, &RunEnv::default(), root.path(), &dirs)
             .await
             .unwrap();
         assert!(
@@ -3924,12 +4225,26 @@ resource "terraform_data" "break_providers" {{
         );
 
         let (root, dirs) = lay_out_config(&config);
-        let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
-            .await
-            .unwrap();
-        apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
-            .await
-            .expect("the apply succeeded, so a failed refresh after it only warns");
+        let (_, saved) = plan_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            false,
+        )
+        .await
+        .unwrap();
+        apply_roots(
+            &logger,
+            &dest,
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            &saved,
+        )
+        .await
+        .expect("the apply succeeded, so a failed refresh after it only warns");
         assert!(!dirs[0].join(".terraform").exists());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "forest");
     }
@@ -3998,15 +4313,29 @@ resource "aws_iam_role_policy" "function" {{
 
         for action in ["logs:PutLogEvents", "logs:CreateLogStream"] {
             let (root, dirs) = lay_out_config(&config(action));
-            let (_, saved) = plan_roots(&logger, &dest, &[], root.path(), &dirs, false)
-                .await
-                .unwrap();
-            apply_roots(&logger, &dest, &[], root.path(), &dirs, &saved)
-                .await
-                .unwrap();
+            let (_, saved) = plan_roots(
+                &logger,
+                &dest,
+                &RunEnv::default(),
+                root.path(),
+                &dirs,
+                false,
+            )
+            .await
+            .unwrap();
+            apply_roots(
+                &logger,
+                &dest,
+                &RunEnv::default(),
+                root.path(),
+                &dirs,
+                &saved,
+            )
+            .await
+            .unwrap();
 
             let (root, dirs) = lay_out_config(&config(action));
-            let reports = drift_roots(&logger, &dest, &[], root.path(), &dirs)
+            let reports = drift_roots(&logger, &dest, &RunEnv::default(), root.path(), &dirs)
                 .await
                 .unwrap();
             assert!(
@@ -4024,7 +4353,7 @@ resource "aws_iam_role_policy" "function" {{
         let state = tempfile::tempdir().unwrap();
         let (root, dirs) = lay_out(state.path(), "x");
 
-        let error = apply_roots(&logger, &dest, &[], root.path(), &dirs, &[])
+        let error = apply_roots(&logger, &dest, &RunEnv::default(), root.path(), &dirs, &[])
             .await
             .expect_err("no plan, no apply");
 

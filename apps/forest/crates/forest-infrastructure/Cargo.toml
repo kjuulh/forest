@@ -5,3 +5,13 @@ version.workspace = true
 description = "Effect ports and their live adapters, plus the runtime hosts (projection runner, read-model freshness, gRPC auth and telemetry, drain and lifecycle)"
 
 [dependencies]
+anyhow.workspace = true
+semver.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde"] }
+sha2 = "0.10.9"
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
