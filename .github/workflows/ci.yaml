@@ -11,6 +11,11 @@ on:
         type: boolean
         default: false
 
+# Rerunning an older PR head must not cancel the checks on its replacement.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: true
 
@@ -349,8 +354,9 @@ jobs:
         - linux-8x-amd64-001
 
     concurrency:
-      group: build-${{ matrix.app }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+      # The workflow owns PR cancellation; branch dispatches still share a moving image tag.
+      group: build-${{ matrix.app }}-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
+      cancel-in-progress: ${{ github.event_name != 'pull_request' && github.ref != 'refs/heads/main' }}
 
     strategy:
       fail-fast: false
