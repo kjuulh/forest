@@ -500,7 +500,8 @@ async fn a_secret_reference_row_has_the_plain_row_columns_and_fields() {
         "{reference}"
     );
     assert!(!html.contains("value_never_rendered"));
-    insta::assert_snapshot!(reference.split("</form>").next().unwrap_or_default());
+    let row_end = reference.rfind("</div>").expect("the row closes") + "</div>".len();
+    insta::assert_snapshot!(&reference[..row_end]);
 }
 
 #[test]
