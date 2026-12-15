@@ -5,6 +5,7 @@
 //! clone it freely. Its own error type carries the wording its gRPC mapping turns into a status.
 
 pub mod actor_labels;
+pub mod github_pr_observations;
 pub mod org_presets;
 pub mod organisations;
 pub mod policy_scripts;
