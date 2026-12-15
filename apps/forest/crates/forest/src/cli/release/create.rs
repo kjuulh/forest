@@ -7,7 +7,7 @@ use crate::{state::State, user_state::UserStateLoaderState};
 use super::{
     annotate::{self, AnnotateParams, git_output},
     commit::CommitCommand,
-    prepare::PrepareCommand,
+    prepare::{PrepareCommand, Scope},
 };
 
 #[derive(clap::Parser)]
@@ -144,6 +144,21 @@ enum Plan {
 }
 
 impl CreateCommand {
+    fn preparation(&self) -> PrepareCommand {
+        let scope = match &self.environment {
+            Some(env) if !self.skip_commit && !self.pipeline && self.destination.is_none() => {
+                Scope::Direct(env.clone())
+            }
+            _ => Scope::Unbounded,
+        };
+        PrepareCommand {
+            native: None,
+            adoption: None,
+            scope,
+            overrides: self.overrides.clone(),
+        }
+    }
+
     fn plan(&self) -> Plan {
         let has_target = self.environment.is_some() || self.destination.is_some();
         if has_target && !self.skip_commit {
@@ -254,10 +269,7 @@ impl CreateCommand {
         let total_steps = if plan == Plan::Release { 3 } else { 2 };
 
         tracing::info!("step 1/{total_steps}: prepare");
-        let prepare = PrepareCommand {
-            overrides: self.overrides.clone(),
-        };
-        prepare.execute(state).await.context("prepare")?;
+        self.preparation().execute(state).await.context("prepare")?;
 
         tracing::info!("step 2/{total_steps}: annotate");
 
@@ -617,6 +629,96 @@ mod tests {
     fn parse(args: &[&str]) -> Result<CreateCommand, clap::Error> {
         use clap::Parser;
         CreateCommand::try_parse_from(std::iter::once("create").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn a_component_can_be_the_only_ordinary_route_but_cannot_mask_a_native_target() {
+        use crate::models::{Dependencies, Dependency, DependencyType};
+        use clap::Parser;
+
+        let deps = Dependencies {
+            dependencies: vec![Dependency {
+                organisation: "org".into(),
+                name: "service".into(),
+                dependency_type: DependencyType::Local("./service".into()),
+            }],
+        };
+        let project = serde_json::from_value(serde_json::json!({
+            "project":{"env":{"infra":{
+                "config":{"terraform":{"root":"."}},
+                "destinations":[{"type":"forest/terraform@1","destination":"^data$"}]
+            }}},
+            "org":{"service":{"env":{
+                "apps":{"destinations":[{"type":"forest/terraform@1","destination":"^web$"}]},
+                "infra":{"destinations":[{"type":"forest/generic@1","destination":"^reports$"}]}
+            }}}
+        }))
+        .unwrap();
+        let prepare = PrepareCommand::try_parse_from(["prepare"]).unwrap();
+        assert!(prepare.project_items(&project, &deps).unwrap().is_empty());
+        let direct = |env| {
+            parse(&["-e", env])
+                .unwrap()
+                .preparation()
+                .project_items(&project, &deps)
+        };
+        assert!(direct("apps").unwrap().is_empty());
+        assert!(direct("infra").is_err());
+        assert!(direct("missing").is_err());
+    }
+
+    #[test]
+    fn only_a_direct_non_native_environment_can_release_from_a_mixed_project() {
+        use clap::Parser;
+        let mut doc = serde_json::json!({"project":{
+            "config":{"terraform":{"root":"."}},
+            "env":{
+                "apps":{"destinations":[{"type":"forest/generic@1","destination":"^web$"}]},
+                "infra":{"destinations":[{"type":"forest/terraform@1","destination":"^data$"}]}
+            }
+        }});
+        let project = serde_json::from_value(doc.clone()).unwrap();
+        let prepare = PrepareCommand::try_parse_from(["prepare"]).unwrap();
+        let deps = crate::models::Dependencies {
+            dependencies: vec![],
+        };
+        let ordinary = prepare.project_items(&project, &deps).unwrap();
+        assert_eq!(ordinary.len(), 1);
+        assert!(ordinary[0].to_string().starts_with("apps/"));
+        let direct = parse(&["-e", "apps"]).unwrap().preparation();
+        assert_eq!(direct.project_items(&project, &deps).unwrap().len(), 1);
+        for args in [
+            &[][..],
+            &["-e", "infra"],
+            &["-e", "apps", "--pipeline"],
+            &["-e", "apps", "--skip-commit"],
+        ] {
+            assert!(
+                parse(args)
+                    .unwrap()
+                    .preparation()
+                    .project_items(&project, &deps)
+                    .is_err()
+            );
+        }
+        let envs = doc["project"]["env"].as_object_mut().unwrap();
+        let apps = envs.remove("apps").unwrap();
+        assert!(
+            prepare
+                .project_items(&serde_json::from_value(doc.clone()).unwrap(), &deps)
+                .is_err()
+        );
+        doc["project"]["env"] = serde_json::json!({"apps":apps});
+        let legacy = serde_json::from_value(doc).unwrap();
+        assert_eq!(
+            parse(&[])
+                .unwrap()
+                .preparation()
+                .project_items(&legacy, &deps)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

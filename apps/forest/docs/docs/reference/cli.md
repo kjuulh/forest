@@ -165,15 +165,24 @@ Manage the release lifecycle.
 
 ### `forest release prepare`
 
-Generate deployment manifests by invoking component hooks.
+Generate deployment manifests by invoking component hooks, or inspect a [native OpenTofu root](configuration-files.md#native-opentofu-root) locally.
 
 ```bash
 forest release prepare [--set KEY=VALUE ...]
+forest release prepare --native FULL_SHA [--adoption DIRECTORY]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--set` | Override config values. Format: `org/component.key=value`. Repeatable. |
+| `--native` | After v0.3.22. Full local Git commit ID, not a branch or tag. Incompatible with `--set`. Prints a new temporary directory containing `forest.cue`, `manifest.json` and `deployment/`. Does not use `.forest/deployment`, invoke hooks, run OpenTofu or upload. |
+| `--adoption` | With `--native` only. Read a reviewed `forest.cue` and `forest_override.tf` from this directory for a commit without either file. Omit the recovery tool's `restore/testdata/` fixtures and root `restore_backend_override.tf`, `restore_override.tf` and `restore_imports*` configurations. Separate `restore_opentofu_override.tf` and `restore_lifecycle_override.tf` files stay intact. No automatic merging of provider constraints or lifecycle rules. |
+
+Use a full lowercase commit ID in the repository's storage format and a case- and Unicode-normalization-sensitive filesystem for `TMPDIR`. Adoption requires Unix. Use a directory path without symlinks or `..`. Both files must be regular files, not symlinks. Review both independently of the commit.
+
+The local manifest records the commit, adoption mode, project, route, relative root and SHA-256 digests of the CUE file, generated configuration and sorted source files. It is not signed. The temporary directory persists until removed. No native upload or release is supported.
+
+Ordinary `prepare` omits native `forest/terraform@1` routes and refuses a native-only project. In a mixed project, `release create` requires an explicit direct `-e` for an ordinary environment with no native routes. Trigger, pipeline and destination-based releases cannot guarantee that restriction. Other destination types can still use a config key named `terraform.root`.
 
 **Examples:**
 

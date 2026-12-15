@@ -32,6 +32,18 @@ commands: sdk.#ForestProjectCommands & {
 }
 ```
 
+### Native OpenTofu root
+
+Check `forest release prepare --help` for `--native`. Local inspection only. A standalone `forest.cue` declares one project and one pinned `forest/deployment` dependency. One environment has one exact destination (`^name$`, lowercase slug) of type `forest/terraform@1`. Its only config is `terraform: {root: ".", include: [...], exclude: [...]}`; both lists default to empty. No component or registry import is needed.
+
+For an independent project below this root, set `exclude: ["other/dev"]`. Each entry names a tracked directory containing Terraform configuration, relative to `.` without a trailing slash. The entire subtree, including locks, templates and modules, is omitted; `other/dev-two` is unaffected. Missing, duplicate, overlapping or unsafe directories and includes below excluded paths fail. A child backend is still an error unless excluded. The manifest records `exclude`. Exclude only independent roots: Forest does not evaluate module references. Run backend-free init and validation on the staged tree to catch missing dependencies.
+
+[Native preparation](cli.md#forest-release-prepare) selects committed regular UTF-8 `.tf`, `.tf.json`, `.tofu`, `.tofu.json`, `.tftpl` and `.terraform.lock.hcl` files recursively. A root lock is required. Additional assets must be exact tracked relative paths ending in `.yaml`, `.yml`, `.xml`, `.json`, `.txt`, `.sql`, `.csv`, `.tpl` or `.sh`. Only explicitly included `.sh` files may have the Git execute bit. Forest stages their contents as non-executable text, never runs them, and does not discover paths from `file()` or `templatefile()`.
+
+No globs, symlinks, submodules, imports in overrides or `forest/config.json` collisions. Hidden paths other than locks, recovery tooling, state, plans and tfvars are not inputs. Unexpected Terraform configuration under hidden paths, `secure/` or `restore/` fails preparation rather than being silently dropped. `.terraform/` caches and the specific root recovery files listed under `--adoption` are exceptions. `manifest.json` lists source files with historical imports under `import_files`, never their IDs. File selection does not inspect arbitrary source for embedded secrets.
+
+Use a single empty `backend "http" {}`. A migration override may replace an existing `cloud` or `remote` block in HCL with a literal organisation and workspace selector (`name`, `prefix` for remote, or literal `tags` for cloud). Remove connection settings and use an empty HTTP backend rather than carrying them into the bundle. Local backends, configured HTTP backends, duplicate JSON members and `.tofu` files shadowing `.tf` configuration fail. The CLI does not initialize the backend. See [checking an existing root](../guides/lock-terraform-providers.md#check-an-existing-root-locally).
+
 ### `forest.lock`
 
 Lock file for resolved binary dependencies and local paths, refreshed by `forest update`. A binary download records its version and digest; since v0.3.17, forest also records a binary already present in the shared cache when the project first resolves it. File/template-only registry components have no version/digest lock. Do not edit manually.

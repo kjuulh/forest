@@ -222,6 +222,8 @@ fn print_commands() {
     println!("        Generate deployment manifests for all environments and destinations.");
     println!("        Renders component templates and invokes deployment prepare hooks.");
     println!("        Output: .forest/deployment/<env>/<destination>/<type>/");
+    println!("    forest release prepare --native FULL_SHA [--adoption DIRECTORY]");
+    println!("        Prepare a local OpenTofu tree for inspection only. No upload or release.");
     println!();
     println!("        --set overrides config values without modifying forest.cue.");
     println!("        Useful for CI to pin image tags: --set myorg/service.tag=abc123");

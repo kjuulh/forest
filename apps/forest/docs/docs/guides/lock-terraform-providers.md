@@ -32,6 +32,33 @@ component emits its Terraform from a prepare hook).
 Don't lock a root that uses the `understory-io/forest` provider bundled with forest-server: each
 server build ships its own binary, and a lock from another build refuses it.
 
+## Check an existing root locally
+
+Use a CLI with `--native` in `forest release prepare --help` (after v0.3.22). Start with a reviewed [native root](../reference/configuration-files.md#native-opentofu-root) on the intended branch. Confirm the full SHA before running:
+
+```sh
+preview=$(forest release prepare --native "$(git rev-parse HEAD)")
+root="$preview/$(jq -er .root "$preview/manifest.json")"
+```
+
+Compare the manifest and lock against the reviewed source. Check paths used by `file()` and `templatefile()`; add missing assets to `config.terraform.include` in that environment. If the branch is still used for recovery, supply `--adoption DIRECTORY` with a separate reviewed pair of files instead of changing its backend. When `restore_backend_override.tf` contains only the local backend, put only the empty HTTP backend in `forest_override.tf`. Verify that separate version and lifecycle overrides, including those in modules, are still in the manifest.
+
+For example, list each shell script read by `templatefile()` or `file()` in the environment. Leave `.tftpl` files out of the list; they are already selected. Review what the target system does with the script contents even though Forest does not execute them during preparation.
+
+```cue
+config: terraform: {
+    root: "."
+    include: [
+        "templates/fleet-userdata.sh",
+        "templates/nats-ecs-userdata.sh",
+        "templates/vercel-proxy-userdata.sh",
+        "scripts/security-txt-expiry.sh",
+    ]
+}
+```
+
+Run `tofu init -backend=false -input=false -lockfile=readonly` and `tofu validate` in the printed tree's root **only with networking disabled** and approved providers and modules already available offline. Disabling the backend does not prevent downloads. Keep credentials and state out. Check that the lock bytes did not change. Remove the preview directory afterwards. Do not use the release steps below for this local preview.
+
 ## Upgrade a provider
 
 1. Change the pinned version.

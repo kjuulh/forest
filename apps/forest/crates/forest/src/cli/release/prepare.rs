@@ -9,7 +9,7 @@ use crate::{
     component_cache::ComponentCacheState,
     contracts::{self, EnabledContracts},
     forest_context::ForestContextState,
-    models::{ComponentReference, ProjectValue},
+    models::{ComponentReference, Dependencies, ProjectValue},
     services::{
         component_binary, component_deno, components::ComponentsServiceState,
         project::ProjectParserState, templates::TemplatesServiceState,
@@ -19,6 +19,17 @@ use crate::{
 
 #[derive(clap::Parser)]
 pub struct PrepareCommand {
+    /// Prepare a local-only OpenTofu root from an exact Git commit, without component hooks.
+    #[arg(long, value_name = "FULL_SHA", conflicts_with = "overrides")]
+    pub(super) native: Option<String>,
+
+    /// Supply reviewed forest.cue and forest_override.tf for an unconverted restore commit.
+    #[arg(long, value_name = "DIRECTORY", requires = "native")]
+    pub(super) adoption: Option<std::path::PathBuf>,
+
+    #[arg(skip)]
+    pub(super) scope: Scope,
+
     /// Override a config value for this release, without editing forest.cue.
     ///
     /// Two targets, told apart by whether the path names a component:
@@ -42,13 +53,99 @@ pub struct PrepareCommand {
     pub overrides: Vec<String>,
 }
 
+mod native;
+
+#[derive(Clone, Default)]
+pub(super) enum Scope {
+    #[default]
+    Preview,
+    Direct(String),
+    Unbounded,
+}
+
+fn component_items(doc: &ProjectValue, deps: &Dependencies) -> anyhow::Result<Vec<DeploymentItem>> {
+    let mut items = Vec::new();
+    for component_ref in deps.get_components() {
+        let Some(ProjectValue::Map(component)) = doc.get_from_component(&component_ref) else {
+            continue;
+        };
+        if let Some(ProjectValue::Map(envs)) = component.get("env") {
+            get_deployment_items(
+                &mut items,
+                Some(component_ref),
+                component.get("config"),
+                envs,
+            )?;
+        }
+    }
+    Ok(items)
+}
+
+impl Scope {
+    fn accepts(&self, items: &[DeploymentItem]) -> bool {
+        match self {
+            Self::Preview => !items.is_empty(),
+            Self::Direct(env) => items.iter().any(|item| &item.env == env),
+            Self::Unbounded => false,
+        }
+    }
+}
+
 impl PrepareCommand {
+    // Resolve project routes before registry access. A config-only deployment of a native
+    // root would contain no Terraform. Never publish it, even alongside ordinary routes.
+    pub(super) fn project_items(
+        &self,
+        doc: &ProjectValue,
+        deps: &Dependencies,
+    ) -> anyhow::Result<Vec<DeploymentItem>> {
+        let mut items = Vec::new();
+        if let ProjectValue::Map(keys) = doc
+            && let Some(ProjectValue::Map(project)) = keys.get("project")
+            && let Some(ProjectValue::Map(envs)) = project.get("env")
+        {
+            get_deployment_items(&mut items, None, project.get("config"), envs)?;
+        }
+        let count = items.len();
+        let mut targets_native = false;
+        items.retain(|item| {
+            if !native::is_native(item) {
+                return true;
+            }
+            targets_native |= matches!(&self.scope, Scope::Direct(env) if env == &item.env);
+            false
+        });
+        if items.len() != count {
+            // A component may be the only renderer for the requested environment.
+            // Its version and config are resolved later, before invoking hooks.
+            anyhow::ensure!(
+                !targets_native
+                    && !matches!(self.scope, Scope::Unbounded)
+                    && (self.scope.accepts(&items)
+                        || self.scope.accepts(&component_items(doc, deps)?)),
+                "native OpenTofu is local only; use forest release prepare --native <FULL_SHA>"
+            );
+            tracing::warn!("omitting local-only native Terraform routes");
+        }
+        Ok(items)
+    }
+
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
         if state.context().inherited() {
             anyhow::bail!("deploy prepare should never be called from a component");
         }
 
-        let mut project = state.project_parser().get_project().await?;
+        match &self.native {
+            Some(commit) => native::prepare(commit, self.adoption.as_deref()).await,
+            None => self.prepare_components(state).await,
+        }
+    }
+
+    async fn prepare_components(&self, state: &State) -> anyhow::Result<()> {
+        let parser = state.project_parser();
+        let specs = parser.get_project_specs().await?;
+        let project_items = self.project_items(&specs.other, &specs.dependencies)?;
+        let mut project = parser.resolve_project(specs).await?;
 
         let (deployment_overrides, component_overrides): (Vec<&String>, Vec<&String>) = self
             .overrides
@@ -71,44 +168,8 @@ impl PrepareCommand {
             .await
             .context("auto-resolving project dependencies")?;
 
-        let mut deployment_items = Vec::new();
-
-        for component_ref in project.dependencies.get_components() {
-            let Some(ProjectValue::Map(component)) =
-                project.other.get_from_component(&component_ref)
-            else {
-                tracing::trace!("no config available component");
-                continue;
-            };
-
-            let component_config = component.get("config");
-            let Some(ProjectValue::Map(envs)) = component.get("env") else {
-                tracing::trace!("env is not set for component");
-                continue;
-            };
-
-            if envs.is_empty() {
-                tracing::trace!("no environment selected, skipping");
-                continue;
-            }
-            tracing::trace!("adding deployment from dependencies");
-
-            get_deployment_items(
-                &mut deployment_items,
-                Some(component_ref),
-                component_config,
-                envs,
-            )?;
-        }
-
-        if let ProjectValue::Map(keys) = project.other
-            && let Some(ProjectValue::Map(project)) = keys.get("project")
-            && let Some(ProjectValue::Map(envs)) = project.get("env")
-        {
-            let project_config = project.get("config");
-            tracing::trace!("adding deployment from project");
-            get_deployment_items(&mut deployment_items, None, project_config, envs)?;
-        }
+        let mut deployment_items = component_items(&project.other, &project.dependencies)?;
+        deployment_items.extend(project_items);
 
         for item in &mut deployment_items {
             for kv in &deployment_overrides {

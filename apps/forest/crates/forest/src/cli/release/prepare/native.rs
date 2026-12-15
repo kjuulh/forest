@@ -1,0 +1,220 @@
+use std::{collections::BTreeMap, fs, path::Path};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{DeploymentItem, ProjectValue, get_deployment_items, write_forest_config};
+
+mod adoption;
+mod backend;
+mod source;
+
+const CUE: &str = "forest.cue";
+const OVERRIDE: &str = "forest_override.tf";
+
+pub(super) fn is_native(item: &DeploymentItem) -> bool {
+    if item.destination_type != "forest/terraform@1" {
+        return false;
+    }
+    let Some(ProjectValue::Map(config)) = &item.config else {
+        return false;
+    };
+    matches!(config.get("terraform"), Some(ProjectValue::Map(tf)) if tf.contains_key("root"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    root: String,
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+fn slug(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn routing(doc: &Value) -> Result<(DeploymentItem, Config)> {
+    let project = &doc["project"];
+    ensure!(
+        doc.as_object().is_some_and(|o| o.len() == 2)
+            && doc["dependencies"]
+                .as_object()
+                .is_some_and(|d| d.len() == 1)
+            && doc["dependencies"]["forest/deployment"]["version"]
+                .as_str()
+                .is_some_and(|v| semver::Version::parse(v).is_ok()),
+        "native roots require only project and a pinned forest/deployment dependency; no component overlays"
+    );
+    ensure!(
+        project["organisation"].as_str().is_some_and(slug)
+            && project["name"].as_str().is_some_and(slug)
+            && project.get("config").is_none(),
+        "set project.name, project.organisation and only environment-local configuration"
+    );
+    let envs = serde_json::from_value(project["env"].clone()).context("expected project.env")?;
+    let mut items = Vec::new();
+    get_deployment_items(&mut items, None, None, &envs)?;
+    ensure!(
+        items.len() == 1 && envs.len() == 1,
+        "native roots require one environment and one destination"
+    );
+    let mut item = items.pop().unwrap();
+    ensure!(
+        item.destination_type == "forest/terraform@1"
+            && slug(&item.env)
+            && item
+                .destination
+                .strip_prefix('^')
+                .and_then(|v| v.strip_suffix('$'))
+                .is_some_and(slug),
+        "expected a named environment and an exact ^destination$ of type forest/terraform@1"
+    );
+    let Some(ProjectValue::Map(mut config)) = item.config.take() else {
+        anyhow::bail!("expected config.terraform.root")
+    };
+    ensure!(
+        config.len() == 1,
+        "native inputs belong to the environment, not the source config"
+    );
+    let terraform = config
+        .remove("terraform")
+        .context("expected config.terraform")?;
+    let config: Config = serde_json::from_value(serde_json::to_value(terraform)?)?;
+    ensure!(
+        config.root == ".",
+        "only config.terraform.root = . is supported"
+    );
+    Ok((item, config))
+}
+
+// Git paths are bytewise. An excluded directory must not alias a staged one.
+fn require_distinct_paths(stage: &Path) -> Result<()> {
+    let probe = stage.join("test-é");
+    fs::File::create_new(&probe)?;
+    ensure!(
+        !stage.join("TEST-é").try_exists()? && !stage.join("test-e\u{301}").try_exists()?,
+        "use a case- and normalization-sensitive filesystem for TMPDIR"
+    );
+    fs::remove_file(probe)?;
+    Ok(())
+}
+
+fn digest(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+pub(super) async fn prepare(commit: &str, adoption: Option<&Path>) -> Result<()> {
+    let tree = source::Tree::read(commit)?;
+    let stage = tempfile::Builder::new()
+        .prefix("forest-native-")
+        .tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    require_distinct_paths(stage.path())?;
+    let (cue, overlay) = match adoption {
+        Some(dir) => {
+            ensure!(
+                !tree.has(CUE) && !tree.has(OVERRIDE),
+                "adoption would replace an existing Forest project or override"
+            );
+            let (cue, overlay) = adoption::read_pair(dir)?;
+            (cue, Some(overlay))
+        }
+        None => (tree.read_cue()?, None),
+    };
+    fs::write(stage.path().join(CUE), &cue)?;
+    let output = crate::tools::cue::output(|| {
+        let mut cmd = tokio::process::Command::new("cue");
+        cmd.current_dir(stage.path())
+            .env("CUE_REGISTRY", "none")
+            .args(["export", "./forest.cue", "--out", "json"]);
+        cmd
+    })
+    .await?;
+    ensure!(
+        output.status.success(),
+        "cannot export standalone forest.cue with the registry disabled"
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout)?;
+    let (item, config) = routing(&doc)?;
+    let relative = format!(
+        "deployment/{}/{}/{}",
+        item.env, item.destination, item.destination_type
+    );
+    let root = stage.path().join(&relative);
+    let mut files = BTreeMap::new();
+    let mut backends = backend::Backends::default();
+    let mut write = |path: &str, text: &str| -> Result<()> {
+        ensure!(!text.contains('\0'), "binary data in {path}");
+        backends
+            .inspect(path, text)
+            .with_context(|| format!("checking {path}"))?;
+        let destination = root.join(path);
+        fs::create_dir_all(destination.parent().unwrap())?;
+        fs::File::create_new(destination)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))?;
+        files.insert(
+            path.to_owned(),
+            json!({"size": text.len(), "sha256": digest(text)}),
+        );
+        Ok(())
+    };
+    tree.stage(&config, adoption.is_some(), &mut write)?;
+    if let Some(text) = overlay {
+        write(OVERRIDE, &text)?;
+    }
+    backends.require_http()?;
+    write_forest_config(&root, &item).await?;
+    let manifest = json!({
+        "commit": commit, "adoption": adoption.is_some(), "project": doc["project"]["name"],
+        "organisation": doc["project"]["organisation"], "deployment": item, "root": relative,
+        "cue_sha256": digest(&cue), "files": files, "import_files": backends.import_files,
+        "exclude": config.exclude,
+        "config_sha256": digest(&fs::read_to_string(root.join("forest/config.json"))?),
+    });
+    fs::write(
+        stage.path().join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    eprintln!(
+        "Local source only: {} files. No plan, upload or apply. Remove the directory after review.",
+        files.len()
+    );
+    if !backends.import_files.is_empty() {
+        eprintln!(
+            "Review historical imports listed under import_files in manifest.json before planning."
+        );
+    }
+    println!("{}", stage.keep().display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_root_uses_one_exact_destination_without_publishing_source_settings() {
+        let mut doc = json!({"project":{"organisation":"org","name":"infra","env":{"dev":{
+            "config":{"terraform":{"root":"."}}, "destinations":[{"type":"forest/terraform@1","destination":"^core-dev$"}]
+        }}},"dependencies":{"forest/deployment":{"version":"0.3.0"}}});
+        doc["project"]["env"]["dev"]["config"]["terraform"]["exclude"] = json!(["other/dev"]);
+        let (item, config) = routing(&doc).unwrap();
+        assert!(item.config.is_none());
+        assert_eq!(config.exclude, ["other/dev"]);
+        for selector in ["^.*$", "core-dev", "^dev/prod$", "^dev|prod$"] {
+            doc["project"]["env"]["dev"]["destinations"][0]["destination"] = json!(selector);
+            assert!(routing(&doc).is_err());
+        }
+    }
+}

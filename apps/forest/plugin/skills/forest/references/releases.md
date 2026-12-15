@@ -2,6 +2,24 @@
 
 Default to the pipeline-first flow in [pipelines-and-policies.md](pipelines-and-policies.md). This file explains the pieces that flow is built from, and the explicit commands for when the user asks for one environment specifically.
 
+## Inspect an existing OpenTofu root locally (after v0.3.22)
+
+Check `forest release prepare --help` for `--native`. Older clients emit only config for a no-component project; do not use them to prepare this source. For a reviewed commit with standalone `forest.cue`, one exact `forest/terraform@1` destination, `project.env.<env>.config.terraform.root: "."`, an empty HTTP backend and a committed provider lock:
+
+```sh
+forest release prepare --native "$(git rev-parse HEAD)"
+```
+
+This prints a private temporary directory, **not** `.forest/deployment`. Inspect `manifest.json` and the tree named by `root`; remove the temporary directory after review. Source comes from Git objects, not local edits. No hooks, `--set`, provider execution, plan or upload. For an unconverted restore commit, `--adoption DIR` takes only `forest.cue` and `forest_override.tf` from a reviewed directory instead of the root recovery override (`restore_backend_override.tf` or `restore_override.tf`). Separate version and lifecycle overrides stay intact; do not duplicate them. Carry forward any required settings from a mixed recovery override. Check module overrides separately. The adoption files are not authenticated by the source SHA.
+
+Check `file()` and `templatefile()` paths against `manifest.json`. `.tftpl` is automatic. For shell text, put each reviewed `.sh` path in `project.env.<env>.config.terraform.include`; no globs. A listed script may be executable in Git but is staged as non-executable text. This does not support a dependency on running a local script.
+
+For a separate nested root, set `project.env.<env>.config.terraform.exclude` to exact directory names relative to the project, without a trailing slash. This removes whole subtrees before reading their blobs. Check the `exclude` and `files` entries in the manifest. Never exclude a required module.
+
+Check the staged root with `tofu init -backend=false -input=false -lockfile=readonly` and `tofu validate` **with networking disabled**, no credentials or state, and approved modules and providers already available offline. Disabling the backend alone does not prevent downloads.
+
+Review `import_files` in the manifest: ordinary root files can contain historical imports. Confirm every target is already managed before planning. Never annotate, create a release from, or upload this output. Preparation is not secret detection, an authorization check or proof of plan parity. Normal `prepare` omits native routes and fails for a native-only project. In a mixed project only direct `create -e` for an ordinary environment is supported. Do not mix a preview with a previously prepared deployment.
+
 ## The model
 
 - **Environment**: a logical stage (`dev`, `prod`), organisation-wide. Inspect with `forest environment list -o <org>`.

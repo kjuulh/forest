@@ -35,7 +35,10 @@ impl ProjectParser {
 
     pub async fn get_project(&self) -> anyhow::Result<Project> {
         tracing::trace!("getting project");
-        let mut project = self.parse_project_file().await?;
+        self.resolve_project(self.parse_project_file().await?).await
+    }
+
+    pub(crate) async fn resolve_project(&self, mut project: Project) -> anyhow::Result<Project> {
         self.component_service
             .pin_version_specs(&mut project)
             .await?;

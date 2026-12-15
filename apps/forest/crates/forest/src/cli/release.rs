@@ -32,7 +32,7 @@ pub struct ReleaseCommand {
 #[allow(clippy::large_enum_variant)]
 #[derive(clap::Subcommand)]
 pub enum Commands {
-    /// Generate deployment manifests by invoking component hooks
+    /// Generate deployment manifests, or stage a local native OpenTofu preview
     Prepare(PrepareCommand),
     /// Upload deployment artifacts and create a release annotation
     Annotate(AnnotateCommand),
@@ -57,6 +57,9 @@ impl ReleaseCommand {
         match &self.commands {
             Some(Commands::Prepare(cmd)) => {
                 cmd.execute(state).await?;
+                if cmd.native.is_some() {
+                    return Ok(());
+                }
                 eprintln!(
                     "\nhint: use 'forest release create --env <env>' to prepare, annotate, and release in one step"
                 );
