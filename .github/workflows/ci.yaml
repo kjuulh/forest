@@ -340,10 +340,36 @@ jobs:
           tofu_version: 1.12.6
           tofu_wrapper: false
 
+      # A separate -p forest-server build resolves a different feature graph.
+      # Run the fault cases from the same binary as the workspace suite.
+      - name: Compile workspace tests and locate the Forest acceptance binary
+        id: test-build
+        run: |
+          set -euo pipefail
+          manifest="$PWD/crates/forest-server/Cargo.toml"
+          binary=$(cargo test --workspace --no-run --message-format=json-render-diagnostics |
+            jq -ser --arg manifest "$manifest" '
+              map(select(.reason == "compiler-artifact" and .manifest_path == $manifest
+                and .target.name == "tests" and (.target.kind | index("test"))
+                and .profile.test and .executable != null) | .executable)
+              | if length == 1 then .[0] else error("expected one Forest acceptance test binary") end
+            ')
+          printf 'binary=%s\n' "$binary" >> "$GITHUB_OUTPUT"
+
       - name: Test protected Terraform state faults
+        working-directory: apps/forest/crates/forest-server
         env:
           FOREST_STATE_TEST_S3_ADDR: 127.0.0.1:9000
-        run: cargo test -p forest-server --test tests terraform_state_protected -- --ignored
+          ACCEPT_BINARY: ${{ steps.test-build.outputs.binary }}
+        run: |
+          set -euo pipefail
+          # libtest succeeds when a filter matches no tests.
+          tests=$("$ACCEPT_BINARY" terraform_state_protected --ignored --list --format terse)
+          if ! grep -E ': test$' <<<"$tests" >/dev/null; then
+            echo "::error::no ignored protected Terraform state tests found"
+            exit 1
+          fi
+          "$ACCEPT_BINARY" terraform_state_protected --ignored
 
       - name: Test
         run: cargo test --workspace
