@@ -351,6 +351,11 @@ jobs:
   build-and-push:
     name: build and push ${{ matrix.app }}
     needs: changes
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      pull-requests: read
     if: >-
       needs.changes.outputs.any == 'true'
       && !startsWith(github.head_ref, 'release-please--')
@@ -393,7 +398,43 @@ jobs:
           mkdir -p -m 0600 ~/.ssh && ssh-keyscan github.com >> ~/.ssh/known_hosts
 
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@v4
+
+      - name: Choose Forest compiler cache generation
+        id: forest_cache
+        if: matrix.app == 'forest' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        run: |
+          prefix=forest-sccache-debian13-rust1.100-amd64-v1-
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Forest compiler objects
+        id: forest_cache_restore
+        if: steps.forest_cache.outputs.key != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/forest-compiler-cache/sccache.tar
+          key: ${{ steps.forest_cache.outputs.key }}
+          restore-keys: ${{ steps.forest_cache.outputs.prefix }}
+
+      # Seed the ephemeral builder in a separate solve so archive changes
+      # cannot invalidate the normal BuildKit dependency layer.
+      - name: Seed the Forest builder's local compiler cache
+        if: steps.forest_cache_restore.outputs.cache-matched-key != '' || (steps.forest_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main')
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          archive_dir="$RUNNER_TEMP/forest-compiler-cache"
+          mkdir -p "$archive_dir"
+          docker buildx build --builder "$BUILDER" --target sccache-import \
+            --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --build-context forest-sccache-archive="$archive_dir" \
+            --output type=cacheonly apps/forest
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
@@ -423,6 +464,7 @@ jobs:
         id: image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: ${{ matrix.context }}
           file: ${{ matrix.context }}/Dockerfile
           # App-local Dockerfiles consume only their declared sibling sources.
@@ -434,6 +476,7 @@ jobs:
           build-args: |
             GIT_SHA=${{ env.SHORT_SHA }}
             BUILD_TIME=${{ env.BUILD_TIME }}
+            ${{ steps.forest_cache.outputs.key != '' && 'FOREST_SCCACHE=1' || '' }}
           ssh: |
             default=${{ env.SSH_AUTH_SOCK }}
           cache-from: type=gha,scope=${{ matrix.app }}
@@ -461,6 +504,56 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+
+      - name: Check Forest compiler archive budget
+        id: forest_cache_budget
+        if: steps.forest_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.forest_cache_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/$GITHUB_REPOSITORY" | jq -e '.private and .allow_forking == false' >/dev/null; then
+            echo "::notice::Compiler archives require a private repository with forking disabled"
+            exit 0
+          fi
+          # Refuse a third archive or a write that would crowd out other CI caches.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" |
+            jq -r '[.[].actions_caches[]] |
+              "ready=\((map(.size_in_bytes) | add // 0) + (400 * 1024 * 1024) <= 10000000000 and
+                (map(select(.ref == "refs/heads/main" and (.key | startswith("forest-sccache-")))) | length) < 2)"' \
+            >> "$GITHUB_OUTPUT"
+
+      - name: Export a bounded Forest compiler archive
+        id: forest_cache_export
+        if: steps.forest_cache_budget.outputs.ready == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          set -euo pipefail
+          export_dir=$(mktemp -d "$RUNNER_TEMP/forest-sccache-export.XXXXXX")
+          trap 'rm -rf "$export_dir"' EXIT
+          docker buildx build --builder "$BUILDER" --target sccache-export \
+            --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --output "type=local,dest=$export_dir" apps/forest
+          archive="$export_dir/sccache.tar"
+          if [ -f "$archive" ] && [ "$(stat -c %s "$archive")" -le $((400 * 1024 * 1024)) ]; then
+            mkdir -p "$RUNNER_TEMP/forest-compiler-cache"
+            mv "$archive" "$RUNNER_TEMP/forest-compiler-cache/sccache.tar"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save main's Forest compiler archive
+        if: steps.forest_cache_export.outputs.ready == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/forest-compiler-cache/sccache.tar
+          key: ${{ steps.forest_cache.outputs.key }}
 
   build-ok:
     name: build ok

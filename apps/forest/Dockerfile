@@ -25,16 +25,61 @@ COPY . .
 
 RUN --mount=type=ssh cargo chef prepare --recipe-path recipe.json
 
+FROM scratch AS forest-sccache-archive
+FROM rust:1.100-trixie AS sccache-import
+# Re-run the transfer without --no-cache, which can discard the shared mount.
+ARG SCCACHE_TRANSFER_NONCE
+RUN --mount=type=bind,from=forest-sccache-archive,target=/seed \
+    --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
+    mkdir -p /compiler-cache/objects && \
+    if [ -f /seed/sccache.tar ]; then \
+      tar -xf /seed/sccache.tar -C /compiler-cache/objects || exit; \
+    fi && \
+    touch /compiler-cache/.enabled
+
+FROM rust:1.100-trixie AS sccache-snapshot
+ARG SCCACHE_TRANSFER_NONCE
+RUN --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
+    mkdir /snapshot && \
+    if [ -f /compiler-cache/.compiled ]; then \
+      tar -cf /snapshot/sccache.tar -C /compiler-cache/objects .; \
+    fi
+
+FROM scratch AS sccache-export
+COPY --from=sccache-snapshot /snapshot/ /
+
 FROM chef AS builder
 
+ARG FOREST_SCCACHE=0
+ARG TARGETARCH
+RUN if [ "$FOREST_SCCACHE" = 1 ] && [ "$TARGETARCH" = amd64 ]; then \
+      archive=$(mktemp) && \
+      if curl -fsSL --max-time 25 \
+          https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-unknown-linux-musl.tar.gz \
+          -o "$archive" && \
+        echo "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80  $archive" | sha256sum --check && \
+        tar -xzf "$archive" -C /usr/local/bin --strip-components=1 --wildcards '*/sccache'; then \
+        sccache --version; \
+      else \
+        rm -f /usr/local/bin/sccache; \
+        echo "sccache unavailable; continuing without compiler caching"; \
+      fi; \
+      rm -f "$archive"; \
+    fi
+
+COPY ci-sccache.sh /usr/local/lib/forest-ci-sccache.sh
 COPY --from=planner /app/recipe.json recipe.json
 
-RUN --mount=type=ssh cargo chef cook --release \
+RUN --mount=type=ssh \
+    --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
+    sh /usr/local/lib/forest-ci-sccache.sh cargo chef cook --release \
     --bin forest-server --bin forest-event-migration --recipe-path recipe.json
 
 COPY . .
 
-RUN --mount=type=ssh cargo build --release --bin forest-server --bin forest-event-migration
+RUN --mount=type=ssh \
+    --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
+    sh /usr/local/lib/forest-ci-sccache.sh cargo build --release --bin forest-server --bin forest-event-migration
 
 # Forest's own Terraform provider, so a forest/terraform@1 destination can
 # manage an organisation. Its source is the `terraform-provider-src` build
