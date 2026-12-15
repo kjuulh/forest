@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.23](https://github.com/understory-io/forest/compare/v0.3.22...v0.3.23) (2026-12-15)
+
+
+### Features
+
+* add value-free plan publication summaries ([#471](https://github.com/understory-io/forest/issues/471)) ([80e5cd9](https://github.com/understory-io/forest/commit/80e5cd9c319f1d92afe1f11a5f0b007e17fc5979))
+* **cli:** prepare native OpenTofu roots without bundling independent projects ([#472](https://github.com/understory-io/forest/issues/472)) ([7ff30cc](https://github.com/understory-io/forest/commit/7ff30cca5ee5c9ecec3ae673541ea0f45ad56903))
+* **cli:** require explicit environment selection for shared native roots ([#477](https://github.com/understory-io/forest/issues/477)) ([6ec1276](https://github.com/understory-io/forest/commit/6ec1276fabaf611f4ccc95ce11087ea2319421d3))
+* **forest:** relay staged facts into mire through one shared outbox ([#467](https://github.com/understory-io/forest/issues/467)) ([1444aa0](https://github.com/understory-io/forest/commit/1444aa0a83497fbcbc4c0eccc38f9703b0a7853d))
+* **releases:** enforce attested native routes at admission and dispatch ([#478](https://github.com/understory-io/forest/issues/478)) ([a8e72b8](https://github.com/understory-io/forest/commit/a8e72b8a97cd530538041e6733dd7bcccf2e338f))
+* **releases:** manage projection settings at runtime ([#450](https://github.com/understory-io/forest/issues/450)) ([226dda1](https://github.com/understory-io/forest/commit/226dda18601b1e8c5646ca9ad570a3bdf32e25a8))
+* ship a verified OpenTofu catalog for pinned Linux jobs ([#474](https://github.com/understory-io/forest/issues/474)) ([d833ee4](https://github.com/understory-io/forest/commit/d833ee4a4db60ccc336933184ebb266c912607ae))
+
+
+### Bug Fixes
+
+* **cli:** release show lists each destination once ([#431](https://github.com/understory-io/forest/issues/431)) ([32989d4](https://github.com/understory-io/forest/commit/32989d47d967be4a0f75be26cde53e77ec989e70))
+
 ## [0.3.22](https://github.com/understory-io/forest/compare/v0.3.21...v0.3.22) (2026-12-15)
 
 
