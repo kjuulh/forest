@@ -111,6 +111,33 @@ impl OpenTofu {
     }
 
     fn verify(catalog: &Path, version: Version) -> anyhow::Result<Self> {
+        let engine = Self::verify_catalog(catalog, &version, None)?;
+        let output = worker_command(engine.executable())
+            .env("CHECKPOINT_DISABLE", "1")
+            .current_dir("/")
+            .arg("version")
+            .output()?;
+        ensure!(
+            output.status.success() && Self::reports_version(&output.stdout, &version.to_string()),
+            "catalog binary is not OpenTofu {version} for linux_amd64"
+        );
+        Ok(engine)
+    }
+
+    fn reports_version(output: &[u8], version: &str) -> bool {
+        let Ok(report) = std::str::from_utf8(output) else {
+            return false;
+        };
+        let mut lines = report.lines();
+        lines.next().and_then(|line| line.strip_prefix("OpenTofu v")) == Some(version)
+            && lines.next() == Some("on linux_amd64")
+    }
+
+    fn verify_catalog(
+        catalog: &Path,
+        version: &Version,
+        attested_sha256: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let index = catalog.join("versions").join(version.to_string());
         let expected = std::fs::read_to_string(index).with_context(|| {
             format!("OpenTofu {version} is not available in the runner catalog")
@@ -119,6 +146,10 @@ impl OpenTofu {
         ensure!(
             digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid OpenTofu catalog SHA-256"
+        );
+        ensure!(
+            attested_sha256.is_none_or(|expected| expected == digest),
+            "OpenTofu catalog does not match the engine pin"
         );
         let executable = catalog.join("sha256").join(digest).join("tofu");
         let mut hash = Sha256::new();
@@ -129,18 +160,6 @@ impl OpenTofu {
         ensure!(
             format!("{:x}", hash.finalize()) == digest,
             "OpenTofu catalog SHA-256 mismatch"
-        );
-        let output = worker_command(&executable)
-            .env("CHECKPOINT_DISABLE", "1")
-            .current_dir("/")
-            .arg("version")
-            .output()?;
-        let report = std::str::from_utf8(&output.stdout)?;
-        ensure!(
-            output.status.success()
-                && report.lines().next() == Some(format!("OpenTofu v{version}").as_str())
-                && report.lines().nth(1) == Some("on linux_amd64"),
-            "catalog binary is not OpenTofu {version} for linux_amd64"
         );
         Ok(Self {
             executable,

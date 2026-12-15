@@ -2132,6 +2132,7 @@ dependencies = [
  "chrono",
  "connectrpc",
  "forest-domain",
+ "forest-plan-summary",
  "forest-release-intents-proto",
  "forest-state-envelope",
  "hcl-rs",

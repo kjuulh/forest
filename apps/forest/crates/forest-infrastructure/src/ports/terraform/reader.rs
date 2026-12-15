@@ -323,6 +323,7 @@ impl Approval {
 mod activation;
 mod bootstrap;
 mod core_dev;
+pub mod hubspot;
 mod inventory;
 mod worker;
 
@@ -434,24 +435,11 @@ impl Preview {
     // Recheck the disposable inputs after each writer, before the next
     // handoff. A missing snapshot must not turn into an empty-state plan.
     fn check_files(&self) -> anyhow::Result<()> {
-        for (path, expected) in [
-            ("terraform.tfstate", &self.approval.state_sha256),
-            (
-                "source/.terraform.lock.hcl",
-                &self.approval.files[".terraform.lock.hcl"],
-            ),
-        ] {
-            let mut hash = Sha256::new();
-            std::io::copy(
-                &mut std::fs::File::open(self.work.path().join(path))?,
-                &mut hash,
-            )?;
-            ensure!(
-                format!("{:x}", hash.finalize()) == *expected,
-                "preview snapshot or provider lock changed"
-            );
-        }
-        Ok(())
+        worker::check_inputs(
+            self.work.path(),
+            &self.approval.state_sha256,
+            &self.approval.files[".terraform.lock.hcl"],
+        )
     }
 
     pub fn init(&self) -> Command {
@@ -842,22 +830,29 @@ locals {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cancellation_stops_provider_descendants_and_removes_the_workspace() {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+        let name = concat!(
+            module_path!(),
+            "::cancellation_stops_provider_descendants_and_removes_the_workspace"
+        );
+        if !worker::tests::run_subreaper_fixture(name) {
+            return;
+        }
         let work = worker::workspace().unwrap();
         let dir = work.path().to_owned();
         std::fs::create_dir(dir.join("source")).unwrap();
         worker::private_file(&dir.join("terraform.tfstate"), b"reviewed").unwrap();
         let mut child = work
             .command(Path::new("/bin/sh"))
-            .args(["-ec", "sleep 30 & echo ready; wait"])
+            .args(["-ec", "sleep 30 & echo $!; wait"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut out = child.stdout.take().unwrap();
-        let mut ready = [0; 6];
-        out.read_exact(&mut ready).await.unwrap();
-        assert_eq!(&ready, b"ready\n");
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        out.read_line(&mut ready).await.unwrap();
+        let descendant = ready.trim().parse::<i32>().unwrap();
         let task = tokio::spawn(async move {
             let result = child.wait().await;
             drop(work);
@@ -865,12 +860,13 @@ locals {
         });
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        let eof = tokio::time::timeout(std::time::Duration::from_secs(3), out.read(&mut ready))
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(3), out.read(&mut [0]))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(eof, 0);
         assert!(!dir.try_exists().unwrap());
+        worker::tests::reap_adopted_zombie(descendant);
     }
 
     #[cfg(target_os = "linux")]

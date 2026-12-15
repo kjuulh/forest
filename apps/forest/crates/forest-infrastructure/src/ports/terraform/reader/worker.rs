@@ -1,13 +1,18 @@
 use std::{
     fs,
     io::Write,
+    ops::Range,
     path::{Path, PathBuf},
     process::Stdio,
 };
 
 use anyhow::{Context, ensure};
 use hcl::edit::{Span, parser::parse_body};
-use tokio::process::Command;
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
 
 use super::super::worker_command;
 use super::{Approval, CATALOG};
@@ -92,41 +97,126 @@ pub(super) fn check_worker() -> anyhow::Result<()> {
 pub(super) struct Workspace {
     #[cfg(target_os = "linux")]
     group: Group,
-    dir: tempfile::TempDir,
+    dir: PathBuf,
 }
 
-// Keep the group leader alive (and its PID reserved) across all phases.
-// Only the worker holds the write end. Even SIGKILL of the worker closes
-// the pipe; the helper then removes the tree and kills its own job group.
-// This assumes trusted programs that don't detach from the process group.
+// The anchor reserves the process group ID. The guardian deliberately stays
+// outside it so it can kill the entire group and confirm no live members
+// remain before unlinking. Only the worker holds the guardian's input pipe open;
+// closing it on normal teardown or SIGKILL requests exactly the same cleanup.
+// This covers trusted programs that don't detach or change UID, not arbitrary
+// programs. If the group cannot be proven gone, leave the files quarantined.
 #[cfg(target_os = "linux")]
-struct Group(std::process::Child);
+struct Group {
+    anchor: std::process::Child,
+    guardian: std::process::Child,
+}
 
 #[cfg(target_os = "linux")]
 impl Group {
     fn start(dir: &Path) -> anyhow::Result<Self> {
         use std::os::unix::process::CommandExt;
 
-        let child = worker_command("/bin/sh")
+        let mut anchor = worker_command("/bin/sh")
             .process_group(0)
             .current_dir("/")
-            .args([
-                "-c",
-                r#"read -r done || /bin/rm -rf -- "$1"; kill -KILL 0"#,
-                "preview-cleanup",
-            ])
-            .arg(dir)
+            .args(["-c", "read -r done"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        Ok(Self(child))
+        // The guardian holds the anchor open until it has signalled the group.
+        let guard = anchor.stdin.take().expect("piped preview anchor");
+        let guardian = worker_command("/bin/sh")
+            .process_group(0)
+            .current_dir("/")
+            .env("LC_ALL", "C")
+            .args([
+                "-c",
+                r#"
+# A comm can contain spaces, closing parentheses, and newlines. Keep all
+# lines and split the numeric fields only after the final closing parenthesis.
+read_stat() {
+    IFS= read -r stat || return 1
+    while IFS= read -r line; do
+        stat="$stat
+$line"
+    done
+}
+# Called only after SIGKILL, with no more phases starting. A PID namespace's
+# init need not reap promptly. A zombie leader is harmless only if it has no
+# other threads; kill -0 alone cannot distinguish any of these cases.
+only_zombies() {
+    # Never infer membership from procfs for a different PID namespace.
+    read_stat < /proc/self/stat || return 2
+    case "$stat" in "$$ ("*") "*) ;; *) return 2 ;; esac
+    target=$1
+    count=0
+    seen=
+    for process in /proc/[0-9]*; do
+        count=$((count + 1))
+        [ "$count" -le 16384 ] || return 2
+        if ! read_stat 2>/dev/null < "$process/stat"; then
+            [ ! -d "$process" ] || return 2
+            continue
+        fi
+        case "$stat" in
+            "${process##*/} ("*") "*) ;;
+            *) return 2 ;;
+        esac
+        set -f
+        set -- ${stat##*) }
+        set +f
+        [ "$#" -ge 50 ] || return 2
+        case "$3" in ''|*[!0-9]*) return 2 ;; esac
+        [ "$3" = "$target" ] || continue
+        seen=yes
+        [ "$1" = Z ] && [ "${18}" = 1 ] || return 1
+    done
+    # If proc showed no members while kill -0 did, require another check.
+    [ "$seen" = yes ]
+}
+read -r done || :
+kill -KILL "-$2" || exit 1
+attempt=0
+while :; do
+    if diagnostic=$(kill -0 "-$2" 2>&1); then
+        scan=0
+        only_zombies "$2" || scan=$?
+        case "$scan" in 0) break ;; 1) ;; *) exit 1 ;; esac
+        [ "$attempt" -lt 50 ] || exit 1
+        attempt=$((attempt + 1))
+        /bin/sleep 0.02 || exit 1
+    else
+        case "$diagnostic" in
+            *'No such process'|*'no such process') break ;;
+            *) exit 1 ;;
+        esac
+    fi
+done
+exec /bin/rm -rf -- "$1"
+"#,
+                "preview-cleanup",
+            ])
+            .arg(dir)
+            .arg(anchor.id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(guard))
+            .stderr(Stdio::null())
+            .spawn();
+        match guardian {
+            Ok(guardian) => Ok(Self { anchor, guardian }),
+            Err(error) => {
+                let _ = anchor.wait();
+                Err(error.into())
+            }
+        }
     }
 
-    fn attach(&self, command: &mut Command) {
+    fn attach(&self, command: &mut Command, file_limit: Option<u64>) {
         use std::os::unix::process::CommandExt;
 
-        command.as_std_mut().process_group(self.0.id() as i32);
+        command.as_std_mut().process_group(self.anchor.id() as i32);
         let owner = std::process::id();
         // SAFETY: only syscalls and errno access between fork and exec.
         unsafe {
@@ -141,6 +231,20 @@ impl Group {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
+                if let Some(size) = file_limit {
+                    let mut limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    limit.rlim_cur = limit.rlim_cur.min(size as _);
+                    limit.rlim_max = limit.rlim_max.min(size as _);
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::getppid() as u32 != owner {
                     return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
@@ -149,21 +253,17 @@ impl Group {
         }
     }
 
-    fn finish(mut self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> anyhow::Result<()> {
         use std::os::unix::process::ExitStatusExt;
 
-        let id = self.0.id() as i32;
-        self.0.stdin.as_mut().unwrap().write_all(b"done\n")?;
+        drop(self.guardian.stdin.take());
+        // The guardian confirms quiescence before removal, independently of
+        // when this worker or an orphan-reaper collects exited children.
+        let anchor = self.anchor.wait();
+        let guardian = self.guardian.wait();
         ensure!(
-            self.0.wait()?.signal() == Some(libc::SIGKILL),
+            anchor?.signal() == Some(libc::SIGKILL) && guardian?.success(),
             "preview group teardown failed"
-        );
-        // SAFETY: signal zero only tests group existence. Any uncertainty
-        // (including descendants still exiting) keeps the durable lock held.
-        ensure!(
-            unsafe { libc::kill(-id, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
-            "preview processes remain"
         );
         Ok(())
     }
@@ -172,33 +272,40 @@ impl Group {
 #[cfg(target_os = "linux")]
 impl Drop for Group {
     fn drop(&mut self) {
-        // wait in finish consumes stdin and releases the PID. Until then
-        // we still own the group, even if the helper itself has died.
-        if self.0.stdin.is_some() {
-            // SAFETY: the unreaped child reserves this private group ID.
-            unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
-            let _ = self.0.wait();
+        if self.guardian.stdin.is_some() {
+            let _ = self.finish();
         }
     }
 }
 
 impl Workspace {
     pub(super) fn path(&self) -> &Path {
-        self.dir.path()
+        &self.dir
     }
 
     pub(super) fn close(self) -> anyhow::Result<()> {
-        // Keep the worker-loss helper armed until deletion has succeeded.
-        self.dir.close()?;
         #[cfg(target_os = "linux")]
-        self.group.finish()?;
+        {
+            let mut group = self.group;
+            group.finish()?;
+        }
         Ok(())
     }
 
     pub(super) fn command(&self, executable: &Path) -> Command {
+        self.command_with_file_limit(executable, None)
+    }
+
+    pub(super) fn command_with_file_limit(
+        &self,
+        executable: &Path,
+        file_limit: Option<u64>,
+    ) -> Command {
         let mut cmd = Command::from(worker_command(executable));
         #[cfg(target_os = "linux")]
-        self.group.attach(&mut cmd);
+        self.group.attach(&mut cmd, file_limit);
+        #[cfg(not(target_os = "linux"))]
+        let _ = file_limit;
         let root = self.path();
         cmd.current_dir(root.join("source"))
             .env("PATH", "/usr/bin")
@@ -231,11 +338,16 @@ pub(super) fn workspace() -> anyhow::Result<std::sync::Arc<Workspace>> {
             && dir.path().metadata()?.permissions().mode() & 0o777 == 0o700,
         "native preview requires private temporary storage"
     );
-    let group = Group::start(dir.path())?;
     for name in ["data", "home", "inputs", "tmp"] {
         fs::create_dir(dir.path().join(name))?;
     }
-    Ok(std::sync::Arc::new(Workspace { group, dir }))
+    let group = Group::start(dir.path())?;
+    // Only the guardian may remove the tree after a process has joined the
+    // group. TempDir's unconditionally recursive Drop would defeat the fence.
+    Ok(std::sync::Arc::new(Workspace {
+        group,
+        dir: dir.keep(),
+    }))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -248,6 +360,72 @@ pub(super) fn private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     file.write_all(contents)?;
     file.persist_noclobber(path)?;
     Ok(())
+}
+
+pub(super) fn check_inputs(root: &Path, state: &str, lock: &str) -> anyhow::Result<()> {
+    for (path, expected) in [
+        ("terraform.tfstate", state),
+        ("source/.terraform.lock.hcl", lock),
+    ] {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(root.join(path))?, &mut hash)?;
+        ensure!(
+            format!("{:x}", hash.finalize()) == expected,
+            "preview snapshot or provider lock changed"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn bounded_output(mut command: Command, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let mut child = command.stdout(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take().context("missing preview output pipe")?;
+    let (output, ()) = tokio::try_join!(read_bounded(stdout, limit), async {
+        ensure!(child.wait().await?.success(), "preview command failed");
+        Ok(())
+    })?;
+    Ok(output)
+}
+
+async fn read_bounded(reader: impl AsyncRead + Unpin, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut reader = reader.take(limit);
+    reader.read_to_end(&mut output).await?;
+    ensure!(
+        reader.limit() != 0 || reader.into_inner().read(&mut [0]).await? == 0,
+        "preview output exceeds limit"
+    );
+    Ok(output)
+}
+
+// The caller has already checked the complete bare-path manifest and exact
+// bytes. No CUE, module sources, or rendered inputs enter the configuration.
+pub(super) fn stage_moduleless_root<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<()> {
+    fs::create_dir(root)?;
+    let mut backend = Backend::default();
+    for (name, text) in files {
+        if name == "forest.cue" {
+            continue;
+        }
+        let path = root.join(name);
+        if name.ends_with(".tf")
+            && let Some((span, replacement)) = backend.rewrite(name, text, true, true)?
+        {
+            ensure!(
+                replacement != LOCAL_BACKEND || name == "forest_override.tf",
+                "unexpected preview HTTP backend location"
+            );
+            let mut text = text.to_owned();
+            text.replace_range(span, replacement);
+            private_file(&path, text.as_bytes())?;
+        } else {
+            private_file(&path, text.as_bytes())?;
+        }
+    }
+    backend.finish()
 }
 
 impl Approval {
@@ -307,12 +485,29 @@ struct Backend {
 
 impl Backend {
     fn stage(&mut self, name: &str, text: &mut String, local: bool) -> anyhow::Result<()> {
+        if let Some((span, replacement)) = self.rewrite(name, text, local, false)? {
+            text.replace_range(span, replacement);
+        }
+        Ok(())
+    }
+
+    fn rewrite(
+        &mut self,
+        name: &str,
+        text: &str,
+        local: bool,
+        moduleless: bool,
+    ) -> anyhow::Result<Option<(Range<usize>, &'static str)>> {
         let stem = name
             .rsplit_once('.')
             .context("missing configuration extension")?
             .0;
         let overlay = stem == "override" || stem.ends_with("_override");
         let body = parse_body(text).map_err(|_| anyhow::anyhow!("invalid preview HCL"))?;
+        ensure!(
+            !moduleless || body.get_blocks("module").next().is_none(),
+            "preview root cannot contain modules"
+        );
         let mut declaration = None;
         for terraform in body.get_blocks("terraform") {
             ensure!(
@@ -333,25 +528,22 @@ impl Backend {
             }
         }
         let Some((span, http)) = declaration else {
-            return Ok(());
+            return Ok(None);
         };
         if http {
             ensure!(
                 self.http_override.replace(overlay).is_none(),
                 "conflicting HTTP backends"
             );
-            if local {
-                text.replace_range(span, LOCAL_BACKEND);
-            }
+            Ok(local.then_some((span, LOCAL_BACKEND)))
         } else {
             ensure!(
                 !overlay && !self.legacy && workspace_only(&text[span.clone()]),
                 "unexpected preview backend configuration"
             );
             self.legacy = true;
-            text.replace_range(span, "");
+            Ok(Some((span, "")))
         }
-        Ok(())
     }
 
     fn finish(self) -> anyhow::Result<()> {
@@ -469,14 +661,20 @@ pub(super) fn configure_providers(root: &Path, mirror: &Path) -> anyhow::Result<
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt};
 
     const HTTP: &str = "terraform {\n  backend \"http\" {}\n}\n";
     const REMOTE: &str = "backend \"remote\" {\n    organization = \"example\"\n    workspaces { name = \"legacy\" }\n  }";
+
+    #[tokio::test]
+    async fn private_output_never_returns_a_truncated_document_as_success() {
+        assert_eq!(read_bounded(&b"1234"[..], 4).await.unwrap(), b"1234");
+        assert!(read_bounded(&b"12345"[..], 4).await.is_err());
+    }
 
     #[test]
     fn override_shadows_only_an_inert_workspace_in_either_staging_order() {
@@ -543,6 +741,45 @@ mod tests {
         assert!(stage(&format!("{REMOTE}\n{REMOTE}"), "override.tf", HTTP).is_err());
     }
 
+    pub(in super::super) fn run_subreaper_fixture(name: &str) -> bool {
+        use std::os::unix::process::CommandExt;
+
+        const SUBREAPER: &str = "FOREST_TEST_NONREAPING_SUBREAPER";
+        if std::env::var_os(SUBREAPER).is_some() {
+            return true;
+        }
+
+        let mut fixture = worker_command(std::env::current_exe().unwrap());
+        fixture
+            .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+            .env(SUBREAPER, "1");
+        // SAFETY: this changes only the fresh fixture process. Adoption stays
+        // enabled across exec, without affecting other libtest tests.
+        unsafe {
+            fixture.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        assert!(fixture.status().unwrap().success());
+        false
+    }
+
+    pub(in super::super) fn reap_adopted_zombie(pid: i32) {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, fields) = stat.rsplit_once(") ").unwrap();
+        let mut fields = fields.split_whitespace();
+        assert_eq!(fields.next(), Some("Z"));
+        assert_eq!(
+            fields.next().unwrap().parse::<u32>().unwrap(),
+            std::process::id()
+        );
+        // SAFETY: this exact PID is an unreaped child of this test process.
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+    }
+
     fn run_until_killed() {
         let sentinel = super::super::super::sentinel();
         let work = workspace().unwrap();
@@ -551,7 +788,8 @@ mod tests {
         println!("\nVOLUME={}", work.path().display());
         let script = format!(
             "[ ! -e /proc/self/fd/{} ]; [ -r ../terraform.tfstate ]; \
-             echo plan > ../review.tfplan; /usr/bin/sleep 30 & echo ready; wait",
+             echo plan > ../review.tfplan; printf 'plan) Z 0\\nworker' > /proc/self/comm; \
+             /usr/bin/sleep 30 & echo $!; wait",
             sentinel.as_raw_fd()
         );
         work.command(Path::new("/bin/sh"))
@@ -573,6 +811,9 @@ mod tests {
             module_path!(),
             "::worker_loss_stops_the_plan_and_descendant_and_removes_private_files"
         );
+        if !run_subreaper_fixture(name) {
+            return;
+        }
         let mut worker = worker_command(std::env::current_exe().unwrap())
             .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
             .env(CHILD, "1")
@@ -587,12 +828,23 @@ mod tests {
             .expect("worker failed to stage its private plan");
         let mut ready = String::new();
         pipe.read_line(&mut ready).unwrap();
-        assert_eq!(ready, "ready\n");
+        let descendant = ready.trim().parse::<i32>().unwrap();
         assert_eq!(
             fs::read(volume.join("terraform.tfstate")).unwrap(),
             b"state"
         );
         assert_eq!(fs::read(volume.join("review.tfplan")).unwrap(), b"plan\n");
+        let path = std::ffi::CString::new(volume.as_os_str().as_bytes()).unwrap();
+        // SAFETY: inotify returns a new descriptor; the path remains live.
+        let fd = unsafe {
+            let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+            assert!(fd >= 0);
+            let fd = OwnedFd::from_raw_fd(fd);
+            assert!(
+                libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), libc::IN_DELETE_SELF) >= 0
+            );
+            fd
+        };
         worker.kill().unwrap();
         assert_eq!(worker.wait().unwrap().signal(), Some(libc::SIGKILL));
         // Both the engine and its sleeping descendant hold the output pipe.
@@ -604,7 +856,35 @@ mod tests {
         // SAFETY: a single valid, writable entry throughout poll.
         assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
         assert_ne!(poll.revents & libc::POLLHUP, 0);
+        // Group quiescence and directory deletion are separate steps.
+        poll.fd = fd.as_raw_fd();
+        // SAFETY: a single valid, writable entry throughout poll.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert_ne!(poll.revents & libc::POLLIN, 0);
         assert!(!volume.try_exists().unwrap());
+        reap_adopted_zombie(descendant);
+    }
+
+    #[tokio::test]
+    async fn a_capped_child_cannot_create_an_oversized_file() {
+        let work = workspace().unwrap();
+        fs::create_dir(work.path().join("source")).unwrap();
+        let status = work
+            .command_with_file_limit(Path::new("/bin/sh"), Some(8 * 1024))
+            .args(["-c", "exec /usr/bin/head -c 8193 /dev/zero > ../oversize"])
+            .status()
+            .await
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(
+            fs::metadata(work.path().join("oversize")).unwrap().len(),
+            8192
+        );
+        std::sync::Arc::try_unwrap(work)
+            .ok()
+            .unwrap()
+            .close()
+            .unwrap();
     }
 
     fn locked_provider(version: &str, hash: &str) -> String {

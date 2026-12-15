@@ -339,7 +339,12 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
             "forest-release-intents-proto",
         ],
         "forest-hello" => &[],
-        "forest-infrastructure" => &["forest-domain", "forest-pipeline", "forest-state-envelope"],
+        "forest-infrastructure" => &[
+            "forest-domain",
+            "forest-pipeline",
+            "forest-plan-summary",
+            "forest-state-envelope",
+        ],
         "forest-lifecycle" => &[],
         "forest-manifest" => &[],
         "forest-models" => &["forest-grpc-interface"],
