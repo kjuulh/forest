@@ -3,7 +3,8 @@ use std::{net::SocketAddr, process::Stdio, sync::Arc};
 use anyhow::Context;
 use axum::{
     Json,
-    extract::{Path, Query, State as AState},
+    body::Bytes,
+    extract::{FromRequest, Path, Query, Request, State as AState},
     routing::post,
 };
 use axum::{response::IntoResponse, routing::get};
@@ -77,25 +78,58 @@ pub struct TerraformStateStore {
     pub external_url: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("protected Terraform state is held")]
+struct ProtectedStateHeld;
+
+async fn require_legacy(db: impl sqlx::PgExecutor<'_>, state_id: &str) -> anyhow::Result<()> {
+    legacy_result(
+        forest_persistence::terraform_state::legacy_locator_available(db, state_id)
+            .await
+            .context("check protected Terraform state binding")?,
+        (),
+    )
+}
+
+fn legacy_result<T>(allowed: bool, result: T) -> anyhow::Result<T> {
+    if !allowed {
+        return Err(ProtectedStateHeld.into());
+    }
+    Ok(result)
+}
+
+type LockColumns = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    chrono::DateTime<chrono::Utc>,
+);
+
 impl TerraformStateStore {
     pub async fn get(&self, project_id: &str) -> anyhow::Result<Option<String>> {
         tracing::debug!(project_id, "get state");
-
-        let row = sqlx::query_scalar!(
+        let row = sqlx::query!(
             r#"
-                SELECT content
-                FROM terraform_states
-                WHERE state_id = $1
-                ORDER BY id DESC
-                LIMIT 1
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
+                SELECT fence.allowed AS "allowed!", v.content AS "content?"
+                FROM fence
+                LEFT JOIN LATERAL (
+                    SELECT content FROM terraform_states
+                    WHERE fence.allowed AND state_id = $1
+                    ORDER BY id DESC LIMIT 1
+                ) v ON TRUE
             "#,
             project_id,
         )
-        .fetch_optional(&self.db)
+        .fetch_one(&self.db)
         .await
         .context("read terraform state")?;
-
-        Ok(row)
+        legacy_result(row.allowed, row.content)
     }
 
     pub async fn add(
@@ -109,15 +143,23 @@ impl TerraformStateStore {
         if let Some(job) = job_scope(principal) {
             job.check(&mut tx).await?;
         }
-
-        let lock = sqlx::query_scalar!(
-            r#"SELECT lock_id FROM terraform_state_locks
-               WHERE state_id = $1 AND operation <> 'native-preview' FOR SHARE"#,
+        let row = sqlx::query!(
+            r#"
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
+                SELECT fence.allowed AS "allowed!", l.lock_id AS "lock_id?"
+                FROM fence
+                LEFT JOIN LATERAL (
+                    SELECT lock_id FROM terraform_state_locks
+                    WHERE fence.allowed AND state_id = $1 AND operation <> 'native-preview'
+                    FOR SHARE
+                ) l ON TRUE
+            "#,
             project_id,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .context("read terraform state lock")?;
+        let lock = legacy_result(row.allowed, row.lock_id)?;
         if lock.as_deref() != Some(lock_id) {
             anyhow::bail!("lock id doesn't match the currently held lock for project");
         }
@@ -162,43 +204,56 @@ impl TerraformStateStore {
         .context("claim legacy terraform state id")?;
 
         let binding = sqlx::query!(
-            r#"SELECT destination, bound_at FROM terraform_state_bindings WHERE state_id = $1"#,
+            r#"SELECT destination, bound_at,
+                      CASE WHEN destination = $2 THEN terraform_legacy_locator_available($1)
+                           ELSE TRUE END AS "allowed!"
+               FROM terraform_state_bindings WHERE state_id = $1"#,
             legacy,
+            destination.name,
         )
         .fetch_one(&self.db)
         .await
         .context("read legacy terraform state binding")?;
 
         if binding.destination == destination.name {
-            return Ok(legacy);
+            return legacy_result(binding.allowed, legacy);
         }
 
         let project_uuid: uuid::Uuid = project_id
             .parse()
             .context("terraform state: project id is not a uuid")?;
-        let shared_before = sqlx::query_scalar!(
+        let scoped =
+            Self::destination_state_id(&destination.environment, project_id, &destination.name);
+        let scope = sqlx::query!(
             r#"
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM release_states rs
-                    JOIN destinations d ON d.id = rs.destination_id
-                    WHERE rs.project_id = $1
-                      AND d.organisation = $2
-                      AND d.name = $3
-                      AND rs.completed_at IS NOT NULL
-                      AND rs.completed_at < $4
-                ) AS "shared!"
+                WITH history AS (
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM release_states rs
+                        JOIN destinations d ON d.id = rs.destination_id
+                        WHERE rs.project_id = $1
+                          AND d.organisation = $2
+                          AND d.name = $3
+                          AND rs.completed_at IS NOT NULL
+                          AND rs.completed_at < $4
+                    ) AS shared
+                )
+                SELECT shared AS "shared!",
+                       CASE WHEN shared THEN TRUE
+                            ELSE terraform_legacy_locator_available($5) END AS "allowed!"
+                FROM history
             "#,
             project_uuid,
             destination.organisation,
             destination.name,
             binding.bound_at,
+            scoped,
         )
         .fetch_one(&self.db)
         .await
         .context("check for releases under the shared state id")?;
 
-        if shared_before {
+        if scope.shared {
             anyhow::bail!(
                 "destination '{}' released this project into environment '{}' while its terraform \
                  state was shared under '{legacy}', which now belongs to destination '{}'. A fresh \
@@ -210,11 +265,7 @@ impl TerraformStateStore {
             );
         }
 
-        Ok(Self::destination_state_id(
-            &destination.environment,
-            project_id,
-            &destination.name,
-        ))
+        legacy_result(scope.allowed, scoped)
     }
 
     pub async fn lookup_state_id(
@@ -296,18 +347,18 @@ impl TerraformStateStore {
     }
 
     async fn exists(&self, state_id: &str) -> anyhow::Result<bool> {
-        let exists = sqlx::query_scalar!(
+        sqlx::query_scalar!(
             r#"
-                SELECT EXISTS (SELECT 1 FROM terraform_states WHERE state_id = $1)
-                    OR EXISTS (SELECT 1 FROM terraform_state_locks WHERE state_id = $1)
-                    AS "exists!"
+                SELECT CASE WHEN terraform_legacy_locator_available($1)
+                            THEN EXISTS (SELECT 1 FROM terraform_states WHERE state_id = $1)
+                              OR EXISTS (SELECT 1 FROM terraform_state_locks WHERE state_id = $1)
+                            ELSE TRUE END AS "exists!"
             "#,
             state_id,
         )
         .fetch_one(&self.db)
         .await
-        .context("check for terraform state")?;
-        Ok(exists)
+        .context("check for terraform state")
     }
 
     pub async fn version(
@@ -325,19 +376,31 @@ impl TerraformStateStore {
     ) -> anyhow::Result<Option<(i64, chrono::DateTime<chrono::Utc>, String)>> {
         let row = sqlx::query!(
             r#"
-                SELECT id, created_at, content
-                FROM terraform_states
-                WHERE state_id = $1 AND ($2::BIGINT = 0 OR id = $2)
-                ORDER BY id DESC
-                LIMIT 1
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
+                SELECT fence.allowed AS "allowed!", v.id AS "id?", v.created_at AS "created_at?",
+                       v.content AS "content?"
+                FROM fence
+                LEFT JOIN LATERAL (
+                    SELECT id, created_at, content
+                    FROM terraform_states
+                    WHERE fence.allowed AND state_id = $1 AND ($2::BIGINT = 0 OR id = $2)
+                    ORDER BY id DESC
+                    LIMIT 1
+                ) v ON TRUE
             "#,
             state_id,
             version,
         )
-        .fetch_optional(conn)
+        .fetch_one(conn)
         .await
         .context("read terraform state version")?;
-        Ok(row.map(|r| (r.id, r.created_at, r.content)))
+        legacy_result(
+            row.allowed,
+            row.id
+                .zip(row.created_at)
+                .zip(row.content)
+                .map(|((id, created_at), content)| (id, created_at, content)),
+        )
     }
 
     pub async fn versions(
@@ -347,11 +410,17 @@ impl TerraformStateStore {
     ) -> anyhow::Result<Vec<(i64, chrono::DateTime<chrono::Utc>, i64)>> {
         let rows = sqlx::query!(
             r#"
-                SELECT id, created_at, octet_length(content)::BIGINT AS "size!"
-                FROM terraform_states
-                WHERE state_id = $1
-                ORDER BY id DESC
-                LIMIT $2
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
+                SELECT fence.allowed AS "allowed!", v.id AS "id?", v.created_at AS "created_at?", v.size
+                FROM fence
+                LEFT JOIN LATERAL (
+                    SELECT id, created_at, octet_length(content)::BIGINT AS size
+                    FROM terraform_states
+                    WHERE fence.allowed AND state_id = $1
+                    ORDER BY id DESC
+                    LIMIT $2
+                ) v ON TRUE
+                ORDER BY v.id DESC
             "#,
             state_id,
             limit,
@@ -359,9 +428,12 @@ impl TerraformStateStore {
         .fetch_all(&self.db)
         .await
         .context("list terraform state versions")?;
+        if rows.first().is_some_and(|r| !r.allowed) {
+            return Err(ProtectedStateHeld.into());
+        }
         Ok(rows
             .into_iter()
-            .map(|r| (r.id, r.created_at, r.size))
+            .filter_map(|r| Some((r.id?, r.created_at?, r.size?)))
             .collect())
     }
 
@@ -467,42 +539,54 @@ impl TerraformStateStore {
     pub async fn current_lock(&self, state_id: &str) -> anyhow::Result<Option<StateLock>> {
         let row = sqlx::query!(
             r#"
-                SELECT state_id, lock_id, operation, who, info, tf_version, tf_created, path,
-                       principal, release_id, replica, acquired_at
-                FROM terraform_state_locks
-                WHERE state_id = $1
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
+                SELECT fence.allowed AS "allowed!",
+                       CASE WHEN l.state_id IS NOT NULL THEN ROW(
+                           l.state_id, l.lock_id, l.operation, l.who, l.info, l.tf_version,
+                           l.tf_created, l.path, l.acquired_at
+                       ) END AS "lock?: LockColumns",
+                       l.principal AS "principal?", l.release_id AS "release_id?", l.replica AS "replica?"
+                FROM fence
+                LEFT JOIN terraform_state_locks l ON fence.allowed AND l.state_id = $1
             "#,
             state_id,
         )
-        .fetch_optional(&self.db)
+        .fetch_one(&self.db)
         .await
         .context("read terraform state lock")?;
-
-        Ok(row.map(|r| StateLock {
-            state_id: r.state_id,
-            lock_id: r.lock_id,
-            operation: r.operation,
-            who: r.who,
-            info: r.info,
-            tf_version: r.tf_version,
-            tf_created: r.tf_created,
-            path: r.path,
-            principal: r.principal,
-            release_id: r.release_id,
-            replica: r.replica,
-            acquired_at: r.acquired_at,
-        }))
+        legacy_result(
+            row.allowed,
+            row.lock.map(
+                |(
+                    state_id,
+                    lock_id,
+                    operation,
+                    who,
+                    info,
+                    tf_version,
+                    tf_created,
+                    path,
+                    acquired_at,
+                )| StateLock {
+                    state_id,
+                    lock_id,
+                    operation,
+                    who,
+                    info,
+                    tf_version,
+                    tf_created,
+                    path,
+                    principal: row.principal,
+                    release_id: row.release_id,
+                    replica: row.replica,
+                    acquired_at,
+                },
+            ),
+        )
     }
 
     pub async fn force_unlock(&self, state_id: &str) -> anyhow::Result<Option<String>> {
-        let removed = sqlx::query_scalar!(
-            r#"DELETE FROM terraform_state_locks WHERE state_id = $1
-               AND operation <> 'native-preview' RETURNING lock_id"#,
-            state_id,
-        )
-        .fetch_optional(&self.db)
-        .await
-        .context("force-unlock terraform state")?;
+        let removed = self.remove_lock(state_id, None).await?;
         if removed.is_none()
             && self
                 .current_lock(state_id)
@@ -514,27 +598,49 @@ impl TerraformStateStore {
         Ok(removed)
     }
 
+    async fn remove_lock(
+        &self,
+        state_id: &str,
+        lock_id: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let row = sqlx::query!(
+            r#"
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed),
+                removed AS (
+                    DELETE FROM terraform_state_locks
+                    USING fence
+                    WHERE fence.allowed AND state_id = $1 AND ($2::TEXT IS NULL OR lock_id = $2)
+                      AND operation <> 'native-preview'
+                    RETURNING lock_id
+                )
+                SELECT fence.allowed AS "allowed!", removed.lock_id AS "lock_id?"
+                FROM fence LEFT JOIN removed ON TRUE
+            "#,
+            state_id,
+            lock_id,
+        )
+        .fetch_one(&self.db)
+        .await
+        .context("remove terraform state lock")?;
+        legacy_result(row.allowed, row.lock_id)
+    }
+
     pub async fn release_locks_held_by(
         &self,
         release_id: uuid::Uuid,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        let rows = sqlx::query!(
-            r#"
-                DELETE FROM terraform_state_locks
-                WHERE release_id = $1
-                  AND principal LIKE 'release:%'
-                  AND replica = $2
-                RETURNING state_id, lock_id
-            "#,
-            release_id,
-            crate::replicas::replica_name(),
+        let released = sqlx::query_as::<_, (String, String)>(
+            "DELETE FROM terraform_state_locks
+             WHERE release_id = $1 AND principal LIKE 'release:%' AND replica = $2
+               AND terraform_legacy_locator_available(state_id)
+             RETURNING state_id, lock_id",
         )
+        .bind(release_id)
+        .bind(crate::replicas::replica_name())
         .fetch_all(&self.db)
         .await
         .context("release terraform state locks held by release")?;
 
-        let released: Vec<(String, String)> =
-            rows.into_iter().map(|r| (r.state_id, r.lock_id)).collect();
         for (state_id, lock_id) in &released {
             tracing::warn!(
                 %release_id,
@@ -630,19 +736,11 @@ impl TerraformStateStore {
         match terraform_locks::decide(&lock, &owner, chrono::Utc::now(), self.stale_lock_after) {
             StaleLockDecision::Keep(reason) => Ok(StaleLockCheck::Kept { lock, reason }),
             StaleLockDecision::Release(reason) => {
-                let removed = sqlx::query!(
-                    r#"
-                        DELETE FROM terraform_state_locks
-                        WHERE state_id = $1 AND lock_id = $2 AND operation <> 'native-preview'
-                    "#,
-                    state_id,
-                    lock.lock_id,
-                )
-                .execute(&self.db)
-                .await
-                .context("release stale terraform state lock")?
-                .rows_affected();
-                if removed == 0 {
+                if self
+                    .remove_lock(state_id, Some(&lock.lock_id))
+                    .await?
+                    .is_none()
+                {
                     return Ok(StaleLockCheck::Kept {
                         lock,
                         reason: "the lock changed hands while it was being checked".into(),
@@ -662,15 +760,19 @@ impl TerraformStateStore {
     }
 
     async fn get_lock(&self, project_id: &str) -> anyhow::Result<Option<String>> {
-        let row = sqlx::query_scalar!(
-            r#"SELECT lock_id FROM terraform_state_locks WHERE state_id = $1"#,
+        let row = sqlx::query!(
+            r#"
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
+                SELECT fence.allowed AS "allowed!", l.lock_id AS "lock_id?"
+                FROM fence
+                LEFT JOIN terraform_state_locks l ON fence.allowed AND l.state_id = $1
+            "#,
             project_id,
         )
-        .fetch_optional(&self.db)
+        .fetch_one(&self.db)
         .await
-        .context("read terraform state lock")?;
-
-        Ok(row)
+        .context("read terraform state lock id")?;
+        legacy_result(row.allowed, row.lock_id)
     }
 
     async fn attempt_lock(
@@ -698,20 +800,26 @@ impl TerraformStateStore {
             }
         }
 
-        let existing = sqlx::query_scalar!(
+        let row = sqlx::query!(
             r#"
-                SELECT lock_id = $2 AND ($3::text IS NULL OR principal IS NOT DISTINCT FROM $3) AS "matches!"
-                FROM terraform_state_locks
-                WHERE state_id = $1
-                FOR UPDATE
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
+                SELECT fence.allowed AS "allowed!", l.matches AS "matches?"
+                FROM fence
+                LEFT JOIN LATERAL (
+                    SELECT lock_id = $2 AND ($3::TEXT IS NULL OR principal IS NOT DISTINCT FROM $3) AS matches
+                    FROM terraform_state_locks
+                    WHERE fence.allowed AND state_id = $1
+                    FOR UPDATE
+                ) l ON TRUE
             "#,
             project_id,
             lock_id,
             verified.scope.required_owner(principal),
         )
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .context("select state lock for update")?;
+        let existing = legacy_result(row.allowed, row.matches)?;
 
         let outcome = match existing {
             Some(true) => LockState::Held,
@@ -760,6 +868,7 @@ impl TerraformStateStore {
         organisation: &str,
         destination: &str,
     ) -> anyhow::Result<()> {
+        require_legacy(&mut *conn, state_id).await?;
         sqlx::query(
             "SELECT 1 FROM terraform_state_bindings
              WHERE state_id=$1 AND organisation=$2 AND destination=$3 FOR SHARE",
@@ -770,15 +879,6 @@ impl TerraformStateStore {
         .fetch_optional(&mut *conn)
         .await?
         .context("missing plaintext pilot binding")?;
-        // A mixed fleet must stop on the protected-store schema, even before
-        // all replicas have its enrollment-aware state store.
-        let legacy_only: bool = sqlx::query_scalar(
-            "SELECT to_regclass('terraform_protected_scopes') IS NULL
-                AND to_regclass('terraform_protected_locators') IS NULL",
-        )
-        .fetch_one(conn)
-        .await?;
-        anyhow::ensure!(legacy_only, "protected state store requires classification");
         Ok(())
     }
 
@@ -833,23 +933,30 @@ impl TerraformStateStore {
             }
         }
 
-        let deleted = sqlx::query!(
+        let row = sqlx::query!(
             r#"
-                DELETE FROM terraform_state_locks
-                WHERE state_id = $1 AND lock_id = $2
-                  AND operation <> 'native-preview'
-                  AND ($3::text IS NULL OR principal = $3)
+                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed),
+                removed AS (
+                    DELETE FROM terraform_state_locks
+                    USING fence
+                    WHERE fence.allowed AND state_id = $1 AND lock_id = $2
+                      AND operation <> 'native-preview'
+                      AND ($3::TEXT IS NULL OR principal = $3)
+                    RETURNING 1
+                )
+                SELECT fence.allowed AS "allowed!", EXISTS (SELECT 1 FROM removed) AS "deleted!"
+                FROM fence
             "#,
             project_id,
             lock_id,
             verified.scope.required_owner(principal),
         )
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
-        .context("delete state lock")?
-        .rows_affected();
+        .context("delete state lock")?;
+        let deleted = legacy_result(row.allowed, row.deleted)?;
 
-        let held_by_other = deleted == 0
+        let held_by_other = !deleted
             && sqlx::query_scalar!(
                 r#"SELECT 1 FROM terraform_state_locks WHERE state_id = $1"#,
                 project_id,
@@ -953,11 +1060,7 @@ impl TerraformV1Server {
             .route("/{state_id}/unlock", post(Self::unlock_state))
             .layer(TraceLayer::new_for_http().on_request(
                 |req: &axum::http::Request<_>, _span: &Span| {
-                    let uri = req.uri();
-                    let method = req.method();
-                    let path = uri.path_and_query();
-
-                    tracing::info!(?method, ?path, "terraform v1 request");
+                    tracing::info!(method = %req.method(), "terraform v1 request");
                 },
             ))
             .with_state(state)
@@ -1001,16 +1104,42 @@ impl TerraformV1Server {
         Ok(verified)
     }
 
+    async fn protected_request<'a>(
+        state: &'a State,
+        state_id: &str,
+    ) -> Result<Option<forest_features::commands::write_terraform_state::StateRequest<'a>>, ApiError>
+    {
+        let Some(service) = state.protected_state() else {
+            return Ok(None);
+        };
+        service
+            .resolve(state_id)
+            .await
+            .map_err(|error| ApiError::Protected(error.into()))
+    }
+
     async fn get_state(
         AState(state): AState<State>,
         Path(state_id): Path<String>,
         headers: http::HeaderMap,
-    ) -> Result<impl IntoResponse, ApiError> {
+    ) -> Result<axum::response::Response, ApiError> {
+        if let Some(request) = Self::protected_request(&state, &state_id).await? {
+            return request
+                .http_get(&headers)
+                .await
+                .map_err(ApiError::Protected);
+        }
         Self::authorise(&state, &state_id, &headers, Operation::Get)?;
 
-        let Ok(content) = state.terraform_state_store().get(&state_id).await else {
-            tracing::info!(state_id, "failed to request state");
-            return Err(ApiError::BadRequest);
+        let content = match state.terraform_state_store().get(&state_id).await {
+            Ok(content) => content,
+            Err(error) if error.is::<ProtectedStateHeld>() => {
+                return Err(ApiError::protected_held());
+            }
+            Err(_) => {
+                tracing::info!(state_id, "failed to request state");
+                return Err(ApiError::BadRequest);
+            }
         };
 
         let Some(content) = content else {
@@ -1018,16 +1147,28 @@ impl TerraformV1Server {
             return Err(ApiError::NotFound);
         };
 
-        Ok(content)
+        Ok(content.into_response())
     }
 
     async fn post_state(
         AState(state): AState<State>,
         Path(state_id): Path<String>,
-        Query(req): Query<LockRequest>,
-        headers: http::HeaderMap,
-        body: String,
-    ) -> Result<impl IntoResponse, ApiError> {
+        request: Request,
+    ) -> Result<axum::response::Response, ApiError> {
+        if let Some(protected) = Self::protected_request(&state, &state_id).await? {
+            return protected
+                .http_post(request)
+                .await
+                .map_err(ApiError::Protected);
+        }
+        let Query(req) = match Query::<LockRequest>::try_from_uri(request.uri()) {
+            Ok(query) => query,
+            Err(error) => return Ok(error.into_response()),
+        };
+        let (body, headers) = match legacy_body::<String>(request).await {
+            Ok(extracted) => extracted,
+            Err(response) => return Ok(response),
+        };
         let verified = Self::authorise(&state, &state_id, &headers, Operation::Write)?;
 
         if let Err(e) = state
@@ -1035,6 +1176,9 @@ impl TerraformV1Server {
             .add(&state_id, &req.lock_id, &body, &verified.principal)
             .await
         {
+            if e.is::<ProtectedStateHeld>() {
+                return Err(ApiError::protected_held());
+            }
             if release_jobs::is_fenced(&e) {
                 tracing::warn!(state_id, principal = %verified.principal, "terraform state write refused: {e}");
                 return Err(ApiError::Conflict);
@@ -1043,17 +1187,35 @@ impl TerraformV1Server {
             return Err(ApiError::InternalServerError);
         }
 
-        Ok(())
+        Ok(StatusCode::OK.into_response())
     }
 
     async fn lock_state(
         AState(state): AState<State>,
         Path(state_id): Path<String>,
-        headers: http::HeaderMap,
-        body: axum::body::Bytes,
+        request: Request,
     ) -> Result<axum::response::Response, ApiError> {
-        let verified = Self::authorise(&state, &state_id, &headers, Operation::Lock)?;
-        let info: LockInfo = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+        if let Some(protected) = Self::protected_request(&state, &state_id).await? {
+            return protected
+                .http_lock(request)
+                .await
+                .map_err(ApiError::Protected);
+        }
+        let (body, headers) = match legacy_body::<Bytes>(request).await {
+            Ok(extracted) => extracted,
+            Err(response) => return Ok(response),
+        };
+        Self::legacy_lock(&state, state_id, &headers, &body).await
+    }
+
+    async fn legacy_lock(
+        state: &State,
+        state_id: String,
+        headers: &http::HeaderMap,
+        body: &[u8],
+    ) -> Result<axum::response::Response, ApiError> {
+        let verified = Self::authorise(state, &state_id, headers, Operation::Lock)?;
+        let info: LockInfo = serde_json::from_slice(body).map_err(|_| ApiError::BadRequest)?;
         if info.id.is_empty() || info.operation == INTAKE_OPERATION {
             return Err(ApiError::BadRequest);
         }
@@ -1069,6 +1231,9 @@ impl TerraformV1Server {
         let store = state.terraform_state_store();
         let lock = match store.attempt_lock(state_id.clone(), &info, &verified).await {
             Ok(lock) => lock,
+            Err(error) if error.is::<ProtectedStateHeld>() => {
+                return Err(ApiError::protected_held());
+            }
             Err(e) => {
                 tracing::warn!("failed to lock state: {e:#}");
                 return Err(ApiError::InternalServerError);
@@ -1110,29 +1275,55 @@ impl TerraformV1Server {
     async fn unlock_state(
         AState(state): AState<State>,
         Path(state_id): Path<String>,
-        headers: http::HeaderMap,
-        body: axum::body::Bytes,
-    ) -> Result<impl IntoResponse, ApiError> {
+        request: Request,
+    ) -> Result<axum::response::Response, ApiError> {
+        if let Some(protected) = Self::protected_request(&state, &state_id).await? {
+            return protected
+                .http_unlock(request)
+                .await
+                .map_err(ApiError::Protected);
+        }
+        let (body, headers) = match legacy_body::<Bytes>(request).await {
+            Ok(extracted) => extracted,
+            Err(response) => return Ok(response),
+        };
         let verified = Self::authorise(&state, &state_id, &headers, Operation::Unlock)?;
         let req = LockRequest::parse(&body)?;
         tracing::info!(lock_id = req.lock_id, state_id, "unlocking state");
 
-        let Ok(lock) = state
+        let lock = match state
             .terraform_state_store()
             .attempt_unlock(state_id, &req.lock_id, &verified)
             .await
-        else {
-            tracing::warn!("failed to unlock state");
-            return Err(ApiError::InternalServerError);
+        {
+            Ok(lock) => lock,
+            Err(error) if error.is::<ProtectedStateHeld>() => {
+                return Err(ApiError::protected_held());
+            }
+            Err(_) => {
+                tracing::warn!("failed to unlock state");
+                return Err(ApiError::InternalServerError);
+            }
         };
 
         match lock {
-            UnlockState::Available => Ok(()),
+            UnlockState::Available => Ok(StatusCode::OK.into_response()),
             UnlockState::NotOwnedLock if verified.scope == Scope::Plan => Err(ApiError::Forbidden),
             UnlockState::NotOwnedLock => Err(ApiError::BadRequest),
             UnlockState::Fenced => Err(ApiError::Conflict),
         }
     }
+}
+
+async fn legacy_body<T: FromRequest<()>>(
+    request: Request,
+) -> Result<(T, http::HeaderMap), axum::response::Response> {
+    let (mut parts, body) = request.into_parts();
+    let headers = std::mem::take(&mut parts.headers);
+    T::from_request(Request::from_parts(parts, body), &())
+        .await
+        .map(|body| (body, headers))
+        .map_err(IntoResponse::into_response)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1157,11 +1348,21 @@ pub enum ApiError {
     Forbidden,
     Conflict,
     Locked,
+    Protected(forest_features::commands::write_terraform_state::http::HttpStateError),
+}
+
+impl ApiError {
+    fn protected_held() -> Self {
+        Self::Protected(
+            forest_features::commands::write_terraform_state::http::HttpStateError::Held,
+        )
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         match self {
+            ApiError::Protected(error) => return error.into_response(),
             ApiError::BadRequest => (StatusCode::BAD_REQUEST, "invalid request"),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "found no plan"),
             ApiError::InternalServerError => {
@@ -1272,7 +1473,8 @@ impl Intake {
     ) -> anyhow::Result<()> {
         let released = sqlx::query(
             "DELETE FROM terraform_state_locks
-             WHERE state_id=$1 AND lock_id=$2 AND principal=$3 AND operation='native-preview'",
+             WHERE state_id=$1 AND lock_id=$2 AND principal=$3 AND operation='native-preview'
+               AND terraform_legacy_locator_available(state_id)",
         )
         .bind(self.state_id)
         .bind(self.lock_id)
@@ -3658,10 +3860,6 @@ mod tests {
                 "UPDATE terraform_state_bindings SET organisation='other'",
                 "missing plaintext",
             ),
-            (
-                "CREATE TEMP TABLE terraform_protected_locators(state_id TEXT PRIMARY KEY)",
-                "protected state",
-            ),
             ("UPDATE release_jobs SET attempt=2", "authority changed"),
             ("DELETE FROM terraform_state_locks", "no longer owns"),
             (
@@ -3692,6 +3890,83 @@ mod tests {
             .await
             .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
+            tx.rollback().await?;
+        }
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn native_intake_reads_only_unenrolled_locators(db: PgPool) -> anyhow::Result<()> {
+        let (proof, job) = intake_fixture(&db).await?;
+        let binding = sqlx::query_scalar::<_, uuid::Uuid>(
+            "WITH scope AS (
+                 INSERT INTO terraform_protected_scopes (
+                     scope_id, organisation_id, environment_id, project_id, destination_id,
+                     class, writer_generation
+                 ) VALUES (
+                     repeat('a', 64), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
+                     gen_random_uuid(), 'nonprod', gen_random_uuid()
+                 ) RETURNING binding_id
+             )
+             INSERT INTO terraform_protected_locators (state_id, binding_id)
+             SELECT 'other.fixture', binding_id FROM scope RETURNING binding_id",
+        )
+        .fetch_one(&db)
+        .await?;
+
+        // An enrolled locator elsewhere must not disable verified legacy intake.
+        let mut tx = db.begin().await?;
+        TerraformStateStore::check_intake_lock(&mut tx, &job, &proof).await?;
+        let (_, _, content) =
+            TerraformStateStore::version_in(&mut tx, &proof.state_id, proof.version)
+                .await?
+                .context("missing legacy fixture version")?;
+        assert_eq!(content, "{}");
+        tx.commit().await?;
+
+        let enroll = || {
+            sqlx::query(
+                "INSERT INTO terraform_protected_locators (state_id, binding_id) VALUES ($1, $2)",
+            )
+            .bind(&proof.state_id)
+            .bind(binding)
+        };
+        let refused = enroll().execute(&db).await.unwrap_err();
+        assert_eq!(
+            refused
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("55P03"),
+            "enrollment must refuse a live native intake lock"
+        );
+        sqlx::query("DELETE FROM terraform_state_locks WHERE state_id = $1")
+            .bind(&proof.state_id)
+            .execute(&db)
+            .await?;
+        enroll().execute(&db).await?;
+
+        for status in ["held", "reconciled"] {
+            let mut tx = db.begin().await?;
+            sqlx::query("UPDATE terraform_protected_scopes SET status = $1 WHERE binding_id = $2")
+                .bind(status)
+                .bind(binding)
+                .execute(&mut *tx)
+                .await?;
+            assert!(
+                TerraformStateStore::check_intake_lock(&mut tx, &job, &proof)
+                    .await
+                    .unwrap_err()
+                    .is::<ProtectedStateHeld>(),
+                "{status} must refuse native intake"
+            );
+            assert!(
+                TerraformStateStore::version_in(&mut tx, &proof.state_id, proof.version)
+                    .await
+                    .unwrap_err()
+                    .is::<ProtectedStateHeld>(),
+                "{status} must not return legacy bytes"
+            );
             tx.rollback().await?;
         }
         Ok(())

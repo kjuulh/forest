@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                WITH history AS (\n                    SELECT EXISTS (\n                        SELECT 1\n                        FROM release_states rs\n                        JOIN destinations d ON d.id = rs.destination_id\n                        WHERE rs.project_id = $1\n                          AND d.organisation = $2\n                          AND d.name = $3\n                          AND rs.completed_at IS NOT NULL\n                          AND rs.completed_at < $4\n                    ) AS shared\n                )\n                SELECT shared AS \"shared!\",\n                       CASE WHEN shared THEN TRUE\n                            ELSE terraform_legacy_locator_available($5) END AS \"allowed!\"\n                FROM history\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "shared!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "allowed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "1a4facab4f681a6d7bdf0d90acab622128a90a6d5eba42256fc8bec111cecf81"
+}

@@ -1,8 +1,28 @@
 use std::time::Duration;
 
+use notmad::{Component, ComponentInfo, MadError};
 use tokio_util::sync::CancellationToken;
 
 use super::OutboxRelay;
+
+impl Component for OutboxRelay {
+    fn info(&self) -> ComponentInfo {
+        "forest-server/outbox-relay".into()
+    }
+
+    async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
+        cancel
+            .run_until_cancelled(async {
+                tokio::join!(
+                    self.follow(cancel.clone()),
+                    self.sweep(Duration::from_secs(5), cancel.clone())
+                );
+            })
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.drain_logged()).await;
+        Ok(())
+    }
+}
 
 impl OutboxRelay {
     /// Samples the backlog and drains every `every`, until cancelled. This alone is correct;

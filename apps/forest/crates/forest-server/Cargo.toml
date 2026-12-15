@@ -95,6 +95,8 @@ tracing-opentelemetry = "0.32"
 protox = "0.9.1"
 
 [dev-dependencies]
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+forest-state-envelope.workspace = true
 forest-release-intents-proto = { workspace = true, features = ["client"] }
 connectrpc = { workspace = true, features = ["client"] }
 tempfile = "3"

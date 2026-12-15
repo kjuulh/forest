@@ -7,6 +7,9 @@ description = "Forest's use cases: one folder per command, query and saga, each 
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
+axum = "0.8.8"
+bytes.workspace = true
 connectrpc.workspace = true
 forest-domain.workspace = true
 forest-grpc-interface.workspace = true
@@ -15,18 +18,23 @@ forest-infrastructure.workspace = true
 forest-persistence.workspace = true
 forest-pipeline.workspace = true
 forest-release-intents-proto.workspace = true
+futures.workspace = true
+hmac = "0.12.1"
+notmad.workspace = true
 opentelemetry = "0.31"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10.9"
+sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7.15", features = ["rt"] }
 tonic.workspace = true
 tracing.workspace = true
 uuid = { version = "1.7.0", features = ["v7"] }
+zeroize = "1.8"
 
 [dev-dependencies]
-async-trait.workspace = true
 forest-persistence = { workspace = true, features = ["testing"] }
-futures.workspace = true
 mire.workspace = true
-serde_json.workspace = true
-sqlx.workspace = true
 uuid = { version = "1.7.0", features = ["v7"] }

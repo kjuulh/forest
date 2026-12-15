@@ -59,6 +59,10 @@ pub struct State {
     pub dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
     pub secret_store: crate::secrets::SecretStore,
     pub(crate) projections: crate::observability::projection_freshness::ProjectionRegistry,
+    protected_state:
+        Option<std::sync::Arc<forest_features::commands::write_terraform_state::ProtectedState>>,
+    protected_state_gc:
+        Option<std::sync::Arc<forest_features::commands::write_terraform_state::StateGc>>,
 
     pub config: Config,
 }
@@ -69,6 +73,8 @@ pub struct Config {
     pub terraform_external_host: String,
     pub terraform_operator_host: Option<String>,
     pub native_routes: forest_domain::native_route::Catalog,
+    pub protected_state_enabled: bool,
+    pub protected_state_gc_enabled: bool,
     pub password_secret_key: String,
     pub access_token_secret_key: Vec<u8>,
     pub refresh_token_secret_key: Vec<u8>,
@@ -185,7 +191,7 @@ pub fn session_connect_options(url: &str) -> anyhow::Result<sqlx::postgres::PgCo
     Ok(base.options(session_timeouts(|var| std::env::var(var).ok())?))
 }
 
-async fn connect_and_migrate() -> anyhow::Result<(PgPool, EventStore)> {
+async fn connect_and_migrate() -> anyhow::Result<PgPool> {
     let url = std::env::var("DATABASE_URL").context("failed to find DATABASE_URL in env")?;
     let max = std::env::var("DATABASE_MAX_CONNECTIONS")
         .ok()
@@ -207,14 +213,41 @@ async fn connect_and_migrate() -> anyhow::Result<(PgPool, EventStore)> {
         .context("event store migration")?;
     migrator.close().await;
 
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    Ok(sqlx::postgres::PgPoolOptions::new()
         .max_connections(max)
         .connect_with(sessions)
-        .await?;
-    Ok((pool.clone(), EventStore::new(pool)))
+        .await?)
 }
 
 impl State {
+    pub fn with_protected_state(
+        mut self,
+        service: forest_features::commands::write_terraform_state::ProtectedState,
+        collector: Option<forest_features::commands::write_terraform_state::StateGc>,
+    ) -> Self {
+        self.protected_state = Some(std::sync::Arc::new(service));
+        self.protected_state_gc = collector.map(std::sync::Arc::new);
+        self
+    }
+
+    pub(crate) fn protected_state(
+        &self,
+    ) -> Option<&forest_features::commands::write_terraform_state::ProtectedState> {
+        self.protected_state
+            .as_deref()
+            .filter(|_| self.config.protected_state_enabled)
+    }
+
+    pub(crate) fn protected_state_gc(
+        &self,
+    ) -> Option<forest_features::commands::write_terraform_state::StateGc> {
+        self.protected_state()?;
+        self.protected_state_gc
+            .as_deref()
+            .filter(|_| self.config.protected_state_gc_enabled)
+            .cloned()
+    }
+
     pub fn event_sinks(&self) -> crate::event_sinks::EventSinkStore {
         crate::event_sinks::EventSinkStore::new(
             self.db.clone(),
@@ -224,7 +257,8 @@ impl State {
     }
 
     pub async fn new(config: Config) -> anyhow::Result<Self> {
-        let (pool, event_store) = connect_and_migrate().await?;
+        let pool = connect_and_migrate().await?;
+        let event_store = EventStore::new(pool.clone());
 
         let nats_url =
             std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string());
@@ -255,6 +289,8 @@ impl State {
             dns_resolver,
             secret_store,
             projections: Default::default(),
+            protected_state: None,
+            protected_state_gc: None,
             config,
         })
     }
@@ -263,8 +299,17 @@ impl State {
         config: Config,
         dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
     ) -> anyhow::Result<Self> {
-        let (pool, event_store) = connect_and_migrate().await?;
+        let pool = connect_and_migrate().await?;
+        Self::with_migrated_pool(config, dns_resolver, pool).await
+    }
 
+    /// Compose server services on an already migrated database, including isolated test databases.
+    pub async fn with_migrated_pool(
+        config: Config,
+        dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
+        pool: PgPool,
+    ) -> anyhow::Result<Self> {
+        let event_store = EventStore::new(pool.clone());
         let nats_url =
             std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string());
         let nats = connect_nats(&nats_url)
@@ -289,6 +334,8 @@ impl State {
             dns_resolver,
             secret_store,
             projections: Default::default(),
+            protected_state: None,
+            protected_state_gc: None,
             config,
         })
     }
@@ -307,6 +354,8 @@ mod tests {
             password_secret_key: "test-password-secret-key-32chars".into(),
             access_token_secret_key: b"test-access-token-secret-key-32b".to_vec(),
             terraform_state_signing_key: None,
+            protected_state_enabled: false,
+            protected_state_gc_enabled: false,
             terraform_stale_lock_after:
                 crate::destinations::terraform_locks::DEFAULT_STALE_LOCK_AFTER,
             replica_gone_after: crate::replicas::DEFAULT_GONE_AFTER,

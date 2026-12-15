@@ -1,9 +1,10 @@
 //! One folder per query: `queries/<get|list_noun>/`, a plain SELECT through a persistence read
-//! model and its `grpc.rs` entry.
+//! model and its `grpc.rs` or `http.rs` entry.
 
 pub mod evaluate_triggers;
 pub mod get_policy_script;
 pub mod get_projection_settings;
+pub mod get_terraform_state;
 pub mod list_policy_scripts;
 pub mod list_triggers;
 

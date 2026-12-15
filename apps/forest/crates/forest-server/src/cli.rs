@@ -54,6 +54,18 @@ struct Command {
     )]
     terraform_state_signing_key: Option<String>,
 
+    /// Permit encrypted state for explicitly attested bindings with an installed provider.
+    #[arg(long, env = "FOREST_PROTECTED_STATE_ENABLED", default_value_t = false)]
+    protected_state_enabled: bool,
+
+    /// Fixture-only destructive collection. Do not enable until ENV-7 can prove abandonment after restore.
+    #[arg(
+        long,
+        env = "FOREST_PROTECTED_STATE_GC_ENABLED",
+        default_value_t = false
+    )]
+    protected_state_gc_enabled: bool,
+
     #[arg(
         long,
         env = "FOREST_TERRAFORM_STALE_LOCK_MINUTES",
@@ -173,6 +185,8 @@ pub async fn execute(
             })
             .transpose()?
             .unwrap_or_default(),
+        protected_state_enabled: cli.protected_state_enabled,
+        protected_state_gc_enabled: cli.protected_state_gc_enabled,
 
         password_secret_key: cli.password_secret_key,
         refresh_token_secret_key: BASE64_STANDARD

@@ -80,7 +80,7 @@ static FIXTURE_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
 static RESTRICTED_FIXTURE: OnceLock<Fixture> = OnceLock::new();
 
-fn base_test_config() -> forest_server::Config {
+pub(crate) fn base_test_config() -> forest_server::Config {
     forest_server::Config {
         external_host: "http://localhost:0".into(),
         terraform_external_host: "http://localhost:0".into(),
@@ -90,6 +90,8 @@ fn base_test_config() -> forest_server::Config {
         access_token_secret_key: b"test-access-token-secret-key-32b".to_vec(),
         refresh_token_secret_key: b"test-refresh-token-secret-key32b".to_vec(),
         terraform_state_signing_key: None,
+        protected_state_enabled: false,
+        protected_state_gc_enabled: false,
         terraform_stale_lock_after:
             forest_server::destinations::terraform_locks::DEFAULT_STALE_LOCK_AFTER,
         replica_gone_after: forest_server::replicas::DEFAULT_GONE_AFTER,

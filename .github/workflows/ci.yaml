@@ -335,6 +335,11 @@ jobs:
           tofu_version: 1.12.6
           tofu_wrapper: false
 
+      - name: Test protected Terraform state faults
+        env:
+          FOREST_STATE_TEST_S3_ADDR: 127.0.0.1:9000
+        run: cargo test -p forest-server --test tests terraform_state_protected -- --ignored
+
       - name: Test
         run: cargo test --workspace
 

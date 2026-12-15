@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)\n                SELECT fence.allowed AS \"allowed!\", l.lock_id AS \"lock_id?\"\n                FROM fence\n                LEFT JOIN LATERAL (\n                    SELECT lock_id FROM terraform_state_locks\n                    WHERE fence.allowed AND state_id = $1 AND operation <> 'native-preview'\n                    FOR SHARE\n                ) l ON TRUE\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allowed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "lock_id?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "terraform_state_locks",
+            "name": "lock_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      true
+    ]
+  },
+  "hash": "b0508ac8db6e3ae012605dfa78da269d6302a5b9c84f7bba4adce54f023bda96"
+}

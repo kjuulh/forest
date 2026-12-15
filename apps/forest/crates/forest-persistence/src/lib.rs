@@ -13,3 +13,4 @@ pub mod native_route;
 pub mod outbox;
 pub mod projections;
 pub mod repositories;
+pub mod terraform_state;

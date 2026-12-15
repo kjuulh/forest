@@ -16,6 +16,7 @@ pub mod pipeline_graph;
 pub mod policies;
 pub mod pr_publication;
 pub mod preset_selection;
+pub mod protected_terraform_state;
 pub mod releases;
 pub mod terraform_state;
 pub mod triggers;

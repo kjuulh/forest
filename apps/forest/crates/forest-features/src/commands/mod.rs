@@ -8,6 +8,7 @@ pub mod relay_outbox;
 pub mod retire_policy_script;
 pub mod set_projection_settings;
 pub mod update_trigger;
+pub mod write_terraform_state;
 
 pub use create_trigger::*;
 pub use delete_trigger::*;

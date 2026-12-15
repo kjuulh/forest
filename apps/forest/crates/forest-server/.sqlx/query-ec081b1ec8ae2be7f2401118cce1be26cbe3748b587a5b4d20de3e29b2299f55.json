@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT CASE WHEN terraform_legacy_locator_available($1)\n                            THEN EXISTS (SELECT 1 FROM terraform_states WHERE state_id = $1)\n                              OR EXISTS (SELECT 1 FROM terraform_state_locks WHERE state_id = $1)\n                            ELSE TRUE END AS \"exists!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ec081b1ec8ae2be7f2401118cce1be26cbe3748b587a5b4d20de3e29b2299f55"
+}

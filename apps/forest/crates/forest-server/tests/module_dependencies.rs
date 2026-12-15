@@ -282,10 +282,11 @@ fn workspace_crates_only_depend_inward() {
         let name = package["name"].as_str().unwrap();
         let allowed = allowed_crate_dependencies(name);
         for dependency in package["dependencies"].as_array().unwrap() {
-            if dependency["kind"] == "dev" {
+            let target = dependency["name"].as_str().unwrap();
+            // The codec boundary applies to test targets too.
+            if dependency["kind"] == "dev" && target != "forest-state-envelope" {
                 continue;
             }
-            let target = dependency["name"].as_str().unwrap();
             if members.contains(target) && !allowed.contains(&target) {
                 forbidden.push(format!("{name} -> {target}"));
             }

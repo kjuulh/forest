@@ -42,4 +42,4 @@ A staged payload becomes an event, and the event log is never rewritten. Callers
 - mire 0.7 records an event type as a `&'static str`, so producers register their event types (`EventTypes`) when the relay is built.
 - Staging an id again after the relay appended and deleted its row is a new fact, and may be appended again. A producer that can retry after that point dedupes on its own authority record.
 - Releasing a parked stream retries the same row. An operator resolves the conflict first; releasing without that parks the row again.
-- No server component runs the relay yet. The first producer's change wires `follow` and `sweep` into `forest-server`'s components and registers its event types.
+- The protected state producer registers its event types and starts `follow` and `sweep` together when the protected backend is installed and enabled. This does not enroll any live bindings.

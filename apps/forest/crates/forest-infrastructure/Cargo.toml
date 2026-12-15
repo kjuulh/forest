@@ -9,14 +9,18 @@ description = "Effect ports and their live adapters, plus the runtime hosts (pro
 anyhow.workspace = true
 async-nats.workspace = true
 async-trait.workspace = true
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 base64 = "0.22"
+bytes.workspace = true
 chrono = "0.4"
 connectrpc.workspace = true
 forest-domain.workspace = true
+forest-state-envelope.workspace = true
 hcl-rs = "0.20.2"
- http.workspace = true
- libc = "0.2"
- mire.workspace = true
+http.workspace = true
+libc = "0.2"
+mire.workspace = true
 ring = "0.17"
 rustix = { version = "1", features = ["fs", "process"] }
 semver.workspace = true

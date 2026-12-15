@@ -1092,10 +1092,11 @@ async fn discard_plan_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::R
 }
 
 async fn release_locks_in(conn: &mut PgConnection, job: &JobScope) -> anyhow::Result<u64> {
-    Ok(sqlx::query!(
-        "DELETE FROM terraform_state_locks WHERE principal = $1 AND operation <> 'native-preview'",
-        job.principal(),
+    Ok(sqlx::query(
+        "DELETE FROM terraform_state_locks WHERE principal = $1 AND operation <> 'native-preview'
+           AND terraform_legacy_locator_available(state_id)",
     )
+    .bind(job.principal())
     .execute(&mut *conn)
     .await
     .context("release the terraform state locks of the release job")?
