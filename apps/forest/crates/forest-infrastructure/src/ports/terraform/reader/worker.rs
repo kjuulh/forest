@@ -258,7 +258,7 @@ impl Approval {
                 && self.files.contains_key("forest/config.json"),
             "incomplete preview root"
         );
-        let mut rebound = false;
+        let mut backend = Backend::default();
         for (relative, mut text) in files {
             let name = relative.to_str().context("non-UTF8 deployment path")?;
             ensure!(
@@ -282,39 +282,133 @@ impl Approval {
                             "shadowed preview configuration"
                         );
                     }
-                    rebind_backend(&mut text, &mut rebound)?;
+                    backend.stage(name, &mut text, true)?;
                 }
             }
             let path = root.join(relative);
             fs::create_dir_all(path.parent().context("invalid deployment path")?)?;
             private_file(&path, text.as_bytes())?;
         }
-        ensure!(rebound, "missing preview HTTP backend");
+        backend.finish()
+    }
+}
+
+// A root can keep a TFC workspace declaration only when a separate override
+// replaces it. Remove it from the private copy, never from the approved input.
+#[derive(Default)]
+struct Backend {
+    http_override: Option<bool>,
+    legacy: bool,
+}
+
+impl Backend {
+    fn stage(&mut self, name: &str, text: &mut String, local: bool) -> anyhow::Result<()> {
+        let stem = name
+            .rsplit_once('.')
+            .context("missing configuration extension")?
+            .0;
+        let overlay = stem == "override" || stem.ends_with("_override");
+        let body = parse_body(text).map_err(|_| anyhow::anyhow!("invalid preview HCL"))?;
+        let mut declaration = None;
+        for terraform in body.get_blocks("terraform") {
+            ensure!(
+                !terraform.is_labeled(),
+                "unexpected preview backend configuration"
+            );
+            for (kind, block) in ["backend", "cloud"].into_iter().flat_map(|kind| {
+                terraform
+                    .body
+                    .get_blocks(kind)
+                    .map(move |block| (kind, block))
+            }) {
+                ensure!(declaration.is_none(), "conflicting backend declarations");
+                let span = block.span().context("missing backend location")?;
+                let http =
+                    kind == "backend" && block.has_exact_labels(&["http"]) && block.body.is_empty();
+                declaration = Some((span, http));
+            }
+        }
+        let Some((span, http)) = declaration else {
+            return Ok(());
+        };
+        if http {
+            ensure!(
+                self.http_override.replace(overlay).is_none(),
+                "conflicting HTTP backends"
+            );
+            if local {
+                text.replace_range(span, LOCAL_BACKEND);
+            }
+        } else {
+            ensure!(
+                !overlay && !self.legacy && workspace_only(&text[span.clone()]),
+                "unexpected preview backend configuration"
+            );
+            self.legacy = true;
+            text.replace_range(span, "");
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> anyhow::Result<()> {
+        ensure!(self.http_override.is_some(), "missing preview HTTP backend");
+        ensure!(
+            !self.legacy || self.http_override == Some(true),
+            "workspace requires an HTTP override"
+        );
         Ok(())
     }
 }
 
-fn rebind_backend(text: &mut String, rebound: &mut bool) -> anyhow::Result<()> {
-    let body = parse_body(text).map_err(|_| anyhow::anyhow!("invalid preview HCL"))?;
-    for terraform in body.get_blocks("terraform") {
-        ensure!(
-            !terraform.is_labeled() && !terraform.body.has_blocks("cloud"),
-            "unexpected preview backend configuration"
-        );
-        for backend in terraform.body.get_blocks("backend") {
-            ensure!(
-                !*rebound && backend.has_exact_labels(&["http"]) && backend.body.is_empty(),
-                "native preview requires one empty HTTP backend"
-            );
-            // Preserve all other source bytes, including templates and heredocs.
-            text.replace_range(
-                backend.span().context("missing backend location")?,
-                LOCAL_BACKEND,
-            );
-            *rebound = true;
-        }
+// Match prepare --native's workspace-only legacy forms. Parse only the small
+// declaration; diagnostics must never quote backend values or import IDs.
+fn workspace_only(text: &str) -> bool {
+    let Ok(body) = text.parse::<hcl::Body>() else {
+        return false;
+    };
+    let Some(block) = body.blocks().next() else {
+        return false;
+    };
+    let cloud = match (block.identifier(), block.labels()) {
+        ("cloud", []) => true,
+        ("backend", [label]) if label.as_str() == "remote" => false,
+        _ => return false,
+    };
+    let mut attributes = block.body().attributes();
+    let mut children = block.body().blocks();
+    if attributes
+        .next()
+        .is_some_and(|a| a.key() != "organization" || !literal(a.expr()))
+        || attributes.next().is_some()
+    {
+        return false;
     }
-    Ok(())
+    let Some(child) = children.next() else {
+        return true;
+    };
+    children.next().is_none() && workspace_block(child, cloud)
+}
+
+fn literal(e: &hcl::Expression) -> bool {
+    matches!(e, hcl::Expression::String(s) if !s.trim().is_empty())
+}
+
+fn workspace_block(child: &hcl::Block, cloud: bool) -> bool {
+    if child.identifier() != "workspaces" || !child.labels().is_empty() {
+        return false;
+    }
+    let mut fields = child.body().iter();
+    let Some(attr) = fields.next().and_then(hcl::Structure::as_attribute) else {
+        return false;
+    };
+    fields.next().is_none()
+        && match (cloud, attr.key(), attr.expr()) {
+            (_, "name", value) | (false, "prefix", value) => literal(value),
+            (true, "tags", hcl::Expression::Array(tags)) => {
+                !tags.is_empty() && tags.iter().all(literal)
+            }
+            _ => false,
+        }
 }
 
 // Both the immutable operator mirror and the independently approved lock
@@ -376,6 +470,74 @@ mod tests {
     use std::io::{BufRead, BufReader, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+
+    const HTTP: &str = "terraform {\n  backend \"http\" {}\n}\n";
+    const REMOTE: &str = "backend \"remote\" {\n    organization = \"example\"\n    workspaces { name = \"legacy\" }\n  }";
+
+    #[test]
+    fn override_shadows_only_an_inert_workspace_in_either_staging_order() {
+        for workspace in [REMOTE, "cloud {\n    workspaces { tags = [\"dev\"] }\n  }"] {
+            for reverse in [false, true] {
+                for local in [false, true] {
+                    let mut backend = Backend::default();
+                    let mut main = format!(
+                        "terraform {{\n  {workspace}\n  required_version = \">= 1.0\"\n}}\n"
+                    );
+                    let mut overlay = HTTP.to_owned();
+                    let mut inputs = [
+                        ("providers.tf", &mut main),
+                        ("forest_override.tf", &mut overlay),
+                    ];
+                    if reverse {
+                        inputs.reverse();
+                    }
+                    for (name, text) in inputs {
+                        backend.stage(name, text, local).unwrap();
+                    }
+                    backend.finish().unwrap();
+                    assert_eq!(
+                        main,
+                        "terraform {\n  \n  required_version = \">= 1.0\"\n}\n"
+                    );
+                    assert_eq!(
+                        overlay,
+                        if local {
+                            HTTP.replace("backend \"http\" {}", LOCAL_BACKEND)
+                        } else {
+                            HTTP.to_owned()
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_backends_require_a_real_empty_http_override_and_no_credentials() {
+        let stage = |legacy: &str, overlay: &str, http: &str| -> anyhow::Result<()> {
+            let mut backend = Backend::default();
+            backend.stage(
+                "providers.tf",
+                &mut format!("terraform {{\n{legacy}\n}}"),
+                true,
+            )?;
+            backend.stage(overlay, &mut http.to_owned(), true)?;
+            backend.finish()
+        };
+        assert!(stage(REMOTE, "main.tf", HTTP).is_err());
+        assert!(stage(REMOTE, "forest_override.tf", "").is_err());
+        assert!(stage(REMOTE, "forest_override.tf", &HTTP.repeat(2)).is_err());
+        for other in [
+            "backend \"local\" {}",
+            "backend \"remote\" { token = var.token }",
+            "cloud { hostname = \"example.org\" }",
+            "backend \"http\" { address = \"x\" }",
+            "backend \"remote\" { organization = var.org }",
+        ] {
+            assert!(stage(other, "override.tofu", HTTP).is_err());
+        }
+        assert!(stage(&format!("{REMOTE}\n{REMOTE}"), "override.tf", HTTP).is_err());
+    }
 
     fn run_until_killed() {
         let sentinel = super::super::super::sentinel();
