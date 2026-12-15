@@ -14,9 +14,7 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use forest_domain::triggers::{
-    AnnotationMatchData, TriggerMatch, TriggerPatterns, matches_trigger,
-};
+use forest_domain::triggers::{AnnotationMatchData, TriggerMatch, matches_trigger};
 
 #[async_trait]
 pub trait TriggersReadModel: Send + Sync {
@@ -145,13 +143,7 @@ impl TriggersReadModel for PgTriggers {
 
         let mut matches = Vec::new();
         for t in triggers {
-            let patterns = TriggerPatterns {
-                branch: t.branch_pattern,
-                title: t.title_pattern,
-                author: t.author_pattern,
-                commit_message: t.commit_message_pattern,
-                source_type: t.source_type_pattern,
-            };
+            let (patterns, targets) = t.into_match_parts();
             let (matched, invalid) = matches_trigger(&patterns, data);
             for pattern in invalid {
                 tracing::warn!(
@@ -161,13 +153,7 @@ impl TriggersReadModel for PgTriggers {
                 );
             }
             if matched {
-                matches.push(TriggerMatch {
-                    trigger_name: t.name,
-                    target_environments: t.target_environments,
-                    target_destinations: t.target_destinations,
-                    force_release: t.force_release,
-                    use_pipeline: t.use_pipeline,
-                });
+                matches.push(targets);
             }
         }
 

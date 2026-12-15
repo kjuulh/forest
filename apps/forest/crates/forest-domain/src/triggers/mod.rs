@@ -9,7 +9,10 @@ mod matching;
 
 pub use commands::{TriggerCommand, TriggerError};
 pub use events::{TriggerEvent, TriggerPatterns, TriggerTargets};
-pub use matching::{AnnotationMatchData, InvalidPattern, TriggerMatch, matches_trigger};
+pub use matching::{
+    AnnotationMatchData, InvalidPattern, MatchField, MatchValue, MatchValues, TriggerEvaluation,
+    TriggerMatch, evaluate_trigger, matches_trigger,
+};
 
 use uuid::Uuid;
 

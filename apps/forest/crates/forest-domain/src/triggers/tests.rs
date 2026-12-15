@@ -510,6 +510,17 @@ fn matches_trigger_does_not_report_a_pattern_it_never_reaches() {
 }
 
 #[test]
+fn a_live_absent_value_still_short_circuits_an_invalid_pattern() {
+    let patterns = TriggerPatterns {
+        branch: Some("[invalid".into()),
+        ..TriggerPatterns::default()
+    };
+    let (matched, invalid) = matches_trigger(&patterns, &annotation(None));
+    assert!(!matched);
+    assert!(invalid.is_empty());
+}
+
+#[test]
 fn stream_key_format() {
     let id = Uuid::nil();
     assert_eq!(stream_key(&id, "my-trigger"), format!("{id}/my-trigger"));

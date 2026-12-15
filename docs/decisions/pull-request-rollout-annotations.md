@@ -42,6 +42,8 @@ The result names trigger, preset/override provenance, environment, destination, 
 
 Unknown future squash/merge commit title, message or release actor must not become a false non-match: triggers depending on those fields are **conditional**, showing the missing inputs. CI source type comes from the registered release workflow, not an assumed PR author. With no registered source, say unknown. “Exactly” means the resolver's result for the displayed immutable inputs, not a promise about future config or merge metadata. Show head/base SHAs and resolution time. Re-resolve on PR edits/retargeting, base pushes and relevant preset/policy/destination changes; an unresolved or stale preview never says “no rollout”.
 
+The shared trigger matcher distinguishes a known absent field from a fact not yet known at merge. Pending fields are listed only if every other field can still match; a known mismatch or invalid pattern rules out the trigger. Preview reads report disabled triggers and invalid field names without echoing regex text or inputs. Live release matching retains the same field order, first failure and invalid-pattern warning, and still selects enabled triggers only.
+
 Example: `merge to data-dev → trigger deploy-data-dev → pipeline data-dev → plan-data-dev (human approval; notified: kjuulh) → deploy-data-dev`. A disabled pipeline says `no rollout: pipeline disabled`; a conditional route says why it is conditional.
 
 ## Decision: check plus sticky comment
