@@ -126,8 +126,29 @@ fn require_distinct_paths(stage: &Path) -> Result<()> {
     Ok(())
 }
 
-fn digest(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn stage_file(
+    root: &Path,
+    backends: &mut backend::Backends,
+    path: &str,
+    bytes: &[u8],
+) -> Result<Value> {
+    if !forest_manifest::native_asset::zip_path(path) {
+        let text =
+            std::str::from_utf8(bytes).with_context(|| format!("non-UTF-8 source: {path}"))?;
+        ensure!(!text.contains('\0'), "binary data in {path}");
+        backends
+            .inspect(path, text)
+            .with_context(|| format!("checking {path}"))?;
+    }
+    let destination = root.join(path);
+    fs::create_dir_all(destination.parent().unwrap())?;
+    fs::File::create_new(destination)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))?;
+    Ok(json!({"size": bytes.len(), "sha256": digest(bytes)}))
 }
 
 pub(super) async fn prepare(
@@ -178,24 +199,14 @@ pub(super) async fn prepare(
     let root = stage.path().join(&relative);
     let mut files = BTreeMap::new();
     let mut backends = backend::Backends::default();
-    let mut write = |path: &str, text: &str| -> Result<()> {
-        ensure!(!text.contains('\0'), "binary data in {path}");
-        backends
-            .inspect(path, text)
-            .with_context(|| format!("checking {path}"))?;
-        let destination = root.join(path);
-        fs::create_dir_all(destination.parent().unwrap())?;
-        fs::File::create_new(destination)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))?;
-        files.insert(
-            path.to_owned(),
-            json!({"size": text.len(), "sha256": digest(text)}),
-        );
+    let mut write = |path: &str, bytes: &[u8]| -> Result<()> {
+        let pin = stage_file(&root, &mut backends, path, bytes)?;
+        files.insert(path.to_owned(), pin);
         Ok(())
     };
     tree.stage(&config, adoption.is_some(), &mut write)?;
     if let Some(text) = overlay {
-        write(OVERRIDE, &text)?;
+        write(OVERRIDE, text.as_bytes())?;
     }
     backends.require_http()?;
     write_forest_config(&root, &item).await?;
@@ -204,7 +215,7 @@ pub(super) async fn prepare(
         "organisation": doc["project"]["organisation"], "deployment": item, "root": relative,
         "cue_sha256": digest(&cue), "files": files, "import_files": backends.import_files,
         "exclude": config.exclude,
-        "config_sha256": digest(&fs::read_to_string(root.join("forest/config.json"))?),
+        "config_sha256": digest(fs::read(root.join("forest/config.json"))?),
     });
     fs::write(
         stage.path().join("manifest.json"),
@@ -226,6 +237,23 @@ pub(super) async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_zip_preserves_binary_source_and_pins_the_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backends = backend::Backends::default();
+        let data = b"PK\x03\x04\0\xff\r\nbackend \"local\" {}";
+        for path in ["main.tf", "asset.sh", "asset.bin"] {
+            assert!(stage_file(dir.path(), &mut backends, path, data).is_err());
+            assert!(stage_file(dir.path(), &mut backends, path, b"abc\0").is_err());
+        }
+        let path = "data/collector.zip";
+        let pin = stage_file(dir.path(), &mut backends, path, data).unwrap();
+        assert_eq!(fs::read(dir.path().join(path)).unwrap(), data);
+        assert_eq!(pin["size"], data.len());
+        assert_eq!(pin["sha256"], hex::encode(Sha256::digest(data)));
+        assert!(backends.import_files.is_empty());
+    }
 
     #[test]
     fn local_root_uses_one_exact_destination_without_publishing_source_settings() {

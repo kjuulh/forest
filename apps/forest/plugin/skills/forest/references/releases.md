@@ -14,11 +14,15 @@ This prints a private temporary directory, **not** `.forest/deployment`. Inspect
 
 Check `file()` and `templatefile()` paths against `manifest.json`. `.tftpl` is automatic. For shell text, put each reviewed `.sh` path in `project.env.<env>.config.terraform.include`; no globs. A listed script may be executable in Git but is staged as non-executable text. This does not support a dependency on running a local script.
 
+After v0.3.24, check `forest release annotate --help` for `--native-zip`. For `filename` or `filebase64sha256()` inputs, list each tracked non-executable `.zip` explicitly in `include` (1–65,536 bytes each). Compare the original bytes with the manifest's size and SHA-256. No ZIP discovery, extraction, execution or other binary formats. Older clients reject ZIP includes.
+
 For a separate nested root, set `project.env.<env>.config.terraform.exclude` to exact directory names relative to the project, without a trailing slash. This removes whole subtrees before reading their blobs. Check the `exclude` and `files` entries in the manifest. Never exclude a required module.
 
 Check the staged root with `tofu init -backend=false -input=false -lockfile=readonly` and `tofu validate` **with networking disabled**, no credentials or state, and approved modules and providers already available offline. Disabling the backend alone does not prevent downloads.
 
 Review `import_files` in the manifest: ordinary root files can contain historical imports. Confirm every target is already managed before planning. Never annotate, create a release from, or upload this output. Preparation is not secret detection, an authorization check or proof of plan parity. Normal `prepare` omits native routes and fails for a native-only project. In a mixed project only direct `create -e` for an ordinary environment is supported. Do not mix a preview with a previously prepared deployment.
+
+For an independently authorized, staged operator artifact only, `annotate --annotation-only` takes one `--native-zip PATH=SHA256` per ZIP. Use the exact path relative to `.forest/deployment/`, including `ENV/^DESTINATION$/forest/terraform@1/`, and the lowercase raw digest. `GetArtifactFiles` returns `forest-native-zip-v1:` plus lowercase hex at that same path. Decode before checking the size and SHA-256 against the independently reproduced inventory. Never use the encoded digest as the approved pin.
 
 ## The model
 

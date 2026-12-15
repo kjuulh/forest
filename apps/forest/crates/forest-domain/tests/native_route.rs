@@ -319,6 +319,41 @@ fn altered_incomplete_duplicate_and_foreign_deployments_are_refused() {
 }
 
 #[test]
+fn native_admission_checks_exact_zip_bytes_not_the_encoded_transport() {
+    let mut rows = bindings();
+    let name = "layers/collector.zip";
+    let raw = b"\xff\0PK\x03\x04";
+    let wire = forest_manifest::native_asset::encode_zip(name, raw).unwrap();
+    let files = &mut rows[0]["approved"]["files"];
+    files[name] = json!(format!("{:x}", Sha256::digest(raw)));
+    let routes = catalog(&rows).unwrap();
+    let route = routes
+        .select(Uuid::from_u128(1), &["data-dev".into()], &[], true)
+        .unwrap();
+    let root = "data-dev/^data-dev$/forest/terraform@1/";
+    let lock = format!("{root}.terraform.lock.hcl");
+    let config = format!("{root}forest/config.json");
+    let zip = format!("{root}{name}");
+    let check = |path: &str, content: &str| {
+        route.verify_files(
+            [
+                (lock.as_str(), "data-dev", "^data-dev$", "lock"),
+                (config.as_str(), "data-dev", "^data-dev$", "config"),
+                (path, "data-dev", "^data-dev$", content),
+            ]
+            .into_iter(),
+        )
+    };
+    check(&zip, &wire).unwrap();
+    assert!(check(&zip, &wire.replace("ff00", "ff01")).is_err());
+    assert!(check(&zip, "ff00504b0304").is_err());
+    assert!(check(&format!("{root}another.zip"), &wire).is_err());
+    let mut other = rows.clone();
+    other[0]["approved"]["files"]["secure/collector.zip"] = json!("c".repeat(64));
+    assert!(catalog(&other).is_err());
+}
+
+#[test]
 fn pipelines_cannot_skip_approval_or_widen_to_another_environment() {
     let routes = catalog(&bindings()).unwrap();
     let route = routes

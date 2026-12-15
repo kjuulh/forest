@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use forest_manifest::native_asset::MAX_ZIP_BYTES;
 
 use super::{Entry, Tree};
 
@@ -86,7 +87,7 @@ pub(super) fn blob(oid: &str) -> Result<String> {
 
 pub(super) fn stage(
     files: Vec<(&str, &str)>,
-    write: &mut impl FnMut(&str, &str) -> Result<()>,
+    write: &mut impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> Result<()> {
     // Request only selected objects. Never materialize excluded state, tfvars or caches.
     let mut child = git()
@@ -110,7 +111,7 @@ fn copy_blobs(
     mut input: impl Write,
     mut output: impl BufRead,
     files: Vec<(&str, &str)>,
-    write: &mut impl FnMut(&str, &str) -> Result<()>,
+    write: &mut impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut header = String::new();
     let mut buf = Vec::new();
@@ -124,14 +125,16 @@ fn copy_blobs(
             .and_then(|s| s.strip_prefix(" blob "))
             .context("missing source blob")?
             .parse()?;
-        buf.resize(size + 1, 0);
+        if path.ends_with(".zip") {
+            ensure!(
+                (1..=MAX_ZIP_BYTES).contains(&size),
+                "expected a nonempty ZIP of at most 64 KiB: {path}"
+            );
+        }
+        buf.resize(size.checked_add(1).context("oversized Git blob")?, 0);
         output.read_exact(&mut buf)?;
         ensure!(buf[size] == b'\n', "truncated Git blob");
-        write(
-            path,
-            std::str::from_utf8(&buf[..size])
-                .with_context(|| format!("non-UTF-8 source: {path}"))?,
-        )?;
+        write(path, &buf[..size])?;
     }
     Ok(())
 }

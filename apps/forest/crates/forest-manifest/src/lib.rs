@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 pub mod decision;
 pub mod hash;
 pub mod names;
+pub mod native_asset;
 
 use names::{
     EnvNameError, EnvValueError, NameError, validate_env_name, validate_env_value,

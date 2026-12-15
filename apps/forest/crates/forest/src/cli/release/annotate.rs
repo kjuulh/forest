@@ -3,7 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
+use forest_manifest::native_asset;
 use serde::Serialize;
 use tabled::Tabled;
 
@@ -36,8 +37,14 @@ fn deployment_files_in(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
 
+    for parent in root.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        ensure!(
+            !std::fs::symlink_metadata(parent)?.is_symlink(),
+            "deployment root must not traverse symlinks"
+        );
+    }
     let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(root) {
+    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
         let entry = entry?;
 
         if !entry.metadata()?.is_file() {
@@ -48,6 +55,58 @@ fn deployment_files_in(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     }
 
     Ok(files)
+}
+
+fn zip_pins(pins: &[String]) -> anyhow::Result<HashMap<&str, &str>> {
+    let mut result = HashMap::new();
+    for pin in pins {
+        let (path, sha) = pin
+            .rsplit_once('=')
+            .context("expected --native-zip PATH=SHA256")?;
+        ensure!(
+            native_asset::deployment_zip(path).is_some()
+                && sha.len() == 64
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && result.insert(path, sha).is_none(),
+            "expected one exact native deployment path and lowercase SHA-256 per ZIP"
+        );
+    }
+    Ok(result)
+}
+
+async fn deployment_content(file: &Path, path: &str, pin: Option<&str>) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    let Some(expected) = pin else {
+        return tokio::fs::read_to_string(file)
+            .await
+            .context("failed to read template file");
+    };
+    let name = native_asset::deployment_zip(path).context("invalid native ZIP path")?;
+    let metadata = tokio::fs::symlink_metadata(file).await?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= native_asset::MAX_ZIP_BYTES as u64,
+        "expected a regular native ZIP of at most 64 KiB"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(metadata.permissions().mode() & 0o111 == 0, "executable ZIP");
+    }
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    tokio::fs::File::open(file)
+        .await?
+        .take(native_asset::MAX_ZIP_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .await?;
+    ensure!(
+        hex::encode(Sha256::digest(&data)) == expected,
+        "native ZIP digest mismatch"
+    );
+    native_asset::encode_zip(name, &data).map_err(anyhow::Error::msg)
 }
 
 #[derive(clap::Parser)]
@@ -119,6 +178,10 @@ pub struct AnnotateCommand {
     #[arg(long = "include-file")]
     include_files: Vec<String>,
 
+    /// Upload a pinned ZIP in a staged native deployment. PATH is relative to .forest/deployment.
+    #[arg(long, requires = "annotation_only", value_name = "PATH=SHA256")]
+    native_zip: Vec<String>,
+
     /// Skip automatic trigger evaluation (no auto-release from policies).
     #[arg(long = "annotation-only")]
     annotation_only: bool,
@@ -179,6 +242,7 @@ impl AnnotateCommand {
                 spec_file: self.spec_file.clone(),
                 no_spec: self.no_spec,
                 include_files: self.include_files.clone(),
+                native_zip: self.native_zip.clone(),
                 annotation_only: self.annotation_only,
                 detect: self.detect,
             },
@@ -257,6 +321,7 @@ pub struct AnnotateParams {
     pub spec_file: Option<String>,
     pub no_spec: bool,
     pub include_files: Vec<String>,
+    pub native_zip: Vec<String>,
     pub annotation_only: bool,
     pub detect: bool,
 }
@@ -271,24 +336,29 @@ pub struct AnnotatedRelease {
 
 pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<AnnotatedRelease> {
     let grpc = state.grpc_client();
+    ensure!(
+        params.native_zip.is_empty() || params.annotation_only,
+        "native ZIP requires --annotation-only"
+    );
+    let mut pins = zip_pins(&params.native_zip)?;
+    let files = deployment_files()?;
 
     let upload_handle = grpc
         .begin_artifact_upload()
         .await
         .context("begin artifact upload")?;
 
-    for file in deployment_files()? {
+    for file in files {
         let artifact_file = file.strip_prefix(DEPLOYMENT_DIR)?;
 
-        let file_content = tokio::fs::read_to_string(&file)
-            .await
-            .context("failed to read template file")?;
-
-        let file_path = artifact_file.to_string_lossy();
+        let file_path = artifact_file
+            .to_str()
+            .context("non-UTF-8 deployment path")?;
+        let file_content = deployment_content(&file, file_path, pins.remove(file_path)).await?;
         tracing::info!("uploading file: {}", file_path);
         grpc.upload_artifact_file(
             &upload_handle,
-            &file_path,
+            file_path,
             &file_content,
             "",
             "",
@@ -297,6 +367,8 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
         .await
         .context("upload file")?;
     }
+
+    ensure!(pins.is_empty(), "missing pinned native ZIP");
 
     if !params.no_spec {
         let spec_path = if let Some(ref spec) = params.spec_file {
@@ -448,6 +520,67 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn staged_zip_upload_requires_an_exact_matching_pin_and_round_trips_bytes() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("collector.zip");
+        let body = b"\xff\0PK\x03\x04\r\n";
+        std::fs::write(&file, body).unwrap();
+        let path = "shared/^shared$/forest/terraform@1/data/collector.zip";
+        let pin = format!("{path}={}", hex::encode(Sha256::digest(body)));
+        let pins = [pin.clone()];
+        let pins = zip_pins(&pins).unwrap();
+        let content = deployment_content(&file, path, Some(pins[path]))
+            .await
+            .unwrap();
+        assert_eq!(
+            native_asset::bytes("data/collector.zip", &content)
+                .unwrap()
+                .as_ref(),
+            body
+        );
+        assert!(deployment_content(&file, path, None).await.is_err());
+        assert!(zip_pins(&[pin.clone(), pin.clone()]).is_err());
+        for invalid in ["*", "../collector", "secure/collector"] {
+            assert!(zip_pins(&[pin.replace("data/collector", invalid)]).is_err());
+        }
+        std::fs::write(&file, b"changed").unwrap();
+        assert!(
+            deployment_content(&file, path, Some(pins[path]))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_component_zip_paths_still_carry_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "prod/^platform-prod$/forest/terraform@1/layers/collector.zip";
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "component text\n").unwrap();
+        assert_eq!(
+            deployment_content(&file, path, None).await.unwrap(),
+            "component text\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_staging_refuses_a_linked_deployment_or_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let files = real.join("deployment");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("collector.zip"), b"PK").unwrap();
+        let link = dir.path().join(".forest");
+        std::os::unix::fs::symlink(real, &link).unwrap();
+        assert!(deployment_files_in(&link).is_err());
+        assert!(deployment_files_in(&link.join("deployment")).is_err());
+    }
 
     #[test]
     fn format_name_yields_the_slug_alone() {

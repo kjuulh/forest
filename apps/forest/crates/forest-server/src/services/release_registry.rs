@@ -42,8 +42,20 @@ pub enum Routing {
 }
 
 enum PipelineSelection<'a> {
-    Native(&'a Route),
+    Native(&'a Route, Vec<(String, String)>),
     Ordinary(PipelineStages),
+}
+
+fn pin_stored_files(snapshot: &mut serde_json::Value, pins: Vec<(String, String)>) {
+    if pins.is_empty() {
+        return;
+    }
+    let stage = forest_domain::native_route::intake_stage(snapshot)
+        .expect("copy pins are only produced for intake")
+        .to_owned();
+    for (name, pin) in pins {
+        snapshot[&stage]["native_files"][name] = serde_json::Value::String(pin);
+    }
 }
 
 // A second annotation can target a different project. Serialize insertion
@@ -299,8 +311,9 @@ impl ReleaseRegistry {
                 &destinations,
                 matches!(routing, Routing::Explicit(true)) && !force,
             )?;
-            self.artifacts
-                .verified_deployment(*artifact_id, route)
+            let pins = self
+                .artifacts
+                .verified_copy_pins(*artifact_id, route)
                 .await?;
             return self
                 .release_with_pipeline(
@@ -311,7 +324,7 @@ impl ReleaseRegistry {
                     &project,
                     actor,
                     event_store,
-                    PipelineSelection::Native(route),
+                    PipelineSelection::Native(route, pins),
                 )
                 .await;
         }
@@ -596,7 +609,7 @@ impl ReleaseRegistry {
                 .ok_or(Refused("missing native receipt"))?,
             release.release_id,
         )?;
-        let current = Self::native_snapshot(
+        let mut current = Self::native_snapshot(
             &mut *self.db.acquire().await?,
             route,
             release.artifact_id,
@@ -604,12 +617,14 @@ impl ReleaseRegistry {
             dest,
         )
         .await?;
+        let pins = self
+            .artifacts
+            .verified_copy_pins(release.artifact_id, route)
+            .await?;
+        pin_stored_files(&mut current, pins);
         if job.stages.as_ref() != Some(&current) {
             return Err(Refused("native binding changed since admission").into());
         }
-        self.artifacts
-            .verified_deployment(release.artifact_id, route)
-            .await?;
         Ok(job.branch)
     }
 
@@ -817,15 +832,16 @@ impl ReleaseRegistry {
         selection: PipelineSelection<'_>,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         let mut scope = event_store.events.begin_transaction().await?;
-        let guarded = matches!(selection, PipelineSelection::Native(_));
+        let guarded = matches!(selection, PipelineSelection::Native(..));
         let (stages_json, stage_states) = match selection {
-            PipelineSelection::Native(route) => {
+            PipelineSelection::Native(route, pins) => {
                 if route.intake().is_some() {
                     lock_intake_scope(scope.tx(), *project_id, *artifact_id).await?;
                 }
-                let snapshot =
+                let mut snapshot =
                     Self::native_snapshot(scope.tx(), route, *artifact_id, *annotation_id, None)
                         .await?;
+                pin_stored_files(&mut snapshot, pins);
                 let stages =
                     PipelineStages::deserialize(&snapshot).context("parse pipeline stages")?;
                 (snapshot, init_stage_states(&stages))

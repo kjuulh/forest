@@ -44,6 +44,8 @@ root="$preview/$(jq -er .root "$preview/manifest.json")"
 
 Compare the manifest and lock against the reviewed source. Check paths used by `file()` and `templatefile()`; add missing assets to `config.terraform.include` in that environment. If the branch is still used for recovery, supply `--adoption DIRECTORY` with a separate reviewed pair of files instead of changing its backend. When `restore_backend_override.tf` contains only the local backend, put only the empty HTTP backend in `forest_override.tf`. Verify that separate version and lifecycle overrides, including those in modules, are still in the manifest.
 
+Check `filename` and `filebase64sha256()` too. For a small [ZIP input](../reference/configuration-files.md#native-opentofu-root), list its exact path in `include`. Compare the staged file's size and SHA-256 to the reviewed Git blob. Do not regenerate or extract the archive.
+
 For example, list each shell script read by `templatefile()` or `file()` in the environment. Leave `.tftpl` files out of the list; they are already selected. Review what the target system does with the script contents even though Forest does not execute them during preparation.
 
 ```cue

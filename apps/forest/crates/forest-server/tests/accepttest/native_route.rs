@@ -85,15 +85,22 @@ async fn exercise_route(db: sqlx::PgPool, remove_target: bool, intake: bool) -> 
         .execute(&db)
         .await?;
     let mut files = serde_json::Map::new();
+    let zip = "layers/collector.zip";
+    let raw = b"PK\x03\x04\0\xff";
+    let wire = forest_manifest::native_asset::encode_zip(zip, raw).unwrap();
+    let zip_path = format!("prod/^platform-prod$/forest/terraform@1/{zip}");
     for (name, content) in [
+        (zip, wire.clone()),
         (".terraform.lock.hcl", "# lock".to_owned()),
         ("forest/config.json", item.to_string()),
         ("main.tf", "terraform { backend \"http\" {} }".to_owned()),
     ] {
-        files.insert(
-            name.into(),
-            json!(format!("{:x}", Sha256::digest(&content))),
-        );
+        let body = if name == zip {
+            raw.as_slice()
+        } else {
+            content.as_bytes()
+        };
+        files.insert(name.into(), json!(format!("{:x}", Sha256::digest(body))));
         sqlx::query(
             "WITH blob AS (INSERT INTO blob_storage (content) VALUES ($1) RETURNING id)
             INSERT INTO artifact_files (artifact_staging_id,env,destination,file_name,file_content)
@@ -269,6 +276,19 @@ async fn exercise_route(db: sqlx::PgPool, remove_target: bool, intake: bool) -> 
         .select(project, &["prod".into()], &[], true)?;
     route.check_dispatch("plan", job.stage.as_deref(), &job.states.unwrap(), release)?;
     let reader = state.artifact_staging_registry();
+    let readback = reader
+        .get_artifact_files(&artifact, Some("deployment"))
+        .await?;
+    let asset = readback.iter().find(|f| f.file_name == zip_path).unwrap();
+    assert_eq!(
+        forest_domain::native_route::verified_bytes(
+            &serde_json::from_value(rows[0]["approved"]["files"].clone())?,
+            zip,
+            &asset.content,
+        )?
+        .as_ref(),
+        raw
+    );
     if intake {
         assert!(
             reader
@@ -292,6 +312,43 @@ async fn exercise_route(db: sqlx::PgPool, remove_target: bool, intake: bool) -> 
         return check_cutover(&mut state, &actor, rows, &staging, artifact, alias.unwrap()).await;
     }
     let snapshot = reader.execution_files(release, artifact, "prod").await?;
+    let change_zip = |body: String| {
+        sqlx::query(
+            "UPDATE blob_storage SET content=$1 WHERE id IN
+             (SELECT file_content FROM artifact_files WHERE artifact_staging_id=$2 AND file_name=$3)",
+        )
+        .bind(body)
+        .bind(upload)
+        .bind(&zip_path)
+        .execute(&db)
+    };
+    change_zip("component text\n".into()).await?;
+    // The ordinary component transport is text even at this path. Only an
+    // approved native execution can require and decode the ZIP envelope.
+    let ordinary = reader
+        .get_artifact_files(&artifact, Some("deployment"))
+        .await?;
+    assert!(
+        ordinary
+            .iter()
+            .any(|f| f.file_name == zip_path && f.content == "component text\n")
+    );
+    assert!(
+        reader
+            .execution_files(release, artifact, "prod")
+            .await
+            .unwrap_err()
+            .is::<Refused>()
+    );
+    change_zip(wire.replace("ff", "fe")).await?;
+    assert!(
+        reader
+            .execution_files(release, artifact, "prod")
+            .await
+            .unwrap_err()
+            .is::<Refused>()
+    );
+    change_zip(wire).await?;
     sqlx::query("UPDATE blob_storage SET content='changed' WHERE id IN (SELECT file_content FROM artifact_files WHERE artifact_staging_id=$1 AND file_name LIKE '%/main.tf')")
         .bind(upload).execute(&db).await?;
     assert!(

@@ -28,6 +28,51 @@ fn selected<'a>(
 }
 
 #[test]
+fn zip_assets_require_one_explicit_safe_non_executable_blob() {
+    let path = "data/collector.zip";
+    let mut tree = tree(&[
+        "main.tf",
+        ".terraform.lock.hcl",
+        "data/main.tf",
+        path,
+        "data/spare.zip",
+        "data/*.zip",
+        "data/payload.bin",
+        "data/archive.tar.gz",
+        "data/config.tfstate.zip",
+    ]);
+    for adoption in [true, false] {
+        assert_eq!(
+            selected(&tree, &[], &[], adoption),
+            [".terraform.lock.hcl", "data/main.tf", "main.tf"]
+        );
+        assert_eq!(
+            selected(&tree, &[path.into()], &[], adoption),
+            [".terraform.lock.hcl", path, "data/main.tf", "main.tf"]
+        );
+    }
+    for name in [
+        "data/*.zip",
+        "data/payload.bin",
+        "data/archive.tar.gz",
+        "data/config.tfstate.zip",
+        "missing.zip",
+    ] {
+        assert!(tree.selection(&[name.into()], &[], false).is_err());
+    }
+    assert!(
+        tree.selection(&[path.into(), path.into()], &[], false)
+            .is_err()
+    );
+    assert!(
+        tree.selection(&[path.into()], &["data".into()], false)
+            .is_err()
+    );
+    tree.0.get_mut(path).unwrap().mode = 0o100755;
+    assert!(tree.selection(&[path.into()], &[], false).is_err());
+}
+
+#[test]
 fn scripts_require_exact_includes_and_do_not_enable_other_executables() {
     let mut tree = tree(&[
         "main.tf",

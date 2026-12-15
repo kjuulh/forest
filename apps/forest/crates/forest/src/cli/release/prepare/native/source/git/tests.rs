@@ -34,6 +34,29 @@ fn commit(repo: &Path, format: &str) -> String {
 }
 
 #[test]
+fn a_zip_size_is_checked_before_reading_the_body_or_allocating() {
+    let files = vec![("asset.zip", "abc")];
+    let mut blob = format!("abc blob {MAX_ZIP_BYTES}\n").into_bytes();
+    blob.resize(blob.len() + MAX_ZIP_BYTES, 0xff);
+    blob.push(b'\n');
+    let mut actual = Vec::new();
+    copy_blobs(Vec::new(), &blob[..], files.clone(), &mut |_, bytes| {
+        actual.extend_from_slice(bytes);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(actual, vec![0xff; MAX_ZIP_BYTES]);
+    for size in [0, MAX_ZIP_BYTES + 1, usize::MAX] {
+        let header = format!("abc blob {size}\n");
+        let err = copy_blobs(Vec::new(), header.as_bytes(), files.clone(), &mut |_, _| {
+            panic!("invalid body reached staging")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("64 KiB"));
+    }
+}
+
+#[test]
 fn only_the_full_lowercase_storage_id_can_select_a_commit() {
     for (format, wrong_length) in [("sha1", 64), ("sha256", 40)] {
         let repo = tempfile::tempdir().unwrap();

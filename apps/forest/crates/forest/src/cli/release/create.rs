@@ -302,6 +302,7 @@ impl CreateCommand {
                 spec_file: self.spec_file.clone(),
                 no_spec: self.no_spec,
                 include_files: self.include_files.clone(),
+                native_zip: Vec::new(),
                 annotation_only: plan == Plan::Release,
             },
         )

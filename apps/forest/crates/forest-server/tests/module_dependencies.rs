@@ -320,7 +320,7 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
             "forest-sdk-codegen",
         ],
         "forest-build-core" => &["forest-sdk"],
-        "forest-domain" => &["forest-policy"],
+        "forest-domain" => &["forest-manifest", "forest-policy"],
         "forest-ecs-task" => &["forest-lifecycle"],
         "forest-features" => &[
             "forest-domain",

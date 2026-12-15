@@ -131,11 +131,22 @@ impl ArtifactStagingRegistry {
         artifact: uuid::Uuid,
         env: &str,
     ) -> anyhow::Result<Vec<(PathBuf, String)>> {
+        Ok(self.execution_deployment(release, artifact, env).await?.0)
+    }
+
+    /// Only a verified native deployment can opt into decoding opaque inputs.
+    pub(crate) async fn execution_deployment(
+        &self,
+        release: uuid::Uuid,
+        artifact: uuid::Uuid,
+        env: &str,
+    ) -> anyhow::Result<(Vec<(PathBuf, String)>, bool)> {
         let (project, receipt) =
             forest_persistence::native_route::execution_receipt(&self.db, release, artifact)
                 .await?;
         let Some(receipt) = receipt else {
-            return self.get_files_for_release(&artifact, project, env).await;
+            let files = self.get_files_for_release(&artifact, project, env).await?;
+            return Ok((files, false));
         };
         let route = self.routes.execution_route(artifact, env, &receipt)?;
         if route.intake().is_some() {
@@ -145,10 +156,11 @@ impl ArtifactStagingRegistry {
             .into());
         }
         let files = self.verified_deployment(artifact, route).await?;
-        Ok(files
+        let files = files
             .into_iter()
             .map(|f| (PathBuf::from(f.file_name), f.content))
-            .collect())
+            .collect();
+        Ok((files, true))
     }
 
     pub(crate) async fn intake_route(
@@ -162,6 +174,28 @@ impl ArtifactStagingRegistry {
                 .await?;
         let receipt = receipt.context("missing intake receipt")?;
         Ok(self.routes.execution_route(artifact, env, &receipt)?)
+    }
+
+    /// The intake copy fence compares storage bytes irrespective of file names.
+    /// Keep the route and reader approvals on raw hashes, but freeze the canonical
+    /// wire hash for that comparison, including when a copy renames the ZIP.
+    pub(crate) async fn verified_copy_pins(
+        &self,
+        artifact: uuid::Uuid,
+        route: &forest_domain::native_route::Route,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        use sha2::{Digest, Sha256};
+
+        let files = self.verified_deployment(artifact, route).await?;
+        let mut pins = Vec::new();
+        if route.intake().is_some() {
+            for file in files {
+                if let Some(name) = forest_manifest::native_asset::deployment_zip(&file.file_name) {
+                    pins.push((name.into(), format!("{:x}", Sha256::digest(&file.content))));
+                }
+            }
+        }
+        Ok(pins)
     }
 
     pub(crate) async fn verified_deployment(

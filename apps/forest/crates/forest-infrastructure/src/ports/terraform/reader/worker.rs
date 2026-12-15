@@ -10,7 +10,7 @@ use hcl::edit::{Span, parser::parse_body};
 use tokio::process::Command;
 
 use super::super::worker_command;
-use super::{Approval, CATALOG, digest};
+use super::{Approval, CATALOG};
 
 pub(super) const PROVIDERS: &str = "/usr/local/share/forest/providers";
 const LOCAL_BACKEND: &str = r#"backend "local" { path = "../terraform.tfstate" }"#;
@@ -265,10 +265,16 @@ impl Approval {
                 name.split('/').all(|c| !matches!(c, "" | "." | ".."))
                     && !relative.starts_with(".terraform")
                     && !relative.starts_with("terraform.tfstate.d")
-                    && name != "terraform.tfstate"
-                    && self.files.get(name) == Some(&digest(text.as_bytes())),
+                    && name != "terraform.tfstate",
                 "unapproved deployment file"
             );
+            let bytes = forest_domain::native_route::verified_bytes(&self.files, name, &text)?;
+            let path = root.join(&relative);
+            fs::create_dir_all(path.parent().context("invalid deployment path")?)?;
+            if name.ends_with(".zip") {
+                private_file(&path, bytes.as_ref())?;
+                continue;
+            }
             if !name.contains('/') && !name.starts_with('.') {
                 ensure!(
                     !name.ends_with(".tf.json") && !name.ends_with(".tofu.json"),
@@ -285,8 +291,6 @@ impl Approval {
                     backend.stage(name, &mut text, true)?;
                 }
             }
-            let path = root.join(relative);
-            fs::create_dir_all(path.parent().context("invalid deployment path")?)?;
             private_file(&path, text.as_bytes())?;
         }
         backend.finish()

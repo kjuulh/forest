@@ -636,6 +636,28 @@ output "snapshot" { value = "reviewed" }
 "#;
 
     #[test]
+    fn zip_materialization_checks_the_raw_digest_and_never_treats_the_asset_as_hcl() {
+        let mut a = approval();
+        let name = "data/collector.zip";
+        let mut input = files(&mut a, ROOT_CONFIG);
+        a.files.insert(name.into(), digest(b"PK\x03\x04\0\xff\r\n"));
+        input.push((name.into(), "forest-native-zip-v1:504b030400ff0d0a".into()));
+        let dir = tempfile::tempdir().unwrap();
+        a.stage(dir.path(), input.clone()).unwrap();
+        let path = dir.path().join(name);
+        assert_eq!(std::fs::read(&path).unwrap(), b"PK\x03\x04\0\xff\r\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o177, 0);
+        }
+        let changed = tempfile::tempdir().unwrap();
+        input.last_mut().unwrap().1.push_str("00");
+        assert!(a.stage(changed.path(), input).is_err());
+        assert!(!changed.path().join(name).exists());
+    }
+
+    #[test]
     fn only_a_single_empty_http_backend_in_an_approved_active_file_can_be_rebound() {
         let mut a = approval();
         for config in [

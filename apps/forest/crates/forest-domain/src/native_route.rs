@@ -13,6 +13,23 @@ pub mod bootstrap;
 
 pub const TERRAFORM: &str = "forest/terraform@1";
 
+/// Verify the actual source bytes, not the text envelope in the staging store.
+/// The worker uses the same check with its independently approved inventory.
+pub fn verified_bytes<'a>(
+    approved: &BTreeMap<String, String>,
+    name: &str,
+    content: &'a str,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let pin = approved
+        .get(name)
+        .ok_or(Refused("unapproved deployment file"))?;
+    let bytes = forest_manifest::native_asset::bytes(name, content).map_err(Refused)?;
+    if pin != &format!("{:x}", Sha256::digest(&bytes)) {
+        return Err(Refused("deployment files differ from approved build"));
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("native_route_mismatch: {0}")]
 pub struct Refused(pub &'static str);
@@ -349,10 +366,12 @@ impl Route {
             if env != self.environment
                 || dest != selector
                 || !seen.insert(name)
-                || approved.get(name) != Some(&format!("{:x}", Sha256::digest(content)))
+                || (name.ends_with(".zip")
+                    && forest_manifest::native_asset::deployment_zip(path) != Some(name))
             {
                 return Err(Refused("deployment files differ from approved build"));
             }
+            verified_bytes(approved, name, content)?;
         }
         if seen.len() != approved.len() {
             return Err(Refused("incomplete deployment"));
@@ -454,6 +473,7 @@ impl Build {
         }
         for (name, digest) in &self.files {
             if !hex(digest, 64)
+                || (name.ends_with(".zip") && !forest_manifest::native_asset::zip_path(name))
                 || name.contains('\\')
                 || name.split('/').any(|p| matches!(p, "" | "." | ".."))
             {

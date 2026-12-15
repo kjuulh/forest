@@ -181,7 +181,7 @@ forest release prepare --native FULL_SHA [-e ENV] [--adoption DIRECTORY]
 
 Use a full lowercase commit ID in the repository's storage format and a case- and Unicode-normalization-sensitive filesystem for `TMPDIR`. Adoption requires Unix. Use a directory path without symlinks or `..`. Both files must be regular files, not symlinks. Review both independently of the commit.
 
-The local manifest records the commit, adoption mode, project, route, relative root and SHA-256 digests of the CUE file, generated configuration and sorted source files. It is not signed. The temporary directory persists until removed. No native upload or release is supported.
+The local manifest records the commit, adoption mode, project, route, relative root and SHA-256 digests of the CUE file, generated configuration and sorted source files. It is not signed. The temporary directory persists until removed. Preparation does not upload or release the source.
 
 Ordinary `prepare` omits native `forest/terraform@1` routes and refuses a native-only project. In a mixed project, `release create` requires an explicit direct `-e` for an ordinary environment with no native routes. Trigger, pipeline and destination-based releases cannot guarantee that restriction. Other destination types can still use a config key named `terraform.root`.
 
@@ -224,6 +224,8 @@ forest release annotate [OPTIONS]
 | `--detect` | Work the release author out of the CI environment ([guide](../guides/ci-cd.md#who-a-release-is-attributed-to)) |
 | `--run-url` | Link to CI run |
 | `--metadata` | Key-value metadata (repeatable) |
+| `--annotation-only` | Record the artifact without evaluating automatic triggers. |
+| `--native-zip PATH=SHA256` | After v0.3.24. Requires `--annotation-only`. Repeat once per independently staged native ZIP. `PATH` is the exact path under `.forest/deployment/`, including `ENV/^DESTINATION$/forest/terraform@1/`; `SHA256` is the lowercase digest of the original bytes. Omitted, duplicate, missing, oversized or mismatched ZIP inputs fail. This does not select files from the checkout or from a local preview. See [native file rules](configuration-files.md#native-opentofu-root). |
 
 ### `forest release release`
 

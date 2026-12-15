@@ -63,7 +63,8 @@ impl Tree {
         let mut prefixes = BTreeSet::new();
         for dir in dirs {
             ensure!(
-                paths::allowed(dir) && !dir.contains(['*', '?', '[', ']', '{', '}']),
+                forest_manifest::native_asset::allowed_path(dir)
+                    && !dir.contains(['*', '?', '[', ']', '{', '}']),
                 "expected an exact root-relative exclude directory: {dir:?}"
             );
             ensure!(
@@ -140,7 +141,7 @@ impl Tree {
         &self,
         config: &super::Config,
         adoption: bool,
-        write: &mut impl FnMut(&str, &str) -> Result<()>,
+        write: &mut impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let files = self.selection(&config.include, &config.exclude, adoption)?;
         git::stage(files, write)

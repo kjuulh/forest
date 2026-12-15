@@ -1928,13 +1928,22 @@ impl TerraformV1Destination {
     ) -> anyhow::Result<Staged> {
         let temp = self.temp.create_emphemeral_temp().await?;
         let root: std::path::PathBuf = (*temp).clone();
-        let files = self
+        let (files, native) = self
             .artifact_files
-            .execution_files(release.id, release.artifact, &destination.environment)
+            .execution_deployment(release.id, release.artifact, &destination.environment)
             .await
             .context("get files for release")?;
 
         for (path, content) in &files {
+            let bytes = if native && path.extension().is_some_and(|ext| ext == "zip") {
+                let name = path
+                    .to_str()
+                    .and_then(forest_manifest::native_asset::deployment_zip)
+                    .context("invalid native ZIP path")?;
+                forest_manifest::native_asset::bytes(name, content).map_err(anyhow::Error::msg)?
+            } else {
+                std::borrow::Cow::Borrowed(content.as_bytes())
+            };
             let path = root.join(path);
             tracing::debug!("placing files in: {}", path.display());
 
@@ -1947,7 +1956,7 @@ impl TerraformV1Destination {
             let mut file = tokio::fs::File::create_new(path)
                 .await
                 .context("terraform create file")?;
-            file.write_all(content.as_bytes())
+            file.write_all(&bytes)
                 .await
                 .context("terraform write content")?;
             file.flush().await.context("terraform flush file")?
