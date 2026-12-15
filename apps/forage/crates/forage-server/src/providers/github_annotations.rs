@@ -14,25 +14,38 @@ use serde::{Deserialize, Serialize};
 
 use super::GitHubApp;
 
+pub mod pr_inputs;
 mod transport;
 
 pub use transport::{GitHubAnnotationError, RateLimit, RateLimitKind};
-use transport::{client_for, github_headers, has_next_link, mutate, read_json, read_response};
+use transport::{
+    client_for, github_headers, has_next_link, mutate, read_bounded_json, read_json, read_response,
+};
 
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 5;
 
 #[derive(Clone, Copy)]
 enum Permission {
-    PullRequests,
-    Checks,
+    PullRequestsWrite,
+    ChecksWrite,
+    PullRequestsRead,
+    ContentsRead,
 }
 
 impl Permission {
     fn key(self) -> &'static str {
         match self {
-            Self::PullRequests => "pull_requests",
-            Self::Checks => "checks",
+            Self::PullRequestsRead | Self::PullRequestsWrite => "pull_requests",
+            Self::ChecksWrite => "checks",
+            Self::ContentsRead => "contents",
+        }
+    }
+
+    fn access(self) -> &'static str {
+        match self {
+            Self::PullRequestsRead | Self::ContentsRead => "read",
+            Self::PullRequestsWrite | Self::ChecksWrite => "write",
         }
     }
 
@@ -40,7 +53,7 @@ impl Permission {
         let required = self.key();
         permissions
             .get(required)
-            .is_some_and(|value| value == "write")
+            .is_some_and(|value| value == self.access())
             && permissions
                 .iter()
                 .all(|(key, value)| key == required || (key == "metadata" && value == "read"))
@@ -110,7 +123,7 @@ impl GitHubApp {
         rendered: &RenderedAnnotation<'_>,
     ) -> Result<NonZeroU64, GitHubAnnotationError> {
         let session = self
-            .annotation_session(target, rendered, Permission::PullRequests)
+            .annotation_session(target, rendered, Permission::PullRequestsWrite)
             .await?;
         let issue_path = format!("{}/issues/{}", session.repo_path, target.number());
         let issue_url = format!("{}{issue_path}", session.api_base);
@@ -158,7 +171,7 @@ impl GitHubApp {
         rendered: &RenderedAnnotation<'_>,
     ) -> Result<NonZeroU64, GitHubAnnotationError> {
         let session = self
-            .annotation_session(target, rendered, Permission::Checks)
+            .annotation_session(target, rendered, Permission::ChecksWrite)
             .await?;
         let external_id = target.external_id();
         let head = target.head_sha();
@@ -201,12 +214,20 @@ impl GitHubApp {
         if rendered.target() != target {
             return Err(GitHubAnnotationError::RenderTargetMismatch);
         }
+        self.repository_session(target.repository(), permission)
+            .await
+    }
+
+    async fn repository_session<'a>(
+        &'a self,
+        repo: &RepositoryTarget,
+        permission: Permission,
+    ) -> Result<AnnotationSession<'a>, GitHubAnnotationError> {
         let app_id = self
             .app_id
             .parse::<NonZeroU64>()
             .map_err(|_| GitHubAnnotationError::InvalidAppId)?;
         let client = client_for(&self.api_base)?;
-        let repo = target.repository();
         let scope = permission.key();
         let token_path = format!(
             "/app/installations/{}/access_tokens",
@@ -214,9 +235,15 @@ impl GitHubApp {
         );
         let request = github_headers(client.post(format!("{}{token_path}", self.api_base)))
             .bearer_auth(self.app_jwt())
-            .json(&serde_json::json!({ "repository_ids": [repo.repository_id()], "permissions": { (scope): "write" } }));
-        let token: InstallationToken =
-            read_json(read_response(request, StatusCode::CREATED).await?).await?;
+            .json(&serde_json::json!({
+                "repository_ids": [repo.repository_id()],
+                "permissions": { (scope): permission.access() }
+            }));
+        let token: InstallationToken = read_bounded_json(
+            read_response(request, StatusCode::CREATED).await?,
+            64 * 1024,
+        )
+        .await?;
         let auth = token.into_authorization(repo, permission)?;
         Ok(AnnotationSession {
             client,

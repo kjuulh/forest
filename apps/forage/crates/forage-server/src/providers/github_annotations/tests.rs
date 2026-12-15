@@ -13,8 +13,12 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod manifest_reads;
+
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const TOKEN: &str = "fake-installation-token";
+const PR_READ_TOKEN: &str = "fake-pr-read-token";
+const CONTENTS_TOKEN: &str = "fake-contents-token";
 const APP_ID: u64 = 7;
 const TOKEN_PATH: &str = "/app/installations/13/access_tokens";
 const COMMENTS: &str = "/repos/acme/demo/issues/42/comments";
@@ -24,6 +28,7 @@ struct Step {
     method: Method,
     path: String,
     payload: Option<Value>,
+    bearer: &'static str,
     response: Response,
 }
 
@@ -33,12 +38,18 @@ impl Step {
             method,
             path: path.into(),
             payload: None,
+            bearer: TOKEN,
             response: (status, axum::Json(body)).into_response(),
         }
     }
 
     fn payload(mut self, body: Value) -> Self {
         self.payload = Some(body);
+        self
+    }
+
+    fn bearer(mut self, bearer: &'static str) -> Self {
+        self.bearer = bearer;
         self
     }
 
@@ -78,7 +89,7 @@ impl FakeGitHub {
                         let bearer = auth.strip_prefix("Bearer ").unwrap();
                         assert_eq!(bearer.split('.').count(), 3);
                     } else {
-                        assert_eq!(auth.strip_prefix("Bearer "), Some(TOKEN));
+                        assert_eq!(auth.strip_prefix("Bearer "), Some(step.bearer));
                     }
                     if let Some(expected) = step.payload {
                         let bytes = to_bytes(request.into_body(), 64 * 1024).await.unwrap();
@@ -128,18 +139,27 @@ fn target() -> PrTarget {
 }
 
 fn mint(permission: &str) -> Step {
+    mint_scoped(permission, "write")
+}
+
+fn mint_scoped(permission: &str, access: &str) -> Step {
+    let token = match (permission, access) {
+        ("pull_requests", "read") => PR_READ_TOKEN,
+        ("contents", "read") => CONTENTS_TOKEN,
+        _ => TOKEN,
+    };
     Step::json(
         Method::POST,
         TOKEN_PATH,
         StatusCode::CREATED,
         json!({
-            "token": TOKEN,
+            "token": token,
             "expires_at": "2099-01-01T00:00:00Z",
-            "permissions": { (permission): "write", "metadata": "read" },
+            "permissions": { (permission): access, "metadata": "read" },
             "repositories": [{ "id": 93, "full_name": "Acme/Demo" }]
         }),
     )
-    .payload(json!({ "repository_ids": [93], "permissions": { (permission): "write" } }))
+    .payload(json!({ "repository_ids": [93], "permissions": { (permission): access } }))
 }
 
 fn list_comments(page: usize, comments: Value) -> Step {
@@ -744,6 +764,7 @@ async fn malformed_reads_and_ambiguous_writes_are_distinct_and_not_retried() {
                     method: Method::POST,
                     path: COMMENTS.into(),
                     payload: None,
+                    bearer: TOKEN,
                     response: Response::new(Body::from_stream(futures_util::stream::iter([
                         Err::<String, _>(std::io::Error::other("connection lost after write")),
                     ]))),
@@ -805,6 +826,7 @@ async fn a_lost_reconciliation_response_does_not_write() {
                     method: Method::GET,
                     path: format!("{COMMENTS}?per_page=100&page=1"),
                     payload: None,
+                    bearer: TOKEN,
                     response: Response::new(Body::from_stream(futures_util::stream::iter([
                         Err::<String, _>(std::io::Error::other("connection lost during list")),
                     ]))),

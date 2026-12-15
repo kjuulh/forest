@@ -147,6 +147,30 @@ pub(super) async fn read_json<T: DeserializeOwned>(
     })
 }
 
+pub(super) async fn read_bounded_json<T: DeserializeOwned>(
+    mut response: Response,
+    limit: usize,
+) -> Result<T, GitHubAnnotationError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(GitHubAnnotationError::InvalidResponse);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| GitHubAnnotationError::Transport)?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| GitHubAnnotationError::InvalidResponse)
+}
+
 pub(super) async fn read_response(
     request: RequestBuilder,
     status: StatusCode,
