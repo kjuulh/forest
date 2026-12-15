@@ -876,31 +876,31 @@ impl TerraformStateStore {
     async fn bind_seed(
         conn: &mut sqlx::PgConnection,
         intake: &Intake,
-        project: uuid::Uuid,
-        owner: Option<&str>,
         stage: impl FnOnce(&str, &str) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let (version, _, snapshot) = Self::version_in(conn, &intake.state_id, 0)
             .await?
             .context("missing preview seed")?;
         anyhow::ensure!(version == intake.version, "intake state version changed");
-        if owner
-            == Some(
-                project
-                    .hyphenated()
-                    .encode_lower(&mut uuid::Uuid::encode_buffer()),
-            )
-        {
-            sqlx::query(
-                "INSERT INTO terraform_state_bindings(state_id,organisation,destination)
-                 VALUES($1,$2,$3) ON CONFLICT(state_id) DO NOTHING",
-            )
-            .bind(&intake.state_id)
-            .bind(&intake.organisation)
-            .bind(&intake.destination)
-            .execute(&mut *conn)
-            .await?;
-        }
+        // scope_for_execution deliberately strips routing metadata. Use the
+        // release's actual destination row and hold its owner through commit.
+        sqlx::query(
+            "INSERT INTO terraform_state_bindings(state_id,organisation,destination)
+             SELECT $1,d.organisation,d.name FROM release_states r
+             JOIN destinations d ON d.id=r.destination_id
+             WHERE r.release_id=$2 AND d.organisation=$3 AND d.name=$4
+               AND d.environment || '.' || r.project_id::text = $1
+               AND d.metadata->>'forest_release_project_id'=r.project_id::text
+               AND d.type_organisation='forest' AND d.type_name='terraform' AND d.type_version=1
+             FOR SHARE OF r,d
+             ON CONFLICT(state_id) DO NOTHING",
+        )
+        .bind(&intake.state_id)
+        .bind(intake.release)
+        .bind(&intake.organisation)
+        .bind(&intake.destination)
+        .execute(&mut *conn)
+        .await?;
         Self::require_plaintext(
             conn,
             &intake.state_id,
@@ -2097,16 +2097,9 @@ impl TerraformV1Destination {
             grants: std::mem::take(&mut preview.grants),
             report: String::new(),
         };
-        TerraformStateStore::bind_seed(
-            &mut tx,
-            &intake,
-            release.project_id,
-            destination
-                .metadata
-                .get("forest_release_project_id")
-                .map(String::as_str),
-            |id, snapshot| preview.stage_snapshot(id, snapshot),
-        )
+        TerraformStateStore::bind_seed(&mut tx, &intake, |id, snapshot| {
+            preview.stage_snapshot(id, snapshot)
+        })
         .await?;
         // Recheck the live route (including its owner), grants, lease and head
         // before making either the new binding or the lock visible.
@@ -3690,70 +3683,92 @@ mod tests {
     async fn an_operator_seed_binds_only_the_reviewed_head_to_its_explicit_owner(
         db: PgPool,
     ) -> anyhow::Result<()> {
-        let (proof, job) = intake_fixture(&db).await?;
+        let (mut proof, job) = intake_fixture(&db).await?;
+        let project: uuid::Uuid =
+            sqlx::query_scalar("SELECT project_id FROM release_states WHERE release_id=$1")
+                .bind(proof.release)
+                .fetch_one(&db)
+                .await?;
+        proof.state_id = TerraformStateStore::legacy_state_id("dev", &project.to_string());
         sqlx::query("DELETE FROM terraform_state_bindings")
             .execute(&db)
             .await?;
-        let project = uuid::Uuid::now_v7();
-        let owner = project.to_string();
+        sqlx::query("UPDATE terraform_states SET state_id=$1")
+            .bind(&proof.state_id)
+            .execute(&db)
+            .await?;
+        sqlx::query("UPDATE terraform_state_locks SET state_id=$1")
+            .bind(&proof.state_id)
+            .execute(&db)
+            .await?;
+        sqlx::query("INSERT INTO organisations(id,name) VALUES(gen_random_uuid(),'example')")
+            .execute(&db)
+            .await?;
+        sqlx::query("WITH e AS (
+            INSERT INTO environments(id,organisation,name) VALUES(gen_random_uuid(),'example','dev') RETURNING id
+        ) INSERT INTO destinations(id,name,environment,organisation,type_organisation,type_name,type_version,metadata,environment_id)
+          SELECT r.destination_id,'example-dev','dev','example','forest','terraform',1,'{}',e.id
+          FROM release_states r CROSS JOIN e WHERE r.release_id=$1")
+            .bind(proof.release).execute(&db).await?;
         let stage = |id: &str, body: &str| {
-            anyhow::ensure!(id == "dev.fixture" && body == "{}", "unexpected snapshot");
+            anyhow::ensure!(id == proof.state_id && body == "{}", "unexpected snapshot");
             Ok(())
         };
         let mut tx = db.begin().await?;
-        for wrong in [None, Some("another-project")] {
-            assert!(
-                TerraformStateStore::bind_seed(&mut tx, &proof, project, wrong, stage)
-                    .await
-                    .is_err()
-            );
-        }
         assert!(
-            TerraformStateStore::bind_seed(
-                &mut tx,
-                &proof,
-                project,
-                Some(&owner),
-                |_, _| anyhow::bail!("wrong digest")
-            )
-            .await
-            .is_err()
+            TerraformStateStore::bind_seed(&mut tx, &proof, stage)
+                .await
+                .is_err()
+        );
+        let set_owner = "UPDATE destinations SET metadata=jsonb_build_object('forest_release_project_id',$1::uuid)";
+        sqlx::query(set_owner)
+            .bind(uuid::Uuid::now_v7())
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            TerraformStateStore::bind_seed(&mut tx, &proof, stage)
+                .await
+                .is_err()
+        );
+        sqlx::query(set_owner)
+            .bind(project)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let mut tx = db.begin().await?;
+        assert!(
+            TerraformStateStore::bind_seed(&mut tx, &proof, |_, _| anyhow::bail!("wrong digest"))
+                .await
+                .is_err()
         );
         tx.rollback().await?;
         let mut tx = db.begin().await?;
         assert!(
-            TerraformStateStore::bind_seed(&mut tx, &proof, project, None, stage)
+            TerraformStateStore::check_intake_lock(&mut tx, &job, &proof)
                 .await
                 .is_err()
         );
-        TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), stage).await?;
+        TerraformStateStore::bind_seed(&mut tx, &proof, stage).await?;
         TerraformStateStore::check_intake_lock(&mut tx, &job, &proof).await?;
-        tx.rollback().await?;
-        let mut tx = db.begin().await?;
-        assert!(
-            TerraformStateStore::bind_seed(&mut tx, &proof, project, None, stage)
-                .await
-                .is_err()
-        );
-        TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), stage).await?;
         tx.commit().await?;
         let mut tx = db.begin().await?;
+        TerraformStateStore::bind_seed(&mut tx, &proof, stage).await?;
         sqlx::query("UPDATE terraform_state_bindings SET destination='elsewhere'")
             .execute(&mut *tx)
             .await?;
         assert!(
-            TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), |_, _| panic!(
+            TerraformStateStore::bind_seed(&mut tx, &proof, |_, _| panic!(
                 "another owner's snapshot must never be staged"
             ))
             .await
             .is_err()
         );
-        sqlx::query(
-            "INSERT INTO terraform_states(id,state_id,content) VALUES (2,'dev.fixture','{}')",
-        )
-        .execute(&mut *tx)
-        .await?;
-        let changed = TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), stage)
+        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (2,$1,'{}')")
+            .bind(&proof.state_id)
+            .execute(&mut *tx)
+            .await?;
+        let changed = TerraformStateStore::bind_seed(&mut tx, &proof, stage)
             .await
             .unwrap_err();
         assert!(changed.to_string().contains("version changed"));
