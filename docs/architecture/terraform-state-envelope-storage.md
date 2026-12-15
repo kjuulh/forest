@@ -33,7 +33,9 @@ Finalization and GC arbitrate on the same gate and staging attempt. A bounded pa
 
 Each migration import, in original row order under a freeze, commits its index, source-keyed receipt and outbox fact while clearing the marked legacy payload in the same SQL transaction. Mixed lookup keeps the highest visible version. Activation is a separate single-writer decision.
 
-Restore the gate, outbox, Mire history and exact versioned objects as one recovery set. An older gate with newer Mire facts fails closed. Restore advances the gate epoch and voids prior locks and leases; `archive_v2` carries head and epoch. Reopen only when the gate head agrees with the last published fact, the old writer is proven stopped, and a refreshed plan has been reviewed. Restore and old-row conversion are not activated by this work.
+The Mire store, execution and state gates, outbox, and Terraform state and lock tables stay in one Forest Aurora database, with one snapshot and point-in-time recovery timeline. Moving Mire to another database would break that recovery boundary. Recover the exact versioned objects with the database; an older gate with newer Mire facts fails closed.
+
+After any restore or clone, Mire publication stays frozen until an operator verifies that the old writer is excluded and runs `transition_writer`. `StateGate` scopes, like release targets, stay blocked until their history and receipts have been reconciled with the provider. Restoring SQL does not undo cloud applies, notifications or relayed outbox rows. Restore advances the gate epoch and voids prior locks and leases; `archive_v2` carries head and epoch. Reopen only after reconciliation, when the gate head agrees with the last published fact and a refreshed plan has been reviewed. Restore and old-row conversion are not activated by this work.
 
 ## Evidence required
 
