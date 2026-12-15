@@ -5,6 +5,7 @@ version.workspace = true
 description = "Forest's rules as plain data and pure functions: aggregates, events, mire commands, value objects and policies, with no I/O and no clock"
 
 [dependencies]
-
-[dev-dependencies]
+hmac = "0.12"
+serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
