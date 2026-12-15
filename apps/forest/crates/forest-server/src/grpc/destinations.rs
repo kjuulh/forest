@@ -85,6 +85,24 @@ fn release_project(
         })
 }
 
+fn reject_native_private_inputs(
+    organisation: &str,
+    name: &str,
+    metadata: &std::collections::HashMap<String, String>,
+) -> Result<(), tonic::Status> {
+    let private = match (organisation, name) {
+        ("understory", "platform-dev") => "linear_agent_oauth_credentials",
+        ("understory", "core-prod") => "incident_io_endpoint",
+        _ => return Ok(()),
+    };
+    if metadata.contains_key(private) {
+        return Err(tonic::Status::invalid_argument(
+            "native_preview_private_input: use the destination's private plan inputs grant",
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl DestinationService for DestinationServer {
     async fn create_destination(
@@ -110,6 +128,7 @@ impl DestinationService for DestinationServer {
             "create destination"
         );
 
+        reject_native_private_inputs(&req.organisation, &req.name, &req.metadata)?;
         crate::secret_refs::validate_metadata(&req.organisation, &req.metadata)
             .map_err(tonic::Status::invalid_argument)?;
         let warnings = crate::secret_refs::raw_credential_warnings(
@@ -206,6 +225,7 @@ impl DestinationService for DestinationServer {
         )
         .await?;
 
+        reject_native_private_inputs(&req.organisation, &req.name, &req.metadata)?;
         crate::secret_refs::validate_metadata(&req.organisation, &req.metadata)
             .map_err(tonic::Status::invalid_argument)?;
         let warnings = crate::secret_refs::raw_credential_warnings(
@@ -527,5 +547,32 @@ impl DestinationService for DestinationServer {
         Ok(Response::new(GetDestinationsResponse {
             destinations: destinations.into_iter().map(|n| n.into()).collect(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_native_private_inputs;
+
+    #[test]
+    fn native_private_inputs_are_rejected_before_destination_metadata_write() {
+        for (destination, key) in [
+            ("platform-dev", "linear_agent_oauth_credentials"),
+            ("core-prod", "incident_io_endpoint"),
+        ] {
+            let metadata = [(key.into(), "private-value".into())].into();
+            let error =
+                reject_native_private_inputs("understory", destination, &metadata).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(!error.message().contains("private-value"));
+            reject_native_private_inputs("another-org", destination, &metadata).unwrap();
+            reject_native_private_inputs("understory", "ordinary-route", &metadata).unwrap();
+            reject_native_private_inputs(
+                "understory",
+                destination,
+                &[("aws_account_id".into(), "123456789012".into())].into(),
+            )
+            .unwrap();
+        }
     }
 }

@@ -47,6 +47,30 @@ fn bindings() -> Value {
 }
 
 #[test]
+fn core_prod_plaintext_intake_requires_the_exact_prod_binding() {
+    let mut row = bindings()[3].clone();
+    row["project"] = json!("infrastructure-core");
+    row["repository"] = json!("https://github.com/understory-io/infrastructure-core");
+    row["destination"] = json!("core-prod");
+    row["approved"]["intake_sha256"] = json!("d".repeat(64));
+    assert!(catalog(&json!([row.clone()])).is_ok());
+
+    for (field, input) in [
+        ("git_ref", "refs/heads/dev"),
+        ("environment", "dev"),
+        (
+            "repository",
+            "https://github.com/understory-io/infrastructure-platform",
+        ),
+        ("organisation", "another-org"),
+    ] {
+        let mut wrong = row.clone();
+        wrong[field] = json!(input);
+        assert!(catalog(&json!([wrong])).is_err());
+    }
+}
+
+#[test]
 fn intake_pins_the_approval_and_never_admits_a_writer_or_an_approval() {
     let mut rows = bindings();
     rows[0]["approved"]["intake_sha256"] = json!("d".repeat(64));

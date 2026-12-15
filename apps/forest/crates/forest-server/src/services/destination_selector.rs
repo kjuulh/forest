@@ -11,6 +11,17 @@ pub(crate) fn scope_for_execution(
     dest: &mut forest_models::Destination,
     project: uuid::Uuid,
 ) -> Result<(), &'static str> {
+    if dest
+        .metadata
+        .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
+        && matches!(
+            dest.name.as_str(),
+            "finance" | "platform-dev" | "platform-prod" | "core-dev" | "core-prod"
+        )
+        && !dest.metadata.contains_key(RELEASE_PROJECT)
+    {
+        return Err("native preview requires its owning project pin");
+    }
     if let Some(owner) = dest.metadata.remove(RELEASE_PROJECT)
         && project
             .hyphenated()
@@ -271,6 +282,34 @@ mod tests {
         DeploymentItem, config_for_destination, narrow_to_declared, parse_declaration,
         widened_by_new_destination,
     };
+
+    #[test]
+    fn expanded_preview_refuses_missing_or_foreign_owner_at_dispatch() {
+        let project = uuid::Uuid::from_u128(1);
+        let another = uuid::Uuid::from_u128(2);
+        let preview = forest_infrastructure::ports::terraform::reader::KEY;
+        let mut dest = forest_models::Destination::new(
+            "understory",
+            "finance",
+            "finance",
+            [(preview.into(), "required".into())].into(),
+            forest_models::DestinationType {
+                organisation: "forest".into(),
+                name: "terraform".into(),
+                version: 1,
+                description: String::new(),
+                fields: vec![],
+            },
+        );
+        assert!(super::scope_for_execution(&mut dest, project).is_err());
+        dest.metadata
+            .insert(super::RELEASE_PROJECT.into(), another.to_string());
+        assert!(super::scope_for_execution(&mut dest, project).is_err());
+        dest.metadata
+            .insert(super::RELEASE_PROJECT.into(), project.to_string());
+        super::scope_for_execution(&mut dest, project).unwrap();
+        assert!(!dest.metadata.contains_key(super::RELEASE_PROJECT));
+    }
 
     fn item_record(env: &str, selector: &str) -> (PathBuf, String) {
         (

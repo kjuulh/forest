@@ -4,10 +4,13 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
+import time
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -23,6 +26,14 @@ REPO = "ghcr.io/understory-io/forest@"
 OLD, NEW = "old-revision", "new-revision"
 OLD_ID, NEW_ID = "old-deployment", "new-deployment"
 TASK = "task-1"
+INSTALLER = Path(__file__).resolve().parents[1] / "apps" / "forest" / "install-native-reader"
+ROUTE_COMMITS = {
+    "finance": "985052f9249de3c34b6581cfd0cc2ae58ecfebd5",
+    "platform-dev": "428662d57d13757d04f7cad51338595d930b1d4a",
+    "platform-prod": "32873796ca0676cb53f4d811b4d4f6b7872833f0",
+    "core-dev": "9a122349c05329660435822e623885a37fabc9bd",
+    "core-prod": "82998d1e1a1e3427b77a06cd9105a972660a785a",
+}
 
 
 def state(revision, deployment, rollout="COMPLETED"):
@@ -76,8 +87,59 @@ def documents(route, commit, *, review=None, preview=None, clearance=None):
     return {"previews": policy, "reader-reviews": reader, "clearances": json.dumps(receipt) + "\n"}
 
 
-def envelope(docs, cutoff=1704070800):
-    return f"{cutoff}:" + base64.b64encode(gzip.compress(json.dumps(docs).encode())).decode()
+def document(data):
+    return json.dumps(data, indent=2) + "\n"
+
+
+def file_map(destination):
+    return {
+        path: digest(f"{destination}/{path}")
+        for path in ("forest/config.json", "main.tf", ".terraform.lock.hcl")
+    }
+
+
+def without_files(documents):
+    preview = json.loads(documents["previews"])
+    del preview["files"]
+    return dict(documents, previews=document(preview))
+
+
+def envelope(documents, cutoff=1704070800):
+    raw = json.dumps(documents) if isinstance(documents, dict) else documents
+    compressed = gzip.compress(raw.encode(), mtime=0)
+    return f"{cutoff}:{base64.b64encode(compressed).decode()}"
+
+
+def receipt(route, commit, modules=False):
+    now = int(time.time())
+    cutoff = now + 3600
+
+    def stamp(epoch):
+        return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    identity = {key: route[key] for key in ("organisation", "project_id", "destination_id",
+                                            "destination", "environment")}
+    build = {
+        "artifact": route["pipeline_id"], "git_sha": commit,
+        "versions": {f"forest-iac-{route['destination']}-plan": 1},
+    }
+    review = document({**identity, **build, "reviewed_at": stamp(now - 60), "expires_at": stamp(cutoff)})
+    preview_fields = {
+        **identity, **build, "reader_review_sha256": digest(review),
+        "files": file_map(route["destination"]),
+        "modules": {"mirror": "fixture"} if modules else None,
+    }
+    preview = (document(preview_fields) if route["destination"] == "data-dev" else
+               json.dumps(preview_fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    clearance = document({
+        "approval_sha256": digest(preview), "reader_review_sha256": digest(review),
+        "versions": build["versions"], "issued_at": stamp(now - 30), "expires_at": stamp(cutoff),
+        "offline_mirror_exception": {
+            "decision": "#476", "artifact": build["artifact"], "git_sha": commit,
+            "reason": "reviewed offline source", "expires_at": stamp(cutoff),
+        } if modules else None,
+    })
+    return {"previews": preview, "reader-reviews": review, "clearances": clearance}, cutoff
 
 
 class NativeReaderTests(unittest.TestCase):
@@ -90,8 +152,7 @@ class NativeReaderTests(unittest.TestCase):
         }
         self.task = {"family": "forest", "containerDefinitions": [self.server, {"name": "otel"}]}
 
-    def install_routes(self, mode="bootstrap", *, reject=False, **controls):
-        root = Path(self.enterContext(TemporaryDirectory()))
+    def install_overlay(self, root, mode, **controls):
         definition = root / "task.json"
         definition.write_text(json.dumps(self.task))
         subprocess.run(
@@ -99,15 +160,19 @@ class NativeReaderTests(unittest.TestCase):
             env={"NATIVE_WORKER": mode, **controls},
         )
         self.task = json.loads(definition.read_text())
+        self.server = next(c for c in self.task["containerDefinitions"] if c["name"] == "forest")
         init, = [c for c in self.task["containerDefinitions"] if c["name"] == deploy.READER]
-        for mount in init["mountPoints"]:
-            (root / Path(mount["containerPath"]).name).mkdir()
+        return init["entryPoint"], {e["name"]: e["value"] for e in init["environment"]}
+
+    def install_routes(self, mode="bootstrap", *, reject=False, **controls):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        entrypoint, env = self.install_overlay(root, mode, **controls)
+        for directory in deploy.MOUNTS:
+            (root / directory).mkdir()
         # Run the production route installer with a fixed clock; never call fetch_mirrors.
-        installer = Path(deploy.__file__).resolve().parents[1] / "apps/forest/install-native-reader"
         result = subprocess.run(
-            ["bash", "-c", 'source "$1"; unset EPOCHSECONDS; EPOCHSECONDS=1704068100; install_routes',
-             "test-reader", installer], cwd=root, capture_output=True, text=True, timeout=5,
-            env={e["name"]: e["value"] for e in init["environment"]},
+            [*entrypoint[:-1], "bash", "-c", 'source "$1"; unset EPOCHSECONDS; EPOCHSECONDS=1704068100; install_routes',
+             "test-reader", INSTALLER], cwd=root, capture_output=True, text=True, timeout=5, env=env,
         )
         if reject:
             self.assertNotEqual(result.returncode, 0)
@@ -120,7 +185,7 @@ class NativeReaderTests(unittest.TestCase):
         _, catalog = self.install_routes()
         self.assertEqual(catalog, {"data-dev": deploy.DATA_DEV, "aws": deploy.AWS, "iam-core": deploy.IAM_CORE})
         aws = envelope(documents(deploy.AWS, AWS_COMMIT))
-        self.install_routes(AWS_CLEARANCE=aws)
+        self.install_routes(AWS_CLEARANCE=aws, FINANCE_CLEARANCE="not an envelope")
         _, catalog = self.install_routes("data-dev", AWS_CLEARANCE=aws)
         self.assertEqual(catalog, {"data-dev": deploy.DATA_DEV})
         self.assertNotIn(aws, json.dumps(self.task))
@@ -175,8 +240,13 @@ class NativeReaderTests(unittest.TestCase):
 
     def test_evidence_shares_one_task_budget(self):
         large = "1704070800:" + "A" * 12288
-        with self.assertRaisesRegex(deploy.DeployError, "combined"):
+        with self.assertRaisesRegex(deploy.DeployError, "combined 24 KiB"):
             deploy.install_reader(self.task, "bootstrap", "", aws_clearance=large, iam_core_clearance=large)
+        native = dict.fromkeys(deploy.NEW_CLEARANCES, large)
+        with self.assertRaisesRegex(deploy.DeployError, "combined 48 KiB"):
+            deploy.install_reader(self.task, "native-routes", "", native)
+        with self.assertRaisesRegex(deploy.DeployError, "Invalid FINANCE_CLEARANCE"):
+            deploy.install_reader(self.task, "native-routes", "", {"FINANCE_CLEARANCE": large + "A" * 12288})
 
     def test_next_promotion_replaces_only_the_installer_and_removes_old_authority(self):
         deploy.install_reader(self.task, "data-dev", "1800000000:YWJj")
@@ -214,12 +284,185 @@ class NativeReaderTests(unittest.TestCase):
         with self.assertRaises(deploy.DeployError):
             deploy.install_reader(self.task, "data-dev", "")
 
+    def test_mount_cannot_shadow_the_operator_catalog(self):
+        self.server["mountPoints"] = [{
+            "sourceVolume": "operator", "containerPath": f"{deploy.ROOT}/routes/catalog.json", "readOnly": False,
+        }]
+        with self.assertRaises(deploy.DeployError):
+            deploy.install_reader(self.task, "native-routes", "")
+
     def test_refuses_unpinned_control_and_ambient_store(self):
         with self.assertRaises(deploy.DeployError):
             deploy.install_reader(self.task, "data-dev", "latest")
         self.server["secrets"].pop(0)
         with self.assertRaises(deploy.DeployError):
             deploy.install_reader(self.task, "data-dev", "")
+
+    def install_catalog(self, mode, *, data_dev="", route_files=None, wrong_pin=False, **clearances):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            entrypoint, env = self.install_overlay(root, mode, DATA_DEV_CLEARANCE=data_dev, **clearances)
+            for directory in deploy.MOUNTS:
+                (root / directory).mkdir()
+            archive = root / "fixture.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                for directory in ("providers", "git-modules", "route-files"):
+                    entry = tarfile.TarInfo(directory)
+                    entry.type = tarfile.DIRTYPE
+                    entry.mode = 0o555
+                    bundle.addfile(entry)
+                for destination in ROUTE_COMMITS:
+                    files = (route_files or {}).get(destination, file_map(destination))
+                    payload = document(files).encode()
+                    entry = tarfile.TarInfo(f"route-files/{destination}.json")
+                    entry.mode = 0o444
+                    entry.size = len(payload)
+                    bundle.addfile(entry, BytesIO(payload))
+            pin = "0" * 64 if wrong_pin else sha256(archive.read_bytes()).hexdigest()
+            result = subprocess.run(
+                [*entrypoint[:-1], "bash", "-c", """
+                    source "$1"
+                    archive=$2 pin=$3
+                    fetch_mirrors() {
+                        printf '%s\\n' "$1"
+                        cp "$archive" routes/package.tgz
+                        unpack_mirrors "$1" "$pin"
+                    }
+                    check_mirrors() { :; }
+                    install_reader
+                """, "--", INSTALLER, archive, pin],
+                cwd=root, env={"PATH": os.environ["PATH"], **env}, capture_output=True, text=True, timeout=5,
+            )
+            catalog_path = root / "routes" / "catalog.json"
+            catalog = json.loads(catalog_path.read_text()) if catalog_path.exists() else []
+            documents = {
+                (directory, path.stem): path.read_bytes().decode()
+                for directory in ("previews", "reader-reviews", "clearances")
+                for path in (root / directory).glob("*.json")
+            }
+            if result.returncode == 0 or wrong_pin:
+                self.assertFalse((root / "routes" / "route-files").exists())
+            return result, {r["destination"]: r for r in catalog}, documents
+
+    def test_data_dev_mode_ignores_new_route_inputs_and_preserves_receipt_bytes(self):
+        docs, cutoff = receipt(deploy.DATA_DEV, "1" * 40, modules=True)
+        result, catalog, files = self.install_catalog(
+            "data-dev", data_dev=envelope(docs, cutoff), FINANCE_CLEARANCE="not an envelope",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "data-dev\n")
+        self.assertEqual(set(catalog), {"data-dev"})
+        self.assertEqual(catalog["data-dev"]["approved"]["intake_sha256"], digest(docs["clearances"]))
+        self.assertEqual(files, {(kind, deploy.DATA_DEV["destination_id"]): raw for kind, raw in docs.items()})
+
+    def test_missing_and_expired_evidence_reserve_routes_without_fetching_the_combined_archive(self):
+        legacy_docs, cutoff = receipt(deploy.DATA_DEV, "1" * 40, modules=True)
+        self.install_catalog("data-dev", data_dev=envelope(legacy_docs, cutoff))
+        now = int(time.time())
+        result, catalog, files = self.install_catalog(
+            "native-routes", CORE_PROD_CLEARANCE=f"{now - 1}:YWJj", FINANCE_CLEARANCE=f"{now + 60}:YWJj",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "data-dev\n")
+        self.assertEqual(set(catalog), {"data-dev", *ROUTE_COMMITS})
+        self.assertEqual(len({r["project_id"] for r in catalog.values()}), 4)
+        self.assertEqual(len({r["destination_id"] for r in catalog.values()}), 6)
+        self.assertFalse(any("approved" in route for route in catalog.values()))
+        self.assertEqual(files, {})
+        self.assertTrue(all(m["readOnly"] for m in self.server["mountPoints"]))
+        deploy.install_reader(self.task, "data-dev", "")
+        self.assertEqual(len(self.task["containerDefinitions"]), 3)
+
+    def test_all_five_clearances_reconstruct_exact_approvals_from_one_archive(self):
+        data_docs, data_cutoff = receipt(deploy.DATA_DEV, "1" * 40, modules=True)
+        receipts = {"data-dev": data_docs}
+        clearances = {}
+        for route in deploy.NATIVE_ROUTES:
+            name = route["destination"]
+            docs, cutoff = receipt(route, ROUTE_COMMITS[name], modules=name.startswith("core-"))
+            receipts[name] = docs
+            clearances[f"{name.upper().replace('-', '_')}_CLEARANCE"] = envelope(without_files(docs), cutoff)
+        result, catalog, files = self.install_catalog(
+            "native-routes", data_dev=envelope(data_docs, data_cutoff),
+            AWS_CLEARANCE="not an envelope", IAM_CORE_CLEARANCE="not an envelope", **clearances,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "combined\n")
+        self.assertEqual({name for name, row in catalog.items() if "approved" in row}, set(receipts))
+        for destination, docs in receipts.items():
+            preview = json.loads(docs["previews"])
+            row = catalog[destination]
+            self.assertEqual(row["approved"], {
+                "artifact_id": preview["artifact"], "commit": preview["git_sha"], "files": preview["files"],
+                "intake_sha256": digest(docs["clearances"]),
+            })
+            for kind, raw in docs.items():
+                self.assertEqual(files[kind, row["destination_id"]], raw)
+        self.assertEqual(len(files), 3 * len(receipts))
+
+    def test_the_combined_archive_must_match_its_pin_before_extraction(self):
+        docs, cutoff = receipt(deploy.NATIVE_ROUTES[0], ROUTE_COMMITS["finance"])
+        result, catalog, files = self.install_catalog(
+            "native-routes", wrong_pin=True, FINANCE_CLEARANCE=envelope(without_files(docs), cutoff),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("combined archive SHA-256 does not match its pin", result.stderr)
+        self.assertEqual(catalog, {})
+        self.assertEqual(files, {})
+
+    def test_wrong_and_modified_route_maps_cannot_match_the_approved_sha(self):
+        docs, cutoff = receipt(deploy.NATIVE_ROUTES[0], ROUTE_COMMITS["finance"])
+        for files in (file_map("platform-dev"), dict(file_map("finance"), **{"main.tf": "0" * 64})):
+            with self.subTest(files=files):
+                result, catalog, _ = self.install_catalog(
+                    "native-routes", route_files={"finance": files},
+                    FINANCE_CLEARANCE=envelope(without_files(docs), cutoff),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Evidence does not bind finance", result.stderr)
+                self.assertNotIn("approved", catalog["finance"])
+
+    def test_inline_approval_files_cannot_override_or_duplicate_the_archive(self):
+        docs, cutoff = receipt(deploy.NATIVE_ROUTES[0], ROUTE_COMMITS["finance"])
+        for files in (None, file_map("finance")):
+            with self.subTest(files=files):
+                approval = dict(json.loads(docs["previews"]), files=files)
+                result, catalog, _ = self.install_catalog(
+                    "native-routes", FINANCE_CLEARANCE=envelope(dict(docs, previews=document(approval)), cutoff),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("approval evidence must be one object without files", result.stderr)
+                self.assertNotIn("approved", catalog["finance"])
+
+    def test_new_route_evidence_cannot_repoint_or_extend_a_review(self):
+        routes = {route["destination"]: route for route in deploy.NATIVE_ROUTES}
+        finance, cutoff = receipt(routes["finance"], ROUTE_COMMITS["finance"])
+        wrong_route, wrong_route_cutoff = receipt(
+            dict(routes["finance"], destination_id=routes["core-dev"]["destination_id"]), ROUTE_COMMITS["finance"],
+        )
+        wrong_commit, wrong_cutoff = receipt(routes["finance"], "c" * 40)
+        docs = without_files(finance)
+        edited_preview = dict(json.loads(docs["previews"]), unreviewed=True)
+        cases = {
+            "other route": (without_files(wrong_route), wrong_route_cutoff),
+            "different checkout with coherent documents": (without_files(wrong_commit), wrong_cutoff),
+            "approval field added": (dict(docs, previews=document(edited_preview)), cutoff),
+            "rewritten review bytes": (dict(docs, **{"reader-reviews": docs["reader-reviews"].rstrip()}), cutoff),
+            "cutoff later than review": (docs, cutoff + 1),
+            "unrecognized envelope field": (dict(docs, path="../clearances"), cutoff),
+            "duplicate envelope field": (json.dumps(docs)[:-1] + ', "previews": ' + json.dumps(docs["previews"]) + "}", cutoff),
+        }
+        for reason, (documents, end) in cases.items():
+            with self.subTest(reason=reason):
+                result, catalog, _ = self.install_catalog("native-routes", FINANCE_CLEARANCE=envelope(documents, end))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any("approved" in row for row in catalog.values()))
+
+    def test_combined_worker_rejects_external_locator_and_unknown_route(self):
+        for clearances in ({"FINANCE_CLEARANCE": "s3://unreviewed/package"},
+                           {"DATA_PROD_CLEARANCE": "1800000000:YWJj"}):
+            with self.assertRaises(deploy.DeployError):
+                deploy.install_reader(self.task, "native-routes", "", clearances)
 
 
 class ForestPromotionTests(unittest.TestCase):

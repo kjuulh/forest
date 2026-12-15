@@ -23,7 +23,9 @@ pub fn reserved(name: &str) -> bool {
         "forest-stripe-es-",
         "forest-stripe-dk-",
         "forest-linear-agents-",
+        "forest-platform-dev-inputs-",
         "forest-core-dev-",
+        "forest-core-prod-",
         "forest-vercel-core-",
         "forest-algolia-core-",
     ]
@@ -53,6 +55,8 @@ struct Approval {
     plan_role_arns: Option<bootstrap::Roles>,
     bootstrap_outputs_sha256: Option<String>,
     inputs: HashMap<String, String>,
+    #[serde(default)]
+    core_public_inputs: BTreeMap<String, serde_json::Value>,
     engine: String,
     files: BTreeMap<String, String>,
     modules: Option<serde_json::Value>,
@@ -89,6 +93,7 @@ enum Input {
     Vercel,
     Algolia,
     CoreInputs,
+    PlatformInputs,
     Stripe(&'static str),
 }
 
@@ -143,8 +148,16 @@ impl Grant {
                 command.env("ALGOLIA_API_KEY", value);
             }
             Input::CoreInputs => {
-                core_dev::validate_inputs(value)?;
-                self.private_inputs(command, "core-dev", value.as_bytes())?;
+                if self.destination == core_dev::DESTINATION {
+                    core_dev::validate_inputs(value)?;
+                } else {
+                    expansion::validate_core_prod_inputs(value)?;
+                }
+                self.private_inputs(command, &self.destination, value.as_bytes())?;
+            }
+            Input::PlatformInputs => {
+                expansion::validate_platform_dev_inputs(value)?;
+                self.private_inputs(command, &self.destination, value.as_bytes())?;
             }
             Input::Stripe(variable) => {
                 self.private_inputs(
@@ -227,6 +240,11 @@ impl Approval {
         if self.destination == core_dev::DESTINATION {
             return core_dev::input(name);
         }
+        if self.expansion_account().is_some() {
+            return expansion::grants(&self.destination, &self.environment)?
+                .iter()
+                .find_map(|&(allowed, input)| (allowed == name).then_some(input));
+        }
         let plan = name.strip_suffix("-plan");
         let kind = plan
             .unwrap_or(name)
@@ -247,10 +265,63 @@ impl Approval {
         }
     }
 
+    fn expansion_account(&self) -> Option<&'static str> {
+        match self.destination.as_str() {
+            "finance" => Some("811822680778"),
+            "platform-dev" => Some("618060699933"),
+            "platform-prod" => Some("462774209206"),
+            "core-prod" => Some("189949407637"),
+            _ => None,
+        }
+    }
+
+    fn check_expansion(&self) -> anyhow::Result<()> {
+        let Some(account) = self.expansion_account() else {
+            return Ok(());
+        };
+        let grants = expansion::grants(&self.destination, &self.environment)
+            .context("unapproved native preview environment")?;
+        ensure!(
+            self.organisation == "understory"
+                && account == self.account_id
+                && self.versions.len() == grants.len()
+                && grants
+                    .iter()
+                    .all(|(name, _)| self.versions.contains_key(*name)),
+            "native preview requires its account and exact plan grants"
+        );
+        ensure!(
+            self.inputs.keys().all(|key| !matches!(
+                key.as_str(),
+                "linear_agent_oauth_credentials"
+                    | "incident_io_endpoint"
+                    | "CLOUDFLARE_API_TOKEN"
+                    | "cloudflare_api_token"
+                    | "cloudflare_token"
+            )),
+            "private preview inputs cannot come from destination metadata"
+        );
+        if self.destination == "core-prod" {
+            core_dev::check_private_metadata(self)?;
+            ensure!(
+                !self.inputs.contains_key("manage_upstash")
+                    && self
+                        .inputs
+                        .get("ALGOLIA_APP_ID")
+                        .is_some_and(|id| !id.trim().is_empty())
+                    && !self.changes.keys().any(|addr| core_dev::skipped(addr)),
+                "Core prod requires its public app ID and unmanaged Upstash"
+            );
+        }
+        Ok(())
+    }
+
     fn check_policy(&self) -> anyhow::Result<()> {
         if self.destination == core_dev::DESTINATION {
             core_dev::check(self)?;
         }
+        self.check_expansion()?;
+        core_dev::check_public_projection(self)?;
         ensure!(
             self.state_version > 0
                 && self.reader_review_sha256.len() == 64
@@ -293,7 +364,7 @@ impl Approval {
 
     fn plan_inputs(&self, command: &mut Command) {
         for (name, value) in &self.inputs {
-            if self.destination == core_dev::DESTINATION && name == "ALGOLIA_APP_ID" {
+            if core_destination(&self.destination) && name == "ALGOLIA_APP_ID" {
                 command.env("ALGOLIA_APP_ID", value);
             } else {
                 command.env(format!("TF_VAR_{name}"), value);
@@ -323,9 +394,14 @@ impl Approval {
 mod activation;
 mod bootstrap;
 mod core_dev;
+mod expansion;
 pub mod hubspot;
 mod inventory;
 mod worker;
+
+fn core_destination(destination: &str) -> bool {
+    matches!(destination, core_dev::DESTINATION | "core-prod")
+}
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -395,7 +471,10 @@ impl Preview {
             super::module_mirror::stage_modules(&work.path().join("source"), mirror.as_ref())?;
             ensure!(chrono::Utc::now() < expiry, "preview clearance expired");
             for grant in &mut grants {
-                if matches!(grant.input, Input::Stripe(_) | Input::CoreInputs) {
+                if matches!(
+                    grant.input,
+                    Input::Stripe(_) | Input::CoreInputs | Input::PlatformInputs
+                ) {
                     grant.workspace = Arc::downgrade(&work);
                 }
             }
@@ -423,7 +502,7 @@ impl Preview {
 
     pub fn stage_snapshot(&self, state_id: &str, state: &str) -> anyhow::Result<()> {
         self.check_snapshot(state_id, state)?;
-        if self.approval.destination == core_dev::DESTINATION {
+        if core_destination(&self.approval.destination) {
             core_dev::check_seed(state)?;
         }
         worker::private_file(
@@ -464,6 +543,14 @@ impl Preview {
             "-lock=false",
             "-out=../review.tfplan",
         ]);
+        if !self.approval.core_public_inputs.is_empty() {
+            let path = "inputs/core-public.tfvars.json";
+            worker::private_file(
+                &self.work.path().join(path),
+                &serde_json::to_vec(&self.approval.core_public_inputs)?,
+            )?;
+            cmd.arg(format!("-var-file=../{path}"));
+        }
         Ok(cmd)
     }
 
@@ -510,6 +597,7 @@ mod tests {
             state_id: "dev.example".into(),
             state_sha256: digest(b"reviewed"),
             inputs: HashMap::from([("aws_account_id".into(), "123456789012".into())]),
+            core_public_inputs: BTreeMap::new(),
             engine: "pinned".into(),
             files: BTreeMap::new(),
             modules: None,
@@ -720,6 +808,86 @@ output "snapshot" { value = "reviewed" }
             plan["resource_changes"][1]["address"] = json!(name);
             assert!(a.compare(plan.to_string().as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn only_platform_may_add_the_two_tunnel_outputs_without_changing_resource_actions() {
+        let mut a = approval();
+        let mut plan = report();
+        let outputs = json!({
+            "tunnel_auth_host": {"actions": ["create"], "after": "private-host"},
+            "tunnel_domain": {"actions": ["create"], "after": "private-domain"},
+            "existing": {"actions": ["no-op"]}
+        });
+        plan["output_changes"] = outputs.clone();
+        assert!(a.compare(plan.to_string().as_bytes()).is_err());
+        for platform in ["platform-dev", "platform-prod"] {
+            a.destination = platform.into();
+            let result = a.compare(plan.to_string().as_bytes()).unwrap();
+            assert!(!result.contains("private-"));
+        }
+        for changed_outputs in [
+            json!({"tunnel_domain": {"actions": ["create"]}}),
+            json!({
+                "tunnel_auth_host": {"actions": ["create"]},
+                "tunnel_domain": {"actions": ["update"]}
+            }),
+            json!({
+                "tunnel_auth_host": {"actions": ["create"]},
+                "tunnel_domain": {"actions": ["create"]},
+                "extra": {"actions": ["create"]}
+            }),
+        ] {
+            plan["output_changes"] = changed_outputs;
+            assert!(a.compare(plan.to_string().as_bytes()).is_err());
+        }
+        plan["output_changes"] = outputs;
+        plan["resource_changes"][0]["change"]["actions"] = json!(["delete"]);
+        assert!(a.compare(plan.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn expanded_reader_requires_own_account_and_exact_grants() {
+        for (destination, environment, account) in [
+            ("finance", "finance", "811822680778"),
+            ("platform-dev", "dev", "618060699933"),
+            ("platform-prod", "prod", "462774209206"),
+            ("core-prod", "prod", "189949407637"),
+        ] {
+            let mut a = approval();
+            a.organisation = "understory".into();
+            a.destination = destination.into();
+            a.environment = environment.into();
+            a.account_id = account.into();
+            a.project_id = Uuid::from_u128(17);
+            a.inputs.insert("aws_account_id".into(), account.into());
+            if destination == "core-prod" {
+                a.inputs
+                    .insert("ALGOLIA_APP_ID".into(), "public-app".into());
+            }
+            a.versions = expansion::grants(destination, environment)
+                .unwrap()
+                .iter()
+                .map(|(name, _)| ((*name).into(), 1))
+                .collect();
+            a.check_policy().unwrap();
+
+            for key in ["linear_agent_oauth_credentials", "incident_io_endpoint"] {
+                a.inputs.insert(key.into(), "private-value".into());
+                assert!(a.check_policy().is_err());
+                a.inputs.remove(key);
+            }
+            a.account_id = "000000000000".into();
+            assert!(a.check_policy().is_err());
+            a.account_id = account.into();
+            a.environment = "another-environment".into();
+            assert!(a.check_policy().is_err());
+            a.environment = environment.into();
+            a.versions.pop_last();
+            assert!(a.check_policy().is_err());
+        }
+        assert!(reserved("forest-platform-dev-inputs-plan"));
+        assert!(reserved("forest-core-prod-inputs-plan"));
     }
 
     #[test]

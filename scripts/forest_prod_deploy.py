@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import posixpath
 import re
 import subprocess
 import time
@@ -143,8 +144,8 @@ def ready(url):
     return result.returncode == 0 and result.stdout == "200"
 
 
-# Reservations have no release authority. Each time-limited operator bundle
-# can add one intake receipt, not choose a different target.
+# Reservations have no release authority. A time-limited operator envelope can
+# add an intake receipt for its own route, not choose a different target.
 DATA_DEV = {
     "organisation": "understory", "project": "infrastructure-data",
     "project_id": "948669f1-de1a-4ace-ad32-7a91284a3101",
@@ -172,14 +173,49 @@ IAM_CORE = {
     "destination": "iam-core", "destination_id": "01a27b17-c383-7e03-8eeb-de8e581bb555",
     "pipeline_id": "c7e17ad3-452e-4193-aabd-fec1b2b1160d",
 }
+
+PLATFORM = ("infrastructure-platform", "7b0e8eb8-930b-4628-83e7-9d35824f5fec")
+CORE = ("infrastructure-core", "78682c1a-f006-43c4-94e3-aefb49e1e865")
+FINANCE = ("infrastructure-finance", "d79467b6-d74b-405b-8a2f-ff1e8610b132")
+DEV = ("dev", "4b2f8ef0-a9ae-4d71-9b72-10ac2befe857")
+PROD = ("prod", "95ad1687-0a7b-47e0-9301-d78df5d637f2")
+FINANCE_ENV = ("finance", "58a01cc5-556b-4196-8629-49d718a67286")
+
+
+def native_route(project, environment, destination, destination_id, pipeline_id, *, branch=None):
+    project, project_id = project
+    environment, environment_id = environment
+    return {
+        "organisation": "understory", "project": project, "project_id": project_id,
+        "repository": f"https://github.com/understory-io/{project}",
+        "git_ref": f"refs/heads/{branch or environment}",
+        "environment": environment, "environment_id": environment_id,
+        "destination": destination, "destination_id": destination_id, "pipeline_id": pipeline_id,
+    }
+
+
+NATIVE_ROUTES = (
+    native_route(FINANCE, FINANCE_ENV, "finance", "01a27951-c4ae-7900-9edf-006ad606e41f",
+                 "80ea45fa-6676-4415-af59-338377f2810b", branch="main"),
+    native_route(PLATFORM, DEV, "platform-dev", "01a27951-c4a8-79b2-b997-98707bb400d1",
+                 "a99abce3-5c93-4a28-8f40-ea8d25aada32"),
+    native_route(PLATFORM, PROD, "platform-prod", "01a27951-c4a9-7982-8253-26c8229cdb0a",
+                 "979dc457-b39c-46ce-b668-f1c1f0f03c35"),
+    native_route(CORE, DEV, "core-dev", "01a27b13-c0df-7b40-b71d-b76133a3651f",
+                 "b325fc05-970e-4ac1-912b-c9e5c987323a"),
+    native_route(CORE, PROD, "core-prod", "01a27b1c-9023-7532-b4f8-7691637baca1",
+                 "aba88196-21b4-4940-82d0-9004c728bced"),
+)
 READER = "forest-native-init"
 INSTALL = ["/usr/bin/timeout", "--kill-after=3", "100", "/usr/local/bin/install-native-reader"]
+INSTALL_COMBINED = [*INSTALL[:2], "115", INSTALL[-1]]
 ROOT = "/usr/local/share/forest"
 MOUNTS = ("providers", "git-modules", "routes", "previews", "reader-reviews", "clearances")
+NEW_CLEARANCES = tuple(f"{r['destination'].upper().replace('-', '_')}_CLEARANCE" for r in NATIVE_ROUTES)
 
 
-def install_reader(task, mode, clearance, *, aws_clearance="", iam_core_clearance=""):
-    if task["family"] != "forest" or mode not in ("", "data-dev", "bootstrap"):
+def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearance="", iam_core_clearance=""):
+    if task["family"] != "forest" or mode not in ("", "data-dev", "bootstrap", "native-routes"):
         raise DeployError("Invalid Forest prod reader configuration")
     server, = (c for c in task["containerDefinitions"] if c["name"] == "forest")
     # Start from Terraform's shape, even when the latest revision came from CI.
@@ -191,11 +227,18 @@ def install_reader(task, mode, clearance, *, aws_clearance="", iam_core_clearanc
     if mode == "bootstrap":
         routes.extend((AWS, IAM_CORE))
         controls.update(AWS_CLEARANCE=aws_clearance, IAM_CORE_CLEARANCE=iam_core_clearance)
-    # Share the previous evidence budget; the ECS limit covers the entire task.
-    if sum(map(len, controls.values())) > 24576:
-        raise DeployError("Native evidence exceeds the combined 24 KiB limit")
+    elif mode == "native-routes":
+        routes.extend(NATIVE_ROUTES)
+        native_clearances = native_clearances or {}
+        if any(name not in NEW_CLEARANCES for name in native_clearances):
+            raise DeployError("Unknown native reader evidence binding")
+        controls.update((name, native_clearances.get(name, "")) for name in NEW_CLEARANCES)
+    # The ECS task definition limit also covers the server and sidecar settings.
+    budget_kib = 48 if mode == "native-routes" else 24
+    if sum(map(len, controls.values())) > budget_kib * 1024:
+        raise DeployError(f"Native evidence exceeds the combined {budget_kib} KiB limit")
     for name, value in controls.items():
-        if value and not re.fullmatch(r"[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}", value):
+        if value and (len(value) > 24 * 1024 or not re.fullmatch(r"[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}", value)):
             raise DeployError(f"Invalid {name} evidence envelope")
     settings = {e["name"]: e["value"] for e in server["environment"]}
     if not pinned_image(server["image"]) or settings.get("S3_BUCKET") != "understory-forest-blobs-production":
@@ -206,11 +249,12 @@ def install_reader(task, mode, clearance, *, aws_clearance="", iam_core_clearanc
 
     volumes = task.setdefault("volumes", [])
     mounts = server.setdefault("mountPoints", [])
-    paths = {f"{ROOT}/{directory}" for directory in MOUNTS}
+    paths = {f"{ROOT}/{directory}/" for directory in MOUNTS}
+    mounted = {posixpath.normpath(m["containerPath"]).rstrip("/") + "/" for m in mounts}
     names = {f"native-{d}" for d in MOUNTS}
     if (any(e["name"] == "FOREST_NATIVE_ROUTES" for e in server["environment"])
             or any(v["name"] in names for v in volumes)
-            or any(m["containerPath"] in paths | {ROOT} for m in mounts)
+            or any(path.startswith(m) or m.startswith(path) for m in mounted for path in paths)
             or any(m["sourceVolume"] in names for c in task["containerDefinitions"]
                    for m in c.get("mountPoints", []))):
         raise DeployError("Existing native worker configuration conflicts with the reader")
@@ -218,7 +262,8 @@ def install_reader(task, mode, clearance, *, aws_clearance="", iam_core_clearanc
     init = {
         "name": READER, "image": server["image"], "essential": False,
         "repositoryCredentials": server["repositoryCredentials"],
-        "entryPoint": INSTALL, "user": "0:0", "startTimeout": 120,
+        "entryPoint": INSTALL_COMBINED if mode == "native-routes" else INSTALL,
+        "user": "0:0", "startTimeout": 120,
         "readonlyRootFilesystem": True, "linuxParameters": {"capabilities": {"drop": ["ALL"]}},
         "secrets": bindings, "mountPoints": [],
         "environment": [
@@ -226,6 +271,8 @@ def install_reader(task, mode, clearance, *, aws_clearance="", iam_core_clearanc
             *({"name": name, "value": value} for name, value in controls.items()),
         ],
     }
+    if mode == "native-routes":
+        init["environment"].append({"name": "NATIVE_WORKER", "value": mode})
     for directory in MOUNTS:
         name = f"native-{directory}"
         volumes.append({"name": name})
@@ -241,7 +288,7 @@ def remove_reader(task, server):
     if init is None:
         return
     names = {f"native-{d}" for d in MOUNTS}
-    if (init.get("entryPoint") != INSTALL
+    if (init.get("entryPoint") not in (INSTALL, INSTALL_COMBINED)
             or {m["sourceVolume"] for m in init["mountPoints"]} != names
             or any(v.get("efsVolumeConfiguration") or v.get("configuredAtLaunch")
                    for v in task["volumes"] if v["name"] in names)
@@ -410,11 +457,14 @@ def main():
     args = parser.parse_args()
     if args.mode == "install-reader":
         task = json.loads(args.definition.read_text())
-        install_reader(
-            task, os.environ.get("NATIVE_WORKER", ""), os.environ.get("DATA_DEV_CLEARANCE", ""),
-            aws_clearance=os.environ.get("AWS_CLEARANCE", ""),
-            iam_core_clearance=os.environ.get("IAM_CORE_CLEARANCE", ""),
-        )
+        mode = os.environ.get("NATIVE_WORKER", "")
+        options = {}
+        if mode == "bootstrap":
+            options.update(aws_clearance=os.environ.get("AWS_CLEARANCE", ""),
+                           iam_core_clearance=os.environ.get("IAM_CORE_CLEARANCE", ""))
+        elif mode == "native-routes":
+            options["native_clearances"] = {name: os.environ.get(name, "") for name in NEW_CLEARANCES}
+        install_reader(task, mode, os.environ.get("DATA_DEV_CLEARANCE", ""), **options)
         definition = json.dumps(task, separators=(",", ":"))
         if len(definition) > 65536:
             raise DeployError("Forest task definition exceeds the ECS 64 KiB limit")

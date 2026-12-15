@@ -271,6 +271,7 @@ impl Route {
     fn check_plaintext_pilot(&self) -> Result<()> {
         let (project, environment, branch) = match self.destination.as_str() {
             "core-dev" => ("infrastructure-core", "dev", "dev"),
+            "core-prod" => ("infrastructure-core", "prod", "prod"),
             "data-dev" => ("infrastructure-data", "data-dev", "data-dev"),
             "data-prod" => ("infrastructure-data", "data", "data"),
             "platform-dev" => ("infrastructure-platform", "dev", "dev"),

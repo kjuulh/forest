@@ -108,7 +108,7 @@ impl Approval {
     ) -> anyhow::Result<&'static str> {
         let Some(root) = Root::named(&self.destination) else {
             ensure!(
-                changes.values().all(|c| c.actions == ["no-op"]),
+                self.outputs_match(changes),
                 "unexpected preview output change"
             );
             return Ok("");
@@ -151,11 +151,11 @@ impl Approval {
                 && report.checks.iter().all(|c| c.status == "pass"),
             "unsupported, failed or incomplete preview"
         );
-        let core_dev = self.destination == super::core_dev::DESTINATION;
+        let core = super::core_destination(&self.destination);
         let mut changes = BTreeMap::new();
         for row in report.resource_changes {
             ensure!(
-                !core_dev || !super::core_dev::skipped(&row.address),
+                !core || !super::core_dev::skipped(&row.address),
                 "Core preview contains an accepted unmanaged address"
             );
             ensure!(
@@ -199,7 +199,7 @@ impl Approval {
                 && changes == self.changes,
             "refresh differs from approved inventory or changes; no deployable plan was saved"
         );
-        let skipped = if core_dev {
+        let skipped = if core {
             " 6 accepted skips (2 Upstash databases, 4 Vercel variables; not imported)."
         } else {
             ""
@@ -208,5 +208,23 @@ impl Approval {
             "Preview only: {managed} managed; approved inventory and actions matched.{skipped}{outputs} No saved plan.\n{}",
             serde_json::to_string(&self.changes)?
         ))
+    }
+
+    fn outputs_match(&self, outputs: &BTreeMap<String, Change>) -> bool {
+        let platform = matches!(self.destination.as_str(), "platform-dev" | "platform-prod");
+        let tunnels = ["tunnel_auth_host", "tunnel_domain"];
+        // The two Platform outputs are a parity-only exception. Never accept
+        // changes to resources on that basis; the exact resource map is checked above.
+        if platform && !tunnels.iter().all(|name| outputs.contains_key(*name)) {
+            return false;
+        }
+        outputs.iter().all(|(name, change)| {
+            change.importing.is_none()
+                && if platform && tunnels.contains(&name.as_str()) {
+                    change.actions == ["create"]
+                } else {
+                    change.actions == ["no-op"]
+                }
+        })
     }
 }

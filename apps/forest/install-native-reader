@@ -5,17 +5,35 @@ set -euo pipefail
 export LC_ALL=C
 
 fetch_mirrors() {
-    # One reviewed object. No endpoint, path or credentials from the project,
+    # Reviewed objects only. No endpoint, path or credentials from the project,
     # command line or clearance. Never follow redirects or log response bodies.
     local pin=d82ed3b5b7caad820c8f619c65d5dcf41a68eb3db83c7961665ffa072004d460
+    local max_time=65 max_size=536870912
+    if [[ $1 == combined ]]; then
+        pin=46f1d7654d3356859117c7b19853a7827f0c4eebbfbacbd23df29418a429bc08
+        max_time=82 max_size=805306368
+    fi
     printf 'user = "%s:%s"\n' "$S3_ACCESS_KEY" "$S3_SECRET_KEY" |
         env -u S3_ACCESS_KEY -u S3_SECRET_KEY curl -q --config - --fail --silent --show-error \
-            --aws-sigv4 aws:amz:eu-west-1:s3 --connect-timeout 5 --max-time 65 \
-            --max-filesize 536870912 --output routes/package.tgz \
+            --aws-sigv4 aws:amz:eu-west-1:s3 --connect-timeout 5 --max-time "$max_time" \
+            --max-filesize "$max_size" --output routes/package.tgz \
             "https://understory-forest-blobs-production.s3.eu-west-1.amazonaws.com/native-operator/sha256/$pin.tar.gz"
     unset S3_ACCESS_KEY S3_SECRET_KEY
-    printf '%s  routes/package.tgz\n' "$pin" | sha256sum --check --status
-    tar --no-same-owner --no-overwrite-dir -xzf routes/package.tgz providers git-modules
+    unpack_mirrors "$1" "$pin"
+}
+
+unpack_mirrors() {
+    if ! printf '%s  routes/package.tgz\n' "$2" | sha256sum --check --status; then
+        echo "Native reader $1 archive SHA-256 does not match its pin" >&2
+        return 1
+    fi
+    local -a members=(providers git-modules)
+    if [[ $1 == combined ]]; then
+        # The root filesystem is read-only. Stage the maps in the routes
+        # volume in the same tar pass and remove them before the server starts.
+        members+=(-C routes route-files)
+    fi
+    tar --no-same-owner --no-overwrite-dir -xzf routes/package.tgz "${members[@]}"
     rm routes/package.tgz
 }
 
@@ -39,8 +57,24 @@ check_mirrors() {
     check_provider cloudflare/cloudflare/5.29.0 kq/wD48tBtyPJFzIOErwAadH5JE3xe26T4/iY32mnTk=
     check_provider hashicorp/aws/6.74.0 1HuvC1vjUgpx9ofCPtFnlXeYnFbcG0YZyQUEI+0QOgI=
     check_provider hashicorp/random/3.9.1 CEQeHfnUDB3uqAkKoEWfWgbj+kpoQHgcuPbAjPzbh+U=
-    check_provider hashicorp/tls/4.4.2 r5T9KTzVJrlZ2eaS25jj1u1uLNxTgHvlhaMZ87jYAcM=
     check_provider stripe/stripe/0.3.0 DsrJAwXo+L9jSq56d8Bxt4ucj6xLVP/68PvZQrt6uyA=
+    if [[ $1 == combined ]]; then
+        check_provider cloudflare/cloudflare/5.30.0 NxMn7OFjTtzHfywm9ApG7ihXGUWTvHyYUlE7TfSDHbs=
+        check_provider hashicorp/aws/6.70.0 YwOjwe/o7JFnVz9H/xyAEEgHMVCYFtuX0/97iYAZmsc=
+        check_provider hashicorp/aws/6.75.0 YzLkvWVwgzinzP1JNQbtX53vrwAwPlE1sbkaqBDNJLI=
+        check_provider hashicorp/random/3.9.0 8EQU5KSxezcjo/phRSe69rDOI0lk4pSaggj7FsskYp8=
+        check_provider k-yomo/algolia/0.7.1 bvefzjZtp3dU4BTD08Ki1CeuA38+tgUs87WftgVi6/0=
+        check_provider vercel/vercel/5.27.1 Lk/dZlwhK/tQlmv7qx3tC+KLUANJnAkcKzliXEqUzOo=
+    else
+        # The bootstrap-only provider is not in the combined archive.
+        check_provider hashicorp/tls/4.4.2 r5T9KTzVJrlZ2eaS25jj1u1uLNxTgHvlhaMZ87jYAcM=
+    fi
+}
+
+install_mirrors() {
+    fetch_mirrors "$1"
+    chmod -R a-w providers git-modules
+    check_mirrors "$1"
 }
 
 install_clearance() {
@@ -116,12 +150,141 @@ install_routes() {
     install_clearance iam-core 37cf68f2d0d94ac06d1ec67882d6627abe80e1d2 "${IAM_CORE_CLEARANCE:-}"
 }
 
+install_native_clearance() {
+    local destination=$1 commit=$2 envelope=$3 now=$4
+    local cutoff=${envelope%%:*} id dir preview review clearance
+    id=$(jq -er --arg destination "$destination" '
+        map(select(.destination == $destination)) | select(length == 1) |
+        .[0].destination_id | select(test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"))
+    ' routes/catalog.json)
+    # Bound the envelope before jq parses it.
+    printf '%s' "${envelope#*:}" | base64 -d | gzip -dc | head -c 131073 > routes/evidence
+    [[ $(stat -c %s routes/evidence) -le 131072 ]]
+    # Streaming also rejects duplicate envelope keys that the object parser
+    # would silently collapse.
+    jq -en --stream-errors '
+        [inputs] as $tokens |
+        ($tokens | length) == 4 and
+        ([$tokens[] | select(length == 2 and
+            (.[0] | type == "array" and length == 1) and
+            (.[1] | type == "string" and length > 0)) | .[0][0]] | sort)
+        == ["clearances", "previews", "reader-reviews"]
+    ' routes/evidence >/dev/null || {
+        echo "Invalid evidence documents for $destination" >&2
+        return 1
+    }
+    # Only the allowlisted destination selects a map from the pinned archive.
+    # The reviewed approval hashes canonical jq output without a final LF.
+    jq -erj '.previews' routes/evidence |
+        jq -cSej --slurp --slurpfile files "routes/route-files/$destination.json" '
+            if length == 1 and (.[0] | type == "object" and (has("files") | not))
+            then .[0] | .files = $files[0]
+            else error("approval evidence must be one object without files")
+            end
+        ' > "previews/$id.json"
+    for dir in reader-reviews clearances; do
+        jq -erj --arg dir "$dir" '.[$dir]' routes/evidence > "$dir/$id.json"
+    done
+    rm routes/evidence
+    preview=$(sha256sum "previews/$id.json" | cut -d' ' -f1)
+    review=$(sha256sum "reader-reviews/$id.json" | cut -d' ' -f1)
+    clearance=$(sha256sum "clearances/$id.json" | cut -d' ' -f1)
+    jq -e --arg destination "$destination" --arg commit "$commit" \
+        --argjson cutoff "$cutoff" --argjson now "$now" \
+        --arg ph "$preview" --arg rh "$review" --arg ch "$clearance" \
+        --slurpfile preview "previews/$id.json" --slurpfile review "reader-reviews/$id.json" \
+        --slurpfile clearance "clearances/$id.json" '
+        def binding: {organisation, project_id, destination_id, destination, environment};
+        def build: {artifact, git_sha, versions};
+        def second: fromdateiso8601;
+        . as $routes |
+        (map(select(.destination == $destination)) | .[0] | binding) as $route |
+        $preview[0] as $p | $review[0] as $r | $clearance[0] as $c |
+        ($r.reviewed_at | second) as $reviewed | ($c.issued_at | second) as $issued |
+        ($r.expires_at | second) as $review_end | ($c.expires_at | second) as $clearance_end |
+        $c.offline_mirror_exception as $exception |
+        (if $p.modules == null then
+            if $exception == null then $clearance_end else error("unexpected module exception") end
+        else
+            ($exception.expires_at | second) as $until |
+            if $exception.decision == "#476" and $exception.artifact == $p.artifact
+                and $exception.git_sha == $p.git_sha and $until <= $clearance_end
+            then $until else error("bad module exception") end
+        end) as $module_end |
+        if ([$preview, $review, $clearance] | all(.[]; length == 1))
+            and ($p | binding) == $route and ($r | binding) == $route
+            and $p.git_sha == $commit and ($p | build) == ($r | build)
+            and $c.versions == $p.versions
+            and $c.approval_sha256 == $ph and $c.reader_review_sha256 == $rh and $p.reader_review_sha256 == $rh
+            and $reviewed <= $issued and $issued <= $now
+            and $review_end - $reviewed <= 86400 and $clearance_end - $issued <= 86400
+            and ([$review_end, $clearance_end, $module_end] | min) == $cutoff
+            and ($p.artifact | test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"))
+            and ($p.files[".terraform.lock.hcl"] | test("^[a-f0-9]{64}$"))
+            and ($p.files["forest/config.json"] | test("^[a-f0-9]{64}$"))
+        then $routes | map(if .destination == $destination then .approved = {
+            artifact_id: $p.artifact, commit: $p.git_sha, files: $p.files, intake_sha256: $ch
+        } else . end)
+        else error("evidence does not bind this route, source or time window") end
+    ' routes/catalog.json > routes/active.json 2>/dev/null || {
+        echo "Evidence does not bind $destination, its reviewed source or its expiry" >&2
+        return 1
+    }
+    mv routes/active.json routes/catalog.json
+}
+
+install_native_routes() {
+    local mirror=data-dev now=$EPOCHSECONDS binding destination commit name envelope cutoff
+    local -a active=()
+    # Select the one archive before fetching; expired envelopes leave
+    # their routes reserved without requiring the larger combined one.
+    for binding in \
+        'finance 985052f9249de3c34b6581cfd0cc2ae58ecfebd5 FINANCE_CLEARANCE' \
+        'platform-dev 428662d57d13757d04f7cad51338595d930b1d4a PLATFORM_DEV_CLEARANCE' \
+        'platform-prod 32873796ca0676cb53f4d811b4d4f6b7872833f0 PLATFORM_PROD_CLEARANCE' \
+        'core-dev 9a122349c05329660435822e623885a37fabc9bd CORE_DEV_CLEARANCE' \
+        'core-prod 82998d1e1a1e3427b77a06cd9105a972660a785a CORE_PROD_CLEARANCE'; do
+        read -r destination commit name <<< "$binding"
+        envelope=${!name:-}
+        [[ -n $envelope ]] || continue
+        if [[ ! $envelope =~ ^[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}$ ]]; then
+            echo "Invalid evidence envelope for $destination" >&2
+            return 1
+        fi
+        cutoff=${envelope%%:*}
+        (( cutoff > now + 120 )) || continue
+        active+=("$binding")
+        mirror=combined
+    done
+    install_mirrors "$mirror"
+
+    # Reservations survive absence and expiry of the operator's evidence.
+    printf '%s\n' "$RESERVED_ROUTES" > routes/catalog.json
+    install_clearance data-dev "" "${DATA_DEV_CLEARANCE:-}"
+    for binding in "${active[@]}"; do
+        read -r destination commit name <<< "$binding"
+        install_native_clearance "$destination" "$commit" "${!name}" "$now"
+    done
+    if [[ $mirror == combined ]]; then
+        chmod u+w routes/route-files
+        rm -rf routes/route-files
+    fi
+}
+
+install_reader() {
+    case ${NATIVE_WORKER:-} in
+        native-routes) install_native_routes ;;
+        '')
+            install_mirrors data-dev
+            install_routes ;;
+        *) return 1 ;;
+    esac
+    chmod -R a-w routes previews reader-reviews clearances
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     umask 022
     cd /native
-    fetch_mirrors
-    chmod -R a-w providers git-modules
-    check_mirrors
-    install_routes
-    chmod -R a-w routes previews reader-reviews clearances
+    export -n S3_ACCESS_KEY S3_SECRET_KEY
+    install_reader
 fi

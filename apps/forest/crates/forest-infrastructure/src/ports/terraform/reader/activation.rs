@@ -114,13 +114,16 @@ impl Evidence {
                 && self.vendor_permissions.iter().all(|(name, permissions)| {
                     self.versions.contains_key(name)
                         && match approval.input(name) {
-                            // Only the two Core dev plan grants have this exception.
+                            // Only the exact Core vendor grants may use independently reviewed write-capable credentials.
                             Some(Input::Vercel | Input::Algolia) => {
                                 permissions == "write-capable-accepted"
                             }
-                            Some(Input::Cloudflare | Input::Stripe(_) | Input::CoreInputs) => {
-                                permissions == "read-only"
-                            }
+                            Some(
+                                Input::Cloudflare
+                                | Input::Stripe(_)
+                                | Input::CoreInputs
+                                | Input::PlatformInputs,
+                            ) => permissions == "read-only",
                             Some(Input::Aws) | None => false,
                         }
                 }),

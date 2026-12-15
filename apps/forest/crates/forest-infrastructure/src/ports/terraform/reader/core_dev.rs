@@ -70,6 +70,10 @@ pub(super) fn check(a: &Approval) -> anyhow::Result<()> {
             && !a.changes.keys().any(|addr| skipped(addr)),
         "Core dev requires the approved account, all four reader grants and unmanaged Upstash"
     );
+    check_private_metadata(a)
+}
+
+pub(super) fn check_private_metadata(a: &Approval) -> anyhow::Result<()> {
     ensure!(
         a.inputs.keys().all(|k| !matches!(
             k.as_str(),
@@ -77,6 +81,7 @@ pub(super) fn check(a: &Approval) -> anyhow::Result<()> {
                 | "linear_api_key"
                 | "linear_webhook_secret"
                 | "restore_data_dev_gateway_keys"
+                | "incident_io_endpoint"
                 | "vercel_api_token"
                 | "VERCEL_API_TOKEN"
                 | "algolia_api_key"
@@ -87,6 +92,85 @@ pub(super) fn check(a: &Approval) -> anyhow::Result<()> {
         "Core private inputs cannot come from destination metadata"
     );
     Ok(())
+}
+
+/// The immutable approval pins these non-secret inputs separately from the
+/// exact live route metadata. Do not allow this file to override metadata,
+/// inject provider credentials, or change another root's variables.
+pub(super) fn check_public_projection(a: &Approval) -> anyhow::Result<()> {
+    ensure!(
+        a.core_public_inputs.is_empty() || super::core_destination(&a.destination),
+        "only Core accepts a separate public input projection"
+    );
+    for (name, value) in &a.core_public_inputs {
+        ensure!(
+            !a.inputs.contains_key(name)
+                && match name.as_str() {
+                    "create_e2e_ec2_role" | "create_e2e_log_group" | "create_github_e2e_role" =>
+                        value.is_boolean(),
+                    "e2e_log_retention_days" => value.as_u64().is_some(),
+                    "domain_prefix"
+                    | "e2e_organization_id"
+                    | "google_oauth_client_id"
+                    | "restore_backup_vault_arn"
+                    | "restore_github_artifacts_user_arn"
+                    | "restore_github_oidc_provider_dev_arn"
+                    | "restore_github_oidc_provider_prod_arn" => value.is_string(),
+                    "vercel_backoffice_custom_environment" =>
+                        a.destination == DESTINATION && value.is_string(),
+                    "stripe_accounts" => string_list(value),
+                    "allowed_notification_email_domains" | "s3_cors_allowed_origins" =>
+                        a.destination == DESTINATION && string_list(value),
+                    "restore_ecr_repository_urls" => value
+                        .as_object()
+                        .is_some_and(|map| map.values().all(serde_json::Value::is_string)),
+                    "restore_vercel_projects" => value.as_object().is_some_and(|map| map
+                        .values()
+                        .all(|entry| {
+                            entry.as_object().is_some_and(|fields| {
+                                fields.len() == 1
+                                    && fields.get("id").is_some_and(serde_json::Value::is_string)
+                            })
+                        })),
+                    "secret_payload_versions" => value.as_object().is_some_and(|map| {
+                        map.len() == 5
+                            && [
+                                "api_tracking_data_gateway",
+                                "e2e_credentials",
+                                "hubspot_linear_sync",
+                                "product_insights",
+                                "understory_agent_gateway",
+                            ]
+                            .iter()
+                            .all(|key| {
+                                map.get(*key)
+                                    .and_then(serde_json::Value::as_u64)
+                                    .is_some_and(|n| n > 0)
+                            })
+                    }),
+                    "slack" => value.as_object().is_some_and(|map| {
+                        map.len() == 4
+                            && [
+                                "alarm_p1_channel_id",
+                                "alarm_p2_channel_id",
+                                "alarm_understory_developer_platform_channel_id",
+                                "workspace_name",
+                            ]
+                            .iter()
+                            .all(|key| map.get(*key).is_some_and(serde_json::Value::is_string))
+                    }),
+                    _ => false,
+                },
+            "unapproved Core public input projection"
+        );
+    }
+    Ok(())
+}
+
+fn string_list(value: &serde_json::Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|values| values.iter().all(serde_json::Value::is_string))
 }
 
 // Only the approved application variables may enter this file.
@@ -159,6 +243,36 @@ mod tests {
         .map(|name| (name.into(), 1))
         .collect();
         a
+    }
+
+    #[test]
+    fn core_public_projection_cannot_override_metadata_or_deliver_private_inputs() {
+        let mut a = core();
+        a.core_public_inputs
+            .insert("stripe_accounts".into(), json!(["dk", "es"]));
+        a.core_public_inputs.insert(
+            "vercel_backoffice_custom_environment".into(),
+            json!("dev-public"),
+        );
+        a.check_policy().unwrap();
+
+        for (key, value) in [
+            ("aws_account_id", json!("another-account")),
+            ("e2e_test_password", json!("private")),
+            ("incident_io_endpoint", json!("private")),
+            (
+                "slack",
+                json!({"workspace_name":"public","token":"private"}),
+            ),
+            ("stripe_accounts", json!([{"token":"private"}])),
+        ] {
+            let mut bad = core();
+            bad.core_public_inputs.insert(key.into(), value);
+            assert!(bad.check_policy().is_err());
+        }
+        let mut not_core = approval();
+        not_core.core_public_inputs = a.core_public_inputs;
+        assert!(not_core.check_policy().is_err());
     }
 
     #[test]
