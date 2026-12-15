@@ -294,28 +294,35 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Setup ssh agent
+      - &forest-ssh-agent
+        name: Setup ssh agent
         uses: webfactory/ssh-agent@v0.10.0
         with:
           ssh-private-key: ${{ secrets.HB_GITHUB_SSH_KEY }}
-      - name: Setup git for private auth
+      - &forest-git-auth
+        name: Setup git for private auth
         run: |
           git config --global url."ssh://git@github.com".insteadOf https://github.com && \
           mkdir -p -m 0600 ~/.ssh && ssh-keyscan github.com >> ~/.ssh/known_hosts
 
-      - uses: jdx/mise-action@v4
+      - &forest-mise
+        uses: jdx/mise-action@v4
         with:
           working_directory: apps/forest
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Cache the Rust build
+      # Keep the existing key and writer; the parallel check only restores.
+      - &forest-rust-cache
+        name: Cache the Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/forest
           cache-all-crates: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: forest-tests
+          save-if: ${{ github.job == 'forest-tests' && github.ref == 'refs/heads/main' }}
 
-      - name: Install sqlx-cli
+      - &forest-install-sqlx
+        name: Install sqlx-cli
         run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features postgres,rustls
 
       - name: Start postgres, NATS and minio
@@ -323,16 +330,9 @@ jobs:
           docker compose -f ./templates/docker-compose.yaml up -d --wait postgres nats minio
           docker compose -f ./templates/docker-compose.yaml run --rm minio-init
 
-      - name: Migrate
+      - &forest-migrate
+        name: Migrate
         run: cargo sqlx migrate run --source ./crates/forest-server/migrations/
-
-      - name: Check the sqlx offline cache is current
-        working-directory: apps/forest/crates/forest-server
-        run: cargo sqlx prepare --check -- --all-targets
-
-      - name: Check the forest-persistence sqlx offline cache is current
-        working-directory: apps/forest/crates/forest-persistence
-        run: cargo sqlx prepare --check -- --all-targets
 
       - name: Install OpenTofu
         uses: opentofu/setup-opentofu@v1
@@ -373,6 +373,62 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  forest-sqlx:
+    name: forest sqlx metadata
+    needs: changes
+    if: needs.changes.outputs.forest == 'true'
+    runs-on:
+      group: rust
+      labels:
+        - linux-8x-amd64-001
+    defaults:
+      run:
+        working-directory: apps/forest
+    env:
+      SQLX_OFFLINE: true
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    # Actions owns the service lifecycle. A dynamic loopback port avoids
+    # sharing the test database even if runners share a Docker host.
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: dev
+          POSTGRES_USER: devuser
+          POSTGRES_PASSWORD: devpassword
+        ports:
+          - "127.0.0.1::5432"
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --shm-size 128m
+          --health-cmd "pg_isready -h 127.0.0.1 -U devuser -d dev"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v6
+      - *forest-ssh-agent
+      - *forest-git-auth
+      - *forest-mise
+      - *forest-rust-cache
+      - *forest-install-sqlx
+
+      - name: Use the isolated Postgres service
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: echo "DATABASE_URL=postgresql://devuser:devpassword@127.0.0.1:${POSTGRES_PORT:?}/dev" >> "$GITHUB_ENV"
+
+      - *forest-migrate
+
+      - name: Check the sqlx offline cache is current
+        working-directory: apps/forest/crates/forest-server
+        run: cargo sqlx prepare --check -- --all-targets
+
+      - name: Check the forest-persistence sqlx offline cache is current
+        working-directory: apps/forest/crates/forest-persistence
+        run: cargo sqlx prepare --check -- --all-targets
 
   build-and-push:
     name: build and push ${{ matrix.app }}
@@ -583,7 +639,7 @@ jobs:
 
   build-ok:
     name: build ok
-    needs: [changes, build-and-push, forage-tests, forest-tests, docs]
+    needs: [changes, build-and-push, forage-tests, forest-tests, forest-sqlx, docs]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -593,6 +649,8 @@ jobs:
           BUILDS: ${{ needs['build-and-push'].result }}
           FORAGE_TESTS: ${{ needs['forage-tests'].result }}
           FOREST_TESTS: ${{ needs['forest-tests'].result }}
+          FOREST_SQLX: ${{ needs['forest-sqlx'].result }}
+          FOREST_SELECTED: ${{ needs.changes.outputs.forest }}
           DOCS: ${{ needs.docs.result }}
         run: |
           set -euo pipefail
@@ -619,6 +677,12 @@ jobs:
             *) echo "::error::forest tests reported '$FOREST_TESTS'"; exit 1 ;;
           esac
 
+          if [ "$FOREST_SQLX" != "success" ] &&
+             { [ "$FOREST_SELECTED" = "true" ] || [ "$FOREST_SQLX" != "skipped" ]; }; then
+            echo "::error::forest sqlx metadata reported '$FOREST_SQLX'"
+            exit 1
+          fi
+
           if [ "$DOCS" != "success" ]; then
             echo "::error::docs structure reported '$DOCS'"
             exit 1
@@ -631,13 +695,17 @@ jobs:
 
   resolve-images:
     name: resolve images to deploy
-    needs: [changes, build-and-push, forage-tests, forest-tests]
+    needs: [changes, build-and-push, forage-tests, forest-tests, forest-sqlx]
     if: >-
       !cancelled()
       && needs.changes.result == 'success'
       && !contains(fromJSON('["failure", "cancelled"]'), needs['build-and-push'].result)
       && !contains(fromJSON('["failure", "cancelled"]'), needs['forage-tests'].result)
       && !contains(fromJSON('["failure", "cancelled"]'), needs['forest-tests'].result)
+      && (
+        needs['forest-sqlx'].result == 'success'
+        || (needs.changes.outputs.forest != 'true' && needs['forest-sqlx'].result == 'skipped')
+      )
       && github.repository == 'understory-io/forest'
       && (
         (github.event_name == 'push' && github.ref == 'refs/heads/main')

@@ -20,6 +20,7 @@ Forage tests got their place on purpose. #346 added `forage-tests` to `build ok`
 
 - **`build ok` needs `forest-tests`** in addition to `forage-tests`, with `success|skipped` passing and anything else failing with a `::error::forest tests reported '<result>'` line. `skipped` stays a pass because the job is path-filtered: a commit that does not touch `apps/forest/**` must not hold a PR or a deploy shut.
 - **`resolve-images` needs `forest-tests` and excludes `failure` and `cancelled` from it**, in its `if:` beside the same exclusion for `forage-tests`. `deploy-dev`, `verify-dev` and `deploy-prod` need `resolve-images`, so one gate orders the whole deploy chain after both test jobs.
+- **`forest-sqlx` checks both SQLx metadata sets beside `forest-tests`,** against its own migrated Postgres. Both gates require `forest-sqlx` to succeed when Forest is selected. If either check fails, the change cannot merge or deploy; if Forest is not selected, `forest-sqlx` can be skipped.
 - **`build-and-push` keeps `needs: changes`.** It still starts in parallel with the tests, so the gate adds no wall-clock time before the build; it only orders the deploy after the tests.
 
 ## Consequences

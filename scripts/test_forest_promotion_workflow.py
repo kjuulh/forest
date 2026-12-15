@@ -17,7 +17,7 @@ IMAGE = "ghcr.io/understory-io/forest"
 
 def workflow(name):
     return json.loads(subprocess.check_output([
-        "ruby", "-ryaml", "-rjson", "-e", 'puts JSON.generate(YAML.safe_load_file(ARGV[0]))',
+        "ruby", "-ryaml", "-rjson", "-e", 'puts JSON.generate(YAML.safe_load_file(ARGV[0], aliases: true))',
         ROOT / ".github/workflows" / name,
     ], text=True))["jobs"]
 
@@ -29,7 +29,12 @@ def step(job, name):
 def enabled(expression, **names):
     source = expression.removeprefix("${{").removesuffix("}}").strip()
     source = re.sub(r"!(?!=)", "not ", source).replace("&&", " and ").replace("||", " or ")
-    return eval(source.strip(), {"__builtins__": {}}, {"cancelled": lambda: False, **names})
+    return eval(source.strip(), {"__builtins__": {}}, {
+        "cancelled": lambda: False,
+        "contains": lambda items, item: item in items,
+        "fromJSON": json.loads,
+        **names,
+    })
 
 
 def bash(script, env):
@@ -42,6 +47,37 @@ class ForestWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ci = workflow("ci.yaml")
         cls.deploy = workflow("deploy-ecs.yml")["deploy"]
+
+    def test_sqlx_requires_success_to_merge_or_deploy_when_forest_is_selected(self):
+        merge = self.ci["build-ok"]
+        deploy = self.ci["resolve-images"]
+        success = SimpleNamespace(result="success")
+        gh = SimpleNamespace(repository="understory-io/forest", event_name="push", ref="refs/heads/main")
+        merge_gate = step(merge, "Assert that every build which ran, passed")["run"]
+
+        class Needs(dict):
+            __getattr__ = dict.__getitem__
+
+        for selected, result, allowed in [
+            ("true", "success", True),
+            ("true", "failure", False),
+            ("true", "cancelled", False),
+            ("true", "skipped", False),
+            ("false", "skipped", True),
+        ]:
+            with self.subTest(selected=selected, result=result):
+                needs = Needs({
+                    "changes": SimpleNamespace(result="success", outputs=SimpleNamespace(forest=selected)),
+                    "build-and-push": success, "forage-tests": success, "forest-tests": success,
+                    "forest-sqlx": SimpleNamespace(result=result),
+                })
+                verdict = bash(merge_gate, {
+                    **os.environ, "CHANGES": "success", "BUILDS": "success", "FORAGE_TESTS": "success",
+                    "FOREST_TESTS": "success", "DOCS": "success", "FOREST_SELECTED": selected,
+                    "FOREST_SQLX": result,
+                })
+                self.assertEqual(verdict.returncode == 0, allowed, verdict.stdout + verdict.stderr)
+                self.assertEqual(enabled(deploy["if"], github=gh, needs=needs), allowed)
 
     def test_only_a_set_stop_halts_forest_prod_before_aws(self):
         hold = step(self.deploy, "Refuse a prod forest deploy while prod is on hold")
