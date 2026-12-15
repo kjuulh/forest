@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub mod bootstrap;
+
 pub const TERRAFORM: &str = "forest/terraform@1";
 
 #[derive(Debug, thiserror::Error)]
@@ -234,6 +236,14 @@ impl Route {
             build.validate()?;
             if build.intake_sha256.is_some() {
                 self.check_plaintext_pilot()?;
+            } else if bootstrap::Root::named(&self.destination).is_some()
+                || bootstrap::protected_project(self.project_id)
+                || matches!(
+                    self.project.as_str(),
+                    "infrastructure-aws" | "infrastructure-iam-core"
+                )
+            {
+                return Err(Refused("bootstrap routes are intake-only"));
             }
         }
         Ok(())
@@ -249,6 +259,8 @@ impl Route {
             "platform-dev" => ("infrastructure-platform", "dev", "dev"),
             "platform-prod" => ("infrastructure-platform", "prod", "prod"),
             "finance" => ("infrastructure-finance", "finance", "main"),
+            "aws" => ("infrastructure-aws", "aws", "main"),
+            "iam-core" => ("infrastructure-iam-core", "iam-core", "main"),
             _ => return Err(Refused("not a plaintext pilot destination")),
         };
         if self.organisation != "understory"

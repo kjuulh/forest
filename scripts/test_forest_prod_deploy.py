@@ -1,9 +1,17 @@
+import base64
+import gzip
+import json
 import os
 import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
+from hashlib import sha256
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import NAMESPACE_URL, uuid5
 
 import forest_prod_deploy as deploy
 
@@ -35,6 +43,43 @@ def promote():
     deploy.promote(NEW, REPO + DIGEST, RUNTIME, OLD, OLD_ID, PREVIOUS_DIGEST)
 
 
+# Expired synthetic documents. These exercise the mount, never grant server access.
+AWS_COMMIT = "01a7aeae8b333c9a1e1ba22f74cdb89fb2b9832c"
+IAM_COMMIT = "37cf68f2d0d94ac06d1ec67882d6627abe80e1d2"
+END = "2024-01-01T01:00:00Z"
+
+
+def digest(text):
+    return sha256(text.encode()).hexdigest()
+
+
+def documents(route, commit, *, review=None, preview=None, clearance=None):
+    binding = {k: route[k] for k in ("organisation", "project_id", "destination_id",
+                                     "destination", "environment")}
+    binding.update(artifact=str(uuid5(NAMESPACE_URL, route["repository"])), git_sha=commit,
+                   versions={f"forest-iac-{route['destination']}-plan": 1})
+    evidence = dict(binding, reviewed_at="2024-01-01T00:00:00Z", expires_at=END)
+    evidence.update(review or {})
+    reader = json.dumps(evidence) + "\n"
+    approval = dict(binding, reader_review_sha256=digest(reader),
+                    files={".terraform.lock.hcl": digest("lock"), "forest/config.json": digest("{}")})
+    receipt = dict(versions=binding["versions"], issued_at="2024-01-01T00:05:00Z",
+                   expires_at=END, reader_review_sha256=digest(reader))
+    if route["destination"] == "data-dev":
+        approval["modules"] = [{"repository": "example/modules"}]
+        receipt["offline_mirror_exception"] = dict(decision="#476", artifact=binding["artifact"],
+                                                   git_sha=commit, reason="fixture", expires_at=END)
+    approval.update(preview or {})
+    policy = json.dumps(approval, indent=2)
+    receipt["approval_sha256"] = digest(policy)
+    receipt.update(clearance or {})
+    return {"previews": policy, "reader-reviews": reader, "clearances": json.dumps(receipt) + "\n"}
+
+
+def envelope(docs, cutoff=1704070800):
+    return f"{cutoff}:" + base64.b64encode(gzip.compress(json.dumps(docs).encode())).decode()
+
+
 class NativeReaderTests(unittest.TestCase):
     def setUp(self):
         self.server = {
@@ -44,6 +89,94 @@ class NativeReaderTests(unittest.TestCase):
             "dependsOn": [{"containerName": "otel", "condition": "START"}],
         }
         self.task = {"family": "forest", "containerDefinitions": [self.server, {"name": "otel"}]}
+
+    def install_routes(self, mode="bootstrap", *, reject=False, **controls):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        definition = root / "task.json"
+        definition.write_text(json.dumps(self.task))
+        subprocess.run(
+            [sys.executable, deploy.__file__, "install-reader", definition], check=True, timeout=5,
+            env={"NATIVE_WORKER": mode, **controls},
+        )
+        self.task = json.loads(definition.read_text())
+        init, = [c for c in self.task["containerDefinitions"] if c["name"] == deploy.READER]
+        for mount in init["mountPoints"]:
+            (root / Path(mount["containerPath"]).name).mkdir()
+        # Run the production route installer with a fixed clock; never call fetch_mirrors.
+        installer = Path(deploy.__file__).resolve().parents[1] / "apps/forest/install-native-reader"
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; unset EPOCHSECONDS; EPOCHSECONDS=1704068100; install_routes',
+             "test-reader", installer], cwd=root, capture_output=True, text=True, timeout=5,
+            env={e["name"]: e["value"] for e in init["environment"]},
+        )
+        if reject:
+            self.assertNotEqual(result.returncode, 0)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalog = json.loads((root / "routes/catalog.json").read_text())
+        return root, {route["destination"]: route for route in catalog}
+
+    def test_bootstrap_reserves_all_three_and_downgrade_removes_bootstrap_authority(self):
+        _, catalog = self.install_routes()
+        self.assertEqual(catalog, {"data-dev": deploy.DATA_DEV, "aws": deploy.AWS, "iam-core": deploy.IAM_CORE})
+        aws = envelope(documents(deploy.AWS, AWS_COMMIT))
+        self.install_routes(AWS_CLEARANCE=aws)
+        _, catalog = self.install_routes("data-dev", AWS_CLEARANCE=aws)
+        self.assertEqual(catalog, {"data-dev": deploy.DATA_DEV})
+        self.assertNotIn(aws, json.dumps(self.task))
+
+    def test_intake_receipts_and_unmodified_documents_stay_with_their_own_routes(self):
+        data = documents(deploy.DATA_DEV, "d" * 40)
+        aws = documents(deploy.AWS, AWS_COMMIT)
+        iam = documents(deploy.IAM_CORE, IAM_COMMIT)
+        root, catalog = self.install_routes(DATA_DEV_CLEARANCE=envelope(data), AWS_CLEARANCE=envelope(aws),
+                                            IAM_CORE_CLEARANCE=envelope(iam))
+        for name, docs in (("data-dev", data), ("aws", aws), ("iam-core", iam)):
+            route = catalog[name]
+            preview = json.loads(docs["previews"])
+            self.assertEqual(route["approved"], {
+                "artifact_id": preview["artifact"], "commit": preview["git_sha"], "files": preview["files"],
+                "intake_sha256": digest(docs["clearances"]),
+            })
+            for directory, text in docs.items():
+                self.assertEqual((root / directory / f"{route['destination_id']}.json").read_bytes(), text.encode())
+
+    def test_expiring_envelope_leaves_only_its_destination_reserved(self):
+        root, catalog = self.install_routes(
+            AWS_CLEARANCE=envelope(documents(deploy.AWS, AWS_COMMIT), cutoff=1704068220),
+            IAM_CORE_CLEARANCE=envelope(documents(deploy.IAM_CORE, IAM_COMMIT)),
+        )
+        self.assertEqual(catalog["aws"], deploy.AWS)
+        self.assertEqual(catalog["iam-core"]["approved"]["commit"], IAM_COMMIT)
+        self.assertFalse((root / "clearances" / f"{deploy.AWS['destination_id']}.json").exists())
+
+    def test_rejects_mixed_or_rehashed_foreign_evidence_and_unbounded_windows(self):
+        for changes in (
+            {"review": {"artifact": deploy.IAM_CORE["project_id"]}},
+            {"review": {"environment": "iam-core"}},
+            {"preview": {"reader_review_sha256": "a" * 64}},
+            {"preview": {"modules": []}},
+            {"clearance": {"offline_mirror_exception": {"decision": "#476", "expires_at": END}}},
+            {"clearance": {"reader_review_sha256": "b" * 64}},
+            {"clearance": {"versions": {"forest-iac-aws-plan": 2}}},
+            {"clearance": {"issued_at": "2024-01-01T00:30:00Z"}},
+            {"clearance": {"expires_at": "2024-01-01T00:59:59Z"}},
+            {"review": {"expires_at": "2024-01-01T00:59:59Z"}},
+            {"review": {"reviewed_at": "2023-12-30T00:00:00Z"}},
+        ):
+            with self.subTest(changes=changes):
+                self.install_routes(reject=True, AWS_CLEARANCE=envelope(documents(deploy.AWS, AWS_COMMIT, **changes)))
+        docs = documents(deploy.AWS, AWS_COMMIT)
+        docs["previews"] += "\n"
+        self.install_routes(reject=True, AWS_CLEARANCE=envelope(docs))
+        self.install_routes(reject=True, AWS_CLEARANCE=envelope(documents(deploy.IAM_CORE, IAM_COMMIT)))
+        self.install_routes(reject=True, IAM_CORE_CLEARANCE=envelope(documents(deploy.IAM_CORE, AWS_COMMIT)))
+        self.install_routes(reject=True, AWS_CLEARANCE=envelope(documents(deploy.AWS, IAM_COMMIT)))
+
+    def test_evidence_shares_one_task_budget(self):
+        large = "1704070800:" + "A" * 12288
+        with self.assertRaisesRegex(deploy.DeployError, "combined"):
+            deploy.install_reader(self.task, "bootstrap", "", aws_clearance=large, iam_core_clearance=large)
 
     def test_next_promotion_replaces_only_the_installer_and_removes_old_authority(self):
         deploy.install_reader(self.task, "data-dev", "1800000000:YWJj")

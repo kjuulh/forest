@@ -140,6 +140,48 @@ fn approval_cannot_extend_the_plaintext_exception_to_another_route_or_a_fork() {
 }
 
 #[test]
+fn bootstrap_intake_is_bound_to_its_own_main_and_environment() {
+    for (root, other) in [("aws", "iam-core"), ("iam-core", "aws")] {
+        let mut row = bindings()[0].clone();
+        row["approved"]["intake_sha256"] = json!("d".repeat(64));
+        row["project"] = json!(format!("infrastructure-{root}"));
+        row["repository"] = json!(format!(
+            "https://github.com/understory-io/infrastructure-{root}"
+        ));
+        row["environment"] = json!(root);
+        row["destination"] = json!(root);
+        row["git_ref"] = json!("refs/heads/main");
+        catalog(&json!([row])).unwrap();
+        let mut promotion = row.clone();
+        promotion["approved"]
+            .as_object_mut()
+            .unwrap()
+            .remove("intake_sha256");
+        assert!(catalog(&json!([promotion])).is_err());
+        promotion["destination"] = json!("other");
+        assert!(catalog(&json!([promotion])).is_err());
+        promotion["project"] = json!("another-project");
+        promotion["project_id"] = json!(
+            forest_domain::native_route::bootstrap::Root::named(root)
+                .unwrap()
+                .project()
+        );
+        assert!(catalog(&json!([promotion])).is_err());
+        promotion.as_object_mut().unwrap().remove("approved");
+        catalog(&json!([promotion])).unwrap();
+        for (field, value) in [
+            ("environment", other),
+            ("destination", other),
+            ("git_ref", "refs/heads/restore/main"),
+        ] {
+            let mut wrong = row.clone();
+            wrong[field] = json!(value);
+            assert!(catalog(&json!([wrong])).is_err());
+        }
+    }
+}
+
+#[test]
 fn core_dev_intake_never_selects_the_production_or_restore_branch() {
     let mut row = bindings()[2].clone();
     row["approved"]["intake_sha256"] = json!("d".repeat(64));

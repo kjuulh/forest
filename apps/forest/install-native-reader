@@ -7,7 +7,7 @@ export LC_ALL=C
 fetch_mirrors() {
     # One reviewed object. No endpoint, path or credentials from the project,
     # command line or clearance. Never follow redirects or log response bodies.
-    local pin=18a8026f12c0425e6fc2761e7b646392794b3cb5c5141b513c73af1bb236c9c6
+    local pin=d82ed3b5b7caad820c8f619c65d5dcf41a68eb3db83c7961665ffa072004d460
     printf 'user = "%s:%s"\n' "$S3_ACCESS_KEY" "$S3_SECRET_KEY" |
         env -u S3_ACCESS_KEY -u S3_SECRET_KEY curl -q --config - --fail --silent --show-error \
             --aws-sigv4 aws:amz:eu-west-1:s3 --connect-timeout 5 --max-time 65 \
@@ -39,37 +39,81 @@ check_mirrors() {
     check_provider cloudflare/cloudflare/5.29.0 kq/wD48tBtyPJFzIOErwAadH5JE3xe26T4/iY32mnTk=
     check_provider hashicorp/aws/6.74.0 1HuvC1vjUgpx9ofCPtFnlXeYnFbcG0YZyQUEI+0QOgI=
     check_provider hashicorp/random/3.9.1 CEQeHfnUDB3uqAkKoEWfWgbj+kpoQHgcuPbAjPzbh+U=
+    check_provider hashicorp/tls/4.4.2 r5T9KTzVJrlZ2eaS25jj1u1uLNxTgHvlhaMZ87jYAcM=
     check_provider stripe/stripe/0.3.0 DsrJAwXo+L9jSq56d8Bxt4ucj6xLVP/68PvZQrt6uyA=
 }
 
-install_routes() {
-    # Retain the reservation even on a replacement task after expiry.
-    printf '%s\n' "$RESERVED_ROUTES" > routes/catalog.json
-    [[ -n ${DATA_DEV_CLEARANCE:-} ]] || return 0
-    local cutoff=${DATA_DEV_CLEARANCE%%:*} id dir clearance
+install_clearance() {
+    local destination=$1 source=$2 envelope=$3 id dir
+    [[ -n $envelope ]] || return 0
+    local cutoff=${envelope%%:*}
     [[ $cutoff =~ ^[1-9][0-9]{9}$ ]]
     (( cutoff > EPOCHSECONDS + 120 )) || return 0
-    id=$(jq -er '.[0] | select(.destination == "data-dev") | .destination_id' routes/catalog.json)
-    # Inline non-secret evidence only. Preserve the reviewed bytes exactly;
-    # the operator cannot select a second object or an archive extraction path.
-    printf '%s' "${DATA_DEV_CLEARANCE#*:}" | base64 -d | gzip -dc | head -c 131073 > routes/evidence
+    id=$(jq -er --arg dst "$destination" '
+        [.[] | select(.destination == $dst)] | select(length == 1) | .[0].destination_id
+    ' routes/catalog.json)
+    [[ $id =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]
+
+    # Only the reservation supplies a filename. Preserve each reviewed string
+    # byte-for-byte, including whitespace covered by the SHA-256 chain.
+    printf '%s' "${envelope#*:}" | base64 -d | gzip -dc | head -c 131073 > routes/evidence
     [[ $(stat -c %s routes/evidence) -le 131072 ]]
     for dir in previews reader-reviews clearances; do
-        jq -erj --arg dir "$dir" '.[$dir] | strings | select(length > 0)' routes/evidence > "$dir/$id.json"
+        jq -serj --arg dir "$dir" '
+            select(length == 1) | .[0] | select(keys == ["clearances","previews","reader-reviews"])
+            | .[$dir] | strings | select(length > 0)
+        ' routes/evidence > "$dir/$id.json"
     done
     rm routes/evidence
-    clearance=$(sha256sum "clearances/$id.json" | cut -d' ' -f1)
-    jq -e --argjson cutoff "$cutoff" --slurpfile evidence "reader-reviews/$id.json" '
-        .offline_mirror_exception.decision == "#476" and
-        ([.expires_at, .offline_mirror_exception.expires_at, $evidence[0].expires_at]
-         | map(fromdateiso8601) | min) >= $cutoff
-    ' "clearances/$id.json" >/dev/null
-    jq -e --slurpfile preview "previews/$id.json" --arg clearance "$clearance" '
-        $preview[0] as $p | .[0].approved = {
-            artifact_id: $p.artifact, commit: $p.git_sha, files: $p.files, intake_sha256: $clearance
+    local preview_hash review_hash clearance_hash
+    preview_hash=$(sha256sum "previews/$id.json" | cut -d' ' -f1)
+    review_hash=$(sha256sum "reader-reviews/$id.json" | cut -d' ' -f1)
+    clearance_hash=$(sha256sum "clearances/$id.json" | cut -d' ' -f1)
+    jq -e --arg dst "$destination" --arg source "$source" --argjson cutoff "$cutoff" \
+        --argjson now "$EPOCHSECONDS" --arg preview_hash "$preview_hash" \
+        --arg review_hash "$review_hash" --arg clearance_hash "$clearance_hash" \
+        --slurpfile preview "previews/$id.json" --slurpfile review "reader-reviews/$id.json" \
+        --slurpfile clearance "clearances/$id.json" '
+        def identity: {organisation, project_id, destination_id, destination, environment};
+        def timestamp: . as $s | fromdateiso8601 | select(todateiso8601 == $s);
+        select([$preview, $review, $clearance] | all(length == 1))
+        | $preview[0] as $p | $review[0] as $r | $clearance[0] as $c
+        | (.[] | select(.destination == $dst)) as $route
+        | select($c.approval_sha256 == $preview_hash and $c.reader_review_sha256 == $review_hash
+                 and $p.reader_review_sha256 == $review_hash)
+        | select(($route | identity) == ($p | identity) and ($p | identity) == ($r | identity)
+                 and $p.artifact == $r.artifact and $p.git_sha == $r.git_sha
+                 and ($p.artifact | strings | test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"))
+                 and ($p.git_sha | strings | test("^[a-f0-9]{40}$"))
+                 and ($p.files | type == "object" and length > 0)
+                 and ($p.versions | has("forest-iac-" + $dst + "-plan"))
+                 and $p.versions == $r.versions and $p.versions == $c.versions)
+        | ($r.reviewed_at | timestamp) as $reviewed | ($r.expires_at | timestamp) as $review_end
+        | ($c.issued_at | timestamp) as $issued | ($c.expires_at | timestamp) as $expires
+        | select($reviewed <= $issued and $issued <= $now
+                 and $review_end - $reviewed <= 86400 and $expires - $issued <= 86400
+                 and $cutoff <= $review_end and $cutoff <= $expires)
+        | select(if $dst == "data-dev" then
+                     $c.offline_mirror_exception as $x
+                     | $p.modules != null and $x.decision == "#476"
+                       and $x.artifact == $p.artifact and $x.git_sha == $p.git_sha
+                       and ($x.expires_at | timestamp | . >= $cutoff and . <= $expires)
+                 else
+                     $p.git_sha == $source and $p.modules == null and $c.offline_mirror_exception == null
+                 end)
+        | (.[] | select(.destination == $dst)).approved = {
+            artifact_id: $p.artifact, commit: $p.git_sha, files: $p.files, intake_sha256: $clearance_hash
         }
     ' routes/catalog.json > routes/active.json
     mv routes/active.json routes/catalog.json
+}
+
+install_routes() {
+    # A missing or expired envelope leaves just that destination reserved.
+    printf '%s\n' "$RESERVED_ROUTES" > routes/catalog.json
+    install_clearance data-dev "" "${DATA_DEV_CLEARANCE:-}"
+    install_clearance aws 01a7aeae8b333c9a1e1ba22f74cdb89fb2b9832c "${AWS_CLEARANCE:-}"
+    install_clearance iam-core 37cf68f2d0d94ac06d1ec67882d6627abe80e1d2 "${IAM_CORE_CLEARANCE:-}"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

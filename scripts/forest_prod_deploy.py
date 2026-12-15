@@ -143,8 +143,8 @@ def ready(url):
     return result.returncode == 0 and result.stdout == "200"
 
 
-# Reservations have no release authority. The time-limited operator bundle
-# can add a single intake receipt, not choose a different target.
+# Reservations have no release authority. Each time-limited operator bundle
+# can add one intake receipt, not choose a different target.
 DATA_DEV = {
     "organisation": "understory", "project": "infrastructure-data",
     "project_id": "948669f1-de1a-4ace-ad32-7a91284a3101",
@@ -154,22 +154,49 @@ DATA_DEV = {
     "destination": "data-dev", "destination_id": "01a27951-c4ab-7db2-aaa4-f3d5d8fec74f",
     "pipeline_id": "457b8285-c16b-4fee-b9a7-ac15ed5f0712",
 }
+AWS = {
+    "organisation": "understory", "project": "infrastructure-aws",
+    "project_id": "126141eb-3cdf-4ce0-98b2-850a97c94311",
+    "repository": "https://github.com/understory-io/infrastructure-aws",
+    "git_ref": "refs/heads/main",
+    "environment": "aws", "environment_id": "4e98c671-10b8-478a-94f6-2de191120181",
+    "destination": "aws", "destination_id": "01a27b17-c383-7e03-8eeb-de98ac78f5b0",
+    "pipeline_id": "43694cd2-a5a6-4674-a42e-143fa04597af",
+}
+IAM_CORE = {
+    "organisation": "understory", "project": "infrastructure-iam-core",
+    "project_id": "e1b04dc8-4cb9-454c-8919-0e25824cfee8",
+    "repository": "https://github.com/understory-io/infrastructure-iam-core",
+    "git_ref": "refs/heads/main",
+    "environment": "iam-core", "environment_id": "80ef44bd-a697-4560-9301-17ea08a35d56",
+    "destination": "iam-core", "destination_id": "01a27b17-c383-7e03-8eeb-de8e581bb555",
+    "pipeline_id": "c7e17ad3-452e-4193-aabd-fec1b2b1160d",
+}
 READER = "forest-native-init"
 INSTALL = ["/usr/bin/timeout", "--kill-after=3", "100", "/usr/local/bin/install-native-reader"]
 ROOT = "/usr/local/share/forest"
 MOUNTS = ("providers", "git-modules", "routes", "previews", "reader-reviews", "clearances")
 
 
-def install_reader(task, mode, clearance):
-    if task["family"] != "forest" or mode not in ("", "data-dev"):
+def install_reader(task, mode, clearance, *, aws_clearance="", iam_core_clearance=""):
+    if task["family"] != "forest" or mode not in ("", "data-dev", "bootstrap"):
         raise DeployError("Invalid Forest prod reader configuration")
     server, = (c for c in task["containerDefinitions"] if c["name"] == "forest")
     # Start from Terraform's shape, even when the latest revision came from CI.
     remove_reader(task, server)
     if not mode:
         return
-    if clearance and (len(clearance) > 24576 or not re.fullmatch(r"[1-9][0-9]{9}:[A-Za-z0-9+/]+=*", clearance)):
-        raise DeployError("Invalid Data dev evidence envelope")
+    routes = [DATA_DEV]
+    controls = {"DATA_DEV_CLEARANCE": clearance}
+    if mode == "bootstrap":
+        routes.extend((AWS, IAM_CORE))
+        controls.update(AWS_CLEARANCE=aws_clearance, IAM_CORE_CLEARANCE=iam_core_clearance)
+    # Share the previous evidence budget; the ECS limit covers the entire task.
+    if sum(map(len, controls.values())) > 24576:
+        raise DeployError("Native evidence exceeds the combined 24 KiB limit")
+    for name, value in controls.items():
+        if value and not re.fullmatch(r"[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}", value):
+            raise DeployError(f"Invalid {name} evidence envelope")
     settings = {e["name"]: e["value"] for e in server["environment"]}
     if not pinned_image(server["image"]) or settings.get("S3_BUCKET") != "understory-forest-blobs-production":
         raise DeployError("Expected the pinned Forest image and production blob store")
@@ -195,8 +222,8 @@ def install_reader(task, mode, clearance):
         "readonlyRootFilesystem": True, "linuxParameters": {"capabilities": {"drop": ["ALL"]}},
         "secrets": bindings, "mountPoints": [],
         "environment": [
-            {"name": "RESERVED_ROUTES", "value": json.dumps([DATA_DEV], separators=(",", ":"))},
-            {"name": "DATA_DEV_CLEARANCE", "value": clearance},
+            {"name": "RESERVED_ROUTES", "value": json.dumps(routes, separators=(",", ":"))},
+            *({"name": name, "value": value} for name, value in controls.items()),
         ],
     }
     for directory in MOUNTS:
@@ -383,8 +410,15 @@ def main():
     args = parser.parse_args()
     if args.mode == "install-reader":
         task = json.loads(args.definition.read_text())
-        install_reader(task, os.environ.get("NATIVE_WORKER", ""), os.environ.get("DATA_DEV_CLEARANCE", ""))
-        args.definition.write_text(json.dumps(task))
+        install_reader(
+            task, os.environ.get("NATIVE_WORKER", ""), os.environ.get("DATA_DEV_CLEARANCE", ""),
+            aws_clearance=os.environ.get("AWS_CLEARANCE", ""),
+            iam_core_clearance=os.environ.get("IAM_CORE_CLEARANCE", ""),
+        )
+        definition = json.dumps(task, separators=(",", ":"))
+        if len(definition) > 65536:
+            raise DeployError("Forest task definition exceeds the ECS 64 KiB limit")
+        args.definition.write_text(definition)
     elif args.mode == "preflight":
         preflight()
     elif args.mode == "verify-dev":

@@ -47,7 +47,11 @@ struct Evidence {
     reviewer: String,
     reviewed_at: String,
     expires_at: String,
+    #[serde(default)]
     bootstrap_assume_only: String,
+    bootstrap_assume_only_by_account: Option<super::bootstrap::Roles>,
+    recovered_state_sha256: Option<String>,
+    recovered_state_version: Option<i64>,
     role_permissions: String,
     vendor_permissions: BTreeMap<String, String>,
 }
@@ -70,6 +74,24 @@ fn window(
 }
 
 impl Evidence {
+    fn covers_target(&self, approval: &Approval) -> bool {
+        if let Some(roles) = &approval.plan_role_arns {
+            self.bootstrap_assume_only.is_empty()
+                && self.bootstrap_assume_only_by_account.as_ref() == Some(roles)
+                && forest_domain::native_route::bootstrap::recovered(
+                    approval.state_version,
+                    &approval.state_sha256,
+                    self.recovered_state_version,
+                    self.recovered_state_sha256.as_deref(),
+                )
+        } else {
+            self.bootstrap_assume_only_by_account.is_none()
+                && self.recovered_state_sha256.is_none()
+                && self.recovered_state_version.is_none()
+                && self.bootstrap_assume_only == approval.role_arn()
+        }
+    }
+
     fn verify(&self, approval: &Approval) -> anyhow::Result<()> {
         ensure!(
             !self.reviewer.trim().is_empty()
@@ -86,7 +108,7 @@ impl Evidence {
         // check_policy requires exactly one AWS pair. Every other grant must
         // have its own assessment, including any application input.
         ensure!(
-            self.bootstrap_assume_only == approval.role_arn()
+            self.covers_target(approval)
                 && self.role_permissions == "read-only"
                 && self.vendor_permissions.len() + 1 == self.versions.len()
                 && self.vendor_permissions.iter().all(|(name, permissions)| {
@@ -433,6 +455,45 @@ mod tests {
                 .unwrap();
             assert!(evidence.verify(&docs.approval).is_err());
             evidence.vendor_permissions.insert(key.into(), prior);
+        }
+    }
+
+    #[test]
+    fn bootstrap_review_must_match_the_recovered_head_and_each_plan_role() {
+        for root in ["aws", "iam-core"] {
+            let a = super::super::bootstrap::tests::example(root);
+            let mut review = Documents::new().evidence;
+            review
+                .as_object_mut()
+                .unwrap()
+                .remove("bootstrap_assume_only");
+            review["project_id"] = json!(a.project_id);
+            review["destination"] = json!(a.destination);
+            review["environment"] = json!(a.environment);
+            review["versions"] = json!(a.versions);
+            review["vendor_permissions"] = json!({});
+            review["bootstrap_assume_only_by_account"] = json!(a.plan_role_arns);
+            review["recovered_state_version"] = json!(a.state_version);
+            review["recovered_state_sha256"] = json!(a.state_sha256);
+            let verify = |r| serde_json::from_value::<Evidence>(r).unwrap().verify(&a);
+            verify(review.clone()).unwrap();
+            for (field, wrong) in [
+                ("recovered_state_version", json!(a.state_version + 1)),
+                ("recovered_state_sha256", json!(digest(b"prior snapshot"))),
+                (
+                    "bootstrap_assume_only",
+                    json!("arn:aws:iam::115578597962:role/Other"),
+                ),
+                ("bootstrap_assume_only_by_account", Value::Null),
+                ("versions", json!({format!("forest-iac-{root}-plan"): 2})),
+            ] {
+                let mut stale = review.clone();
+                stale[field] = wrong;
+                assert!(verify(stale).is_err(), "{field}");
+            }
+            review["bootstrap_assume_only_by_account"]["115578597962"] =
+                json!("arn:aws:iam::115578597962:role/Other");
+            assert!(verify(review).is_err());
         }
     }
 

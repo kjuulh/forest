@@ -5,7 +5,7 @@ description: Healthy dev and idle prod allow automatic promotion of the same For
 resource: https://github.com/understory-io/forest/blob/main/.github/workflows/deploy-ecs.yml
 tags: [ci, deploys, ecs]
 status: stable
-generated: { by: openai-codex/gpt-6.3-astra, at: 2026-12-15T19:52:00Z }
+generated: { by: openai-codex/gpt-6.3-astra, at: 2026-12-15T20:31:13Z }
 ---
 
 # Forest prod auto-promotes
@@ -18,11 +18,21 @@ After updating the service, CI verifies the ECS deployment ID, digest-pinned tas
 
 ## Production native reader
 
-Set `FOREST_NATIVE_WORKER=data-dev` to install the native reader on the production Forest task. Unset means no overlay: the next promotion removes any prior CI installer and its mounts. Disable the pipeline and drain it before changing this setting.
+`FOREST_NATIVE_WORKER` controls the production Forest task. Unset means no overlay: the next promotion removes any prior CI installer and its mounts. `data-dev` reserves only Data dev. `bootstrap` reserves Data dev, AWS and IAM Core together. A reservation does not approve any build. Disable and drain affected pipelines before changing modes.
 
-The server requires successful exit of a nonessential installer using the dev-verified image. It uses only Forest's existing blob-store bindings to fetch one fixed archive at `native-operator/sha256/<sha256>.tar.gz` in the private production bucket. The archive contains only `providers/` and `git-modules/`, never state, plans, credentials or application input files. The installer checks the archive digest, four Linux provider package hashes, executable access and permissions within one 100-second deadline. Failure blocks startup. The server sees read-only task volumes. The embedded engine catalog and bundled provider stay separate.
+Both modes use one nonessential installer running the dev-verified image. The server requires its successful exit. Forest's existing blob-store bindings fetch only `native-operator/sha256/d82ed3b5b7caad820c8f619c65d5dcf41a68eb3db83c7961665ffa072004d460.tar.gz` in the private production bucket. The archive contains only `providers/` and `git-modules/`, never state, plans, credentials or application input files. Even without a clearance, the installer checks the archive digest and all five Linux amd64 packages (AWS, Cloudflare, Random, Stripe and TLS 4.4.2), executable access and permissions. One 100-second deadline covers download, unpack, checks and installation. Failure blocks startup. The server sees read-only task volumes. The embedded engine catalog and bundled provider stay separate.
 
-The installed reader reserves Data dev without approving a build. For a reviewed one-use comparison, set `FOREST_NATIVE_DATA_DEV_CLEARANCE` to the Unix expiry second, a colon and base64 of gzipped JSON. The JSON maps `previews`, `reader-reviews` and `clearances` to the exact document strings for the reserved destination. This is visible deployment configuration: never include private inputs or key values. Use UTC whole-second timestamps and a cutoff no later than the earliest expiry. No second object is fetched. Forest validates the evidence and clearance before admission. A replacement task inside the last two minutes or after expiry starts with only the reservation. Remove the clearance variable and redeploy after the comparison. Disabling the plan pipeline remains the immediate stop.
+For a reviewed one-use plan comparison, set only the matching deployment variable:
+
+| Destination | Variable | Permitted source |
+| --- | --- | --- |
+| Data dev | `FOREST_NATIVE_DATA_DEV_CLEARANCE` | `infrastructure-data`, branch `data-dev`, with the exact build's time-limited #476 offline module exception |
+| AWS | `FOREST_NATIVE_AWS_CLEARANCE` | `infrastructure-aws`, `main` at `01a7aeae8b333c9a1e1ba22f74cdb89fb2b9832c` |
+| IAM Core | `FOREST_NATIVE_IAM_CORE_CLEARANCE` | `infrastructure-iam-core`, `main` at `37cf68f2d0d94ac06d1ec67882d6627abe80e1d2` |
+
+AWS and IAM Core accept neither modules nor an offline exception. Each variable contains a Unix cutoff second, a colon and base64 of gzipped JSON. The JSON maps `previews`, `reader-reviews` and `clearances` to the exact document strings, including whitespace. This is visible deployment configuration: never include private inputs or key values. The enabled variables share 24 KiB encoded to leave room for the rest of the 64 KiB ECS task definition. Each decoded envelope is limited to 128 KiB.
+
+Use UTC whole-second timestamps, review and clearance windows of at most 24 hours, and a cutoff no later than the earliest expiry. A replacement task within 120 seconds of the cutoff or later keeps only that destination's reservation; other destinations are independent. The cutoff controls installation, not revocation on running tasks. The installer checks the route and build identities, grant versions and document hashes before attaching the clearance digest to the route. No second object is fetched. Forest independently validates authorization before admission. Remove the variable and redeploy after the comparison. Disabling the plan pipeline remains the immediate stop.
 
 ## Stop and recover
 

@@ -138,6 +138,8 @@ jobs:
           PROMOTION_ORDER: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && format('{0}.{1}', github.run_number, github.run_attempt) || '' }}
           NATIVE_WORKER: ${{ vars.FOREST_NATIVE_WORKER }}
           DATA_DEV_CLEARANCE: ${{ vars.FOREST_NATIVE_DATA_DEV_CLEARANCE }}
+          AWS_CLEARANCE: ${{ vars.FOREST_NATIVE_AWS_CLEARANCE }}
+          IAM_CORE_CLEARANCE: ${{ vars.FOREST_NATIVE_IAM_CORE_CLEARANCE }}
         run: |
           # Base the new revision on the family's *latest* revision, not on the
           # one the service happens to be running.

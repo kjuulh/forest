@@ -47,7 +47,11 @@ struct Approval {
     state_sha256: String,
     inventory_sha256: String,
     reader_review_sha256: String,
+    #[serde(default)]
     account_id: String,
+    #[serde(default)]
+    plan_role_arns: Option<bootstrap::Roles>,
+    bootstrap_outputs_sha256: Option<String>,
     inputs: HashMap<String, String>,
     engine: String,
     files: BTreeMap<String, String>,
@@ -263,6 +267,7 @@ impl Approval {
                     | "aws_credentials"
                     | "aws_role_arn"
                     | "forest_role_arn"
+                    | "forest_role_arns"
                     | "aws_access_key_id"
                     | "aws_secret_access_key"
                     | "aws_session_token"
@@ -271,10 +276,7 @@ impl Approval {
             "unapproved native preview input"
         );
         ensure!(
-            self.managed > 0
-                && self.account_id.len() == 12
-                && self.account_id.bytes().all(|b| b.is_ascii_digit())
-                && self.inputs.get("aws_account_id") == Some(&self.account_id),
+            self.managed > 0 && bootstrap::valid_target(self),
             "native preview account or inventory mismatch"
         );
         ensure!(
@@ -297,7 +299,11 @@ impl Approval {
                 command.env(format!("TF_VAR_{name}"), value);
             }
         }
-        command.env("TF_VAR_forest_role_arn", self.role_arn());
+        if let Some(roles) = &self.plan_role_arns {
+            command.env("TF_VAR_forest_role_arns", roles.json());
+        } else {
+            command.env("TF_VAR_forest_role_arn", self.role_arn());
+        }
     }
 
     fn role_arn(&self) -> String {
@@ -315,6 +321,7 @@ impl Approval {
 }
 
 mod activation;
+mod bootstrap;
 mod core_dev;
 mod inventory;
 mod worker;
@@ -450,8 +457,9 @@ impl Preview {
     pub fn init(&self) -> Command {
         let mut cmd = self.work.command(self.engine.executable());
         cmd.args(["init", "-input=false", "-lock=false", "-lockfile=readonly"]);
-        // Only a cleared #476 exception may run the offline mirror installer.
-        if self.approval.modules.is_none() {
+        // Both bootstrap roots have local child modules. stage_modules has
+        // already rejected every non-local source when no mirror was cleared.
+        if self.approval.modules.is_none() && self.approval.plan_role_arns.is_none() {
             cmd.arg("-get=false");
         }
         cmd
@@ -506,6 +514,8 @@ mod tests {
             artifact: Uuid::from_u128(42),
             git_sha: "b".repeat(40),
             account_id: "123456789012".into(),
+            plan_role_arns: None,
+            bootstrap_outputs_sha256: None,
             state_version: 1,
             reader_review_sha256: digest(b"reviewed"),
             inventory_sha256: digest(b"terraform_data.example"),
@@ -839,6 +849,51 @@ locals {
             .unwrap();
         assert_eq!(eof, 0);
         assert!(!dir.try_exists().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "set FOREST_TEST_OPENTOFU to OpenTofu 1.13.11"]
+    async fn bootstrap_init_installs_nested_sibling_modules_without_a_network_mirror() {
+        let work = worker::workspace().unwrap();
+        let source = work.path().join("source");
+        for (path, body) in [
+            (".terraform.lock.hcl", ""),
+            ("main.tf", "module \"outer\" { source = \"./outer\" }"),
+            (
+                "outer/main.tf",
+                "module \"inner\" { source = \"../inner\" }",
+            ),
+            ("inner/main.tf", "output \"result\" { value = 42 }"),
+        ] {
+            let file = source.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+        worker::configure_providers(work.path(), Path::new(worker::PROVIDERS)).unwrap();
+        super::super::module_mirror::stage_modules(&source, None).unwrap();
+        let preview = Preview {
+            approval: bootstrap::tests::example("aws"),
+            grants: vec![],
+            engine: OpenTofu {
+                executable: std::env::var_os("FOREST_TEST_OPENTOFU").unwrap().into(),
+                identity: "test".into(),
+            },
+            work,
+        };
+        assert!(preview.init().status().await.unwrap().success());
+        let validation = preview
+            .work
+            .command(preview.engine.executable())
+            .args(["validate", "-json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(validation.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&validation.stdout).unwrap()["valid"],
+            true
+        );
     }
 
     #[cfg(target_os = "linux")]
