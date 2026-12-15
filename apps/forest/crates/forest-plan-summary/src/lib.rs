@@ -3,11 +3,13 @@
 //! opaque because even Terraform instance keys can contain credentials.
 
 pub mod apply;
+mod worker_wire;
+pub use worker_wire::read_opaque_worker_summary;
 
 use std::{collections::BTreeMap, fmt};
 
 use hmac::{Hmac, Mac};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 
@@ -16,7 +18,8 @@ const MAX_LABEL_BYTES: usize = 128;
 
 /// Terraform-style totals: replacements contribute to both added and destroyed;
 /// imports are independent of their accompanying resource action.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanCounts {
     pub imported: usize,
     pub added: usize,
@@ -26,7 +29,7 @@ pub struct PlanCounts {
 }
 
 /// Only supported resource mutations reach a public summary. Reads are omitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanAction {
     Import,

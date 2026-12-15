@@ -3,6 +3,8 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+pub mod hubspot_state;
+
 /// Call after locking the queued release. Hold the destination through commit
 /// so an ownership edit cannot land between validation and assignment.
 pub async fn can_assign(
