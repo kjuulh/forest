@@ -507,17 +507,11 @@ async fn a_draining_scheduler_claims_no_new_release() -> anyhow::Result<()> {
     queued.cleanup().await
 }
 
-#[sqlx::test(migrations = "./migrations")]
-async fn a_project_restriction_added_after_admission_stops_dispatch(
-    db: sqlx::PgPool,
-) -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_restriction_added_after_admission_stops_dispatch() -> anyhow::Result<()> {
     use forest_server::services::release_jobs::ReleaseJobsMode;
     for mode in [ReleaseJobsMode::Off, ReleaseJobsMode::On] {
-        let mut queued = Queued::new_in(
-            super::fixtures::fixture_without_scheduler(db.clone()).await?,
-            "finish",
-        )
-        .await?;
+        let mut queued = Queued::new("finish").await?;
         let scheduler = queued
             .scheduler(ReleaseDrain::new(Duration::from_secs(5)))
             .with_release_jobs(mode, Duration::from_secs(600));
@@ -528,8 +522,13 @@ async fn a_project_restriction_added_after_admission_stops_dispatch(
             .unwrap()
             .wait_for_a_claim(&queued.fixture)
             .await?;
-        sqlx::query("UPDATE destinations SET metadata=metadata || jsonb_build_object('forest_release_project_id',gen_random_uuid()) WHERE id=$1")
-            .bind(queued.destination_id).execute(&queued.fixture.db).await?;
+        sqlx::query(
+            "UPDATE destinations SET metadata = metadata || jsonb_build_object('forest_release_project_id', gen_random_uuid())
+              WHERE id = (SELECT destination_id FROM release_states WHERE release_id = $1)",
+        )
+        .bind(queued.release_id)
+        .execute(&queued.fixture.db)
+        .await?;
         queued.release_the_hold().await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while scheduler.drain().in_flight() != 0 {
