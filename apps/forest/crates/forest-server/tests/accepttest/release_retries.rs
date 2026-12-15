@@ -168,15 +168,7 @@ struct Retried {
 
 impl Retried {
     async fn new(steps: &[(i32, Step)], remaining: usize) -> anyhow::Result<Self> {
-        Self::with_mode(steps, remaining, "deploy").await
-    }
-
-    async fn with_mode(
-        steps: &[(i32, Step)],
-        remaining: usize,
-        mode: &str,
-    ) -> anyhow::Result<Self> {
-        Self::build(steps, remaining, mode, "generic").await
+        Self::build(steps, remaining, "deploy", "generic").await
     }
 
     /// A terraform destination, the only type the plan guard applies to.
@@ -242,30 +234,11 @@ impl Retried {
         .with_destinations(self.destinations.clone())
     }
 
-    /// The first replica claims the release and starts its step. From then
-    /// on a soak policy holds the target: a retry skips soak, but the test
-    /// server's own scheduler (jobs off) would otherwise take the requeued
-    /// release.
     async fn first_attempt(&mut self) -> anyhow::Result<Scheduler> {
         let replica = self.replica();
         replica.dispatch(self.release_id());
         self.queued.let_the_claim_through().await?;
         self.queued.wait_until_running().await;
-
-        let (environment, project) = (self.environment().await, self.project_id().await);
-        sqlx::query(
-            "INSERT INTO policies (project_id, name, policy_type, config)
-             VALUES ($1, $2, 'soak_time', $3)",
-        )
-        .bind(project)
-        .bind(format!("soak-{environment}"))
-        .bind(serde_json::json!({
-            "source_environment": "not-yet-deployed",
-            "target_environment": environment,
-            "duration_seconds": 3600,
-        }))
-        .execute(&self.queued.fixture.db)
-        .await?;
         Ok(replica)
     }
 
@@ -494,7 +467,7 @@ async fn shut_down(replica: Scheduler) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_interrupted_by_a_shutdown_is_planned_again_on_another_replica() -> anyhow::Result<()>
 {
-    let mut r = Retried::with_mode(&[(1, Step::UntilInterrupted)], 0, "plan").await?;
+    let mut r = Retried::build(&[(1, Step::UntilInterrupted)], 0, "plan", "generic").await?;
 
     shut_down(r.first_attempt().await?).await;
     assert_eq!(r.status().await, ("QUEUED".into(), None));
@@ -519,17 +492,40 @@ async fn a_plan_interrupted_by_a_shutdown_is_planned_again_on_another_replica() 
         "{requeues:?}"
     );
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_apply_interrupted_before_it_started_runs_again_past_a_soak_policy() -> anyhow::Result<()>
 {
     let mut r = Retried::new(&[(1, Step::UntilInterrupted)], 0).await?;
+    let first = r.first_attempt().await?;
+    let (environment, project) = (r.environment().await, r.project_id().await);
+    sqlx::query(
+        "INSERT INTO policies (project_id, name, policy_type, config)
+         VALUES ($1, $2, 'soak_time', $3)",
+    )
+    .bind(project)
+    .bind(format!("soak-{environment}"))
+    .bind(serde_json::json!({
+        "source_environment": "not-yet-deployed",
+        "target_environment": environment,
+        "duration_seconds": 3600,
+    }))
+    .execute(&r.queued.fixture.db)
+    .await?;
 
-    shut_down(r.first_attempt().await?).await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    shut_down(first).await;
+    let without_retries = r
+        .replica()
+        .with_release_jobs(ReleaseJobsMode::Off, Duration::ZERO);
+    without_retries.dispatch(r.release_id());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while without_retries.drain().in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
     assert_eq!(
         r.status().await.0,
         "QUEUED",
@@ -543,8 +539,7 @@ async fn an_apply_interrupted_before_it_started_runs_again_past_a_soak_policy() 
         "apply never started, so the step (and its saved plan) runs again"
     );
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -561,8 +556,7 @@ async fn an_apply_interrupted_after_it_started_and_landed_re_plans_to_empty_and_
         "after ApplyStarted the retry only re-plans"
     );
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -581,8 +575,7 @@ async fn an_apply_interrupted_after_it_started_with_changes_left_fails_for_revie
     );
     assert_eq!(r.calls().await, vec!["release@1", "replan@2"]);
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -623,8 +616,7 @@ async fn the_attempt_cap_fails_the_release_only_at_the_cap() -> anyhow::Result<(
     );
     assert_eq!(r.requeues().await.len(), MAX_ATTEMPTS as usize - 1);
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -651,8 +643,7 @@ async fn a_step_failure_that_says_interrupted_fails_and_is_not_retried() -> anyh
     assert_eq!(r.jobs().await, vec![(1, "failed".into())]);
     assert!(r.requeues().await.is_empty());
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 /// The triage case: an ECS service update was applied, and the replica
@@ -672,8 +663,7 @@ async fn an_ecs_service_update_killed_after_it_landed_is_retried_to_success() ->
     assert_eq!(r.calls().await, vec!["release@1", "replan@2"]);
     assert_eq!(r.wait_for_intent_to_end().await, "SUCCEEDED");
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 /// PR 2 review N8: the apply succeeded, but the holder had lost its lease,
@@ -713,8 +703,7 @@ async fn a_lease_lost_after_a_successful_apply_re_plans_to_empty_and_succeeds() 
     assert_eq!(r.wait_until_ended().await, ("SUCCEEDED".into(), None));
     assert_eq!(r.calls().await, vec!["release@1", "replan@2"]);
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -766,8 +755,7 @@ async fn a_retry_is_not_superseded_and_holds_its_target() -> anyhow::Result<()> 
     replica.dispatch(r.release_id());
     assert_eq!(r.wait_until_ended().await, ("SUCCEEDED".into(), None));
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -809,8 +797,7 @@ async fn a_retry_is_still_refused_by_a_policy_deny() -> anyhow::Result<()> {
     );
     assert_eq!(r.calls().await, vec!["release@1"]);
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -832,8 +819,7 @@ async fn a_retried_plan_proceeds_past_another_intents_saved_plan_and_leaves_it_a
     assert_eq!(r.calls().await, vec!["plan@1", "plan@2"]);
     assert_eq!(r.holder_untouched(holder).await, (true, approved));
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -854,8 +840,7 @@ async fn a_retried_plan_does_not_retire_an_older_plan_awaiting_approval() -> any
     assert_eq!(r.wait_until_ended().await, ("SUCCEEDED".into(), None));
     assert_eq!(r.holder_untouched(holder).await, (true, awaiting));
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -924,10 +909,6 @@ async fn an_apply_killed_after_it_started_is_refused_by_a_scheduler_without_retr
         "the expiry discards the plan of an apply that had started"
     );
 
-    sqlx::query("DELETE FROM policies WHERE project_id = $1")
-        .bind(r.project_id().await)
-        .execute(&db)
-        .await?;
     let without_retries = Scheduler::new(
         &r.queued.fixture.state,
         RunnerManager::new(),
@@ -953,6 +934,5 @@ async fn an_apply_killed_after_it_started_is_refused_by_a_scheduler_without_retr
         "the retry ran on terraform itself, which refused before running anything"
     );
 
-    r.queued.cleanup().await;
-    Ok(())
+    r.queued.cleanup().await
 }

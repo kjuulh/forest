@@ -16,9 +16,12 @@ use forest_server::release_drain::{
 use forest_server::runner_manager::RunnerManager;
 use forest_server::scheduler::Scheduler;
 use futures::Stream;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgPoolOptions};
 use uuid::Uuid;
 
-use crate::accepttest::fixtures::{Fixture, Given, GivenReleaseFlow, TestCase, testcase};
+use crate::accepttest::fixtures::{
+    Fixture, Given, GivenReleaseFlow, TestCase, fixture_without_scheduler,
+};
 use crate::accepttest::release_flow::ReleaseFlowData;
 
 const BEHAVIOUR: &str = "drain_test_behaviour";
@@ -139,10 +142,9 @@ impl Hold {
 
 pub(super) struct Queued {
     pub(super) fixture: Fixture,
-    project_id: Uuid,
-    destination_id: Uuid,
     pub(super) release_id: Uuid,
     hold: Option<Hold>,
+    database: String,
 }
 
 impl Queued {
@@ -150,30 +152,29 @@ impl Queued {
         Self::with_mode(behaviour, "deploy").await
     }
 
-    pub(super) async fn new_in(fixture: Fixture, behaviour: &str) -> anyhow::Result<Self> {
-        Self::seed(
-            Given {
-                testcase: TestCase {
-                    fixture,
-                    data: Default::default(),
-                },
-            },
-            behaviour,
-            "deploy",
-        )
-        .await
-    }
-
     pub(super) async fn with_mode(behaviour: &str, mode: &str) -> anyhow::Result<Self> {
-        let (given, _, _) = testcase::<ReleaseFlowData>().await?;
-        Self::seed(given, behaviour, mode).await
-    }
+        // The shared scheduler sweeps every queue it can see. A database named
+        // after the test would still collide with another process running it.
+        let database = format!("drain_{}", Uuid::now_v7().simple());
+        let options = forest_server::session_connect_options(&std::env::var("DATABASE_URL")?)?;
+        let mut admin = PgConnection::connect_with(&options).await?;
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
+            .execute(&mut admin)
+            .await?;
+        admin.close().await?;
 
-    async fn seed(
-        given: Given<ReleaseFlowData>,
-        behaviour: &str,
-        mode: &str,
-    ) -> anyhow::Result<Self> {
+        let db = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.database(&database))
+            .await?;
+        sqlx::migrate!("./migrations").run(&db).await?;
+        let fixture = fixture_without_scheduler(db).await?;
+        let given = Given::<ReleaseFlowData> {
+            testcase: TestCase {
+                fixture,
+                data: Default::default(),
+            },
+        };
         let provider_url = start_stub_provider().await;
         let suffix = Uuid::now_v7();
         let organisation = format!("test-org-{suffix}");
@@ -246,10 +247,9 @@ impl Queued {
 
         Ok(Self {
             fixture,
-            project_id,
-            destination_id,
             release_id,
             hold: Some(hold),
+            database,
         })
     }
 
@@ -276,18 +276,15 @@ impl Queued {
         panic!("the scheduler never tried to claim the release");
     }
 
-    async fn cancel_while_held(mut self) -> anyhow::Result<()> {
-        let mut hold = self.hold.take().expect("the release is still held");
-        sqlx::query(
-            "UPDATE release_states
-                SET status = 'CANCELLED', error_message = 'acceptance test cleanup',
-                    completed_at = now(), updated_at = now()
-              WHERE release_id = $1",
-        )
-        .bind(self.release_id)
-        .execute(&mut *hold.tx)
-        .await?;
-        hold.tx.commit().await?;
+    pub(super) async fn cleanup(mut self) -> anyhow::Result<()> {
+        drop(self.hold.take());
+        self.fixture.db.close().await;
+        let options = forest_server::session_connect_options(&std::env::var("DATABASE_URL")?)?;
+        let mut admin = PgConnection::connect_with(&options).await?;
+        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {}", self.database)))
+            .execute(&mut admin)
+            .await?;
+        admin.close().await?;
         Ok(())
     }
 
@@ -350,20 +347,6 @@ impl Queued {
                 .await?,
         )
     }
-
-    pub(super) async fn cleanup(&self) {
-        let _ = sqlx::query(
-            "UPDATE release_states
-                SET status = 'CANCELLED', error_message = 'acceptance test cleanup',
-                    completed_at = now(), updated_at = now()
-              WHERE project_id = $1 AND destination_id = $2
-                AND status IN ('QUEUED', 'ASSIGNED', 'RUNNING')",
-        )
-        .bind(self.project_id)
-        .bind(self.destination_id)
-        .execute(&self.fixture.db)
-        .await;
-    }
 }
 
 async fn insert_queued_release(
@@ -424,8 +407,7 @@ async fn a_release_running_at_shutdown_finishes_within_the_drain_window() -> any
         "the drain waited for the in-flight release instead of cutting it off"
     );
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -459,8 +441,7 @@ async fn a_release_still_running_at_the_deadline_fails_at_once_as_interrupted() 
         "the interrupted release's terraform state lock is released with it"
     );
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -500,8 +481,7 @@ async fn an_interrupted_release_gives_up_its_lock_even_when_its_failure_cannot_b
         "the lock is released although emitting the failure failed"
     );
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -524,7 +504,7 @@ async fn a_draining_scheduler_claims_no_new_release() -> anyhow::Result<()> {
     );
     assert_eq!(queued.assigned_events().await, 0);
 
-    queued.cancel_while_held().await
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -544,7 +524,7 @@ async fn a_paused_scheduler_claims_no_new_release() -> anyhow::Result<()> {
     );
     assert_eq!(queued.assigned_events().await, 0);
 
-    queued.cancel_while_held().await
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -573,8 +553,7 @@ async fn a_task_ecs_stops_while_its_claim_is_protected_leaves_the_release_queued
     );
     assert_eq!(queued.assigned_events().await, 0);
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -598,8 +577,7 @@ async fn a_claim_that_cannot_be_protected_on_ecs_leaves_the_release_queued() -> 
     assert_eq!(queued.status().await.0, "QUEUED");
     assert_eq!(queued.assigned_events().await, 0);
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -629,8 +607,7 @@ async fn an_in_process_release_stays_protected_until_it_finishes() -> anyhow::Re
     scheduler.drain().go_idle().await?;
     assert_eq!(task.protection_calls(), vec![true, false]);
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]

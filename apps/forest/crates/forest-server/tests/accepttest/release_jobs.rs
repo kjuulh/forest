@@ -15,7 +15,7 @@ use http::{Method, Request, StatusCode};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::fixtures::{Fixture, fixture, fixture_without_scheduler};
+use super::fixtures::{Fixture, fixture};
 use super::release_drain::Queued;
 
 fn job_scheduler(queued: &Queued, run_cap: Duration) -> Scheduler {
@@ -70,12 +70,10 @@ async fn end_lease(f: &Fixture, job: &JobScope, ago: Duration) {
     .unwrap();
 }
 
-// Manual dispatch must be the only path that can claim this release.
-#[sqlx::test(migrations = "./migrations")]
-async fn a_job_backed_release_succeeds_and_keeps_the_release_row_old_code_expects(
-    db: sqlx::PgPool,
-) -> anyhow::Result<()> {
-    let mut queued = Queued::new_in(fixture_without_scheduler(db).await?, "finish").await?;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_backed_release_succeeds_and_keeps_the_release_row_old_code_expects()
+-> anyhow::Result<()> {
+    let mut queued = Queued::new("finish").await?;
     let scheduler = job_scheduler(&queued, Duration::from_secs(600));
 
     scheduler.dispatch(queued.release_id);
@@ -93,8 +91,7 @@ async fn a_job_backed_release_succeeds_and_keeps_the_release_row_old_code_expect
             .await?;
     assert_eq!(runner_id.as_deref(), Some("in-process"));
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -117,8 +114,7 @@ async fn a_job_past_its_run_cap_is_interrupted_and_failed_by_its_own_holder() ->
     let (_, state) = job_of(&queued.fixture, queued.release_id).await;
     assert_eq!(state, "failed");
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -188,8 +184,7 @@ async fn a_holder_cut_off_from_its_lease_fences_itself_and_the_watchdog_fails_th
             .await?;
     assert_eq!(lock, None, "the dead fence's lock is released");
 
-    queued.cleanup().await;
-    Ok(())
+    queued.cleanup().await
 }
 
 async fn call(
