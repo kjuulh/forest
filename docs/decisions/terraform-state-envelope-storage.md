@@ -16,9 +16,9 @@ Status: accepted build direction (ENV-3, contracts C3 and C5); not implemented o
 
 ## Decision
 
-**PostgreSQL decides which bytes are state; the protected object store holds only sealed bytes.** A per-scope mutation stream owns the head, lock generation and writer mode; its inline projections index committed versions. A separate access audit stream cannot widen permissions or invalidate mutation compare-and-swap. Follow [Protected Terraform state storage](/architecture/terraform-state-envelope-storage.md) for publication and retention invariants.
+**The Forest-owned SQL state gate decides which bytes are state; the protected object store holds only sealed bytes.** A gate transaction checks live authority and fences the writer, epoch, lock and expected head. It commits the head and retry receipt with the facts staged in the shared outbox. Mire records those facts on `project/<project UUID>` as audit history, not as the source of authorization. This replaces the earlier plan for a fence inside a mire transaction and does not depend on mire allowing caller-owned transactions.
 
-The mutation and audit streams share the C1 partition key. Attempt status and receipts follow the events, not independently written rows. The live grant and lease recheck uses a typed SQL fence within mire 0.7's command transaction. When ENV-2/5 move that authority into the C1 partition for mire 1.0, the append checks it alongside the mutation stream. Lease expiry remains part of the fence; a matching stream version alone is not authorization.
+The gate authorizes release of an exact reference before decryption or delivery. Restore includes the gate epoch, outbox, Mire history and versioned objects: newer facts than a restored gate hold the scope until reconciliation. Follow [Protected Terraform state storage](/architecture/terraform-state-envelope-storage.md) for lock order, publication and retention.
 
 Only a process with both the approved scope key and the class wrapping key can open state. The object client uses refreshable task-role credentials for dedicated, class-isolated buckets, not static release artifact keys. A database-only disclosure does not disclose protected bodies. This does not defend against an authorized reader, a compromised Forest runtime or copies made before conversion.
 
