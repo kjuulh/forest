@@ -13,6 +13,7 @@ use forest_grpc_interface::release_service_client::ReleaseServiceClient;
 use forest_grpc_interface::terraform_state_service_client::TerraformStateServiceClient;
 use forest_grpc_interface::users_service_client::UsersServiceClient;
 use tonic::transport::Channel;
+use tracing_subscriber::fmt::writer::{MakeWriterExt, TestWriter};
 
 #[derive(Clone)]
 pub struct Fixture {
@@ -126,9 +127,14 @@ fn bring_up(mut config: forest_server::Config) -> Fixture {
                     .expect("terraform backend addr")
             );
 
+            // Fixture runtime workers outlive their libtest stdout capture.
+            // Only the redacted secret-store diagnostic bypasses test capture.
+            let writer = std::io::stderr
+                .with_filter(|meta| meta.target() == "forest_server::secret_store_failure")
+                .or_else(TestWriter::new());
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                .with_test_writer()
+                .with_writer(writer)
                 .try_init();
 
             let mock_dns = std::sync::Arc::new(forest_server::dns::MockDnsResolver::new());

@@ -27,7 +27,25 @@ pub(crate) fn to_status(e: SecretError) -> Status {
         SecretError::Denied { .. } => Status::permission_denied(e.to_string()),
         SecretError::Disabled { .. } => Status::failed_precondition(e.to_string()),
         SecretError::Internal(e) => {
-            tracing::error!("secret store: {e:#}");
+            // Database and provider error text can contain bound data or request details.
+            let db_error = e
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<sqlx::Error>());
+            let reason = match db_error {
+                Some(sqlx::Error::PoolTimedOut) => "pool_timed_out",
+                Some(sqlx::Error::PoolClosed) => "pool_closed",
+                Some(_) => "database",
+                None => "internal",
+            };
+            let sqlstate = db_error
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|error| error.code());
+            tracing::error!(
+                target: "forest_server::secret_store_failure",
+                reason,
+                sqlstate = sqlstate.as_deref(),
+                "secret store failure"
+            );
             Status::internal("secret store failure")
         }
     }
