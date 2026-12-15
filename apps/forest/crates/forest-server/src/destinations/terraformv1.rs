@@ -781,17 +781,28 @@ impl TerraformStateStore {
         info: &LockInfo,
         verified: &Verified,
     ) -> anyhow::Result<LockState> {
+        let mut tx = self.db.begin().await.context("begin lock tx")?;
+        let outcome = Self::lock_in(&mut tx, &project_id, info, verified).await?;
+        tx.commit().await.context("commit lock tx")?;
+        Ok(outcome)
+    }
+
+    async fn lock_in(
+        tx: &mut sqlx::PgConnection,
+        project_id: &str,
+        info: &LockInfo,
+        verified: &Verified,
+    ) -> anyhow::Result<LockState> {
         let principal = verified.principal.as_str();
         let lock_id = info.id.as_str();
         let holder = Holder::parse(Some(principal));
         let release_id = holder.release_id();
         let replica = holder.replica().map(str::to_string);
-        let mut tx = self.db.begin().await.context("begin lock tx")?;
         if let Some(job) = job_scope(principal) {
             let authority = if info.operation == INTAKE_OPERATION {
-                job.check_leased(&mut tx).await
+                job.check_leased(tx).await
             } else {
-                job.check(&mut tx).await
+                job.check(tx).await
             };
             match authority {
                 Ok(()) => {}
@@ -854,14 +865,53 @@ impl TerraformStateStore {
 
         if info.operation == INTAKE_OPERATION {
             let job = job_scope(principal).context("intake needs a release job")?;
-            Intake::check_deadline(&mut tx, &job).await?;
+            Intake::check_deadline(tx, &job).await?;
         }
-        tx.commit().await.context("commit lock tx")?;
         Ok(outcome)
     }
 
-    // Pilot receipts are for a pre-existing, explicitly bound legacy locator.
-    // Never claim an alias, infer an owner or fall back from protected storage.
+    // Operator uploads do not bind locators. Only an explicitly project-owned
+    // route may make that first claim, under its preview lock. Never reassign
+    // a locator or infer ownership from a matching environment name.
+    async fn bind_seed(
+        conn: &mut sqlx::PgConnection,
+        intake: &Intake,
+        project: uuid::Uuid,
+        owner: Option<&str>,
+        stage: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let (version, _, snapshot) = Self::version_in(conn, &intake.state_id, 0)
+            .await?
+            .context("missing preview seed")?;
+        anyhow::ensure!(version == intake.version, "intake state version changed");
+        if owner
+            == Some(
+                project
+                    .hyphenated()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer()),
+            )
+        {
+            sqlx::query(
+                "INSERT INTO terraform_state_bindings(state_id,organisation,destination)
+                 VALUES($1,$2,$3) ON CONFLICT(state_id) DO NOTHING",
+            )
+            .bind(&intake.state_id)
+            .bind(&intake.organisation)
+            .bind(&intake.destination)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Self::require_plaintext(
+            conn,
+            &intake.state_id,
+            &intake.organisation,
+            &intake.destination,
+        )
+        .await?;
+        stage(&intake.state_id, &snapshot)
+    }
+
+    // Subsequent checks must never recreate a missing binding.
     async fn require_plaintext(
         conn: &mut sqlx::PgConnection,
         state_id: &str,
@@ -1995,7 +2045,7 @@ impl TerraformV1Destination {
                 .context("file outside native root")?
                 .to_owned();
         }
-        let (preview, cleared_until) = reader::Preview::prepare(
+        let (mut preview, cleared_until) = reader::Preview::prepare(
             reader::Request {
                 organisation: &destination.organisation,
                 project_id: release.project_id,
@@ -2015,13 +2065,6 @@ impl TerraformV1Destination {
             &destination.environment,
             &release.project_id.to_string(),
         );
-        TerraformStateStore::require_plaintext(
-            &mut *self.tf_state.db.acquire().await?,
-            &state_id,
-            &destination.organisation,
-            &destination.name,
-        )
-        .await?;
         let owner = Verified {
             principal: job.principal(),
             scope: Scope::Plan,
@@ -2033,17 +2076,14 @@ impl TerraformV1Destination {
             operation: INTAKE_OPERATION.into(),
             ..Default::default()
         };
+        let mut tx = self.tf_state.db.begin().await?;
         anyhow::ensure!(
             matches!(
-                self.tf_state
-                    .attempt_lock(state_id.clone(), &lock, &owner)
-                    .await?,
+                TerraformStateStore::lock_in(&mut tx, &state_id, &lock, &owner).await?,
                 LockState::Held
             ),
             "preview could not acquire the state lock"
         );
-        // Retain this durable lock on every uncertain exit, including a lost
-        // database connection. Only a verified result discharges it automatically.
         let mut intake = Intake {
             version: preview.state_version(),
             state_id,
@@ -2054,30 +2094,38 @@ impl TerraformV1Destination {
             git_sha: git_sha.to_owned(),
             policy_sha256: policy_sha256.to_owned(),
             cleared_until,
-            grants: Vec::new(),
+            grants: std::mem::take(&mut preview.grants),
             report: String::new(),
         };
+        TerraformStateStore::bind_seed(
+            &mut tx,
+            &intake,
+            release.project_id,
+            destination
+                .metadata
+                .get("forest_release_project_id")
+                .map(String::as_str),
+            |id, snapshot| preview.stage_snapshot(id, snapshot),
+        )
+        .await?;
+        // Recheck the live route (including its owner), grants, lease and head
+        // before making either the new binding or the lock visible.
+        intake.check(&mut tx, &job).await?;
+        tx.commit().await?;
+        // From here retain the durable lock on any uncertain exit.
         self.locked_preview(preview, &job, &mut intake).await?;
         Ok(intake)
     }
 
     async fn locked_preview(
         &self,
-        mut preview: reader::Preview,
+        preview: reader::Preview,
         job: &JobScope,
         intake: &mut Intake,
     ) -> anyhow::Result<()> {
-        intake.grants = std::mem::take(&mut preview.grants);
         let db = &self.tf_state.db;
         let mut pin = db.acquire().await?;
-
-        let mut tx = intake.fence(db, job).await?;
-        let (_, _, snapshot) =
-            TerraformStateStore::version_in(&mut tx, &intake.state_id, intake.version)
-                .await?
-                .context("missing approved preview version")?;
-        preview.stage_snapshot(&intake.state_id, &snapshot)?;
-        drop(snapshot);
+        let tx = intake.fence(db, job).await?;
         run_intake_child(&mut pin, tx, job, intake.cleared_until, preview.init()).await?;
 
         intake.fence(db, job).await?.commit().await?;
@@ -3636,6 +3684,80 @@ mod tests {
         .execute(&mut *conn)
         .await?;
         Ok((proof, job))
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_operator_seed_binds_only_the_reviewed_head_to_its_explicit_owner(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        let (proof, job) = intake_fixture(&db).await?;
+        sqlx::query("DELETE FROM terraform_state_bindings")
+            .execute(&db)
+            .await?;
+        let project = uuid::Uuid::now_v7();
+        let owner = project.to_string();
+        let stage = |id: &str, body: &str| {
+            anyhow::ensure!(id == "dev.fixture" && body == "{}", "unexpected snapshot");
+            Ok(())
+        };
+        let mut tx = db.begin().await?;
+        for wrong in [None, Some("another-project")] {
+            assert!(
+                TerraformStateStore::bind_seed(&mut tx, &proof, project, wrong, stage)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            TerraformStateStore::bind_seed(
+                &mut tx,
+                &proof,
+                project,
+                Some(&owner),
+                |_, _| anyhow::bail!("wrong digest")
+            )
+            .await
+            .is_err()
+        );
+        tx.rollback().await?;
+        let mut tx = db.begin().await?;
+        assert!(
+            TerraformStateStore::bind_seed(&mut tx, &proof, project, None, stage)
+                .await
+                .is_err()
+        );
+        TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), stage).await?;
+        TerraformStateStore::check_intake_lock(&mut tx, &job, &proof).await?;
+        tx.rollback().await?;
+        let mut tx = db.begin().await?;
+        assert!(
+            TerraformStateStore::bind_seed(&mut tx, &proof, project, None, stage)
+                .await
+                .is_err()
+        );
+        TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), stage).await?;
+        tx.commit().await?;
+        let mut tx = db.begin().await?;
+        sqlx::query("UPDATE terraform_state_bindings SET destination='elsewhere'")
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), |_, _| panic!(
+                "another owner's snapshot must never be staged"
+            ))
+            .await
+            .is_err()
+        );
+        sqlx::query(
+            "INSERT INTO terraform_states(id,state_id,content) VALUES (2,'dev.fixture','{}')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let changed = TerraformStateStore::bind_seed(&mut tx, &proof, project, Some(&owner), stage)
+            .await
+            .unwrap_err();
+        assert!(changed.to_string().contains("version changed"));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
