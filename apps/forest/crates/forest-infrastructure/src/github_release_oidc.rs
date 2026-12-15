@@ -1,6 +1,6 @@
 //! Verify signed GitHub Actions identity for release provenance. This module
-//! performs no I/O. Only a transport pinned to `JWKS_URI` may supply keys;
-//! tokens never name a key source. Verified identity alone is not release
+//! keeps HTTP key refresh separate from verification. Only the pinned GitHub
+//! issuer may supply keys; tokens never name a key source. Identity alone is not release
 //! authority or proof of artifact bytes, nor does it confer upload or apply access.
 
 use std::collections::HashMap;
@@ -9,6 +9,9 @@ use std::num::NonZeroU64;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
+
+mod key_cache;
+pub use key_cache::{CacheError, IssuerKeyCache};
 
 pub const ISSUER: &str = "https://token.actions.githubusercontent.com";
 pub const JWKS_URI: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";

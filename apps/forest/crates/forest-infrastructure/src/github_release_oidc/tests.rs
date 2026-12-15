@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use super::*;
 
 // Synthetic GitHub-shaped token, signed offline. Only its public key is retained.
-const JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"test-only-rsa-key","alg":"RS256","use":"sig","n":"wTk2JlGNvx-PHZwelQvF7yNrsAEID4gGLxgCn9PTOeNahHQHyX7rEfuqYjR2m0Q8xqmcwSbSqrUmrHBdECrQiHevM6qniMk-On4u-lUI9LNMQZpzia5rYpxKazlRh9yD9akV13jZktx1s7V_iNbLtWy_hqVwEroQqYWo11f_dg_0y7T8hOkFXQs5_i3P283Xf6fAzPfaZiF6Y56WWPbUqKBEAoA8lyFqH2wevrvKw8jWVd_6qBKEtPKePP93AdCuY-YmiXs3xgTqDwWdAGFW7LPqdjWypEVfoWNsk_AScl7K8C2tn977ACM7BRMq1EGVzZF7akFNlRgbGrpyAZkfXw","e":"AQAB"}]}"#;
-const TOKEN: &str = concat!(
+pub(super) const JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"test-only-rsa-key","alg":"RS256","use":"sig","n":"wTk2JlGNvx-PHZwelQvF7yNrsAEID4gGLxgCn9PTOeNahHQHyX7rEfuqYjR2m0Q8xqmcwSbSqrUmrHBdECrQiHevM6qniMk-On4u-lUI9LNMQZpzia5rYpxKazlRh9yD9akV13jZktx1s7V_iNbLtWy_hqVwEroQqYWo11f_dg_0y7T8hOkFXQs5_i3P283Xf6fAzPfaZiF6Y56WWPbUqKBEAoA8lyFqH2wevrvKw8jWVd_6qBKEtPKePP93AdCuY-YmiXs3xgTqDwWdAGFW7LPqdjWypEVfoWNsk_AScl7K8C2tn977ACM7BRMq1EGVzZF7akFNlRgbGrpyAZkfXw","e":"AQAB"}]}"#;
+pub(super) const TOKEN: &str = concat!(
     "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3Qtb25seS1yc2Eta2V5IiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3Rva2Vu",
     "LmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoidXJuOmZvcmVzdDp0ZXN0OnJlbGVhc2UiLCJleHAiOjExMDAs",
     "ImlhdCI6OTUwLCJuYmYiOjk1MCwicmVwb3NpdG9yeV9pZCI6IjQyIiwicmVwb3NpdG9yeV9vd25lcl9pZCI6IjciLCJydW5faWQi",
@@ -23,7 +23,7 @@ const REUSABLE: &str = "fixture/workflows/.github/workflows/producer.yml";
 const CALLER: &str = "fixture/demo/.github/workflows/release.yml@refs/heads/main";
 const REV: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-fn producer() -> Producer<'static> {
+pub(super) fn producer() -> Producer<'static> {
     Producer {
         audience: "urn:forest:test:release",
         repository_id: NonZeroU64::new(42).unwrap(),
