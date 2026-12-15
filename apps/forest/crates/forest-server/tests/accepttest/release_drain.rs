@@ -540,6 +540,7 @@ async fn a_project_restriction_added_after_admission_stops_dispatch() -> anyhow:
         assert_eq!(status, "FAILED");
         assert!(error.unwrap().contains("different project"));
         assert_eq!(queued.assigned_events().await, 0);
+        queued.cleanup().await?;
     }
     Ok(())
 }
