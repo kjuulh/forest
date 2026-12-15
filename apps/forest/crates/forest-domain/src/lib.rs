@@ -12,6 +12,7 @@
 pub mod identity;
 pub mod native_route;
 pub mod policies;
+pub mod pr_publication;
 pub mod releases;
 pub mod terraform_state;
 pub mod triggers;
