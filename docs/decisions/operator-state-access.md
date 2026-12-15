@@ -1,33 +1,36 @@
 ---
 type: Decision
-title: Operators reach a project's Terraform state through the public API host
-description: Proposed. forest-server also serves the terraform@1 state backend under a path on its public HTTPS host, and operator credentials (forest state env) point there, so state commands no longer need a host on Forest's network; runner credentials keep the internal address.
+title: Operators reach Terraform state through a private HTTPS origin
+description: Proposed. Forest advertises a tailnet origin only to operators, with a plan credential that can read and hold its own lock but cannot write state.
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/destinations/terraformv1.rs
 tags: [terraform, state, operations, security]
 status: draft
-sources:
-  - id: platform-forest
-    title: infrastructure-platform forest.tf (Forest's ECS service, listeners and load-balancer rules)
-    resource: https://github.com/understory-io/infrastructure-platform/blob/main/forest.tf
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-04T16:26:38Z }
+generated: { by: omp/gpt-6.3-astra, at: 2026-12-15T09:25:00Z }
 ---
 
-**Proposed: serve the state backend's routes on the public HTTPS listener as well, under `/terraform/v1/state/`, and give operator credentials a separate public base URL. Runner and in-process credentials keep the internal address.** This is a security decision for Kasper: it exposes an endpoint that serves state documents, which hold secrets in plaintext, to the internet. It is protected by the same signed, scoped, short-lived credentials.
+**Proposed, not deployed. Keep state off the public API.** A native OpenTofu root already has `backend "http" {}`. The missing pieces are a private path from an operator's laptop to that backend and a credential that can take a normal plan lock without permission to rewrite state.
 
-## Context
+## Trust boundary
 
-`forest state env` issues a short-lived, state-scoped HTTP-backend credential (org admin only, read-only by default, at most 12 h) and prints `TF_HTTP_*` exports. The address it prints is `FOREST_TERRAFORM_V1_EXTERNAL_HOST`, which in production is `http://forest.internal:4041`, with the comment "Terraform v1 protocol isn't publicly exposed yet"[^platform-forest]. The state router runs on its own listener (port 4041), and only ports 4040 (gRPC) and 4042 (HTTPS: OCI registry, health) sit behind the load balancer[^platform-forest]. So `state rm`, `import` and `force-unlock` work only from a host on Forest's network. In December 2026 the crowdin-sync rollback plan depended on an admin with such access.
+`forest state env` calls `IssueTerraformStateCredential` over Forest's authenticated gRPC API. A user needs the organisation's Admin role. The existing app and service-account rules are unchanged: an app admitted to this RPC is restricted to its organisation; service accounts bypass membership checks. Forest resolves the project, environment and destination and audits the actor, state, scope and expiry, not the password. `pull`, `list`, `versions` and the separate administrative `unlock` still use gRPC. The network policy on the HTTP backend does not restrict those RPCs.
 
-`pull`, `list`, `versions` and `unlock` already work over gRPC from anywhere.
+The proposed private path is one stable, dedicated Tailscale Serve node per environment. It terminates HTTPS on 443 and forwards only to `http://forest.internal:4041`. The last hop is **plaintext**: the node and that network are trusted with both credentials and state. No public mount, Funnel, SSH, subnet route or public DNS record. A public API path would make a leaked password sufficient from anywhere. A CLI-local proxy would duplicate the HTTP protocol and lock handling.
 
-## Options
+`FOREST_TERRAFORM_V1_OPERATOR_HOST` is an optional bare HTTPS origin, without user information, path prefix, query or fragment. Invalid configuration stops startup. It changes only the three URLs issued to operators. If unset, those still use `FOREST_TERRAFORM_V1_EXTERNAL_HOST`, as runners, jobs and in-process releases always do. This is URL selection, **not audience isolation**: the same private listener accepts all valid state credentials. A reachable proxy is not proof of Forest identity; Tailscale headers grant nothing.
 
-1. **Public route (proposed, smallest).** Mount `TerraformV1Server::router` on the 4042 router under a prefix. Add `FOREST_TERRAFORM_V1_OPERATOR_HOST` (defaulting to the external host), used only by `issue_terraform_state_credential`. Add a host-header rule on the load balancer, or reuse the registry domain. Credentials are already HMAC-signed over state, scope, expiry and principal, issuing them needs org admin and is audited, and the server caps their lifetime at 12 h (`MAX_OPERATOR_TTL`), whatever the client asks for. Cost: one server PR and one infrastructure-platform change. Risk: a leaked operator credential is usable from anywhere until it expires.
-2. **CLI proxy over gRPC.** A `forest state exec -- tofu ...` that runs a local HTTP backend shim and forwards each GET/POST/LOCK/UNLOCK over a new streaming gRPC call. The surface stays on the authenticated gRPC API, but it is a new RPC, a local proxy and lock semantics to mirror. Larger.
-3. **More gRPC operations** (`state rm`, `import` over gRPC, run server-side). Forest would have to run tofu for an operator with the project's provider credentials. Largest, and it widens what the server does on request.
+## Scope and limits
 
-## Recommendation
+The HTTP Basic password is a bearer capability. Forest checks the HMAC over the state ID, scope, expiry and principal on each request. The username is not identity. The password can be replayed by anyone with backend reachability until expiry (default one hour, maximum twelve), even after sign-out or loss of membership. Rotating the signing key revokes all credentials, including runners'. State, plan files and environment exports may contain secrets. Never log or commit them.
 
-Option 1, behind an explicit operator-host setting, so it stays off until infrastructure-platform sets it. Add rate limiting on failed credential checks on that route. Note that a read-write operator credential can rewrite state, so keep the short default TTL (1 h).
+- Default `ro` reads only. `--write` retains the existing `rw` permissions, including writes and unlocking by ID.
+- `--plan` requests `plan` with `write=false`. The server rejects both flags together. The CLI checks the granted scope before printing exports: an older server ignores the new field and returns read-only, which the CLI rejects. Older backend replicas reject the unknown signed scope.
+- A plan can read, acquire a lock and release that lock. Conflict responses disclose lock IDs, so a retry and a delete check both the ID and the signed principal, which includes a fresh session ID per issuance. Even the same user with a second credential cannot claim or break the first lock. The protocol cannot tell two processes using the **same** credential apart. An unlock with that credential and its own ID is an ordinary release, not authority to force another holder out.
+- Expiry does not release a lock. A lost session can block releases indefinitely. Inspect `forest state versions` and establish the holder has stopped before an admin uses `forest state unlock`. Neither the plan scope nor Tailscale constrains provider permissions: use separate read-only provider credentials. A refused state write does not undo provider actions.
 
-[^platform-forest]: infrastructure-platform `forest.tf`, read 2026-12-04.
+## Activation and rollback
+
+1. Roll out compatible Forest replicas with the operator override **unset**. Review the tailnet policy before joining the dedicated nodes. A wildcard `*` to `*:*` would also allow these tags; a narrower allow rule does not override it.
+2. Start in dev with `tag:forest-state-dev` alone. Verify an authorised operator can reach `https://forest-state-dev.tail7b1097.ts.net`, an unauthorised peer cannot, and a request without a credential gets 401. Check TLS identity and confirm no state route appears on the public API. Only then configure that origin and test the CLI with `tofu init -reconfigure` and a locking `tofu plan` in an approved root. Verify release URLs remain internal.
+3. Repeat independently for `tag:forest-state-prod` and `https://forest-state.tail7b1097.ts.net` after review. Neither address is a built-in default. To roll back, unset the override and withdraw the route; changing advertised URLs alone does not revoke a password. Account for active locks before withdrawing access.
+
+The acceptance tests in `terraform_state_access.rs` and `terraform_state_auth.rs` exercise the URL split and scope boundary. They do not establish tailnet policy, TLS or deployment. The CLI reference covers safe use of the exports.

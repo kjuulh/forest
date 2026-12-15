@@ -5572,6 +5572,9 @@ pub struct IssueTerraformStateCredentialRequest {
     /// 0 means one hour; capped at twelve hours.
     #[prost(uint64, tag="3")]
     pub ttl_seconds: u64,
+    /// Mutually exclusive with write. Older servers ignore this and issue read-only.
+    #[prost(bool, tag="4")]
+    pub plan: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct IssueTerraformStateCredentialResponse {
@@ -5591,6 +5594,9 @@ pub struct IssueTerraformStateCredentialResponse {
     pub expires_at_unix: i64,
     #[prost(bool, tag="8")]
     pub write: bool,
+    /// Clients requesting plan must check this before exporting the credential.
+    #[prost(bool, tag="9")]
+    pub plan: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetTerraformStateRequest {

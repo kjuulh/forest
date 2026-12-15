@@ -1,6 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use forest_domain::terraform_state::Scope;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -12,29 +13,6 @@ const KEY_LABEL: &[u8] = b"forest/terraform-v1/state-credentials/v1";
 pub const MAX_OPERATOR_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub const RUNNER_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    ReadOnly,
-    ReadWrite,
-}
-
-impl Scope {
-    fn as_str(self) -> &'static str {
-        match self {
-            Scope::ReadOnly => "ro",
-            Scope::ReadWrite => "rw",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "ro" => Some(Scope::ReadOnly),
-            "rw" => Some(Scope::ReadWrite),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
@@ -87,6 +65,14 @@ impl CredentialKey {
         ttl: Duration,
     ) -> (String, u64) {
         let expires_at = now_unix().saturating_add(ttl.as_secs());
+        // A second plan by the same actor must not be able to unlock the first.
+        let session;
+        let principal = if scope == Scope::Plan {
+            session = format!("{principal}:plan:{}", uuid::Uuid::new_v4());
+            &session
+        } else {
+            principal
+        };
         (
             self.issue_expiring_at(state_id, scope, principal, expires_at),
             expires_at,
@@ -240,6 +226,17 @@ mod tests {
     fn widening_the_scope_breaks_the_signature() {
         let cred = key().issue("dev.p1", Scope::ReadOnly, "user:a", Duration::from_secs(60));
         let widened = cred.replacen(".ro.", ".rw.", 1);
+        assert_eq!(
+            key().verify("dev.p1", &widened),
+            Err(Rejection::BadSignature)
+        );
+    }
+
+    #[test]
+    fn plan_cannot_be_replayed_for_another_state_or_upgraded_to_write() {
+        let cred = key().issue("dev.p1", Scope::Plan, "user:a", Duration::from_secs(60));
+        assert_eq!(key().verify("dev.p2", &cred), Err(Rejection::BadSignature));
+        let widened = cred.replacen(".plan.", ".rw.", 1);
         assert_eq!(
             key().verify("dev.p1", &widened),
             Err(Rejection::BadSignature)

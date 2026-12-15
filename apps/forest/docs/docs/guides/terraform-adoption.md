@@ -18,10 +18,11 @@ both.
 
 ## Why config rather than the CLI
 
-forest's state lives behind its own HTTP backend and is only reachable from
-inside a release (forest#282). The CLI route (`import`, then `state rm` in the
-old workspace) needs state access on both sides, and leaves no review trail.
-The config route needs neither: an `import` block shows up in the plan as
+Forest's private HTTP backend supports
+[operator access](../reference/cli.md#forest-state), but the CLI route
+(`import`, then `state rm` in the old workspace) needs write access to
+both states and bypasses plan review.
+With configuration, an `import` block shows up in the plan as
 `will be imported`, the plan stage's approval *is* the review, and the block
 is idempotent once the resource is in state.
 

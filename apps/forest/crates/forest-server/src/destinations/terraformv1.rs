@@ -7,6 +7,7 @@ use axum::{
     routing::post,
 };
 use axum::{response::IntoResponse, routing::get};
+use forest_domain::terraform_state::{Operation, Scope};
 use forest_infrastructure::ports::terraform::{
     CATALOG, OpenTofu, PROFILE_KEY, approved_plan, read_plan,
 };
@@ -29,7 +30,7 @@ use crate::{
     destinations::{
         DestinationEdge, DestinationIndex, DriftReport,
         logger::DestinationLogger,
-        terraform_credentials::{self, CredentialKey, Rejection, Scope, Verified},
+        terraform_credentials::{self, CredentialKey, Rejection, Verified},
         terraform_locks::{
             self, Holder, JobRecord, LockInfo, OwnerState, StaleLockCheck, StaleLockDecision,
             StateLock,
@@ -435,7 +436,11 @@ impl TerraformStateStore {
     }
 
     pub fn addresses(&self, state_id: &str) -> (String, String, String) {
-        let base = format!("{}/{state_id}", self.external_url.trim_end_matches('/'));
+        Self::addresses_at(&self.external_url, state_id)
+    }
+
+    pub(crate) fn addresses_at(host: &str, state_id: &str) -> (String, String, String) {
+        let base = format!("{}/{state_id}", host.trim_end_matches('/'));
         (
             base.clone(),
             format!("{base}/lock"),
@@ -654,8 +659,9 @@ impl TerraformStateStore {
         &self,
         project_id: String,
         info: &LockInfo,
-        principal: &str,
+        verified: &Verified,
     ) -> anyhow::Result<LockState> {
+        let principal = verified.principal.as_str();
         let lock_id = info.id.as_str();
         let holder = Holder::parse(Some(principal));
         let release_id = holder.release_id();
@@ -669,22 +675,24 @@ impl TerraformStateStore {
             }
         }
 
-        let existing: Option<String> = sqlx::query_scalar!(
+        let existing = sqlx::query_scalar!(
             r#"
-                SELECT lock_id
+                SELECT lock_id = $2 AND ($3::text IS NULL OR principal IS NOT DISTINCT FROM $3) AS "matches!"
                 FROM terraform_state_locks
                 WHERE state_id = $1
                 FOR UPDATE
             "#,
             project_id,
+            lock_id,
+            verified.scope.required_owner(principal),
         )
         .fetch_optional(&mut *tx)
         .await
         .context("select state lock for update")?;
 
-        let outcome = match existing.as_deref() {
-            Some(holder) if holder == lock_id => LockState::Held,
-            Some(_) => LockState::Wait,
+        let outcome = match existing {
+            Some(true) => LockState::Held,
+            Some(false) => LockState::Wait,
             None => {
                 sqlx::query!(
                     r#"
@@ -721,8 +729,9 @@ impl TerraformStateStore {
         &self,
         project_id: String,
         lock_id: &str,
-        principal: &str,
+        verified: &Verified,
     ) -> anyhow::Result<UnlockState> {
+        let principal = verified.principal.as_str();
         let mut tx = self.db.begin().await.context("begin unlock tx")?;
         if let Some(job) = job_scope(principal) {
             match job.check(&mut tx).await {
@@ -736,9 +745,11 @@ impl TerraformStateStore {
             r#"
                 DELETE FROM terraform_state_locks
                 WHERE state_id = $1 AND lock_id = $2
+                  AND ($3::text IS NULL OR principal = $3)
             "#,
             project_id,
             lock_id,
+            verified.scope.required_owner(principal),
         )
         .execute(&mut *tx)
         .await
@@ -863,15 +874,14 @@ impl TerraformV1Server {
         state: &State,
         state_id: &str,
         headers: &http::HeaderMap,
-        operation: &'static str,
-        write: bool,
+        operation: Operation,
     ) -> Result<Verified, ApiError> {
         let verified = match state.terraform_state_store().verify(state_id, headers) {
             Ok(v) => v,
             Err(rejection) => {
                 tracing::warn!(
                     state_id,
-                    operation,
+                    ?operation,
                     ?rejection,
                     "terraform state request refused: no valid credential for this state"
                 );
@@ -879,19 +889,19 @@ impl TerraformV1Server {
             }
         };
 
-        if write && verified.scope != Scope::ReadWrite {
+        if !verified.scope.allows(operation) {
             tracing::warn!(
                 state_id,
-                operation,
+                ?operation,
                 principal = %verified.principal,
-                "terraform state request refused: read-only credential"
+                "terraform state request refused: insufficient scope"
             );
             return Err(ApiError::Forbidden);
         }
 
         tracing::info!(
             state_id,
-            operation,
+            ?operation,
             principal = %verified.principal,
             "terraform state request"
         );
@@ -903,7 +913,7 @@ impl TerraformV1Server {
         Path(state_id): Path<String>,
         headers: http::HeaderMap,
     ) -> Result<impl IntoResponse, ApiError> {
-        Self::authorise(&state, &state_id, &headers, "get", false)?;
+        Self::authorise(&state, &state_id, &headers, Operation::Get)?;
 
         let Ok(content) = state.terraform_state_store().get(&state_id).await else {
             tracing::info!(state_id, "failed to request state");
@@ -925,7 +935,7 @@ impl TerraformV1Server {
         headers: http::HeaderMap,
         body: String,
     ) -> Result<impl IntoResponse, ApiError> {
-        let verified = Self::authorise(&state, &state_id, &headers, "write", true)?;
+        let verified = Self::authorise(&state, &state_id, &headers, Operation::Write)?;
 
         if let Err(e) = state
             .terraform_state_store()
@@ -949,7 +959,7 @@ impl TerraformV1Server {
         headers: http::HeaderMap,
         body: axum::body::Bytes,
     ) -> Result<axum::response::Response, ApiError> {
-        let verified = Self::authorise(&state, &state_id, &headers, "lock", true)?;
+        let verified = Self::authorise(&state, &state_id, &headers, Operation::Lock)?;
         let info: LockInfo = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
         if info.id.is_empty() {
             return Err(ApiError::BadRequest);
@@ -964,10 +974,7 @@ impl TerraformV1Server {
         );
 
         let store = state.terraform_state_store();
-        let lock = match store
-            .attempt_lock(state_id.clone(), &info, &verified.principal)
-            .await
-        {
+        let lock = match store.attempt_lock(state_id.clone(), &info, &verified).await {
             Ok(lock) => lock,
             Err(e) => {
                 tracing::warn!("failed to lock state: {e:#}");
@@ -1013,13 +1020,13 @@ impl TerraformV1Server {
         headers: http::HeaderMap,
         body: axum::body::Bytes,
     ) -> Result<impl IntoResponse, ApiError> {
-        let verified = Self::authorise(&state, &state_id, &headers, "unlock", true)?;
+        let verified = Self::authorise(&state, &state_id, &headers, Operation::Unlock)?;
         let req = LockRequest::parse(&body)?;
         tracing::info!(lock_id = req.lock_id, state_id, "unlocking state");
 
         let Ok(lock) = state
             .terraform_state_store()
-            .attempt_unlock(state_id, &req.lock_id, &verified.principal)
+            .attempt_unlock(state_id, &req.lock_id, &verified)
             .await
         else {
             tracing::warn!("failed to unlock state");
@@ -1028,6 +1035,7 @@ impl TerraformV1Server {
 
         match lock {
             UnlockState::Available => Ok(()),
+            UnlockState::NotOwnedLock if verified.scope == Scope::Plan => Err(ApiError::Forbidden),
             UnlockState::NotOwnedLock => Err(ApiError::BadRequest),
             UnlockState::Fenced => Err(ApiError::Conflict),
         }
@@ -1077,7 +1085,10 @@ impl IntoResponse for ApiError {
                 )
                     .into_response();
             }
-            ApiError::Forbidden => (StatusCode::FORBIDDEN, "this credential is read-only"),
+            ApiError::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "credential does not allow this operation",
+            ),
             ApiError::Conflict => (
                 StatusCode::CONFLICT,
                 "this credential's release job no longer holds its lease",

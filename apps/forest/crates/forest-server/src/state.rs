@@ -59,6 +59,7 @@ pub struct State {
 pub struct Config {
     pub external_host: String,
     pub terraform_external_host: String,
+    pub terraform_operator_host: Option<String>,
     pub password_secret_key: String,
     pub access_token_secret_key: Vec<u8>,
     pub refresh_token_secret_key: Vec<u8>,
@@ -110,6 +111,21 @@ impl PasswordHashing {
 }
 
 pub fn validate_config(config: &Config) -> anyhow::Result<()> {
+    if let Some(origin) = &config.terraform_operator_host {
+        let authority = origin
+            .strip_suffix('/')
+            .unwrap_or(origin)
+            .strip_prefix("https://")
+            .and_then(|host| host.parse::<http::uri::Authority>().ok());
+        anyhow::ensure!(
+            authority.is_some_and(|a| {
+                !a.as_str().contains('@')
+                    && rustls::pki_types::ServerName::try_from(a.host()).is_ok()
+                    && (a.host() == a.as_str() || a.port_u16().is_some_and(|port| port != 0))
+            }),
+            "FOREST_TERRAFORM_V1_OPERATOR_HOST must be a bare HTTPS origin (https://host[:port])"
+        );
+    }
     if config.registration_email_domain_regex.is_some() && !config.require_email_verification {
         anyhow::bail!(
             "FOREST_REGISTRATION_EMAIL_DOMAIN_REGEX is set but \
@@ -277,6 +293,7 @@ mod tests {
         Config {
             external_host: "http://localhost:0".into(),
             terraform_external_host: "http://localhost:0".into(),
+            terraform_operator_host: None,
             password_secret_key: "test-password-secret-key-32chars".into(),
             access_token_secret_key: b"test-access-token-secret-key-32b".to_vec(),
             terraform_state_signing_key: None,
@@ -292,6 +309,34 @@ mod tests {
             assertions: Default::default(),
             password_hashing: PasswordHashing::InsecureFastForTests,
             secret_keys: None,
+        }
+    }
+
+    #[test]
+    fn the_operator_origin_cannot_carry_credentials_or_redirect_state_paths() {
+        let mut config = base_config();
+        for host in ["https://state.example", "https://state.example:8443/"] {
+            config.terraform_operator_host = Some(host.into());
+            validate_config(&config).unwrap();
+        }
+        for host in [
+            "",
+            "http://state.example",
+            "https://",
+            "https://user:secret@state.example",
+            "https://@state.example",
+            "https://state.example:99999",
+            "https://state.example/state",
+            "https://state.example/..",
+            "https://state.example//",
+            "https://state.example?query",
+            "https://state.example#fragment",
+            "https://state.example\\other",
+        ] {
+            config.terraform_operator_host = Some(host.into());
+            let err = validate_config(&config).unwrap_err().to_string();
+            assert!(err.contains("FOREST_TERRAFORM_V1_OPERATOR_HOST"));
+            assert!(!err.contains("secret"));
         }
     }
 

@@ -4,6 +4,7 @@ edition = "2024"
 version.workspace = true
 
 [dependencies]
+forest-domain.workspace = true
 forest-grpc-interface.workspace = true
 forest-release-intents-proto.workspace = true
 connectrpc.workspace = true

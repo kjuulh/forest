@@ -6,7 +6,7 @@ use http::{Method, Request, StatusCode};
 use tonic::metadata::MetadataValue;
 use tower::ServiceExt;
 
-use crate::accepttest::fixtures::{Fixture, fixture};
+use crate::accepttest::fixtures::{Fixture, fixture, fixture_with_operator_host};
 
 fn authed<T>(token: &str, inner: T) -> tonic::Request<T> {
     let mut req = tonic::Request::new(inner);
@@ -161,17 +161,17 @@ async fn an_admin_gets_a_credential_that_works_against_the_backend() {
             IssueTerraformStateCredentialRequest {
                 state: state_ref(&w, ""),
                 write: false,
+                plan: false,
                 ttl_seconds: 0,
             },
         ))
         .await
         .unwrap()
         .into_inner();
-    assert!(!ro.write);
-    assert!(
-        ro.address.ends_with(&format!("/{}", ro.state_id)),
-        "{}",
-        ro.address
+    assert!(!ro.write && !ro.plan);
+    assert_eq!(
+        (ro.address, ro.lock_address, ro.unlock_address),
+        f.state.terraform_state_store().addresses(&ro.state_id)
     );
     assert!(ro.expires_at_unix > 0);
 
@@ -199,6 +199,7 @@ async fn an_admin_gets_a_credential_that_works_against_the_backend() {
             IssueTerraformStateCredentialRequest {
                 state: state_ref(&w, ""),
                 write: true,
+                plan: false,
                 ttl_seconds: 60,
             },
         ))
@@ -223,6 +224,59 @@ async fn an_admin_gets_a_credential_that_works_against_the_backend() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_operator_urls_use_the_private_https_origin() {
+    let f = fixture_with_operator_host("https://state.example/");
+    let w = world(&f).await;
+    terraform_destination(&f, &w, "tf-only").await;
+    for (write, plan) in [(false, false), (true, false), (false, true), (true, true)] {
+        let issued = f
+            .terraform_state()
+            .issue_terraform_state_credential(authed(
+                &w.token,
+                IssueTerraformStateCredentialRequest {
+                    state: state_ref(&w, ""),
+                    write,
+                    plan,
+                    ttl_seconds: 0,
+                },
+            ))
+            .await;
+        if write && plan {
+            assert_eq!(issued.err().unwrap().code(), tonic::Code::InvalidArgument);
+            continue;
+        }
+        let cred = issued.unwrap().into_inner();
+        assert_eq!((cred.write, cred.plan), (write, plan));
+        let base = format!("https://state.example/{}", cred.state_id);
+        assert_eq!(cred.address, base);
+        assert_eq!(cred.lock_address, format!("{base}/lock"));
+        assert_eq!(cred.unlock_address, format!("{base}/unlock"));
+        let (runner, _, _) = f.state.terraform_state_store().addresses(&cred.state_id);
+        assert_eq!(
+            runner,
+            format!(
+                "{}/{}",
+                f.state.config.terraform_external_host, cred.state_id
+            )
+        );
+        if plan {
+            let path = format!("/{}", cred.state_id);
+            let lock = r#"{"ID":"plan"}"#;
+            let post = |suffix: &str| format!("{path}{suffix}");
+            for (suffix, expected) in [
+                ("/lock", StatusCode::OK),
+                ("?ID=plan", StatusCode::FORBIDDEN),
+                ("/unlock", StatusCode::OK),
+            ] {
+                let (status, _) =
+                    backend(&f, Method::POST, &post(suffix), &cred.password, lock).await;
+                assert_eq!(status, expected, "{suffix}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn another_organisation_cannot_touch_the_state() {
     let f = fixture().await.unwrap();
     let w = world(&f).await;
@@ -236,6 +290,7 @@ async fn another_organisation_cannot_touch_the_state() {
             IssueTerraformStateCredentialRequest {
                 state: state_ref(&w, ""),
                 write: true,
+                plan: false,
                 ttl_seconds: 0,
             },
         ))
@@ -541,7 +596,7 @@ async fn a_member_who_is_not_an_admin_is_refused_every_call() {
         );
     };
 
-    for write in [false, true] {
+    for (write, plan) in [(false, false), (false, true), (true, false)] {
         denied(
             client
                 .issue_terraform_state_credential(authed(
@@ -549,6 +604,7 @@ async fn a_member_who_is_not_an_admin_is_refused_every_call() {
                     IssueTerraformStateCredentialRequest {
                         state: state_ref(&w, ""),
                         write,
+                        plan,
                         ttl_seconds: 0,
                     },
                 ))

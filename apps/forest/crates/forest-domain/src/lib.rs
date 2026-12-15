@@ -8,3 +8,5 @@
 //! Nothing else belongs here. No `sqlx`, `tokio`, `tonic`, `aws-*` or `async-nats` dependency, and
 //! no clock: the time, the ids and the actor arrive as values on the command. The rules are in
 //! `docs/architecture/layout.md`; `tests/no_io_dependencies.rs` guards them.
+
+pub mod terraform_state;

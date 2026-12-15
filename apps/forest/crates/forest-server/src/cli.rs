@@ -26,6 +26,10 @@ struct Command {
     #[arg(long, env = "FOREST_TERRAFORM_V1_EXTERNAL_HOST")]
     terraform_external_host: String,
 
+    /// Private HTTPS origin for `forest state env`. Runners keep the external host.
+    #[arg(long, env = "FOREST_TERRAFORM_V1_OPERATOR_HOST")]
+    terraform_operator_host: Option<String>,
+
     #[arg(long, env = "PASSWORD_SECRET_KEY")]
     password_secret_key: String,
 
@@ -152,6 +156,7 @@ pub async fn execute(
     let config = Config {
         external_host: cli.external_host.clone(),
         terraform_external_host: cli.terraform_external_host.clone(),
+        terraform_operator_host: cli.terraform_operator_host,
 
         password_secret_key: cli.password_secret_key,
         refresh_token_secret_key: BASE64_STANDARD

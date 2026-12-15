@@ -1006,6 +1006,7 @@ impl GrpcClient {
         &self,
         state: TerraformStateRef,
         write: bool,
+        plan: bool,
         ttl_seconds: u64,
     ) -> anyhow::Result<IssueTerraformStateCredentialResponse> {
         let org = state.organisation.clone();
@@ -1015,6 +1016,7 @@ impl GrpcClient {
             .issue_terraform_state_credential(IssueTerraformStateCredentialRequest {
                 state: Some(state),
                 write,
+                plan,
                 ttl_seconds,
             })
             .await

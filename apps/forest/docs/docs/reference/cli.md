@@ -510,6 +510,59 @@ forest destination types
 
 ---
 
+## `forest state`
+
+For an organisation admin. All commands take `-e/--environment`. The
+organisation (`-o`) and project (`-p`) default to `forest.cue`. Specify
+`-d/--destination` when several Terraform destinations share an environment.
+`list`, `pull`, `versions` and `unlock` use the Forest API; only the exported
+backend settings require access to the private state host.
+
+### `forest state env`
+
+Prints shell-quoted `TF_HTTP_*` exports to stdout and the granted access,
+state ID and expiry to stderr. `--ttl` accepts seconds or a duration such
+as `30m` or `2h` (default `1h`, capped at `12h`). Each credential covers
+one state. Anyone who can reach the backend and copy the password can
+reuse it until it expires, even after you sign out.
+
+| Option | Backend permissions |
+|---|---|
+| Neither | Read only; cannot lock or unlock. |
+| `--plan` | Read and lock; unlock only with the same credential and lock ID. No state writes or breaking another lock. |
+| `--write` | Read, write, lock and unlock by ID, including another holder's lock. Required for `import` and `state rm/mv`. |
+
+`--plan` and `--write` are mutually exclusive. `--plan` needs both CLI and
+server after v0.3.21. Check `forest state env --help`. Against older servers
+the CLI fails before printing exports; it never falls back to `--write`.
+
+Example for a trusted root with `backend "http" {}`, a personal Forest
+login (`forest auth login`), the intended context (`forest context active`),
+private network access and separate read-only provider credentials:
+
+```bash
+(
+  set +x
+  exports=$(forest state env -e dev --plan --ttl 30m) || exit 1
+  eval "$exports" || exit 1
+  unset exports
+  tofu init -reconfigure && tofu plan
+)
+```
+
+The subshell keeps the exports out of the parent shell. Check the context,
+project and destination first; never print the exports or pass the password
+as `-backend-config`. Use a fresh working directory when switching states.
+Provider permissions are independent: **do not run apply with `--plan`**.
+Provider changes could succeed before the backend refuses to save state.
+
+Each issuance owns its own plan locks. Expiry or a disconnected laptop can
+leave a lock behind; a new credential cannot remove it. `forest state versions`
+identifies the holder. `forest state unlock` is a separate admin operation:
+only use it after confirming the holder has stopped.
+
+---
+
 ## `forest secret`
 
 Since v0.3.20. Organisation secrets: write-only values that destinations and

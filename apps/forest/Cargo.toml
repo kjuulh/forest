@@ -24,6 +24,7 @@ resolver = "2"
 version = "0.1.0"
 
 [workspace.dependencies]
+forest-domain = { path = "crates/forest-domain" }
 forest-models = { path = "crates/forest-models" }
 forest-infrastructure = { path = "crates/forest-infrastructure" }
 forest-policy = { path = "crates/forest-policy" }

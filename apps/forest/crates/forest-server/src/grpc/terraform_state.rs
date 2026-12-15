@@ -1,14 +1,12 @@
 use std::time::Duration;
 
+use forest_domain::terraform_state::Scope;
 use forest_grpc_interface::{terraform_state_service_server::TerraformStateService, *};
 use tonic::Response;
 
 use crate::{
     actor::Actor,
-    destinations::{
-        terraform_credentials::Scope,
-        terraformv1::{StateLookupError, TerraformStateStoreState},
-    },
+    destinations::terraformv1::{StateLookupError, TerraformStateStore, TerraformStateStoreState},
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::event_bus::{EventBusState, EventPayload},
     state::State,
@@ -133,12 +131,17 @@ impl TerraformStateService for TerraformStateServer {
         )
         .await?;
 
-        let state_id = self.resolve(&reference).await?;
-        let scope = if req.write {
-            Scope::ReadWrite
-        } else {
-            Scope::ReadOnly
+        let scope = match (req.write, req.plan) {
+            (false, false) => Scope::ReadOnly,
+            (false, true) => Scope::Plan,
+            (true, false) => Scope::ReadWrite,
+            (true, true) => {
+                return Err(tonic::Status::invalid_argument(
+                    "write and plan are mutually exclusive",
+                ));
+            }
         };
+        let state_id = self.resolve(&reference).await?;
         let ttl = match req.ttl_seconds {
             0 => DEFAULT_TTL,
             s => Duration::from_secs(s),
@@ -148,7 +151,14 @@ impl TerraformStateService for TerraformStateServer {
         let (password, expires_at) =
             store.operator_credential(&state_id, scope, &principal(&actor), ttl);
         let expires_at_unix = i64::try_from(expires_at).unwrap_or(i64::MAX);
-        let (address, lock_address, unlock_address) = store.addresses(&state_id);
+        let origin = self
+            .state
+            .config
+            .terraform_operator_host
+            .as_deref()
+            .unwrap_or(&store.external_url);
+        let (address, lock_address, unlock_address) =
+            TerraformStateStore::addresses_at(origin, &state_id);
 
         self.audit(
             &actor,
@@ -156,7 +166,7 @@ impl TerraformStateService for TerraformStateServer {
             &state_id,
             "credential_issued",
             &[
-                ("scope", if req.write { "rw" } else { "ro" }.into()),
+                ("scope", scope.as_str().into()),
                 ("expires_at", expires_at_unix.to_string()),
             ],
         )
@@ -170,7 +180,8 @@ impl TerraformStateService for TerraformStateServer {
             username: "forest-terraform-v1".into(),
             password,
             expires_at_unix,
-            write: req.write,
+            write: scope == Scope::ReadWrite,
+            plan: scope == Scope::Plan,
         }))
     }
 

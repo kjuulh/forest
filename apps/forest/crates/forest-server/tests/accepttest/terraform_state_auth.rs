@@ -1,6 +1,6 @@
 use axum::body::{Body, to_bytes};
 use base64::Engine as _;
-use forest_server::destinations::terraform_credentials::Scope;
+use forest_domain::terraform_state::Scope;
 use forest_server::destinations::terraformv1::{TerraformStateStoreState, TerraformV1Server};
 use http::{Method, Request, StatusCode};
 use tower::ServiceExt;
@@ -119,6 +119,86 @@ async fn a_read_only_credential_reads_and_cannot_write_lock_or_unlock() {
         let (status, _, _) = call(&f.state, Method::POST, &uri, Some(&ro), body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn knowing_the_lock_id_does_not_let_another_plan_claim_or_release_it() {
+    let f = fixture().await.unwrap();
+    let id = state_id();
+    let mine = operator(&f.state, &id, Scope::Plan);
+    let another = operator(&f.state, &id, Scope::Plan);
+    let writer = operator(&f.state, &id, Scope::ReadWrite);
+    let lock = format!("/{id}/lock");
+    let unlock = format!("/{id}/unlock");
+    let body = r#"{"ID":"known"}"#;
+    let wrong = r#"{"ID":"other"}"#;
+
+    for owner in [&mine, &writer] {
+        for (password, uri, request, expected) in [
+            (owner, &lock, body, StatusCode::OK),
+            (owner, &lock, body, StatusCode::OK),
+            (&another, &lock, body, StatusCode::CONFLICT),
+            (&another, &unlock, body, StatusCode::FORBIDDEN),
+            (&mine, &unlock, wrong, StatusCode::FORBIDDEN),
+            (owner, &unlock, body, StatusCode::OK),
+        ] {
+            let (status, _, _) = call(&f.state, Method::POST, uri, Some(password), request).await;
+            assert_eq!(status, expected, "{uri}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs tofu on PATH"]
+async fn tofu_can_init_and_plan_but_not_break_a_foreign_lock_with_plan_access() {
+    let f = fixture().await.unwrap();
+    let id = state_id();
+    let store = f.state.terraform_state_store();
+    let (base, lock, unlock) = store.addresses(&id);
+    let plan = operator(&f.state, &id, Scope::Plan);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "terraform {\n  backend \"http\" {}\n}\n\noutput \"probe\" { value = true }\n",
+    )
+    .unwrap();
+    let tofu = |args: &[&str]| {
+        std::process::Command::new("tofu")
+            .current_dir(dir.path())
+            .args(args)
+            .arg("-no-color")
+            .env("TF_HTTP_ADDRESS", &base)
+            .env("TF_HTTP_LOCK_ADDRESS", &lock)
+            .env("TF_HTTP_UNLOCK_ADDRESS", &unlock)
+            .env("TF_HTTP_LOCK_METHOD", "POST")
+            .env("TF_HTTP_UNLOCK_METHOD", "POST")
+            .env("TF_HTTP_USERNAME", "forest-terraform-v1")
+            .env("TF_HTTP_PASSWORD", &plan)
+            .output()
+            .unwrap()
+            .status
+    };
+    assert!(tofu(&["init", "-reconfigure", "-input=false"]).success());
+    assert!(tofu(&["plan", "-input=false"]).success());
+    assert!(store.current_lock(&id).await.unwrap().is_none());
+    assert!(store.get(&id).await.unwrap().is_none());
+
+    let other = operator(&f.state, &id, Scope::Plan);
+    let (status, _, _) = call(
+        &f.state,
+        Method::POST,
+        &format!("/{id}/lock"),
+        Some(&other),
+        r#"{"ID":"held"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!tofu(&["plan", "-input=false", "-lock-timeout=0s"]).success());
+    assert!(!tofu(&["force-unlock", "-force", "held"]).success());
+    assert_eq!(
+        store.current_lock(&id).await.unwrap().unwrap().lock_id,
+        "held"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

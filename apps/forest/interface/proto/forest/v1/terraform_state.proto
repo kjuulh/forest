@@ -24,6 +24,8 @@ message IssueTerraformStateCredentialRequest {
   bool write = 2;
   // 0 means one hour; capped at twelve hours.
   uint64 ttl_seconds = 3;
+  // Mutually exclusive with write. Older servers ignore this and issue read-only.
+  bool plan = 4;
 }
 
 message IssueTerraformStateCredentialResponse {
@@ -35,6 +37,8 @@ message IssueTerraformStateCredentialResponse {
   string password = 6;
   int64 expires_at_unix = 7;
   bool write = 8;
+  // Clients requesting plan must check this before exporting the credential.
+  bool plan = 9;
 }
 
 message GetTerraformStateRequest {

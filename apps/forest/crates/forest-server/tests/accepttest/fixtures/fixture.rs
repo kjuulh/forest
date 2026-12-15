@@ -84,6 +84,7 @@ fn base_test_config() -> forest_server::Config {
     forest_server::Config {
         external_host: "http://localhost:0".into(),
         terraform_external_host: "http://localhost:0".into(),
+        terraform_operator_host: None,
         password_secret_key: "test-password-secret-key-32chars".into(),
         access_token_secret_key: b"test-access-token-secret-key-32b".to_vec(),
         refresh_token_secret_key: b"test-refresh-token-secret-key32b".to_vec(),
@@ -210,6 +211,12 @@ pub async fn fixture_without_scheduler(db: sqlx::PgPool) -> anyhow::Result<Fixtu
     let terraform_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     state.config.terraform_external_host = format!("http://{}", terraform_listener.local_addr()?);
     Ok(serve_fixture(state, dns, terraform_listener, false).await)
+}
+
+pub fn fixture_with_operator_host(host: &str) -> Fixture {
+    let mut config = base_test_config();
+    config.terraform_operator_host = Some(host.into());
+    scoped_to_this_test(&bring_up(config))
 }
 
 pub async fn fixture() -> anyhow::Result<Fixture> {

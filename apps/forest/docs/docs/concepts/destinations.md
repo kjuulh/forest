@@ -104,16 +104,21 @@ if OpenTofu needs to rewrite its saved lock on every init.
 
 ## Terraform state
 
-A `forest/terraform@1` destination keeps state in forest-server, behind an
-HTTP backend on `FOREST_TERRAFORM_V1_HOST` (internal-only in production). Every
-request to it must carry a credential signed for that one state; runs get one
-automatically.
+A `forest/terraform@1` destination keeps state in forest-server, behind a
+private HTTP backend on `FOREST_TERRAFORM_V1_HOST`. Each request needs a
+credential signed for one state; releases get one automatically. An operator
+can use [forest state env](../reference/cli.md#forest-state) from a machine
+that can reach the backend. A private HTTPS proxy can provide that path
+without putting state on Forest's public API. Its operator and the network
+between the proxy and Forest can see plaintext state and credentials.
 
 The v2 encryption library is not connected to this backend yet. Adding the
 library does not convert state or plans or protect existing backups.
 
 | Server variable | |
 |---|---|
+| `FOREST_TERRAFORM_V1_EXTERNAL_HOST` | Base URL used by releases and, by default, operators. |
+| `FOREST_TERRAFORM_V1_OPERATOR_HOST` | After v0.3.21 (`--terraform-operator-host` in server help). Optional `https://host[:port]` for the state, lock and unlock URLs returned by `forest state env` only. No user information, path prefix, query or fragment. An invalid value stops startup. Does not create a route or change which credentials the backend accepts. |
 | `FOREST_TERRAFORM_STATE_SIGNING_KEY` | Base64, at least 32 bytes. Signs state credentials. Its own secret, so rotating `ACCESS_TOKEN_SECRET_KEY` does not revoke state credentials and rotating this does not sign anybody out. **Optional:** unset, forest derives the key from `ACCESS_TOKEN_SECRET_KEY` and logs a warning at startup. Rotating it revokes every outstanding state credential, including a running apply's, so rotate when nothing is applying. |
 | `FOREST_TERRAFORM_STALE_LOCK_MINUTES` | Default 15 (flag `--terraform-stale-lock-minutes`). How long a lock with no recorded holder must have been held before a release may clear it; never less than 60 minutes; see [State locks](#state-locks). Forest-server after v0.3.18. |
 | `FOREST_REPLICA_GONE_SECS` | Default 1200, minimum 120 (flag `--replica-gone-secs`). Seconds without a heartbeat after which a server replica that did not shut down cleanly (crash, kill, stall) counts as gone, so the locks its ended releases left can be cleared. `FOREST_REPLICA_NAME` (else `HOSTNAME`) names the replica. Forest-server after v0.3.18. |
@@ -128,7 +133,7 @@ Terraform locks the state for every plan and apply. Since forest-server after
 v0.3.18 the backend keeps what Terraform sends with the lock (ID, operation,
 who, version, created) and who took it: an in-process release and the server
 replica running it, a remote runner and its release, or the person or app
-whose `forest state env --write` credential was used. A run that finds the
+whose `forest state env --write` or `--plan` credential was used. A run that finds the
 state locked shows that holder in Terraform's "Lock Info"
 (`Who: forest release <id> on <replica> (<terraform's who>)`), and
 `forest state versions` prints it under `LOCKED by <lock id>`:

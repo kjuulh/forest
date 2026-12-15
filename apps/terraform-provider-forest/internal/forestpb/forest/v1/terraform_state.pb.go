@@ -94,7 +94,9 @@ type IssueTerraformStateCredentialRequest struct {
 	State *TerraformStateRef     `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
 	Write bool                   `protobuf:"varint,2,opt,name=write,proto3" json:"write,omitempty"`
 	// 0 means one hour; capped at twelve hours.
-	TtlSeconds    uint64 `protobuf:"varint,3,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	TtlSeconds uint64 `protobuf:"varint,3,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	// Mutually exclusive with write. Older servers ignore this and issue read-only.
+	Plan          bool `protobuf:"varint,4,opt,name=plan,proto3" json:"plan,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -150,6 +152,13 @@ func (x *IssueTerraformStateCredentialRequest) GetTtlSeconds() uint64 {
 	return 0
 }
 
+func (x *IssueTerraformStateCredentialRequest) GetPlan() bool {
+	if x != nil {
+		return x.Plan
+	}
+	return false
+}
+
 type IssueTerraformStateCredentialResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StateId       string                 `protobuf:"bytes,1,opt,name=state_id,json=stateId,proto3" json:"state_id,omitempty"`
@@ -160,6 +169,8 @@ type IssueTerraformStateCredentialResponse struct {
 	Password      string                 `protobuf:"bytes,6,opt,name=password,proto3" json:"password,omitempty"`
 	ExpiresAtUnix int64                  `protobuf:"varint,7,opt,name=expires_at_unix,json=expiresAtUnix,proto3" json:"expires_at_unix,omitempty"`
 	Write         bool                   `protobuf:"varint,8,opt,name=write,proto3" json:"write,omitempty"`
+	// Clients requesting plan must check this before exporting the credential.
+	Plan          bool `protobuf:"varint,9,opt,name=plan,proto3" json:"plan,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -246,6 +257,13 @@ func (x *IssueTerraformStateCredentialResponse) GetExpiresAtUnix() int64 {
 func (x *IssueTerraformStateCredentialResponse) GetWrite() bool {
 	if x != nil {
 		return x.Write
+	}
+	return false
+}
+
+func (x *IssueTerraformStateCredentialResponse) GetPlan() bool {
+	if x != nil {
+		return x.Plan
 	}
 	return false
 }
@@ -782,12 +800,13 @@ const file_forest_v1_terraform_state_proto_rawDesc = "" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12 \n" +
 	"\venvironment\x18\x03 \x01(\tR\venvironment\x12 \n" +
-	"\vdestination\x18\x04 \x01(\tR\vdestination\"\x91\x01\n" +
+	"\vdestination\x18\x04 \x01(\tR\vdestination\"\xa5\x01\n" +
 	"$IssueTerraformStateCredentialRequest\x122\n" +
 	"\x05state\x18\x01 \x01(\v2\x1c.forest.v1.TerraformStateRefR\x05state\x12\x14\n" +
 	"\x05write\x18\x02 \x01(\bR\x05write\x12\x1f\n" +
 	"\vttl_seconds\x18\x03 \x01(\x04R\n" +
-	"ttlSeconds\"\x9c\x02\n" +
+	"ttlSeconds\x12\x12\n" +
+	"\x04plan\x18\x04 \x01(\bR\x04plan\"\xb0\x02\n" +
 	"%IssueTerraformStateCredentialResponse\x12\x19\n" +
 	"\bstate_id\x18\x01 \x01(\tR\astateId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12!\n" +
@@ -796,7 +815,8 @@ const file_forest_v1_terraform_state_proto_rawDesc = "" +
 	"\busername\x18\x05 \x01(\tR\busername\x12\x1a\n" +
 	"\bpassword\x18\x06 \x01(\tR\bpassword\x12&\n" +
 	"\x0fexpires_at_unix\x18\a \x01(\x03R\rexpiresAtUnix\x12\x14\n" +
-	"\x05write\x18\b \x01(\bR\x05write\"h\n" +
+	"\x05write\x18\b \x01(\bR\x05write\x12\x12\n" +
+	"\x04plan\x18\t \x01(\bR\x04plan\"h\n" +
 	"\x18GetTerraformStateRequest\x122\n" +
 	"\x05state\x18\x01 \x01(\v2\x1c.forest.v1.TerraformStateRefR\x05state\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x03R\aversion\"\x89\x01\n" +

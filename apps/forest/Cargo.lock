@@ -2134,6 +2134,7 @@ dependencies = [
  "connectrpc",
  "dotenvy",
  "ed25519-dalek",
+ "forest-domain",
  "forest-ecs-task",
  "forest-grpc-interface",
  "forest-infrastructure",

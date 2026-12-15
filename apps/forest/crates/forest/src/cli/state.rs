@@ -11,15 +11,11 @@ pub struct StateCommand {
 
 #[derive(clap::Subcommand)]
 enum Commands {
-    /// Print TF_HTTP_* exports for a short-lived backend credential, so plain
-    /// terraform/tofu commands (`state list`, `plan`, `import`, `state rm`,
-    /// `force-unlock`) run against the real state. Read-only unless --write.
+    /// Print secret TF_HTTP_* exports for one state. Read-only by default.
     ///
-    ///   eval "$(forest state env -e dev)"
-    ///   terraform init -reconfigure && terraform state list
-    ///
-    /// The backend address is forest's internal one; it resolves only where
-    /// forest's network does. Elsewhere, use `pull`, `list` and `versions`.
+    /// Use --plan for normal locking, then run `tofu init -reconfigure`
+    /// and `tofu plan` in the root with `backend "http" {}`. You need access
+    /// to the private backend. Elsewhere, use `pull`, `list` and `versions`.
     Env(EnvCommand),
     /// Print the state document (latest, or --version N) to stdout. It
     /// contains secrets in plaintext.
@@ -90,9 +86,12 @@ pub struct EnvCommand {
     #[command(flatten)]
     target: Target,
 
-    /// A read-write credential: lock, write and unlock as well as read.
-    /// Needed for plan (which locks), import, state rm/mv and force-unlock.
-    /// Read-only commands can use the default with `-lock=false`.
+    /// Read and take a lock for a plan. Can release only this credential's
+    /// own lock, never write state. Requires a server with plan support.
+    #[arg(long, conflicts_with = "write")]
+    plan: bool,
+
+    /// Allow state writes and unlocks, including import and state rm/mv.
     #[arg(long)]
     write: bool,
 
@@ -106,8 +105,9 @@ impl EnvCommand {
         let target = self.target.resolve(state).await?;
         let cred = state
             .grpc_client()
-            .issue_terraform_state_credential(target, self.write, self.ttl)
+            .issue_terraform_state_credential(target, self.write, self.plan, self.ttl)
             .await?;
+        self.check_scope(&cred)?;
 
         for (key, value) in [
             ("TF_HTTP_ADDRESS", cred.address.as_str()),
@@ -128,14 +128,27 @@ impl EnvCommand {
             "{} credential for state {} until {expires}",
             if cred.write {
                 "read-write"
+            } else if cred.plan {
+                "plan"
             } else {
                 "read-only"
             },
             cred.state_id
         );
-        if !cred.write {
-            eprintln!("read-only: pass -lock=false to plan; state rm/mv/import need --write");
+        if !cred.write && !cred.plan {
+            eprintln!("read-only: use --plan for a locking plan; state rm/mv/import need --write");
         }
+        Ok(())
+    }
+
+    fn check_scope(
+        &self,
+        cred: &forest_grpc_interface::IssueTerraformStateCredentialResponse,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (cred.write, cred.plan) == (self.write, self.plan),
+            "server did not grant the requested state access; --plan requires an updated Forest server"
+        );
         Ok(())
     }
 }
@@ -337,6 +350,20 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_refuses_old_servers_and_cannot_be_combined_with_write() {
+        use clap::Parser;
+
+        assert!(EnvCommand::try_parse_from(["env", "-e", "dev", "--plan", "--write"]).is_err());
+        let plan = EnvCommand::try_parse_from(["env", "-e", "dev", "--plan"]).unwrap();
+        let mut response = forest_grpc_interface::IssueTerraformStateCredentialResponse::default();
+        assert!(plan.check_scope(&response).is_err());
+        response.plan = true;
+        assert!(plan.check_scope(&response).is_ok());
+        response.write = true;
+        assert!(plan.check_scope(&response).is_err());
+    }
 
     #[test]
     fn ttl_accepts_seconds_minutes_and_hours() {
