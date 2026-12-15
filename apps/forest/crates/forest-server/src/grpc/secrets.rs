@@ -5,6 +5,8 @@ use forest_grpc_interface::{secret_service_server::SecretService, *};
 use forest_models::secret_policy::SecretUse;
 use tonic::{Request, Response, Status};
 
+use forest_persistence::repositories::actor_labels::{ActorLabels, PgActorLabels};
+
 use crate::{
     actor::Actor,
     grpc::authorize,
@@ -83,19 +85,12 @@ fn integration_of(integration_id: &str, purpose: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+/// The username lookup and its fallbacks live in `forest-persistence`, so every store names an
+/// actor the same way. This stays as the call the handlers already make.
 pub(crate) async fn actor_label(db: &sqlx::PgPool, actor: &Actor) -> String {
-    match actor {
-        Actor::User { user_id } => {
-            sqlx::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
-                .fetch_optional(db)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| format!("user:{user_id}"))
-        }
-        Actor::App { app_id, .. } => format!("app:{app_id}"),
-        Actor::ServiceAccount { .. } => "service-account".to_string(),
-    }
+    ActorLabels::new(PgActorLabels::new(db.clone()))
+        .label(actor)
+        .await
 }
 
 #[async_trait::async_trait]

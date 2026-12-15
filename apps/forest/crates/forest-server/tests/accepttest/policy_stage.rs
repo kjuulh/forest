@@ -1,8 +1,8 @@
 use forest_grpc_interface::{CreateOrganisationRequest, GetPlanOutputRequest, RegisterRequest};
+use forest_server::PolicyScriptFeaturesState;
 use forest_server::domains::policy_decision::{PolicyDecision, PolicyOutcome};
 use forest_server::intent_coordinator;
 use forest_server::services::policy_decisions::PolicyDecisionsState;
-use forest_server::services::policy_scripts::PolicyScripts;
 use forest_server::services::release_policy::ReleasePolicies;
 use uuid::Uuid;
 
@@ -89,9 +89,14 @@ impl Scene {
         })
     }
 
+    /// The policy is seeded through the handler a publish goes through, so the stream and the
+    /// `published_by` label are what the API writes.
     async fn policy(&self, name: &str, script: &str) {
-        PolicyScripts::new(self.f.db.clone(), self.f.state.event_store.clone())
-            .publish(&self.org, name, script, "test")
+        self.f
+            .state
+            .policy_script_features()
+            .publish
+            .handle(&self.org, name, script, "test")
             .await
             .expect("publish policy");
     }

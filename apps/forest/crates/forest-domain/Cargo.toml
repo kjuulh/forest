@@ -5,7 +5,12 @@ version.workspace = true
 description = "Forest's rules as plain data and pure functions: aggregates, events, mire commands, value objects and policies, with no I/O and no clock"
 
 [dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+forest-policy.workspace = true
 hmac = "0.12"
+mire = { workspace = true, features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+thiserror.workspace = true
+uuid = "1.7.0"

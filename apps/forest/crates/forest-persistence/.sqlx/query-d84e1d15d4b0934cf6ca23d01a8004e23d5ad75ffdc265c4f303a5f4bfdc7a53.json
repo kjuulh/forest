@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO policy_scripts\n                       (organisation, name, version, hash, status, published_at, published_by,\n                        stream_version)\n                   VALUES ($1, $2, $3, $4, 'active', $5, $6, $7)\n                   ON CONFLICT (organisation, name) DO UPDATE SET\n                       version = EXCLUDED.version, hash = EXCLUDED.hash, status = 'active',\n                       published_at = EXCLUDED.published_at,\n                       published_by = EXCLUDED.published_by,\n                       retired_at = NULL, retired_by = NULL,\n                       stream_version = EXCLUDED.stream_version\n                   WHERE policy_scripts.stream_version < EXCLUDED.stream_version",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d84e1d15d4b0934cf6ca23d01a8004e23d5ad75ffdc265c4f303a5f4bfdc7a53"
+}

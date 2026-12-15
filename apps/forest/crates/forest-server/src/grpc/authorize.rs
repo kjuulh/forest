@@ -1,3 +1,4 @@
+use forest_infrastructure::runtime::authorize::AuthorizePort;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -16,8 +17,13 @@ pub struct AuthzContext {
 }
 
 pub fn extract_actor(request: &tonic::Request<impl std::any::Any>) -> Result<Actor, tonic::Status> {
-    request
-        .extensions()
+    actor_from_extensions(request.extensions())
+}
+
+/// The same lookup on bare extensions, for the `AuthorizePort` a feature holds: gRPC metadata is
+/// only one way to arrive at a request.
+pub fn actor_from_extensions(extensions: &http::Extensions) -> Result<Actor, tonic::Status> {
+    extensions
         .get::<Actor>()
         .cloned()
         .ok_or_else(|| tonic::Status::unauthenticated("missing actor"))
@@ -674,4 +680,45 @@ pub fn require_subscription_name_access(actor: &Actor, name: &str) -> Result<(),
         )));
     }
     Ok(())
+}
+
+/// This file, behind the port a feature holds.
+///
+/// Every call delegates, so the status codes, the messages, the App-token branch and the
+/// `require_org_access` order are the ones above. The auth layer itself still lives here; it moves
+/// into `forest-infrastructure` (docs/architecture/layout.md), and then this implementation moves in
+/// beside it and the port is dropped.
+pub(crate) struct ServerAuthorizer {
+    db: PgPool,
+}
+
+impl ServerAuthorizer {
+    pub(crate) fn new(db: PgPool) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait::async_trait]
+impl AuthorizePort for ServerAuthorizer {
+    fn actor(&self, extensions: &http::Extensions) -> Result<Actor, tonic::Status> {
+        actor_from_extensions(extensions)
+    }
+
+    async fn require_policy_admin(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<(), tonic::Status> {
+        require_policy_admin(&self.db, actor, organisation).await
+    }
+
+    async fn require_org_member(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<(), tonic::Status> {
+        require_org_access(&self.db, actor, organisation, OrgRole::Member)
+            .await
+            .map(|_| ())
+    }
 }

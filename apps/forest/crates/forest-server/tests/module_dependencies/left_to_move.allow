@@ -36,8 +36,6 @@ forest-server/src/domains/org_secret.rs
 forest-server/src/domains/org_secret_tests.rs
 forest-server/src/domains/policy.rs
 forest-server/src/domains/policy_decision.rs
-forest-server/src/domains/policy_script.rs
-forest-server/src/domains/policy_script_tests.rs
 forest-server/src/domains/release_integration.rs
 forest-server/src/domains/release_integration_tests.rs
 forest-server/src/domains/release_intent_display.rs
@@ -152,7 +150,6 @@ forest-server/src/services/plan_guard.rs
 forest-server/src/services/policy.rs
 forest-server/src/services/policy_aggregate.rs
 forest-server/src/services/policy_decisions.rs
-forest-server/src/services/policy_scripts.rs
 forest-server/src/services/registration_policy.rs
 forest-server/src/services/release_author.rs
 forest-server/src/services/release_event_store.rs

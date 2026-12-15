@@ -13,5 +13,5 @@ pub mod commands;
 pub mod queries;
 pub mod sagas;
 
-// The `pub use commands::*` / `queries::*` / `sagas::*` re-exports shiitake carries land with the
-// first feature: re-exporting an empty kind module is an unused import.
+pub use commands::*;
+pub use queries::*;

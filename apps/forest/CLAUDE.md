@@ -8,6 +8,8 @@ New code goes into one of the layer crates under `crates/`, never into `forest-s
 
 The layers, the permitted dependency direction and the conformance tests that enforce them are in [`docs/architecture/layout.md`](../../docs/architecture/layout.md). `cargo test -p forest-server --test module_dependencies` and `cargo test -p forest-domain` are the gate; a new violation fails them, and each exception list may only shrink.
 
+Policy scripts are the first slice through the layers, and they are the example to copy: `crates/forest-features/src/commands/publish_policy_script/` (handler plus `grpc.rs`), `crates/forest-persistence/src/{repositories,projections}/policy_scripts.rs`, `crates/forest-domain/src/policies/script/`, `crates/forest-server/src/{state/policy_scripts.rs,grpc/policy_scripts.rs}`. The contracts to keep — the pipeline never snapshots, a projection is a mire `TransactionalEventHandler`, only `main.rs` and the `state/` traits touch `State`, and a projection read straight after a write is marked `// read-after-write:` and listed in the inventory — are in [`docs/decisions/forest-pilot-policy-scripts.md`](../../docs/decisions/forest-pilot-policy-scripts.md).
+
 ## Authorization
 
 Every new gRPC endpoint MUST include authorization checks using `crate::grpc::authorize`. Before any business logic:
@@ -47,7 +49,9 @@ A new aggregate therefore puts its rules in `forest-domain`, its write through `
 
 - `SQLX_OFFLINE=true` for compilation without a live database (uses `.sqlx/` cache)
 - After adding/changing SQL queries: `mise run db:prepare`. The offline cache the
-  release build reads lives at `crates/forest-server/.sqlx/`. Do **not** use
+  release build reads lives at `crates/forest-server/.sqlx/`, and, since SQL moved,
+  at `crates/forest-persistence/.sqlx/` too: run `cargo sqlx prepare -- --all-targets`
+  from each crate directory that holds the query. Do **not** use
   `cargo sqlx prepare --workspace` — it writes to the workspace root instead and
   leaves the real cache stale, so the query compiles locally (live `DATABASE_URL`)
   and then fails the Docker build, which sets `SQLX_OFFLINE=true`.

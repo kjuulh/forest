@@ -48,8 +48,9 @@ const COMPOSITION: &[&str] = &[
 ];
 
 /// Directories under `src` whose files are composition too: `cli/` is the admin CLI, which stays in
-/// the server and talks to the API like any other client.
-const COMPOSITION_DIRS: &[&str] = &["forest-server/src/cli/"];
+/// the server and talks to the API like any other client, and `state/` holds the `<Type>State`
+/// traits that build a feature group out of `State`.
+const COMPOSITION_DIRS: &[&str] = &["forest-server/src/cli/", "forest-server/src/state/"];
 
 fn is_composition(path: &str) -> bool {
     COMPOSITION.contains(&path) || COMPOSITION_DIRS.iter().any(|dir| path.starts_with(dir))
@@ -318,7 +319,7 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
             "forest-sdk-codegen",
         ],
         "forest-build-core" => &["forest-sdk"],
-        "forest-domain" => &[],
+        "forest-domain" => &["forest-policy"],
         "forest-ecs-task" => &["forest-lifecycle"],
         "forest-features" => &[
             "forest-domain",
@@ -339,7 +340,7 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
         "forest-lifecycle" => &[],
         "forest-manifest" => &[],
         "forest-models" => &["forest-grpc-interface"],
-        "forest-persistence" => &["forest-domain"],
+        "forest-persistence" => &["forest-domain", "forest-pipeline"],
         "forest-pipeline" => &["forest-domain"],
         "forest-policy" => &[],
         "forest-release-intents-proto" => &[],

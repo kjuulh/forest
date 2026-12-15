@@ -35,10 +35,11 @@ flowchart TB
   infrastructure --> pipeline
   infrastructure --> domain
   persistence --> domain
+  persistence --> pipeline
   pipeline --> domain
 ```
 
-An arrow is a permitted dependency. `forest-grpc-interface` is generated, and it sits outside the order: within the layer crates only `forest-grpc-mapping` and a feature's `grpc.rs` entry may use it, and `forest-infrastructure` may use tonic (the auth layer and the telemetry middleware) but never the generated types. Outside the layer crates, `forest-server` itself, the CLI (`forest`), `forest-models` and `forest-runner` use the generated types by policy, which the crate table in `crates/forest-server/tests/module_dependencies.rs` records.
+An arrow is a permitted dependency. `forest-grpc-interface` is generated, and it sits outside the order: within the layer crates only `forest-grpc-mapping` and a feature's `grpc.rs` entry may use it, and `forest-infrastructure` may use tonic (the auth layer and the telemetry middleware) but never the generated types. Outside the layer crates, `forest-server` itself, the CLI (`forest`), `forest-models` and `forest-runner` use the generated types by policy, which the crate table in `crates/forest-server/tests/module_dependencies.rs` records. `forest-domain` also depends on `forest-policy`, the pure Rhai compiler: deciding whether a script compiles is a domain rule, and that crate talks to nothing. `forest-persistence` depends on `forest-pipeline` for one `From<PipelineError>` beside a store error, so each feature converts a failed write in one place instead of repeating a match.
 
 `forest-state-envelope`, the Terraform state codec with its optional AWS KMS adapter, is a leaf outside the order: it depends on no workspace crate, and only `forest-infrastructure` and `forest-server` may depend on it. Its KMS adapter is the codec's own transport, not a port.
 
@@ -67,7 +68,7 @@ Each site list is a file beside it, under `tests/module_dependencies/`: `left_to
 |---|---|
 | `workspace_crates_only_depend_inward` | a workspace crate depending on one its policy omits; a crate with no policy at all |
 | `features_are_only_commands_queries_and_sagas` | a file or folder in `forest-features/src` that is not one of the three kinds, or a loose file inside a kind |
-| `new_code_goes_into_a_layer_crate` | a `.rs` file under `forest-server/src` that is neither composition (`main.rs`, `lib.rs`, `state.rs`, `cli.rs`, `cli/`, `grpc.rs`) nor a row of `left_to_move.allow`, and a row whose file is gone |
+| `new_code_goes_into_a_layer_crate` | a `.rs` file under `forest-server/src` that is neither composition (`main.rs`, `lib.rs`, `state.rs`, `cli.rs`, `cli/`, `grpc.rs`, `state/`) nor a row of `left_to_move.allow`, and a row whose file is gone |
 | `tonic_stays_in_its_layer` | `tonic` outside `forest-infrastructure`, `forest-grpc-mapping`, the server's edge, and a feature's `grpc.rs` |
 | `generated_grpc_types_stay_at_the_edge` | `forest_grpc_interface` outside the server's edge, `forest-grpc-mapping` and a feature's `grpc.rs` - including anywhere in `forest-infrastructure` |
 | `sql_stays_in_persistence` | `sqlx::query`, `raw_sql` or `QueryBuilder` outside `forest-persistence` |
@@ -87,6 +88,15 @@ Text scans, and a ratchet that names files, have edges worth knowing before trus
 * Dev-dependency edges: the crate check reads normal and build dependencies, so a layer crate may dev-depend on `forest-server`.
 * What a file contains: the ratchet lists files, so a listed file may grow logic until the slice that moves it is reviewed. Nothing but review keeps a listed file from growing.
 
+## A feature slice, by example
+
+Policy scripts are the first feature through the layers, and every later slice copies them. The worked example, file by file and contract by contract, is [The pilot slice sets the shape for every feature move](/decisions/forest-pilot-policy-scripts.md); what matters when reading the code is:
+
+* `forest-domain/src/policies/script/` holds the aggregate, the events and the command. The command takes the time as a value, and the golden test in it pins the stored events' JSON and `event_type`, because old rows have to keep loading.
+* `forest-features/src/commands/publish_policy_script/{mod.rs,grpc.rs}` splits the work: `mod.rs` is the handler struct with its ports and an `async handle`, `grpc.rs` is `self.auth.actor(` before `into_inner()`, a `self.auth.require_` call before `.handle(`, and one mapping call. No SQL and no proto conversions in `mod.rs`.
+* `forest-persistence` owns the read model (one folder, the command error in its own file beside it), its SQL and the projection: a mire `TransactionalEventHandler` whose private `apply` holds the SQL, so the value `record_in` runs inline today is the value a `ProjectionRunner` registers in Phase 3.
+* `forest-server/src/grpc/policy_scripts.rs` is the tonic trait impl, one delegating line per RPC whose whole body is that call, and `forest-server/src/state/policy_scripts.rs` is the `<Type>State` trait whose group the mount in `grpc.rs` builds once.
+
 ## What still has to move
 
-The layout is enforced before the code is in it. `forest-server/src` still holds every module the design maps into the crates, and `left_to_move.allow` names its files: everything but the composition files, 173 rows of them. The five scans name the individual files that hold tonic, the generated types, SQL, a transaction or `es_*` SQL. Each change that moves a slice deletes the rows it emptied.
+The layout is enforced before the code is in it. `forest-server/src` still holds every module the design maps into the crates, and `left_to_move.allow` names its files: everything but the composition files, 170 rows of them. The pilot deleted three of them (the policy-script domain, service and projection files), and with them two `sql_sites` rows (`services/policy_scripts.rs` and `grpc/secrets.rs`, whose query moved to `actor_labels.rs`) and one `transaction_sites` row; every list only ever loses rows. The five scans name the individual files that hold tonic, the generated types, SQL, a transaction or `es_*` SQL. Each change that moves a slice deletes the rows it emptied.

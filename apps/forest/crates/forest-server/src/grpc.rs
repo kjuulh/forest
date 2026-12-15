@@ -28,6 +28,7 @@ use status::StatusServer;
 use tokio_util::sync::CancellationToken;
 
 use crate::queries::get_release_intent::ReleaseIntentQueryState;
+use crate::state::PolicyScriptFeaturesState;
 use crate::{
     grpc::{
         artifacts::ArtifactServer, destinations::DestinationServer, release::ReleaseServer,
@@ -129,7 +130,7 @@ impl GrpcServer {
             }))
             .add_service(PolicyScriptServiceServer::new(
                 policy_scripts::PolicyScriptsServer {
-                    state: self.state.clone(),
+                    features: self.state.policy_script_features(),
                 },
             ))
             .add_service(ReleasePipelineServiceServer::new(

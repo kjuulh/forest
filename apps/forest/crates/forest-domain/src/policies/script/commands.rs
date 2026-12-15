@@ -1,81 +1,6 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
-/// One organisation release-decision policy. Each publish carries the whole
-/// script so any past version can explain the evaluation that used it. The
-/// stream is bounded instead of snapshotted: at most [`MAX_VERSIONS`]
-/// publishes of at most 32 KiB, so a replay reads under 7 MB.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, mire::EventData)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[mire(entity = "forest-policy-script")]
-pub enum PolicyScriptEvent {
-    Published {
-        organisation: String,
-        name: String,
-        version: u32,
-        hash: String,
-        script: String,
-        published_by: String,
-        at: DateTime<Utc>,
-    },
-    Retired {
-        version: u32,
-        retired_by: String,
-        at: DateTime<Utc>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PolicyScriptStatus {
-    #[default]
-    NonExistent,
-    Active,
-    Retired,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct PolicyScript {
-    pub status: PolicyScriptStatus,
-    pub version: u32,
-    pub hash: String,
-}
-
-impl mire::Aggregate for PolicyScript {
-    type Event = PolicyScriptEvent;
-
-    fn stream_category() -> &'static str {
-        "forest-policy-script"
-    }
-
-    fn apply(&mut self, event: &PolicyScriptEvent) {
-        match event {
-            PolicyScriptEvent::Published { version, hash, .. } => {
-                self.status = PolicyScriptStatus::Active;
-                self.version = *version;
-                self.hash = hash.clone();
-            }
-            PolicyScriptEvent::Retired { .. } => self.status = PolicyScriptStatus::Retired,
-        }
-    }
-}
-
-/// Organisation names and policy names both exclude '/', so the id is
-/// injective.
-pub const MAX_VERSIONS: u32 = 200;
-
-pub fn stream_id(organisation: &str, name: &str) -> String {
-    format!("{organisation}/{name}")
-}
-
-pub fn is_valid_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 63
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
+use super::{MAX_VERSIONS, PolicyScript, PolicyScriptEvent, PolicyScriptStatus, is_valid_name};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PolicyScriptError {
@@ -154,7 +79,3 @@ impl mire::Command for PolicyScriptCommand {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "policy_script_tests.rs"]
-mod tests;

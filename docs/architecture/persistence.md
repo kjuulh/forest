@@ -18,8 +18,9 @@ sources:
 
 | | forest-server | forage |
 |---|---|---|
-| Events, aggregates, commands | `apps/forest/crates/forest-server/src/domains/` | `apps/forage/crates/forage-core` (delivery aggregate) |
-| Write path (decide → record → save → project in one scope) | `services/*_aggregate.rs`, `secrets.rs`, `services/integration_events.rs` | `forage-db` |
+| Events, aggregates, commands | `apps/forest/crates/forest-domain/`, still moving: forest-server's `src/domains/` holds the rest until its slice | `apps/forage/crates/forage-core` (delivery aggregate) |
+| Write path (decide → record → save → project in one scope) | `apps/forest/crates/forest-pipeline/` for the commands that have moved (policy scripts first); `services/*_aggregate.rs`, `secrets.rs`, `services/integration_events.rs` for the rest | `forage-db` |
+| SQL of the moved read models | `apps/forest/crates/forest-persistence/` | `forage-db` |
 | Migrations | `apps/forest/crates/forest-server/migrations/` | `apps/forage/crates/forage-db/src/migrations/` |
 
 The two apps have **separate databases**. Forage never reads forest-server's tables; it goes through forest-server's gRPC API.
@@ -36,10 +37,22 @@ One unit of work per command:
 
 - Do slow I/O (KMS, HTTP, other services) **before** opening the scope. Optimistic concurrency then rejects a racing writer, which is reported as a conflict, never retried automatically.
 - Each read model has **one** `apply_*` function, and every write it makes is guarded by `stream_version`. A replay or an older event never moves a row backwards, and the read model can be rebuilt from its stream.
+- A moved projection is a `mire::TransactionalEventHandler`: `CommandPipeline::record_in` runs it inline today, at each event's stream version, and the same value registers with a `ProjectionRunner` in Phase 3 with no rewrite ([The pilot slice sets the shape for every feature move](/decisions/forest-pilot-policy-scripts.md)). Reads a command needs before it decides sit behind a read model in `forest-persistence`, never an ad-hoc query.
 - Stream ids are injective. Use `{org}/{name}` only where `/` cannot occur in either part, otherwise a UUID. Categories are named `<app>-<thing>` (`forest-org-secret`, `forest-release-integration`, `forage-event-delivery`).
 - A stream that grows without bound implements `mire::Snapshot` from day one. A bounded stream says why in its doc comment.
 - Most forest-server projections are inline. The [release display projection](/decisions/release-intent-shadow-projection.md) uses a `ProjectionRunner` and a durable scan cursor per generation.
 - Changes to the legacy release display append [transactional notices](/decisions/release-intent-display-notices.md). The notice is an invalidation, not an aggregate event: rebuilding the display requires the authoritative rows as well as the stream.
+
+## Read-after-write inventory
+
+A command that answers with a row it has just projected is reading its own write, which only works
+while the projection runs in the command's transaction. Each one is marked
+`// read-after-write:` in its handler and listed here, and switches to the command result or an
+aggregate load when that projection becomes asynchronous.
+
+| Command | Reads back | Switches to |
+|---|---|---|
+| `RetirePolicyScript` | `PolicyScripts::get(..)` for the record it just retired | the command result, or the aggregate it loaded |
 
 ## What never goes into an event
 

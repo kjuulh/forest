@@ -8,7 +8,6 @@ pub mod event_sink;
 pub mod org_secret;
 pub mod policy;
 pub mod policy_decision;
-pub mod policy_script;
 pub mod release_integration;
 pub(crate) mod release_intent_display;
 pub mod release_job;

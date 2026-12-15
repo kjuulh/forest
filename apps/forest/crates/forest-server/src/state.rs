@@ -3,6 +3,10 @@ use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
+mod policy_scripts;
+
+pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
+
 async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
     if let Ok(creds) = std::env::var("NATS_CREDS") {
         tracing::info!("connecting to NATS with credentials file");

@@ -274,11 +274,115 @@ fn takes_a_grpc_request(text: &str) -> bool {
         || text.contains(": Streaming<")
 }
 
+/// A delegating `grpc/` impl does no work of its own: its whole body is
+/// `self.features.<path>.grpc(request).await`, and the authorization and the logic live in the
+/// feature entry it calls, which `every_feature_entry_authorizes_before_it_works` checks. Both
+/// halves are needed, or a delegation would be a hole; a body with anything else in it does work
+/// this scan cannot see, and is refused.
+fn delegates_only(body: &str) -> bool {
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(field) = compact
+        .strip_prefix("{self.features.")
+        .and_then(|rest| rest.strip_suffix(".grpc(request).await}"))
+    else {
+        return false;
+    };
+    !field.is_empty()
+        && field.split('.').all(|part| {
+            !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
 fn handler_is_authorized(body: &str) -> bool {
     body.contains("authorize::")
         || body.contains("authorize_upload")
         || body.contains("authorize_component")
         || body.contains("extract_actor_id")
+        || delegates_only(body)
+}
+
+/// The other half: the entry asks for the actor before it takes the request apart, and requires a
+/// role or access before it does the work.
+fn feature_entry_is_authorized(body: &str) -> bool {
+    // rustfmt breaks a long call between the receiver and the method, so the markers are
+    // searched for on the whitespace-free text.
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let (Some(actor), Some(inner), Some(require), Some(handle)) = (
+        compact.find("self.auth.actor("),
+        compact.find("into_inner()"),
+        compact.find("self.auth.require_"),
+        compact.find(".handle("),
+    ) else {
+        return false;
+    };
+    actor < inner && require < handle
+}
+
+fn features_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .join("forest-features")
+        .join("src")
+}
+
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut walk = vec![dir.to_path_buf()];
+    while let Some(dir) = walk.pop() {
+        for entry in fs::read_dir(&dir).expect("read a source directory") {
+            let path = entry.expect("read a directory entry").path();
+            if path.is_dir() {
+                walk.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A feature that is deliberately open adds an entry to `EXEMPT_FEATURES` with its reason.
+#[test]
+fn every_feature_entry_authorizes_before_it_works() {
+    const EXEMPT_FEATURES: &[(&str, &str)] = &[];
+
+    let mut missing = Vec::new();
+    for path in rust_files(&features_dir()) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if name != "grpc.rs" {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(features_dir())
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let source = fs::read_to_string(&path).expect("read a feature entry");
+        for (method, body) in parse_handlers(&source) {
+            if EXEMPT_FEATURES.contains(&(relative.as_str(), method.as_str())) {
+                continue;
+            }
+            if !feature_entry_is_authorized(&body) {
+                missing.push(format!("{relative}::{method}"));
+            }
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "\nSECURITY: feature entry(ies) do not authorize before they work.\n\
+         Each entry in forest-features must ask the Authorizer for the actor before it\n\
+         takes the request apart (`into_inner()`) and require a role or access before it\n\
+         calls the handler, or be listed in EXEMPT_FEATURES with a reason.\n\n\
+         Missing:\n  - {}\n",
+        missing.join("\n  - ")
+    );
 }
 
 #[test]
@@ -301,12 +405,14 @@ fn every_grpc_handler_either_authorizes_or_is_explicitly_exempt() {
 
         for (method, body) in parse_handlers(&source) {
             if !takes_a_grpc_request(&body) {
+                // The signature runs up to its own body. A fixed window used to be read instead,
+                // which swept in the next handler's parameters: a short helper async fn sitting
+                // above one was then reported as an unauthorised handler.
                 let sig_pattern = format!("async fn {method}(");
-                let sig_idx = source.find(&sig_pattern);
-                let sig_has_request = sig_idx
-                    .and_then(|i| source.get(i..i + 600))
-                    .map(takes_a_grpc_request)
-                    .unwrap_or(false);
+                let sig_has_request = source.find(&sig_pattern).is_some_and(|i| {
+                    let rest = &source[i..];
+                    takes_a_grpc_request(rest.split('{').next().unwrap_or(rest))
+                });
                 if !sig_has_request {
                     continue;
                 }

@@ -5,3 +5,10 @@ version.workspace = true
 description = "Forest's use cases: one folder per command, query and saga, each with the transport entry it actually has"
 
 [dependencies]
+forest-domain.workspace = true
+forest-grpc-interface.workspace = true
+forest-grpc-mapping.workspace = true
+forest-infrastructure.workspace = true
+forest-persistence.workspace = true
+forest-pipeline.workspace = true
+tonic.workspace = true

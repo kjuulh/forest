@@ -28,6 +28,10 @@ forest-domain = { path = "crates/forest-domain" }
 forest-models = { path = "crates/forest-models" }
 forest-infrastructure = { path = "crates/forest-infrastructure" }
 forest-policy = { path = "crates/forest-policy" }
+forest-pipeline = { path = "crates/forest-pipeline" }
+forest-persistence = { path = "crates/forest-persistence" }
+forest-grpc-mapping = { path = "crates/forest-grpc-mapping" }
+forest-features = { path = "crates/forest-features" }
 forest-build-core = { path = "crates/forest-build-core" }
 forest-grpc-interface = { path = "crates/forest-grpc-interface" }
 forest-release-intents-proto = { path = "crates/forest-release-intents-proto" }

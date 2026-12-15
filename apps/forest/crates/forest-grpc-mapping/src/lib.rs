@@ -6,3 +6,5 @@
 //!
 //! It may see the generated `forest-grpc-interface` types and the persistence read models. It holds
 //! no business logic: a conversion that decides something belongs in the domain instead.
+
+pub mod policy_scripts;

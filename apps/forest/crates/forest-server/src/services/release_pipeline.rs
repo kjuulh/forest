@@ -350,7 +350,7 @@ fn validate_policy_names(id: &str, one: &str, many: &str, names: &[String]) -> a
     }
     let mut seen = HashSet::new();
     for name in names {
-        if !crate::domains::policy_script::is_valid_name(name) {
+        if !forest_domain::policies::script::is_valid_name(name) {
             anyhow::bail!(
                 "stage '{id}' names {one} '{name}', which is not a policy name: \
                  1-63 characters of a-z, 0-9 and '-', starting with a letter or digit"

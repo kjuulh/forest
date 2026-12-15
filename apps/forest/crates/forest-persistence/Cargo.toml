@@ -5,3 +5,11 @@ version.workspace = true
 description = "Forest's PostgreSQL side: read models as a struct over a trait, one projection per read model, and the migration folder"
 
 [dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono = "0.4"
+forest-domain.workspace = true
+forest-pipeline.workspace = true
+mire.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true

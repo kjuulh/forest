@@ -5,3 +5,12 @@ version.workspace = true
 description = "proto to domain conversions, error to Status mapping, and the shared wire helpers every feature's grpc.rs leans on"
 
 [dependencies]
+chrono = "0.4"
+forest-domain.workspace = true
+forest-grpc-interface.workspace = true
+forest-persistence.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true

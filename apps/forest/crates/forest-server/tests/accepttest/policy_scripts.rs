@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use chrono::Utc;
+use forest_domain::policies::script::PolicyScriptEvent;
 use forest_grpc_interface::policy_script_service_client::PolicyScriptServiceClient;
 use forest_grpc_interface::*;
-use forest_server::domains::policy_script::PolicyScriptEvent;
-use forest_server::services::policy_scripts::apply_policy_script;
+use forest_persistence::projections::policy_scripts::PolicyScriptRows;
+use mire::{HandledEvent, RecordedEvent, TransactionalEventHandler};
 use tonic::metadata::MetadataValue;
 
 use crate::accepttest::fixtures::{Fixture, fixture};
@@ -276,7 +279,23 @@ async fn the_projection_ignores_a_replayed_or_older_event() {
     };
     let mut conn = org.fx.db.acquire().await.unwrap();
     let apply = async |conn: &mut sqlx::PgConnection, stream_version: i64, event| {
-        apply_policy_script(&org.name, "replayed", stream_version, &event, conn)
+        PolicyScriptRows
+            .handle(
+                HandledEvent {
+                    event,
+                    recorded: Arc::new(RecordedEvent {
+                        global_position: 0,
+                        stream_id: format!("forest-policy-script-{}/replayed", org.name),
+                        stream_version,
+                        event_type: String::new(),
+                        data: serde_json::Value::Null,
+                        metadata: serde_json::Value::Null,
+                        transaction_id: 0,
+                        created_at: Utc::now(),
+                    }),
+                },
+                conn,
+            )
             .await
             .unwrap()
     };

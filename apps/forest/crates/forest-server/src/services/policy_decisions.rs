@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use chrono::Utc;
+use forest_persistence::repositories::policy_scripts::{PgPolicyScripts, PolicyScripts};
 use forest_policy::{
     CompiledPolicy, Decision, Limits, ReleaseContext, StageInfo, StageKind, combine,
 };
@@ -16,7 +17,6 @@ use crate::destinations::terraformv1::saved_plans_digest;
 use crate::domains::policy_decision::{
     self, Decide, PolicyDecision, PolicyDecisionEvent, PolicyMode, PolicyOutcome,
 };
-use crate::services::policy_scripts::PolicyScripts;
 use crate::services::release_policy::ReleasePolicies;
 
 const DELETED_DESTINATION: &str = "(deleted destination)";
@@ -331,7 +331,7 @@ impl PolicyDecisions {
         organisation: &str,
         names: &[String],
     ) -> anyhow::Result<Vec<LoadedPolicy>> {
-        let scripts = PolicyScripts::new(self.db.clone(), self.events.clone());
+        let scripts = PolicyScripts::new(PgPolicyScripts::new(self.db.clone()));
         let mut loaded = Vec::new();
         for name in names {
             let record = scripts

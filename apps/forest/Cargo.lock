@@ -1937,10 +1937,15 @@ dependencies = [
 name = "forest-domain"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "forest-policy",
  "hmac 0.12.1",
+ "mire",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]
@@ -1966,6 +1971,15 @@ dependencies = [
 [[package]]
 name = "forest-features"
 version = "0.1.0"
+dependencies = [
+ "forest-domain",
+ "forest-grpc-interface",
+ "forest-grpc-mapping",
+ "forest-infrastructure",
+ "forest-persistence",
+ "forest-pipeline",
+ "tonic",
+]
 
 [[package]]
 name = "forest-grpc-interface"
@@ -1981,6 +1995,15 @@ dependencies = [
 [[package]]
 name = "forest-grpc-mapping"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "forest-domain",
+ "forest-grpc-interface",
+ "forest-persistence",
+ "tonic",
+ "tracing",
+]
 
 [[package]]
 name = "forest-hello"
@@ -1991,12 +2014,17 @@ name = "forest-infrastructure"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "chrono",
+ "forest-domain",
+ "http 1.4.0",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tonic",
  "uuid",
 ]
 
@@ -2034,10 +2062,26 @@ dependencies = [
 [[package]]
 name = "forest-persistence"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "forest-domain",
+ "forest-pipeline",
+ "mire",
+ "sqlx",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "forest-pipeline"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mire",
+ "sqlx",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "forest-policy"
@@ -2139,11 +2183,15 @@ dependencies = [
  "ed25519-dalek",
  "forest-domain",
  "forest-ecs-task",
+ "forest-features",
  "forest-grpc-interface",
+ "forest-grpc-mapping",
  "forest-infrastructure",
  "forest-lifecycle",
  "forest-manifest",
  "forest-models",
+ "forest-persistence",
+ "forest-pipeline",
  "forest-policy",
  "forest-release-intents-proto",
  "forest-runner",

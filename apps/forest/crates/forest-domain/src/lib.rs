@@ -9,5 +9,7 @@
 //! no clock: the time, the ids and the actor arrive as values on the command. The rules are in
 //! `docs/architecture/layout.md`; `tests/no_io_dependencies.rs` guards them.
 
+pub mod identity;
+pub mod policies;
 pub mod pr_annotations;
 pub mod terraform_state;

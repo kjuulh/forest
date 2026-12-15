@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use mire::{AggregateRoot, Command};
 
 use super::*;
@@ -28,6 +29,40 @@ fn retire() -> PolicyScriptCommand {
 
 fn root() -> AggregateRoot<PolicyScript> {
     AggregateRoot::new("acme/image-only")
+}
+
+/// The stored-event contract: the JSON the server wrote before this moved out of
+/// `forest-server/src/domains/policy_script.rs`, and the `event_type` mire derives from
+/// `#[mire(entity)]`. A change to either means old events stop loading.
+#[test]
+fn the_stored_events_keep_their_wire_shape() {
+    use mire::EventData;
+
+    let published = PolicyScriptEvent::Published {
+        organisation: "acme".into(),
+        name: "image-only".into(),
+        version: 1,
+        hash: "ab".repeat(32),
+        script: "approve(\"ok\")".into(),
+        published_by: "alice".into(),
+        at: at(),
+    };
+    let retired = PolicyScriptEvent::Retired {
+        version: 1,
+        retired_by: "alice".into(),
+        at: at(),
+    };
+
+    assert_eq!(
+        serde_json::to_string(&published).unwrap(),
+        r#"{"type":"published","organisation":"acme","name":"image-only","version":1,"hash":"abababababababababababababababababababababababababababababababab","script":"approve(\"ok\")","published_by":"alice","at":"2026-12-03T12:00:00Z"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&retired).unwrap(),
+        r#"{"type":"retired","version":1,"retired_by":"alice","at":"2026-12-03T12:00:00Z"}"#
+    );
+    assert_eq!(published.event_type(), "forest-policy-script.published");
+    assert_eq!(retired.event_type(), "forest-policy-script.retired");
 }
 
 #[test]
