@@ -23,6 +23,10 @@ pub struct PrepareCommand {
     #[arg(long, value_name = "FULL_SHA", conflicts_with = "overrides")]
     pub(super) native: Option<String>,
 
+    /// Select one native environment by name. Required for a shared forest.cue.
+    #[arg(long, short = 'e', alias = "env", requires = "native")]
+    pub(super) environment: Option<String>,
+
     /// Supply reviewed forest.cue and forest_override.tf for an unconverted restore commit.
     #[arg(long, value_name = "DIRECTORY", requires = "native")]
     pub(super) adoption: Option<std::path::PathBuf>,
@@ -136,7 +140,14 @@ impl PrepareCommand {
         }
 
         match &self.native {
-            Some(commit) => native::prepare(commit, self.adoption.as_deref()).await,
+            Some(commit) => {
+                native::prepare(
+                    commit,
+                    self.environment.as_deref(),
+                    self.adoption.as_deref(),
+                )
+                .await
+            }
             None => self.prepare_components(state).await,
         }
     }

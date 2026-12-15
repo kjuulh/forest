@@ -4,10 +4,10 @@ Default to the pipeline-first flow in [pipelines-and-policies.md](pipelines-and-
 
 ## Inspect an existing OpenTofu root locally (after v0.3.22)
 
-Check `forest release prepare --help` for `--native`. Older clients emit only config for a no-component project; do not use them to prepare this source. For a reviewed commit with standalone `forest.cue`, one exact `forest/terraform@1` destination, `project.env.<env>.config.terraform.root: "."`, an empty HTTP backend and a committed provider lock:
+After v0.3.22, check `forest release prepare --help` for `--native` and `--environment`. Older clients emit only config for a no-component project; do not use them to prepare this source. For a reviewed commit with standalone `forest.cue`, one distinct exact `forest/terraform@1` destination per environment, `project.env.<env>.config.terraform.root: "."`, an empty HTTP backend and a committed provider lock, choose the exact environment name. Omit `-e` only for a single environment. This does not verify branch authority.
 
 ```sh
-forest release prepare --native "$(git rev-parse HEAD)"
+forest release prepare --native "$(git rev-parse HEAD)" -e dev
 ```
 
 This prints a private temporary directory, **not** `.forest/deployment`. Inspect `manifest.json` and the tree named by `root`; remove the temporary directory after review. Source comes from Git objects, not local edits. No hooks, `--set`, provider execution, plan or upload. For an unconverted restore commit, `--adoption DIR` takes only `forest.cue` and `forest_override.tf` from a reviewed directory instead of the root recovery override (`restore_backend_override.tf` or `restore_override.tf`). Separate version and lifecycle overrides stay intact; do not duplicate them. Carry forward any required settings from a mixed recovery override. Check module overrides separately. The adoption files are not authenticated by the source SHA.

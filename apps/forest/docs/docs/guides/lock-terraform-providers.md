@@ -37,7 +37,8 @@ server build ships its own binary, and a lock from another build refuses it.
 Use a CLI with `--native` in `forest release prepare --help` (after v0.3.22). Start with a reviewed [native root](../reference/configuration-files.md#native-opentofu-root) on the intended branch. Confirm the full SHA before running:
 
 ```sh
-preview=$(forest release prepare --native "$(git rev-parse HEAD)")
+# For a shared project select the exact environment, here dev.
+preview=$(forest release prepare --native "$(git rev-parse HEAD)" -e dev)
 root="$preview/$(jq -er .root "$preview/manifest.json")"
 ```
 

@@ -153,6 +153,7 @@ impl CreateCommand {
         };
         PrepareCommand {
             native: None,
+            environment: None,
             adoption: None,
             scope,
             overrides: self.overrides.clone(),

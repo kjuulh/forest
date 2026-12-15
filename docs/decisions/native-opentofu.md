@@ -8,7 +8,7 @@ status: draft
 generated: { by: claude-code/gpt-6.3-astra, at: 2026-12-14T20:53:00Z }
 ---
 
-An existing root should not need a component that re-emits every file as a template. A project may name `config.terraform.root` as `.` on one environment with one exact Terraform destination. The local CLI reads regular Git blobs at a full commit ID, preserves module-relative paths and the [provider lock](/decisions/terraform-lock-files.md), and records the source inventory alongside the deployment tree. Its adoption mode allows an external, separately hashed CUE file and HTTP override instead of the recovery backend, never a working-tree overlay of arbitrary files.
+An existing root should not need a component that re-emits every file as a template. Each environment can name `config.terraform.root` as `.` with a distinct exact Terraform destination. Shared projects require explicit selection of one environment. The local CLI reads regular Git blobs at a full commit ID, preserves module-relative paths and the [provider lock](/decisions/terraform-lock-files.md), and records the source inventory alongside the deployment tree. Its adoption mode allows an external, separately hashed CUE file and HTTP override instead of the recovery backend, never a working-tree overlay of arbitrary files.
 
 Shell scripts can be both executable files in a checkout and text inputs to `file()` or `templatefile()`. Select them only by exact, reviewed include paths and stage the bytes without execute permissions. Automatically including all scripts would also collect unrelated operational tooling; inferring which paths an expression evaluates to would require evaluating project code.
 

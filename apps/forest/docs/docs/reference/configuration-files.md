@@ -34,7 +34,9 @@ commands: sdk.#ForestProjectCommands & {
 
 ### Native OpenTofu root
 
-Check `forest release prepare --help` for `--native`. Local inspection only. A standalone `forest.cue` declares one project and one pinned `forest/deployment` dependency. One environment has one exact destination (`^name$`, lowercase slug) of type `forest/terraform@1`. Its only config is `terraform: {root: ".", include: [...], exclude: [...]}`; both lists default to empty. No component or registry import is needed.
+Check `forest release prepare --help` for `--native` and `--environment`. Local inspection only. A standalone `forest.cue` declares one project and one pinned `forest/deployment` dependency. Each environment has its own exact destination (`^name$`, lowercase slug) of type `forest/terraform@1`. Its only config is `terraform: {root: ".", include: [...], exclude: [...]}`; both lists default to empty. No component or registry import is needed.
+
+For a shared file, select one environment explicitly, for example `-e data` for `^data-prod$`. Forest checks all routes, rejects duplicate destinations and stages only the selected deployment with its own file rules. It never infers an environment from a ref or the order in CUE. This is not permission to release the selected commit.
 
 For an independent project below this root, set `exclude: ["other/dev"]`. Each entry names a tracked directory containing Terraform configuration, relative to `.` without a trailing slash. The entire subtree, including locks, templates and modules, is omitted; `other/dev-two` is unaffected. Missing, duplicate, overlapping or unsafe directories and includes below excluded paths fail. A child backend is still an error unless excluded. The manifest records `exclude`. Exclude only independent roots: Forest does not evaluate module references. Run backend-free init and validation on the staged tree to catch missing dependencies.
 
