@@ -385,6 +385,189 @@ fn every_feature_entry_authorizes_before_it_works() {
     );
 }
 
+/// A ConnectRPC entry (`connect.rs`) asks for the actor and requires a role or access before it
+/// touches the request in any way (a field read, a move, a borrow) and before it calls the
+/// handler. Comments and string literals are blanked first, so a marker written in either does
+/// not count; the scan is still textual, and the runtime interceptor stays an independent check.
+fn connect_entry_is_authorized(body: &str) -> bool {
+    let code = rust_tokens(body);
+    let (Some(actor), Some(require), Some(handle)) = (
+        code.find("self.auth.actor("),
+        code.find("self.auth.require_"),
+        code.find(".handle("),
+    ) else {
+        return false;
+    };
+    let touched = first_identifier(&code, "request");
+    actor < require && require < handle && touched.is_none_or(|touched| require < touched)
+}
+
+/// The source with comments and string and char literals blanked, and whitespace kept only where
+/// it separates two identifier characters, so rustfmt's line breaks do not split a marker.
+fn rust_tokens(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut pending_space = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            pending_space = true;
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            pending_space = true;
+            continue;
+        }
+        let raw_hashes = (c == 'r' && !out.chars().last().is_some_and(ident))
+            .then(|| {
+                let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
+                (chars.get(i + 1 + hashes) == Some(&'"')).then_some(hashes)
+            })
+            .flatten();
+        if let Some(hashes) = raw_hashes {
+            i += hashes + 2;
+            let close: String = std::iter::once('"')
+                .chain(std::iter::repeat_n('#', hashes))
+                .collect();
+            while i < chars.len() && !chars[i..].iter().collect::<String>().starts_with(&close) {
+                i += 1;
+            }
+            i += close.len();
+            out.push_str("\"\"");
+            pending_space = false;
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                i += if chars[i] == '\\' { 2 } else { 1 };
+            }
+            i += 1;
+            out.push_str("\"\"");
+            pending_space = false;
+            continue;
+        }
+        if c == '\'' {
+            let len = if next == Some('\\') {
+                chars[i + 2..]
+                    .iter()
+                    .position(|&q| q == '\'')
+                    .map(|p| p + 3)
+            } else {
+                (chars.get(i + 2) == Some(&'\'')).then_some(3)
+            };
+            if let Some(len) = len {
+                i += len;
+                out.push_str("''");
+                pending_space = false;
+                continue;
+            }
+        }
+        if c.is_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if pending_space && ident(c) && out.chars().last().is_some_and(ident) {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Where `name` first appears as a whole identifier: `_request` and `request_id` do not count.
+fn first_identifier(code: &str, name: &str) -> Option<usize> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    code.match_indices(name).map(|(at, _)| at).find(|&at| {
+        !code[..at].chars().last().is_some_and(ident)
+            && !code[at + name.len()..].chars().next().is_some_and(ident)
+    })
+}
+
+#[test]
+fn every_connect_entry_authorizes_before_it_reads_the_request() {
+    let mut entries = 0;
+    let mut missing = Vec::new();
+    for path in rust_files(&features_dir()) {
+        if path.file_name().is_none_or(|name| name != "connect.rs") {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(features_dir())
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let source = fs::read_to_string(&path).expect("read a feature entry");
+        for (method, body) in parse_handlers(&source) {
+            entries += 1;
+            if !connect_entry_is_authorized(&body) {
+                missing.push(format!("{relative}::{method}"));
+            }
+        }
+    }
+
+    assert!(
+        entries > 0,
+        "no connect.rs entries found under forest-features/src"
+    );
+    assert!(
+        missing.is_empty(),
+        "\nSECURITY: ConnectRPC feature entry(ies) do not authorize before they work.\n\
+         Each connect.rs entry must call `self.auth.actor(..)` and then a `self.auth.require_*`\n\
+         check before it reads the request or calls the handler.\n\n\
+         Missing:\n  - {}\n",
+        missing.join("\n  - ")
+    );
+}
+
+#[test]
+fn the_connect_entry_scan_refuses_each_misordered_check() {
+    let entry = "{ let actor = self.auth.actor(&ctx)?; self.auth.require_platform(&ctx, actor)?; \
+                 let v = request.value; self.handle(v).await }";
+    assert!(connect_entry_is_authorized(entry));
+    assert!(connect_entry_is_authorized(
+        "{ let actor = self\n        .auth\n        .actor(&ctx)?; self.auth.require_platform(&ctx, actor)?; \
+         let request_id = ctx.header(\"x-request-id\"); let v = request.value; self.handle(v).await }"
+    ));
+    for mutated in [
+        "{ self.auth.require_platform(&ctx, a)?; let v = request.value; self.handle(v).await }",
+        "{ let a = self.auth.actor(&ctx)?; let v = request.value; self.handle(v).await }",
+        "{ let a = self.auth.actor(&ctx)?; let v = request.value; \
+          self.auth.require_platform(&ctx, a)?; self.handle(v).await }",
+        "{ let a = self.auth.actor(&ctx)?; let r = self.handle(1).await; \
+          self.auth.require_platform(&ctx, a)?; r }",
+        "{ self.auth.require_platform(&ctx, x)?; let a = self.auth.actor(&ctx)?; self.handle(a).await }",
+        "{ let a = self.auth.actor(&ctx)?; self.handle(request).await?; \
+          self.auth.require_platform(&ctx, a) }",
+        "{ let input = request; let a = self.auth.actor(&ctx)?; \
+          self.auth.require_platform(&ctx, a)?; self.handle(input).await }",
+        "{ let a = self.auth.actor(&ctx)?; let input = &request; \
+          self.auth.require_platform(&ctx, a)?; self.handle(input).await }",
+        "{ let a = self.auth.actor(&ctx)?; // self.auth.require_platform(&ctx, a)?;\n\
+          let v = request.value; self.handle(v).await }",
+        "{ let a = self.auth.actor(&ctx)?; let note = \"self.auth.require_platform(\"; \
+          let v = request.value; self.handle(v).await }",
+        "{ /* self.auth.actor(&ctx)? */ self.auth.require_platform(&ctx, a)?; \
+          self.handle(1).await }",
+    ] {
+        assert!(!connect_entry_is_authorized(mutated), "accepted: {mutated}");
+    }
+}
+
 #[test]
 fn every_grpc_handler_either_authorizes_or_is_explicitly_exempt() {
     let dir = grpc_dir();

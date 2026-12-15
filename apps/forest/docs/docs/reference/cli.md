@@ -941,3 +941,54 @@ For each tool with `include.shell.init.<shell>` in its manifest, warm runs
 bounded — stdin is closed, output is capped at 512 KB, and the child is killed
 after 10 s — because it executes third-party code during a warm. Failures are
 per-shell and logged at `debug`; they never fail the warm.
+
+## `forest admin projection`
+
+Inspect or change how a Forest server builds and serves release display data.
+This command requires a Forest server and CLI newer than v0.3.21. Check
+`forest admin projection --help` on the CLI.
+
+| Subcommand | Behavior |
+|---|---|
+| `get` | Show the settings revision, the requested values, the values after the server's environment overrides, and the overrides themselves. |
+| `set` | Replace the requested values. Requires an explicit context, the current revision, and a reason. |
+
+`set` takes `--expected-revision` (use `0` before the first change),
+`--reason`, and exactly one of `--generation` and `--disable`.
+For a selected generation, `--strong-reads` takes `true` (the default) or
+`false`; `--activate` requests activation. Set `--context` explicitly on
+every write.
+
+Both require the platform service account, not an organisation admin or runner
+token. `FOREST_TOKEN` is sent to the server selected by `--context`; use only
+the token for that deployment. Do not put secrets in `--reason`.
+
+A new generation starts with authoritative reads and activation off. A request
+to activate before the generation is ready is rejected. An accepted request is
+not yet a cut-over: each server moves reads to the generation only after its
+own parity samples match and a fresh check shows the scan complete and the
+checkpoint at or past the barrier. Re-read settings after
+a revision conflict before deciding whether to submit another change.
+
+Both subcommands print one row with these fields. `--format json` prints them
+as an array holding one object; an absent value is `null`. The table and
+`--format text` show an absent value as `-`.
+
+| JSON field | Table label | Meaning |
+|---|---|---|
+| `revision` | Revision | Settings revision; `0` means no change has been recorded |
+| `desired_generation` | Desired generation | Requested generation, or absent for none |
+| `desired_strong_reads` | Desired strong reads | Requested authoritative reads |
+| `desired_activate` | Desired activation | Requested activation |
+| `effective_generation` | Effective generation | Generation after environment overrides |
+| `effective_strong_reads` | Effective strong reads | Authoritative reads after environment overrides |
+| `effective_activate` | Effective activation | Activation after environment overrides |
+| `override_generation` | Generation override | `FOREST_RELEASE_PROJECTION_GENERATION`, or absent when unset |
+| `override_strong_reads` | Strong reads override | `FOREST_RELEASE_PROJECTION_STRONG_READS`, or absent when unset |
+| `override_activate` | Activation override | `FOREST_RELEASE_PROJECTION_ACTIVATE`, or absent when unset |
+| `override_disabled` | Emergency disable override | `FOREST_RELEASE_PROJECTION_DISABLED` is set |
+
+At revision `0` the server behaves as it did before runtime settings: the
+environment flags alone decide, and an unset strong-reads flag is `false`. The
+effective values say what each server selects, not which generation is
+actually serving reads.

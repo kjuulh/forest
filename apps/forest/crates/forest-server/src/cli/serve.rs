@@ -95,16 +95,18 @@ pub struct ServeCommand {
     release_projection_generation: Option<std::num::NonZeroU32>,
 
     /// Activate the configured generation after backfill, barrier, and parity.
-    #[arg(
-        long,
-        env = "FOREST_RELEASE_PROJECTION_ACTIVATE",
-        requires = "release_projection_generation"
-    )]
-    release_projection_activate: bool,
+    #[arg(long, env = "FOREST_RELEASE_PROJECTION_ACTIVATE", num_args = 0..=1,
+        default_missing_value = "true", action = clap::ArgAction::Set)]
+    release_projection_activate: Option<bool>,
 
     /// Keep building the projection but serve only authoritative release reads.
-    #[arg(long, env = "FOREST_RELEASE_PROJECTION_STRONG_READS")]
-    release_projection_strong_reads: bool,
+    #[arg(long, env = "FOREST_RELEASE_PROJECTION_STRONG_READS", num_args = 0..=1,
+        default_missing_value = "true", action = clap::ArgAction::Set)]
+    release_projection_strong_reads: Option<bool>,
+
+    /// Stop projection workers and force authoritative reads, overriding all settings.
+    #[arg(long, env = "FOREST_RELEASE_PROJECTION_DISABLED")]
+    release_projection_disabled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -224,20 +226,24 @@ impl ServeCommand {
                 Duration::from_secs(self.secrets_data_key_max_age_days * 24 * 60 * 60),
             ));
         }
-        state
-            .projections
-            .force_strong(self.release_projection_strong_reads);
-        if let Some(generation) = self.release_projection_generation {
-            use opentelemetry::metrics::MeterProvider as _;
-            at_sigterm = at_sigterm.and(
-                crate::infrastructure::runtime::release_intent_projection::ReleaseIntentProjection::new(
-                    state,
-                    i64::from(generation.get()),
-                    self.release_projection_activate,
-                    meter.as_ref().map(|provider| provider.meter("forest-server.projections")),
-                ),
-            );
-        }
+        let overrides = forest_domain::releases::projection_settings::Overrides {
+            generation: self
+                .release_projection_generation
+                .map(|value| i64::from(value.get())),
+            activate: self.release_projection_activate,
+            strong_reads: self.release_projection_strong_reads,
+            disabled: self.release_projection_disabled,
+        };
+        use opentelemetry::metrics::MeterProvider as _;
+        at_sigterm = at_sigterm.and(
+            crate::infrastructure::runtime::release_intent_projection::ReleaseIntentProjection::new(
+                state,
+                overrides,
+                meter
+                    .as_ref()
+                    .map(|provider| provider.meter("forest-server.projections")),
+            ),
+        );
 
         let mut after_drain = stage(grpc::GrpcServer {
             host: self.host,

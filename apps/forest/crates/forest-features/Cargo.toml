@@ -7,12 +7,14 @@ description = "Forest's use cases: one folder per command, query and saga, each 
 
 [dependencies]
 anyhow.workspace = true
+connectrpc.workspace = true
 forest-domain.workspace = true
 forest-grpc-interface.workspace = true
 forest-grpc-mapping.workspace = true
 forest-infrastructure.workspace = true
 forest-persistence.workspace = true
 forest-pipeline.workspace = true
+forest-release-intents-proto.workspace = true
 opentelemetry = "0.31"
 tokio.workspace = true
 tokio-util = { version = "0.7.15", features = ["rt"] }

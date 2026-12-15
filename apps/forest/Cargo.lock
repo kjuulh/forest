@@ -1976,12 +1976,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "connectrpc",
  "forest-domain",
  "forest-grpc-interface",
  "forest-grpc-mapping",
  "forest-infrastructure",
  "forest-persistence",
  "forest-pipeline",
+ "forest-release-intents-proto",
  "futures",
  "mire",
  "opentelemetry",
@@ -2011,9 +2013,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "connectrpc",
  "forest-domain",
  "forest-grpc-interface",
  "forest-persistence",
+ "forest-release-intents-proto",
  "tonic",
  "tracing",
 ]
@@ -2027,10 +2031,15 @@ name = "forest-infrastructure"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats 0.40.0",
  "async-trait",
+ "bytes",
  "chrono",
+ "connectrpc",
  "forest-domain",
+ "forest-release-intents-proto",
  "http 1.4.0",
+ "http-body-util",
  "mire",
  "semver",
  "serde",
@@ -2041,6 +2050,8 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tower",
+ "tracing",
  "uuid",
 ]
 

@@ -103,6 +103,17 @@ for one committed display change and then takes a snapshot. Use a full UUID and
 the receipt from the write if available. A timeout is not a failed deploy;
 use `--follow` when you need the actual deploy outcome.
 
+After v0.3.21, `forest admin projection --help` identifies a CLI that can
+inspect and change release display settings without changing deployment
+configuration. Use `forest admin projection get` with the target context to
+inspect the revision and overrides (`--format json` for one object per server;
+revision `0` means the environment flags alone decide). `set` needs an explicit context, the
+current revision, a reason without secrets, and the platform service account.
+Start new generations with strong reads and no activation. Request activation
+only after readiness and a separate operator approval; an accepted request is not
+yet a cut-over, which each server makes after its own fresh readiness check. A revision conflict
+means re-read and confirm the intended change; do not retry blindly.
+
 How to read `release show`:
 
 - **`stages:`** exists only for pipeline releases. Each stage is `PENDING`, `ACTIVE`, `AWAITING_APPROVAL`, `SUCCEEDED`, `FAILED`, `CANCELLED` or `SUPERSEDED`. A plan stage prints the approve command when it parks; after v0.3.18 a plan a newer one replaced shows `[ACTIVE, STALE]` with the reason instead, and no approve command. After v0.3.21 a plan stage with `approval_policies` also prints `policy (shadow): would <approve|require a person|deny> — <reason> [<policy>@v<n> sha256:<hash>]`: what the policies would have decided. It is never acted on; the stage still needs `release approve` unless it has `auto_approve`. A `policy` stage prints `policy stage (shadow): would route <route> — <reason> [...]` (or `would wait for a person` / `would deny`); it has already succeeded and the stages after it run regardless. `SKIPPED` is reserved for routing that is not enforced yet; no server sets it.

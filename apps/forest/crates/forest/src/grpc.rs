@@ -41,6 +41,7 @@ use crate::{
 };
 
 mod binary_download;
+mod connect;
 mod interceptor;
 mod release_intents;
 pub mod release_watch;

@@ -2,3 +2,5 @@
 //! freshness port, telemetry, and the drain and lifecycle hosts.
 
 pub mod authorize;
+pub mod connect;
+pub mod platform_only;

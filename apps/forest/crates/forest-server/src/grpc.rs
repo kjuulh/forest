@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use forest_grpc_interface::{
     app_service_server::AppServiceServer, approval_service_server::ApprovalServiceServer,
@@ -27,8 +27,15 @@ use registry::RegistryServer;
 use status::StatusServer;
 use tokio_util::sync::CancellationToken;
 
+use connectrpc::{Encodable, RequestContext, Router, ServiceRequest, ServiceResult};
+use forest_infrastructure::runtime::connect::{ConnectAdapter, ConnectService};
+use forest_release_intents_proto::forest::v1 as connect_wire;
+
 use crate::queries::get_release_intent::ReleaseIntentQueryState;
 use crate::state::PolicyScriptFeaturesState;
+use crate::state::{
+    PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
+};
 use crate::{
     grpc::{
         artifacts::ArtifactServer, destinations::DestinationServer, release::ReleaseServer,
@@ -96,6 +103,12 @@ impl GrpcServer {
             }))
             .add_service(crate::infrastructure::runtime::release_intent_rpc::adapter(
                 self.state.release_intent_query(),
+            ))
+            .add_service(ConnectAdapter::<ProjectionSettingsServer>::new(
+                Router::new().add_service(Arc::new(ProjectionSettingsServer {
+                    features: self.state.projection_settings_features(),
+                })),
+                PROJECTION_SETTINGS_AUTH,
             ))
             .add_service(DestinationServiceServer::new(DestinationServer {
                 state: self.state.clone(),
@@ -195,6 +208,34 @@ impl GrpcServer {
             .await?;
 
         Ok(())
+    }
+}
+
+struct ProjectionSettingsServer {
+    features: ProjectionSettingsFeatures,
+}
+
+impl ConnectService for ProjectionSettingsServer {
+    const NAME: &'static str = connect_wire::PROJECTION_SETTINGS_SERVICE_SERVICE_NAME;
+}
+
+impl connect_wire::ProjectionSettingsService for ProjectionSettingsServer {
+    async fn get_projection_settings<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, connect_wire::GetProjectionSettingsRequest>,
+    ) -> ServiceResult<impl Encodable<connect_wire::GetProjectionSettingsResponse> + Send + use<'a>>
+    {
+        self.features.get.connect(ctx, request).await
+    }
+
+    async fn set_projection_settings<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, connect_wire::SetProjectionSettingsRequest>,
+    ) -> ServiceResult<impl Encodable<connect_wire::SetProjectionSettingsResponse> + Send + use<'a>>
+    {
+        self.features.set.connect(ctx, request).await
     }
 }
 

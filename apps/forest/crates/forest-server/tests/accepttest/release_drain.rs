@@ -666,6 +666,7 @@ async fn sigterm_stops_the_reapers_at_once_and_what_releases_use_only_after_the_
             "forest-server/intent-coordinator",
             "forest-server/oauth-reaper",
             "forest-server/release-drain",
+            "forest-server/release-intent-projection",
             "forest-server/release-reaper",
             "forest-server/scheduler",
         ]

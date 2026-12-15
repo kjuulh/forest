@@ -5,11 +5,12 @@ use prost::Message;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new("../../interface/proto");
     let lookup = root.join("forest/v1/release_intents.proto");
+    let settings = root.join("forest/v1/projection_settings.proto");
     let releases = root.join("forest/v1/releases.proto");
-    for proto in [&lookup, &releases] {
+    for proto in [&lookup, &settings, &releases] {
         println!("cargo:rerun-if-changed={}", proto.display());
     }
-    let mut descriptors = protox::compile([lookup], [root])?;
+    let mut descriptors = protox::compile([lookup, settings], [root])?;
     for file in &mut descriptors.file {
         if file.name() == "forest/v1/releases.proto" {
             file.service.clear();
@@ -20,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     connectrpc_build::Config::new()
         .files(&[
             "forest/v1/release_intents.proto",
+            "forest/v1/projection_settings.proto",
             "forest/v1/releases.proto",
         ])
         .descriptor_set(descriptor)

@@ -1,7 +1,13 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use mire::{
     CommittedCursor, Event, EventStore, ExpectedVersion, HandledEvent, ProjectionHandle,
     ProjectionRunner, TransactionalBatchEventHandler,
@@ -12,9 +18,16 @@ use opentelemetry::{
     metrics::{Gauge, Meter},
 };
 use sqlx::{PgConnection, PgPool};
-use tokio::time::{MissedTickBehavior, interval};
-use tokio_util::sync::CancellationToken;
+use tokio::{
+    task::JoinSet,
+    time::{MissedTickBehavior, interval, timeout},
+};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use uuid::Uuid;
+
+use forest_domain::releases::projection_settings::{Overrides, Plan, Snapshot};
+use forest_infrastructure::ports::projection_settings_wake::wake_subject;
+use forest_persistence::repositories::projection_settings;
 
 use crate::{
     State,
@@ -24,20 +37,26 @@ use crate::{
 };
 
 pub(crate) const NAME: &str = "release_intent_display";
-const ACTIVATE_LOCK: i64 = 0x4652_4d50_524f_4a01;
 
 #[derive(Clone)]
 pub(crate) struct ReleaseIntentProjection {
+    worker: Worker,
+    nats: async_nats::Client,
+    subject: String,
+}
+
+#[derive(Clone)]
+struct Worker {
     writer: EventStore,
     source: PgPool,
-    target: i64,
-    activate: bool,
+    activation: Arc<Mutex<Option<i64>>>,
+    overrides: Overrides,
     registry: ProjectionRegistry,
     runner_up: Gauge<u64>,
 }
 
 impl ReleaseIntentProjection {
-    pub(crate) fn new(state: &State, target: i64, activate: bool, meter: Option<Meter>) -> Self {
+    pub(crate) fn new(state: &State, overrides: Overrides, meter: Option<Meter>) -> Self {
         let pool = |max_connections, options| {
             sqlx::postgres::PgPoolOptions::new()
                 .max_connections(max_connections)
@@ -51,59 +70,226 @@ impl ReleaseIntentProjection {
             .clone()
             .options([("statement_timeout", "3000"), ("lock_timeout", "1000")]);
         let meter = meter.unwrap_or_else(|| global::meter("forest-server.projections"));
+        state.projections.set_overrides(overrides);
+        state.projections.force_strong(true);
         Self {
-            writer: EventStore::new(pool(6, options.clone())),
-            source: pool(
-                2,
-                options.options([("default_transaction_read_only", "on")]),
-            ),
-            target,
-            activate,
-            registry: state.projections.clone(),
-            runner_up: meter.u64_gauge("forest.projection.runner_up").build(),
+            worker: Worker {
+                writer: EventStore::new(pool(6, options.clone())),
+                source: pool(
+                    2,
+                    options.options([("default_transaction_read_only", "on")]),
+                ),
+                activation: Arc::default(),
+                overrides,
+                registry: state.projections.clone(),
+                runner_up: meter.u64_gauge("forest.projection.runner_up").build(),
+            },
+            nats: state.nats.clone(),
+            subject: wake_subject(&state.config.external_host),
+        }
+    }
+}
+
+impl Worker {
+    fn request_activation(&self, revision: Option<i64>) {
+        *self.activation.lock().expect("activation request poisoned") = revision;
+    }
+
+    async fn supervise(self, mut wakes: Option<async_nats::Subscriber>, cancel: CancellationToken) {
+        self.registry.force_strong(true);
+        let worker = &self;
+        let mut running = BTreeMap::new();
+        let mut healthy = true;
+        let mut tick = interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        while !cancel.is_cancelled() {
+            let snapshot = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => sample_settings(&worker.writer, &mut healthy).await,
+                wake = async { wakes.as_mut().expect("wake stream present").next().await }, if wakes.is_some() => {
+                    if wake.is_none() {
+                        wakes = None;
+                        continue;
+                    }
+                    sample_settings(&worker.writer, &mut healthy).await
+                }
+            };
+            running.retain(|&generation, run: &mut Running| match run.task.try_join_next() {
+                None => true,
+                Some(result) => {
+                    if let Err(error) = result {
+                        tracing::warn!(generation, %error, "release projection worker stopped unexpectedly");
+                    }
+                    worker.unregister(generation);
+                    false
+                }
+            });
+            let plan =
+                snapshot.map(|snapshot| (snapshot.revision, worker.overrides.plan(snapshot)));
+            let wanted = worker.wanted(plan.map(|(_, plan)| plan), &running).await;
+            if !running.keys().eq(wanted.keys()) {
+                worker.registry.force_strong(true);
+                worker.request_activation(None);
+                let stale: Vec<_> = running
+                    .keys()
+                    .filter(|generation| !wanted.contains_key(*generation))
+                    .copied()
+                    .collect();
+                for generation in stale {
+                    if let Some(run) = running.remove(&generation) {
+                        stop_worker(worker, run, generation).await;
+                    }
+                }
+                for (&generation, &kind) in &wanted {
+                    running
+                        .entry(generation)
+                        .or_insert_with(|| worker.start(generation, kind, &cancel));
+                }
+            }
+            worker.request_activation(
+                plan.and_then(|(revision, plan)| plan.values.activate.then_some(revision)),
+            );
+            worker
+                .registry
+                .force_strong(plan.is_none_or(|(_, plan)| plan.strong_reads));
+        }
+        worker.registry.force_strong(true);
+        worker.request_activation(None);
+        for (generation, run) in std::mem::take(&mut running) {
+            stop_worker(worker, run, generation).await;
         }
     }
 
-    async fn run_generations(&self, cancel: CancellationToken) -> anyhow::Result<()> {
-        let requested = registration(self.target);
+    /// The requested generation, and with no settings recorded also the generation that already
+    /// holds the active pointer, which keeps serving while the requested one rebuilds.
+    async fn wanted(
+        &self,
+        plan: Option<Plan>,
+        running: &BTreeMap<i64, Running>,
+    ) -> BTreeMap<i64, Kind> {
+        let target = plan.and_then(|plan| plan.values.generation);
+        let mut wanted: BTreeMap<_, _> = target
+            .map(|generation| (generation, Kind::Target))
+            .into_iter()
+            .collect();
+        if plan.is_some_and(|plan| plan.keep_active) {
+            match active_generation(self.writer.pool()).await {
+                Ok(Some(active)) if Some(active) != target => {
+                    wanted.insert(active, Kind::Active);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "release projection active generation unavailable; keeping running workers");
+                    for (&generation, run) in running {
+                        if Some(generation) != target {
+                            wanted.insert(generation, run.kind);
+                        }
+                    }
+                }
+            }
+        }
+        wanted
+    }
+
+    fn start(&self, generation: i64, kind: Kind, cancel: &CancellationToken) -> Running {
+        let stop = cancel.child_token();
+        let mut task = JoinSet::new();
+        let worker = self.clone();
+        let token = stop.clone();
+        task.spawn(async move {
+            let result = match kind {
+                Kind::Target => worker.run_target(generation, token).await,
+                Kind::Active => {
+                    worker
+                        .run_generation(&registration(generation), token)
+                        .await
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(generation, %error, "release projection worker stopped");
+            }
+        });
+        Running { stop, task, kind }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Target,
+    Active,
+}
+
+struct Running {
+    stop: CancellationToken,
+    task: JoinSet<()>,
+    kind: Kind,
+}
+
+async fn active_generation(pool: &PgPool) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar("SELECT generation FROM forest_release_projection_generation WHERE active")
+        .fetch_optional(pool)
+        .await
+}
+
+async fn sample_settings(writer: &EventStore, healthy: &mut bool) -> Option<Snapshot> {
+    let result = match timeout(Duration::from_secs(1), projection_settings::load(writer)).await {
+        Ok(Ok(snapshot)) => Ok(snapshot),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("timed out".to_owned()),
+    };
+    match (result, *healthy) {
+        (Ok(snapshot), true) => Some(snapshot),
+        (Ok(snapshot), false) => {
+            *healthy = true;
+            tracing::info!("release projection settings readable again");
+            Some(snapshot)
+        }
+        (Err(error), true) => {
+            *healthy = false;
+            tracing::warn!(%error, "release projection settings unavailable; using authoritative reads until they are readable");
+            None
+        }
+        (Err(_), false) => None,
+    }
+}
+
+async fn stop_worker(worker: &Worker, mut run: Running, generation: i64) {
+    run.stop.cancel();
+    if timeout(Duration::from_secs(5), run.task.join_next())
+        .await
+        .is_err()
+    {
+        run.task.shutdown().await;
+    }
+    worker.unregister(generation);
+}
+
+impl Worker {
+    async fn run_target(&self, generation: i64, cancel: CancellationToken) -> anyhow::Result<()> {
+        let requested = registration(generation);
+        let mut tx = self.writer.pool().begin().await?;
+        projection_settings::lock(&mut tx).await?;
+        let current = projection_settings::load_locked(&mut tx).await?;
+        if self.overrides.resolve(current).generation != Some(generation) {
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO forest_release_projection_generation (generation, subscription_id)
              VALUES ($1,$2) ON CONFLICT (generation) DO NOTHING",
         )
-        .bind(self.target)
+        .bind(generation)
         .bind(&requested.subscription)
-        .execute(self.writer.pool())
+        .execute(&mut *tx)
         .await?;
-        let active: Option<i64> = sqlx::query_scalar(
-            "SELECT generation FROM forest_release_projection_generation WHERE active",
-        )
-        .fetch_optional(self.writer.pool())
-        .await?;
-        let mut jobs = tokio::task::JoinSet::new();
-        for reg in [
-            Some(requested),
-            active
-                .filter(|&generation| generation != self.target)
-                .map(registration),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let worker = self.clone();
-            let cancel = cancel.child_token();
-            jobs.spawn(async move {
-                let result = worker.run_generation(&reg, cancel).await;
-                worker.registry.unregister(&reg);
-                worker.record_runner(&reg, false);
-                if let Err(error) = result {
-                    tracing::error!(generation = reg.generation, %error, "release intent projection unavailable; reads remain authoritative");
-                }
-            });
-        }
-        while let Some(join) = jobs.join_next().await {
-            join?;
-        }
-        Ok(())
+        tx.commit().await?;
+        self.run_generation(&requested, cancel).await
+    }
+
+    fn unregister(&self, generation: i64) {
+        let reg = registration(generation);
+        self.registry.unregister(&reg);
+        self.record_runner(&reg, false);
     }
 
     async fn run_generation(
@@ -128,12 +314,12 @@ impl ReleaseIntentProjection {
             .projection(&reg.subscription)
             .context("registered release projection missing")?;
         self.register(reg, projection.clone());
-        let mut task = tokio::spawn(runner.run(cancel.child_token()));
+        let mut task = AbortOnDropHandle::new(tokio::spawn(runner.run(cancel.child_token())));
         let mut stats = interval(Duration::from_secs(2));
         stats.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut backfill = interval(Duration::from_millis(250));
         backfill.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut scan_pending = reg.generation == self.target;
+        let mut scan_pending = true;
         let mut observed = None;
         loop {
             tokio::select! {
@@ -231,6 +417,7 @@ impl ReleaseIntentProjection {
         .await?;
         let mut mode = state.mode();
         let sample = tokio::time::timeout(Duration::from_secs(1), projection.progress()).await??;
+        let revision = *self.activation.lock().expect("activation request poisoned");
         let barrier = state.barrier()?;
         let checkpoint = sample.as_ref().map(|sample| CommittedCursor {
             transaction_id: sample.transaction_id,
@@ -262,21 +449,33 @@ impl ReleaseIntentProjection {
             );
             *observed = Some(readiness);
         }
-        if sample.is_some() {
-            if state.ready_at.is_none() && covers_barrier {
-                sqlx::query("UPDATE forest_release_projection_generation SET ready_at = clock_timestamp() WHERE generation = $1 AND ready_at IS NULL")
-                    .bind(reg.generation).execute(self.writer.pool()).await?;
-                mode = Mode::Shadow;
-            } else if mode == Mode::Shadow
-                && self.activate
-                && reg.generation == self.target
-                && self.registry.has_parity(reg)
-                && activate(self.writer.pool(), reg.generation).await?
-            {
-                mode = Mode::Active;
-            }
+        let step = Readiness {
+            mode,
+            sampled: sample.is_some(),
+            ready_at: state.ready_at.is_some(),
+            scan_complete: state.scan_complete,
+            covers_barrier,
         }
-        self.registry.observe(reg, mode, sample.is_some());
+        .step();
+        if step.mark_ready {
+            sqlx::query("UPDATE forest_release_projection_generation SET ready_at = clock_timestamp() WHERE generation = $1 AND ready_at IS NULL")
+                .bind(reg.generation).execute(self.writer.pool()).await?;
+            mode = Mode::Shadow;
+        } else if step.may_cut_over
+            && self.registry.has_parity(reg)
+            && let Some(revision) = revision
+            && activate(
+                self.writer.pool(),
+                reg.generation,
+                revision,
+                self.overrides,
+                fresh_checkpoint(projection),
+            )
+            .await?
+        {
+            mode = Mode::Active;
+        }
+        self.registry.observe(reg, mode, step.advertise);
         self.record_runner(reg, sample.is_some());
         Ok(())
     }
@@ -288,7 +487,7 @@ impl Component for ReleaseIntentProjection {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
-        let mut worker = self.clone();
+        let mut worker = self.worker.clone();
         let connect = async {
             let url =
                 std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned());
@@ -312,11 +511,14 @@ impl Component for ReleaseIntentProjection {
                 "release projection remote wakes unavailable; using checkpoint backstop"
             );
         }
-        if let Err(error) = worker.run_generations(cancel.clone()).await {
-            self.record_runner(&registration(self.target), false);
-            tracing::error!(%error, "release intent projection unavailable; reads remain authoritative");
-        }
-        cancel.cancelled().await;
+        let wakes = timeout(
+            Duration::from_secs(1),
+            self.nats.subscribe(self.subject.clone()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        worker.supervise(wakes, cancel).await;
         Ok(())
     }
 }
@@ -363,6 +565,69 @@ impl Generation {
     }
 }
 
+/// One sample of a generation's state. A generation serves, and is cut over to, only while
+/// its scan is complete and the checkpoint just sampled still covers its barrier: `ready_at`
+/// records that it once did, and a checkpoint reset can put it behind again.
+struct Readiness {
+    mode: Mode,
+    sampled: bool,
+    ready_at: bool,
+    scan_complete: bool,
+    covers_barrier: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Step {
+    mark_ready: bool,
+    may_cut_over: bool,
+    advertise: bool,
+}
+
+impl Readiness {
+    fn step(&self) -> Step {
+        let current = self.sampled && self.scan_complete && self.covers_barrier;
+        Step {
+            mark_ready: current && !self.ready_at,
+            may_cut_over: current && self.ready_at && self.mode == Mode::Shadow,
+            advertise: self.sampled && (self.mode != Mode::Active || current),
+        }
+    }
+}
+
+/// Locks the generation's row and reads the checkpoint after the lock: ready means the scan is
+/// complete and that checkpoint is at or past the barrier.
+async fn still_ready(
+    tx: &mut PgConnection,
+    generation: i64,
+    checkpoint: impl Future<Output = anyhow::Result<Option<CommittedCursor>>>,
+) -> anyhow::Result<bool> {
+    let target: Option<Generation> = sqlx::query_as(
+        "SELECT active, scan_complete, ready_at, barrier_xid::text, barrier_position
+         FROM forest_release_projection_generation WHERE generation = $1 FOR UPDATE",
+    )
+    .bind(generation)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    let barrier = target.barrier()?;
+    let checkpoint = checkpoint.await?;
+    Ok(target.scan_complete
+        && target.ready_at.is_some()
+        && matches!((checkpoint, barrier), (Some(checkpoint), Some(barrier)) if checkpoint >= barrier))
+}
+
+async fn fresh_checkpoint(
+    projection: &ProjectionHandle,
+) -> anyhow::Result<Option<CommittedCursor>> {
+    let sample = tokio::time::timeout(Duration::from_secs(1), projection.progress()).await??;
+    Ok(sample.map(|sample| CommittedCursor {
+        transaction_id: sample.transaction_id,
+        global_position: sample.global_position,
+    }))
+}
+
 pub(crate) fn registration(generation: i64) -> Registration {
     Registration {
         name: NAME,
@@ -371,12 +636,27 @@ pub(crate) fn registration(generation: i64) -> Registration {
     }
 }
 
-async fn activate(pool: &PgPool, generation: i64) -> sqlx::Result<bool> {
+/// Moves the active pointer to `generation` under the settings lock, and only while the
+/// generation is still ready now: its row is locked and re-read, and `checkpoint` is awaited
+/// after the lock, so a sample taken before the lock (stale by a checkpoint reset, say) cannot
+/// move the pointer off a healthy generation.
+async fn activate(
+    pool: &PgPool,
+    generation: i64,
+    revision: i64,
+    overrides: Overrides,
+    checkpoint: impl Future<Output = anyhow::Result<Option<CommittedCursor>>>,
+) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(ACTIVATE_LOCK)
-        .execute(&mut *tx)
-        .await?;
+    projection_settings::lock(&mut tx).await?;
+    let current = projection_settings::load_locked(&mut tx).await?;
+    let effective = overrides.resolve(current);
+    if current.revision != revision
+        || !effective.activate
+        || effective.generation != Some(generation)
+    {
+        return Ok(false);
+    }
     let existing: Option<i64> = sqlx::query_scalar(
         "SELECT generation FROM forest_release_projection_generation WHERE active",
     )
@@ -384,6 +664,9 @@ async fn activate(pool: &PgPool, generation: i64) -> sqlx::Result<bool> {
     .await?;
     if existing.is_some_and(|existing| existing >= generation) {
         return Ok(existing == Some(generation));
+    }
+    if !still_ready(&mut tx, generation, checkpoint).await? {
+        return Ok(false);
     }
     if let Some(existing) = existing {
         sqlx::query(

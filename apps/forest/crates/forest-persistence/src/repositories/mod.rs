@@ -7,3 +7,4 @@
 pub mod actor_labels;
 pub mod organisations;
 pub mod policy_scripts;
+pub mod projection_settings;

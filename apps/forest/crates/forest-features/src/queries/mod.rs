@@ -2,7 +2,9 @@
 //! model and its `grpc.rs` entry.
 
 pub mod get_policy_script;
+pub mod get_projection_settings;
 pub mod list_policy_scripts;
 
 pub use get_policy_script::*;
+pub use get_projection_settings::*;
 pub use list_policy_scripts::*;

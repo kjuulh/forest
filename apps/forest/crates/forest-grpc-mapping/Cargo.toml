@@ -6,9 +6,11 @@ description = "proto to domain conversions, error to Status mapping, and the sha
 
 [dependencies]
 chrono = "0.4"
+connectrpc.workspace = true
 forest-domain.workspace = true
 forest-grpc-interface.workspace = true
 forest-persistence.workspace = true
+forest-release-intents-proto.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 

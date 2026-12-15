@@ -4,8 +4,12 @@ use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
 mod policy_scripts;
+mod projection_settings;
 
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
+pub(crate) use projection_settings::{
+    PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
+};
 
 async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
     if let Ok(creds) = std::env::var("NATS_CREDS") {

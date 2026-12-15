@@ -2,4 +2,5 @@
 
 pub mod clock;
 pub mod mire_append;
+pub mod projection_settings_wake;
 pub mod terraform;

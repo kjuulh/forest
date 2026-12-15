@@ -1,7 +1,7 @@
 use admin::AdminCommand;
 use auth::AuthCommand;
 use bootstrap::BootstrapCommand;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use components::ComponentsCommand;
 use context::ContextCommand;
 use global::GlobalCommand;
@@ -158,7 +158,10 @@ enum Commands {
 }
 
 pub async fn execute() -> anyhow::Result<()> {
-    let cli = Command::parse();
+    let mut matches = Command::command().get_matches();
+    let context_source = matches.value_source("context");
+    let cli = Command::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    cli.validate_projection_target(context_source)?;
 
     crate::ui::init_logging(cli.config.verbose);
 
@@ -175,6 +178,25 @@ pub async fn execute() -> anyhow::Result<()> {
         .map_err(unwrap_run_errors)?;
 
     Ok(())
+}
+
+impl Command {
+    fn validate_projection_target(&self, context_source: Option<ValueSource>) -> anyhow::Result<()> {
+        if matches!(&self.command, Some(Commands::Admin(cmd)) if cmd.sets_projection_settings()) {
+            anyhow::ensure!(
+                context_source == Some(ValueSource::CommandLine),
+                "projection set requires an explicit --context"
+            );
+            anyhow::ensure!(
+                self.config.forest_server.is_none(),
+                "projection set uses the selected context's server; remove --forest-server or unset FOREST_SERVER"
+            );
+            if let Some(context) = self.config.context.as_deref() {
+                crate::contexts::validate_name(context)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn apply_context_env_overlay(cli: &Command) {
@@ -240,6 +262,7 @@ fn is_server_mutation(command: &Commands) -> bool {
         Commands::Environment(cmd) => cmd.is_mutation(),
         Commands::Organisation(cmd) => cmd.is_mutation(),
         Commands::Notifications(cmd) => cmd.is_mutation(),
+        Commands::Admin(cmd) => cmd.sets_projection_settings(),
         Commands::Components(cmd) => cmd.is_mutation(),
         Commands::Init(_)
         | Commands::Add(_)
@@ -248,7 +271,6 @@ fn is_server_mutation(command: &Commands) -> bool {
         | Commands::Update(_)
         | Commands::Run(_)
         | Commands::Docs(_)
-        | Commands::Admin(_)
         | Commands::Context(_)
         | Commands::Tool(_)
         | Commands::Template(_)
@@ -399,6 +421,53 @@ mod global_flag_tests {
     fn context_is_accepted_after_the_subcommand() {
         let cmd = Command::try_parse_from(["forest", "publish", "--context", "work"]).unwrap();
         assert_eq!(cmd.config.context.as_deref(), Some("work"));
+    }
+}
+
+#[cfg(test)]
+mod projection_parser_tests {
+    use super::*;
+
+    const SET: &[&str] = &[
+        "set",
+        "--disable",
+        "--expected-revision",
+        "0",
+        "--reason",
+        "pause",
+    ];
+
+    fn validate(arguments: impl IntoIterator<Item = &'static str>) -> anyhow::Result<()> {
+        let mut matches = Command::command()
+            .mut_arg("context", |arg| arg.env(None).default_value("ambient"))
+            .mut_arg("forest_server", |arg| arg.env(None))
+            .try_get_matches_from(["forest", "admin", "projection"].into_iter().chain(arguments))?;
+        let context_source = matches.value_source("context");
+        Command::from_arg_matches_mut(&mut matches)?.validate_projection_target(context_source)
+    }
+
+    #[test]
+    fn reading_projection_settings_does_not_require_an_explicit_context() {
+        validate(["get"]).unwrap();
+    }
+
+    #[test]
+    fn setting_projection_settings_requires_an_explicit_context() {
+        assert!(validate(SET.iter().copied()).is_err());
+        validate(SET.iter().copied().chain(["--context", "work"])).unwrap();
+    }
+
+    #[test]
+    fn setting_projection_settings_cannot_override_the_named_context_server() {
+        assert!(
+            validate(SET.iter().copied().chain([
+                "--context",
+                "work",
+                "--forest-server",
+                "https://other.example",
+            ]))
+            .is_err()
+        );
     }
 }
 

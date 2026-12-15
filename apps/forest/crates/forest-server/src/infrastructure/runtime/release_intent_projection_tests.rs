@@ -7,10 +7,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use super::{ReleaseIntentProjection, registration};
+use forest_domain::releases::projection_settings::{Overrides, Snapshot, Values};
+use forest_persistence::repositories::projection_settings::{
+    ChangeError, PgProjectionSettings, ProjectionSettingsStore,
+};
+
+use super::{NAME, Readiness, Step, Worker, activate, registration};
 use crate::{
+    actor::Actor,
     domains::release_intent_display::{CATEGORY, IntentKey, stream_id},
-    observability::projection_freshness::ProjectionRegistry,
+    observability::projection_freshness::{Mode, ProjectionRegistry},
     persistence::{
         projections::release_intent_lookup::{compare, contains, list, read_detail},
         repositories::release_intent_display_capture::capture,
@@ -24,6 +30,19 @@ struct CaptureV1 {
     intent_id: Uuid,
     org_id: Uuid,
     project_id: Uuid,
+}
+
+async fn change(
+    store: &EventStore,
+    expected_revision: i64,
+    values: Values,
+    reason: &str,
+    actor: &Actor,
+    request_id: Option<String>,
+) -> Result<Snapshot, ChangeError> {
+    PgProjectionSettings::new(store.clone())
+        .change(expected_revision, values, reason, actor, request_id)
+        .await
 }
 
 async fn until<F: Future<Output = bool>>(mut condition: impl FnMut() -> F) {
@@ -55,11 +74,11 @@ async fn projection_metrics_export_health_baselines_and_split_parity_outcomes() 
     let meter = provider.meter("forest-server.projections");
     let source = PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
     let writer = EventStore::new(source.clone());
-    let worker = ReleaseIntentProjection {
+    let worker = Worker {
         writer: writer.clone(),
         source: source.clone(),
-        target: 7,
-        activate: false,
+        activation: Default::default(),
+        overrides: Overrides::default(),
         registry: ProjectionRegistry::with_meter(meter.clone()),
         runner_up: meter.u64_gauge("forest.projection.runner_up").build(),
     };
@@ -208,11 +227,11 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
         .unwrap();
 
     let registry = ProjectionRegistry::default();
-    let worker = ReleaseIntentProjection {
+    let worker = Worker {
         writer: events.clone(),
         source: pool.clone(),
-        target: 1,
-        activate: true,
+        activation: Default::default(),
+        overrides: Overrides::default(),
         registry: registry.clone(),
         runner_up: opentelemetry::global::meter("forest.projection.test")
             .u64_gauge("projection.test.up")
@@ -222,8 +241,27 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
     let stop = CancellationToken::new();
     let task = tokio::spawn({
         let stop = stop.clone();
-        async move { worker.run_generations(stop).await }
+        async move { worker.supervise(None, stop).await }
     });
+    let actor = Actor::ServiceAccount {
+        service_account_id: Uuid::nil(),
+    };
+    let shadow = Values {
+        generation: Some(1),
+        strong_reads: true,
+        activate: false,
+    };
+    let revision = change(
+        &events,
+        0,
+        shadow,
+        "exercise backfill without NATS",
+        &actor,
+        None,
+    )
+    .await
+    .unwrap()
+    .revision;
     until(|| async {
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM forest_release_projection_generation WHERE generation=1 AND ready_at IS NOT NULL)")
             .fetch_one(&pool).await.unwrap()
@@ -238,7 +276,49 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
         .bind(legacy).fetch_one(&pool).await.unwrap();
     assert_eq!(old, (0, None));
     registry.parity(registration(1).name, 1, true);
+    let active = Values {
+        strong_reads: false,
+        activate: true,
+        ..shadow
+    };
+    let active_revision = change(
+        &events,
+        revision,
+        active,
+        "serve parity-tested reads",
+        &actor,
+        None,
+    )
+    .await
+    .unwrap()
+    .revision;
+    assert!(
+        !activate(&pool, 1, revision, Overrides::default(), async {
+            panic!("a stale revision is refused before readiness is read")
+        })
+        .await
+        .unwrap()
+    );
     until(|| async { registry.active(registration(1).name).is_some() }).await;
+    let replica_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let replica = ProjectionRegistry::default();
+    let replica_task = tokio::spawn({
+        let worker = Worker {
+            writer: EventStore::new(replica_pool.clone()),
+            registry: replica.clone(),
+            activation: Default::default(),
+            ..sampler.clone()
+        };
+        let stop = stop.child_token();
+        async move { worker.supervise(None, stop).await }
+    });
+    until(|| async { replica.active(registration(1).name).is_some() }).await;
+    replica_pool.close().await;
+    until(|| async { replica.active(registration(1).name).is_none() }).await;
+    assert!(registry.active(registration(1).name).is_some());
     struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for LogWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -434,8 +514,20 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
     let children: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM forest_release_stage WHERE intent_id=$1) + (SELECT count(*) FROM forest_release_step WHERE intent_id=$1)")
         .bind(intent).fetch_one(&pool).await.unwrap();
     assert_eq!(children, 0);
+    change(
+        &events,
+        active_revision,
+        Values::default(),
+        "rollback to authoritative",
+        &actor,
+        None,
+    )
+    .await
+    .unwrap();
+    until(|| async { registry.active(registration(1).name).is_none() }).await;
     stop.cancel();
-    task.await.unwrap().unwrap();
+    task.await.unwrap();
+    replica_task.await.unwrap();
 
     use crate::{
         domains::release_intent_display::DisplayNotice,
@@ -496,4 +588,231 @@ async fn release_projection_replays_b1_notices_backfills_legacy_and_tombstones(p
         },
     );
     assert_eq!(result.unwrap(), ReceiptWait::TimedOut);
+}
+
+fn test_worker(pool: &PgPool, overrides: Overrides, registry: &ProjectionRegistry) -> Worker {
+    Worker {
+        writer: EventStore::new(pool.clone()),
+        source: pool.clone(),
+        activation: Default::default(),
+        overrides,
+        registry: registry.clone(),
+        runner_up: opentelemetry::global::meter("forest.projection.test")
+            .u64_gauge("projection.test.up")
+            .build(),
+    }
+}
+
+async fn generations(pool: &PgPool) -> Vec<(i64, bool)> {
+    sqlx::query_as(
+        "SELECT generation, active FROM forest_release_projection_generation ORDER BY generation",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn with_no_settings_and_no_flags_nothing_runs_and_nothing_is_forced(pool: PgPool) {
+    EventStore::new(pool.clone()).migrate().await.unwrap();
+    let registry = ProjectionRegistry::default();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let worker = test_worker(&pool, Overrides::default(), &registry);
+        let stop = stop.clone();
+        async move { worker.supervise(None, stop).await }
+    });
+    until(|| async { !registry.strong() }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(generations(&pool).await.is_empty());
+    assert!(registry.active(NAME).is_none());
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn with_no_settings_the_environment_activates_and_a_rebuild_keeps_the_active_generation_serving(
+    pool: PgPool,
+) {
+    EventStore::new(pool.clone()).migrate().await.unwrap();
+    let registry = ProjectionRegistry::default();
+    let activate = Overrides {
+        generation: Some(1),
+        activate: Some(true),
+        ..Overrides::default()
+    };
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let worker = test_worker(&pool, activate, &registry);
+        let stop = stop.clone();
+        async move { worker.supervise(None, stop).await }
+    });
+    until(|| async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM forest_release_projection_generation WHERE generation=1 AND ready_at IS NOT NULL)")
+            .fetch_one(&pool).await.unwrap()
+    })
+    .await;
+    registry.parity(NAME, 1, true);
+    until(|| async { registry.is_active_generation(NAME, 1) }).await;
+    assert!(
+        !registry.strong(),
+        "unset strong reads serve, as the env-only path did"
+    );
+    stop.cancel();
+    task.await.unwrap();
+
+    let rebuilt = ProjectionRegistry::default();
+    let rebuild = Overrides {
+        generation: Some(2),
+        ..Overrides::default()
+    };
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let worker = test_worker(&pool, rebuild, &rebuilt);
+        let stop = stop.clone();
+        async move { worker.supervise(None, stop).await }
+    });
+    until(|| async { rebuilt.is_active_generation(NAME, 1) }).await;
+    until(|| async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM forest_release_projection_generation WHERE generation=2 AND ready_at IS NOT NULL)")
+            .fetch_one(&pool).await.unwrap()
+    })
+    .await;
+    rebuilt.parity(NAME, 2, true);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        generations(&pool).await,
+        [(1, true), (2, false)],
+        "a rebuild without _ACTIVATE leaves the active pointer where it was"
+    );
+    assert!(rebuilt.is_active_generation(NAME, 1));
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[test]
+fn a_generation_serves_and_cuts_over_only_while_its_checkpoint_covers_the_barrier() {
+    let ready = Readiness {
+        mode: Mode::Shadow,
+        sampled: true,
+        ready_at: true,
+        scan_complete: true,
+        covers_barrier: true,
+    };
+    assert_eq!(
+        ready.step(),
+        Step {
+            mark_ready: false,
+            may_cut_over: true,
+            advertise: true,
+        }
+    );
+    let behind = Readiness {
+        covers_barrier: false,
+        ..ready
+    };
+    assert!(
+        !behind.step().may_cut_over,
+        "ready_at alone does not allow a cutover"
+    );
+    assert!(
+        !Readiness {
+            mode: Mode::Active,
+            ..behind
+        }
+        .step()
+        .advertise,
+        "an active generation behind its barrier is not advertised"
+    );
+    assert!(
+        Readiness {
+            mode: Mode::Active,
+            ..ready
+        }
+        .step()
+        .advertise
+    );
+    assert!(
+        !Readiness {
+            mode: Mode::Active,
+            sampled: false,
+            ..ready
+        }
+        .step()
+        .advertise
+    );
+    assert_eq!(
+        Readiness {
+            mode: Mode::Building,
+            ready_at: false,
+            ..ready
+        }
+        .step(),
+        Step {
+            mark_ready: true,
+            may_cut_over: false,
+            advertise: true,
+        }
+    );
+    assert!(
+        !Readiness {
+            scan_complete: false,
+            ..ready
+        }
+        .step()
+        .may_cut_over
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_sample_gone_stale_before_the_lock_leaves_the_active_pointer_where_it_was(pool: PgPool) {
+    EventStore::new(pool.clone()).migrate().await.unwrap();
+    sqlx::query(
+        "INSERT INTO forest_release_projection_generation
+             (generation, subscription_id, scan_complete, barrier_xid, barrier_position,
+              ready_at, active)
+         SELECT g, 'test-' || g, true, pg_current_xact_id(), 10 * g, clock_timestamp(), g = 1
+         FROM generate_series(1, 2) AS g",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let barrier: CommittedCursor = {
+        let (xid, position): (String, i64) = sqlx::query_as(
+            "SELECT barrier_xid::text, barrier_position FROM forest_release_projection_generation
+             WHERE generation = 2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        CommittedCursor {
+            transaction_id: xid.parse().unwrap(),
+            global_position: position,
+        }
+    };
+    let behind = CommittedCursor {
+        transaction_id: "1".parse().unwrap(),
+        global_position: 1,
+    };
+    let env = Overrides {
+        generation: Some(2),
+        activate: Some(true),
+        ..Overrides::default()
+    };
+
+    for checkpoint in [Some(behind), None] {
+        assert!(
+            !activate(&pool, 2, 0, env, async move { Ok(checkpoint) })
+                .await
+                .unwrap(),
+            "the checkpoint read after the lock no longer covers the barrier"
+        );
+        assert_eq!(generations(&pool).await, [(1, true), (2, false)]);
+    }
+    assert!(
+        activate(&pool, 2, 0, env, async move { Ok(Some(barrier)) })
+            .await
+            .unwrap()
+    );
+    assert_eq!(generations(&pool).await, [(1, false), (2, true)]);
 }

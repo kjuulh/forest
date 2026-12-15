@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package forest.v1;
+
+// Controls the release display projection for this Forest deployment. Both
+// methods require the deployment-wide platform service account.
+service ProjectionSettingsService {
+  // Reads the durable settings and applies this server's environment overrides.
+  rpc GetProjectionSettings(GetProjectionSettingsRequest) returns (GetProjectionSettingsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Replaces the complete desired settings. Stale revisions are refused, even
+  // if the requested settings match. An identical update does not append an event.
+  rpc SetProjectionSettings(SetProjectionSettingsRequest) returns (SetProjectionSettingsResponse);
+}
+
+message GetProjectionSettingsRequest {}
+
+message GetProjectionSettingsResponse {
+  ProjectionSettings settings = 1;
+}
+
+message SetProjectionSettingsRequest {
+  // Required. Set explicitly to zero if there has been no settings change.
+  optional int64 expected_revision = 1;
+  // Required. A new generation must be higher than any prior generation, start
+  // with strong reads, and not request activation.
+  ProjectionSettingsValues desired = 2;
+  // Required audit reason: 1–512 UTF-8 bytes after trimming. Do not include secrets.
+  string reason = 3;
+}
+
+message SetProjectionSettingsResponse {
+  ProjectionSettings settings = 1;
+}
+
+message ProjectionSettings {
+  // Zero means no settings change has been recorded.
+  int64 revision = 1;
+  ProjectionSettingsValues desired = 2;
+  // Desired settings after applying overrides. At revision zero the environment
+  // alone decides, as before runtime settings existed (unset strong reads are
+  // false). This is not an observation of replica convergence, readiness, or the
+  // generation actually serving reads.
+  ProjectionSettingsValues effective = 3;
+  ProjectionSettingsOverrides overrides = 4;
+}
+
+message ProjectionSettingsValues {
+  // A positive generation to run; absent stops the projection and uses authoritative reads.
+  optional int64 generation = 1;
+  // Use authoritative reads even while the projection runs.
+  bool strong_reads = 2;
+  // Request activation. This does not bypass readiness or parity checks.
+  bool activate = 3;
+}
+
+message ProjectionSettingsOverrides {
+  optional int64 generation = 1;
+  optional bool strong_reads = 2;
+  optional bool activate = 3;
+  // Emergency disable stops the projection and wins over every other setting.
+  bool disabled = 4;
+}
+
+message ProjectionSettingsError {
+  string reason = 1;
+}

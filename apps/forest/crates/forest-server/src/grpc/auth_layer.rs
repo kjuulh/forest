@@ -3,7 +3,10 @@ use std::{
     task::{Context, Poll},
 };
 
+use connectrpc::{ConnectError, ErrorCode};
+use forest_release_intents_proto::forest::v1::PROJECTION_SETTINGS_SERVICE_SERVICE_NAME;
 use sha2::Digest;
+use tonic::body::Body;
 use tower::{Layer, Service};
 
 use crate::{
@@ -223,19 +226,22 @@ fn auth_mode(path: &str) -> AuthMode {
     }
 }
 
-fn grpc_unauthenticated<B: Default>(message: &str) -> http::Response<B> {
-    grpc_status_response(16, message)
-}
+fn auth_failure(
+    req: &http::Request<impl Sized>,
+    code: ErrorCode,
+    message: &str,
+) -> http::Response<Body> {
+    if req.uri().path().split('/').nth(1) == Some(PROJECTION_SETTINGS_SERVICE_SERVICE_NAME) {
+        return ConnectError::new(code, message)
+            .into_http_response(req.headers())
+            .map(Body::new);
+    }
 
-fn grpc_permission_denied<B: Default>(message: &str) -> http::Response<B> {
-    grpc_status_response(7, message)
-}
-
-fn grpc_status_response<B: Default>(code: u16, message: &str) -> http::Response<B> {
-    let mut response = http::Response::new(B::default());
-    response
-        .headers_mut()
-        .insert("grpc-status", http::HeaderValue::from(code));
+    let mut response = http::Response::new(Body::default());
+    response.headers_mut().insert(
+        "grpc-status",
+        http::HeaderValue::from(code.grpc_code() as u16),
+    );
     response.headers_mut().insert(
         "content-type",
         http::HeaderValue::from_static("application/grpc"),
@@ -246,13 +252,12 @@ fn grpc_status_response<B: Default>(code: u16, message: &str) -> http::Response<
     response
 }
 
-impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for AuthMiddleware<S>
+impl<S, ReqBody> Service<http::Request<ReqBody>> for AuthMiddleware<S>
 where
-    S: Service<http::Request<ReqBody>, Response = http::Response<ResBody>> + Clone + Send + 'static,
+    S: Service<http::Request<ReqBody>, Response = http::Response<Body>> + Clone + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
     ReqBody: Send + 'static,
-    ResBody: Default + Send + 'static,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -287,7 +292,11 @@ where
                         return inner.call(req).await;
                     }
                     tracing::warn!(path = %path, "missing authorization token");
-                    return Ok(grpc_unauthenticated("missing authorization token"));
+                    return Ok(auth_failure(
+                        &req,
+                        ErrorCode::Unauthenticated,
+                        "missing authorization token",
+                    ));
                 }
             };
 
@@ -298,7 +307,11 @@ where
                 let user_id: uuid::Uuid = match claims.user_id.parse() {
                     Ok(id) => id,
                     Err(_) => {
-                        return Ok(grpc_unauthenticated("invalid user_id in token"));
+                        return Ok(auth_failure(
+                            &req,
+                            ErrorCode::Unauthenticated,
+                            "invalid user_id in token",
+                        ));
                     }
                 };
                 let actor = Actor::User { user_id };
@@ -345,7 +358,9 @@ where
                 Ok(Some(principal)) => {
                     if !scoped_token_permits(&path, &principal.scopes) {
                         tracing::warn!(path = %path, app_id = %principal.app_id, "client token's scopes do not cover this method");
-                        return Ok(grpc_permission_denied(
+                        return Ok(auth_failure(
+                            &req,
+                            ErrorCode::PermissionDenied,
                             "token's scopes do not cover this method",
                         ));
                     }
@@ -361,14 +376,62 @@ where
                         return inner.call(req).await;
                     }
                     tracing::warn!(path = %path, "token verification failed: no matching user, app, client, or service account token");
-                    Ok(grpc_unauthenticated("token verification failed"))
+                    Ok(auth_failure(
+                        &req,
+                        ErrorCode::Unauthenticated,
+                        "token verification failed",
+                    ))
                 }
                 Err(e) => {
                     tracing::warn!(path = %path, error = %e, "client token lookup failed");
-                    Ok(grpc_unauthenticated("token verification failed"))
+                    Ok(auth_failure(
+                        &req,
+                        ErrorCode::Unauthenticated,
+                        "token verification failed",
+                    ))
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn projection_settings_auth_failures_use_the_requested_wire_protocol() {
+    use forest_release_intents_proto::forest::v1::PROJECTION_SETTINGS_SERVICE_GET_PROJECTION_SETTINGS_SPEC as GET;
+    use http_body_util::BodyExt as _;
+
+    for (code, status) in [
+        (ErrorCode::Unauthenticated, http::StatusCode::UNAUTHORIZED),
+        (ErrorCode::PermissionDenied, http::StatusCode::FORBIDDEN),
+    ] {
+        let native = http::Request::builder()
+            .uri(GET.procedure)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header("connect-protocol-version", "1")
+            .body(())
+            .unwrap();
+        let response = auth_failure(&native, code, "credential refused");
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            "application/json",
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["code"], code.as_str());
+
+        let grpc = http::Request::builder()
+            .uri(GET.procedure)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .unwrap();
+        let response = auth_failure(&grpc, code, "credential refused");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(
+            response.headers()["grpc-status"],
+            code.grpc_code().to_string(),
+        );
     }
 }
 

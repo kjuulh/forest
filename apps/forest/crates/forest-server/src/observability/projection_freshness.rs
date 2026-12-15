@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -13,6 +13,8 @@ use opentelemetry::{
     metrics::{Counter, Meter},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use forest_domain::releases::projection_settings::Overrides;
 
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(6);
 
@@ -40,6 +42,7 @@ struct Registry {
     receipt_stalls: Counter<u64>,
     parity_samples: Counter<u64>,
     wait_slots: Arc<Semaphore>,
+    overrides: OnceLock<Overrides>,
     strong: AtomicBool,
 }
 
@@ -67,6 +70,7 @@ impl ProjectionRegistry {
                 .build(),
             wait_slots: Arc::new(Semaphore::new(32)),
             strong: AtomicBool::new(false),
+            overrides: OnceLock::new(),
         }))
     }
 }
@@ -147,8 +151,21 @@ impl ProjectionRegistry {
         ))
     }
 
+    pub(crate) fn set_overrides(&self, overrides: Overrides) {
+        self.0.overrides.set(overrides).ok();
+    }
+
+    pub(crate) fn overrides(&self) -> Overrides {
+        self.0.overrides.get().copied().unwrap_or_default()
+    }
+
     pub(crate) fn force_strong(&self, force: bool) {
         self.0.strong.store(force, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn strong(&self) -> bool {
+        self.0.strong.load(Ordering::Relaxed)
     }
 
     pub(crate) fn active(&self, name: &'static str) -> Option<(i64, ProjectionHandle)> {
@@ -165,6 +182,17 @@ impl ProjectionRegistry {
                 (*key == name && entry.mode == Mode::Active && entry.usable())
                     .then(|| (*generation, entry.handle.clone()))
             })
+    }
+
+    pub(crate) fn is_active_generation(&self, name: &'static str, generation: i64) -> bool {
+        !self.0.strong.load(Ordering::Relaxed)
+            && self
+                .0
+                .entries
+                .read()
+                .expect("projection registry poisoned")
+                .get(&(name, generation))
+                .is_some_and(|entry| entry.mode == Mode::Active && entry.usable())
     }
 
     pub(crate) fn wait_slot(&self) -> Option<OwnedSemaphorePermit> {

@@ -1,47 +1,14 @@
-use std::time::Duration;
-
 use anyhow::Context;
-use connectrpc::{
-    ErrorCode, Protocol,
-    client::{ClientBody, ClientConfig, ClientTransport},
-};
+use connectrpc::ErrorCode;
 use forest_release_intents_proto::forest::v1 as wire;
-use futures::future::BoxFuture;
-use http::{Request, Response};
-use tonic::{body::Body, transport::Channel};
-use tower::ServiceExt;
 
-use super::{GrpcClient, interceptor::AuthMiddleware};
-
-#[derive(Clone)]
-struct ReleaseReadsTransport(AuthMiddleware<Channel>);
-
-#[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-struct TransportError(Box<dyn std::error::Error + Send + Sync>);
-
-impl ClientTransport for ReleaseReadsTransport {
-    type ResponseBody = Body;
-    type Error = TransportError;
-
-    fn send(
-        &self,
-        req: Request<ClientBody>,
-    ) -> BoxFuture<'static, Result<Response<Body>, TransportError>> {
-        let pending = self.0.clone().oneshot(req.map(Body::new));
-        Box::pin(async move { pending.await.map_err(TransportError) })
-    }
-}
+use super::{GrpcClient, connect::ConnectTransport};
 
 impl GrpcClient {
     async fn release_reads(
         &self,
-    ) -> anyhow::Result<wire::ReleaseIntentServiceClient<ReleaseReadsTransport>> {
-        let transport = ReleaseReadsTransport(self.auth_channel(self.channel().await?));
-        let config = ClientConfig::new(self.host.parse()?)
-            .with_protocol(Protocol::Grpc)
-            .with_default_timeout(Duration::from_secs(10))
-            .with_default_max_message_size(1024 * 1024);
+    ) -> anyhow::Result<wire::ReleaseIntentServiceClient<ConnectTransport>> {
+        let (transport, config) = self.connect_transport(1024 * 1024).await?;
         Ok(wire::ReleaseIntentServiceClient::new(transport, config))
     }
 

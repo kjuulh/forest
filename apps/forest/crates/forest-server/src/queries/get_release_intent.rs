@@ -270,7 +270,13 @@ impl ReleaseIntentQuery {
             )
             .await
             {
-                Ok(Ok(rows)) => rows,
+                Ok(Ok(rows))
+                    if self
+                        .projections
+                        .is_active_generation(PROJECTION_NAME, generation) =>
+                {
+                    rows
+                }
                 _ => None,
             }
         } else {
@@ -380,17 +386,16 @@ impl ReleaseIntentQuery {
                 }
             }
         }
-        if !self
-            .projections
-            .active(PROJECTION_NAME)
-            .is_some_and(|(active, _)| active == generation)
-            || !release_intent_lookup::contains(
-                &self.repo.0,
-                generation,
-                key,
-                position.map_or(0, |p| p.0),
-            )
-            .await?
+        if !release_intent_lookup::contains(
+            &self.repo.0,
+            generation,
+            key,
+            position.map_or(0, |p| p.0),
+        )
+        .await?
+            || !self
+                .projections
+                .is_active_generation(PROJECTION_NAME, generation)
         {
             return Err(ReadError::ProjectionUnavailable);
         }
@@ -440,7 +445,13 @@ impl ReleaseIntentQuery {
             )
             .await
             {
-                Ok(Ok(snapshot)) => snapshot,
+                Ok(Ok(snapshot))
+                    if self
+                        .projections
+                        .is_active_generation(PROJECTION_NAME, generation) =>
+                {
+                    snapshot
+                }
                 _ => None,
             }
         } else {

@@ -10,3 +10,4 @@ inputs:
   - directory: ./interface/proto
     exclude_paths:
       - interface/proto/forest/v1/release_intents.proto
+      - interface/proto/forest/v1/projection_settings.proto
