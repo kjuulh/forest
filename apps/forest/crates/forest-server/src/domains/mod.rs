@@ -12,4 +12,3 @@ pub mod release_integration;
 pub(crate) mod release_intent_display;
 pub mod release_job;
 pub mod release_policy;
-pub mod trigger;

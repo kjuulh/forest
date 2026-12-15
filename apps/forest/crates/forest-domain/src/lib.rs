@@ -14,3 +14,4 @@ pub mod native_route;
 pub mod policies;
 pub mod releases;
 pub mod terraform_state;
+pub mod triggers;

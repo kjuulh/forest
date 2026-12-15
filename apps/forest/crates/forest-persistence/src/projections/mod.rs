@@ -6,3 +6,4 @@
 //! value runs inside the command's transaction and registers with a `ProjectionRunner` unchanged.
 
 pub mod policy_scripts;
+pub mod triggers;

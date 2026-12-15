@@ -421,3 +421,112 @@ mod tests {
         }
     }
 }
+
+use forest_features::{
+    CreateTrigger, DeleteTrigger, EvaluateTriggers, ListTriggers, UpdateTrigger,
+};
+use forest_infrastructure::{
+    ports::{
+        org_events::{OrgEvent, OrgEventPort, OrgEvents},
+        org_rule_sets::{OrgRuleSets, OrgRuleSetsPort},
+    },
+    runtime::authorize::Authorizer,
+};
+use forest_persistence::repositories::{
+    projects::{PgProjects, Projects},
+    triggers::{PgTriggers, Triggers},
+};
+use forest_pipeline::CommandPipeline;
+use uuid::Uuid;
+
+use crate::grpc::authorize::ServerAuthorizer;
+use crate::services::{
+    event_bus::{EventBusState, EventPayload},
+    org_rules::OrgRuleSetRegistryState,
+};
+
+/// The five handlers, as the gRPC impl and the acceptance tests hold them.
+#[derive(Clone)]
+pub struct TriggerFeatures {
+    pub create: CreateTrigger,
+    pub update: UpdateTrigger,
+    pub delete: DeleteTrigger,
+    pub list: ListTriggers,
+    pub evaluate: EvaluateTriggers,
+}
+
+pub trait TriggerFeaturesState {
+    fn trigger_features(&self) -> TriggerFeatures;
+}
+
+impl TriggerFeaturesState for State {
+    fn trigger_features(&self) -> TriggerFeatures {
+        let auth = Authorizer::new(ServerAuthorizer::new(self.db.clone()));
+        let projects = Projects::new(PgProjects::new(self.db.clone()));
+        let triggers = Triggers::new(PgTriggers::new(self.db.clone()));
+        let pipeline = CommandPipeline::new(self.event_store.clone());
+        let events = OrgEvents::new(StateOrgEvents(self.clone()));
+        let rule_sets = OrgRuleSets::new(StateOrgRuleSets(self.clone()));
+        TriggerFeatures {
+            create: CreateTrigger::new(
+                pipeline.clone(),
+                projects.clone(),
+                triggers.clone(),
+                events.clone(),
+                auth.clone(),
+            ),
+            update: UpdateTrigger::new(
+                pipeline.clone(),
+                projects.clone(),
+                triggers.clone(),
+                events.clone(),
+                rule_sets.clone(),
+                auth.clone(),
+            ),
+            delete: DeleteTrigger::new(pipeline, projects.clone(), events, rule_sets, auth.clone()),
+            list: ListTriggers::new(projects, triggers.clone(), auth),
+            evaluate: EvaluateTriggers::new(triggers),
+        }
+    }
+}
+
+/// The organisation event log, as `services/event_bus.rs` holds it: the row and the NATS nudge stay
+/// there, including the decision to log a failed write rather than raise it.
+struct StateOrgEvents(State);
+
+#[async_trait::async_trait]
+impl OrgEventPort for StateOrgEvents {
+    async fn emit(&self, event: OrgEvent) {
+        self.0
+            .event_bus()
+            .emit(EventPayload {
+                organisation: event.organisation,
+                project: event.project,
+                resource_type: event.resource_type,
+                action: event.action,
+                resource_id: event.resource_id,
+                metadata: event.metadata,
+            })
+            .await;
+    }
+}
+
+/// The rule sets, as `services/org_rules.rs` holds them.
+struct StateOrgRuleSets(State);
+
+#[async_trait::async_trait]
+impl OrgRuleSetsPort for StateOrgRuleSets {
+    async fn detach(&self, resource_type: &str, resource_id: Uuid) -> anyhow::Result<()> {
+        self.0
+            .org_rule_set_registry()
+            .detach(resource_type, resource_id)
+            .await
+    }
+
+    async fn reconcile_project(&self, organisation: &str, project: &str) -> anyhow::Result<()> {
+        self.0
+            .org_rule_set_registry()
+            .reconcile_project(organisation, project)
+            .await
+    }
+}

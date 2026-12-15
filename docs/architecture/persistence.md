@@ -19,7 +19,7 @@ sources:
 | | forest-server | forage |
 |---|---|---|
 | Events, aggregates, commands | `apps/forest/crates/forest-domain/`, still moving: forest-server's `src/domains/` holds the rest until its slice | `apps/forage/crates/forage-core` (delivery aggregate) |
-| Write path (decide → record → save → project in one scope) | `apps/forest/crates/forest-pipeline/` for the commands that have moved (policy scripts first); `services/*_aggregate.rs`, `secrets.rs`, `services/integration_events.rs` for the rest | `forage-db` |
+| Write path (decide → record → save → project in one scope) | `apps/forest/crates/forest-pipeline/` for the commands that have moved (policy scripts, then triggers); `services/*_aggregate.rs`, `secrets.rs`, `services/integration_events.rs` for the rest | `forage-db` |
 | SQL of the moved read models | `apps/forest/crates/forest-persistence/` | `forage-db` |
 | Migrations | `apps/forest/crates/forest-server/migrations/` | `apps/forage/crates/forage-db/src/migrations/` |
 
@@ -36,7 +36,7 @@ One unit of work per command:
 5. Commit.
 
 - Do slow I/O (KMS, HTTP, other services) **before** opening the scope. Optimistic concurrency then rejects a racing writer, which is reported as a conflict, never retried automatically.
-- Each read model has **one** `apply_*` function, and every write it makes is guarded by `stream_version`. A replay or an older event never moves a row backwards, and the read model can be rebuilt from its stream.
+- Each read model has **one** `apply_*` function, and every write it makes is guarded by `stream_version`. A replay or an older event never moves a row backwards, and the read model can be rebuilt from its stream. The one exception is the trigger projection, which has no version column to guard with; it is listed below.
 - A moved projection is a `mire::TransactionalEventHandler`: `CommandPipeline::record_in` runs it inline today, at each event's stream version, and the same value registers with a `ProjectionRunner` in Phase 3 with no rewrite ([The pilot slice sets the shape for every feature move](/decisions/forest-pilot-policy-scripts.md)). Reads a command needs before it decides sit behind a read model in `forest-persistence`, never an ad-hoc query.
 - Stream ids are injective. Use `{org}/{name}` only where `/` cannot occur in either part, otherwise a UUID. Categories are named `<app>-<thing>` (`forest-org-secret`, `forest-release-integration`, `forage-event-delivery`).
 - A stream that grows without bound implements `mire::Snapshot` from day one. A bounded stream says why in its doc comment.
@@ -54,6 +54,21 @@ aggregate load when that projection becomes asynchronous.
 | Command | Reads back | Switches to |
 |---|---|---|
 | `RetirePolicyScript` | `PolicyScripts::get(..)` for the record it just retired | the command result, or the aggregate it loaded |
+| `CreateTrigger` | `Triggers::get_by_name(..)` for the row it just inserted | the command result, or the aggregate it loaded |
+| `UpdateTrigger` | `Triggers::get_by_name(..)` for the row it just updated | the command result, or the aggregate it loaded |
+
+`ReleaseService::annotate_release` is a decision read of the same rows: it asks which of a project's
+triggers match the release being annotated. It keeps working while the projection is inline, and it
+is the read that makes the trigger rows worth projecting at all.
+
+### Projections that cannot move to an asynchronous runner yet
+
+A read model whose row no event can rebuild, or whose row no version guards, has to stay inside the
+command's transaction until that is fixed:
+
+| Projection | Why |
+|---|---|
+| `triggers` (`forest-persistence/src/projections/triggers.rs`) | unguarded: the row has no `stream_version`, because adding one is a migration, so a replay would rewrite it forwards and backwards ([Triggers move onto the pipeline](/decisions/forest-legacy-aggregates-on-pipeline.md)) |
 
 ## What never goes into an event
 

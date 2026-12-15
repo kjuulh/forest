@@ -5,6 +5,7 @@ version.workspace = true
 description = "proto to domain conversions, error to Status mapping, and the shared wire helpers every feature's grpc.rs leans on"
 
 [dependencies]
+anyhow.workspace = true
 chrono = "0.4"
 connectrpc.workspace = true
 forest-domain.workspace = true
@@ -16,3 +17,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+uuid = "1.7.0"

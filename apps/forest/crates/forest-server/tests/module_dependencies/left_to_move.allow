@@ -42,7 +42,6 @@ forest-server/src/domains/release_intent_display.rs
 forest-server/src/domains/release_job.rs
 forest-server/src/domains/release_job_tests.rs
 forest-server/src/domains/release_policy.rs
-forest-server/src/domains/trigger.rs
 forest-server/src/event_sinks.rs
 forest-server/src/event_sinks/mapping.rs
 forest-server/src/event_sinks/projection.rs
@@ -165,7 +164,6 @@ forest-server/src/services/release_registry.rs
 forest-server/src/services/release_signals.rs
 forest-server/src/services/release_token_registry.rs
 forest-server/src/services/supersede.rs
-forest-server/src/services/trigger_aggregate.rs
 forest-server/src/services/users.rs
 forest-server/src/temp_dir.rs
 forest-server/src/tls.rs

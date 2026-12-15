@@ -67,6 +67,5 @@ forest-server/src/services/release_registry.rs
 forest-server/src/services/release_signals.rs
 forest-server/src/services/release_token_registry.rs
 forest-server/src/services/supersede.rs
-forest-server/src/services/trigger_aggregate.rs
 forest-server/src/services/users.rs
 forest-server/src/webhooks.rs

@@ -1,11 +1,17 @@
 //! One folder per command: `commands/<verb_noun>/`, each holding the handler struct and its
 //! `grpc.rs`/`http.rs` entry.
 
+pub mod create_trigger;
+pub mod delete_trigger;
 pub mod publish_policy_script;
 pub mod relay_outbox;
 pub mod retire_policy_script;
 pub mod set_projection_settings;
+pub mod update_trigger;
 
+pub use create_trigger::*;
+pub use delete_trigger::*;
 pub use publish_policy_script::*;
 pub use retire_policy_script::*;
 pub use set_projection_settings::*;
+pub use update_trigger::*;

@@ -10,6 +10,8 @@ The layers, the permitted dependency direction and the conformance tests that en
 
 Policy scripts are the first slice through the layers, and they are the example to copy: `crates/forest-features/src/commands/publish_policy_script/` (handler plus `grpc.rs`), `crates/forest-persistence/src/{repositories,projections}/policy_scripts.rs`, `crates/forest-domain/src/policies/script/`, `crates/forest-server/src/{state/policy_scripts.rs,grpc/policy_scripts.rs}`. The contracts to keep — the pipeline never snapshots, a projection is a mire `TransactionalEventHandler`, only `main.rs` and the `state/` traits touch `State`, and a projection read straight after a write is marked `// read-after-write:` and listed in the inventory — are in [`docs/decisions/forest-pilot-policy-scripts.md`](../../docs/decisions/forest-pilot-policy-scripts.md).
 
+Legacy aggregates come next, and triggers is the first of them: the same layers, plus the mapping from the old `save_with` write path to `CommandPipeline::record_in` - the projection is written per event instead of per command, a read straight after a write is marked `// read-after-write:` and listed in the inventory, and a side effect a handler used to run lives behind a port in `forest-infrastructure/src/ports/`. The contracts are in [`docs/decisions/forest-legacy-aggregates-on-pipeline.md`](../../docs/decisions/forest-legacy-aggregates-on-pipeline.md).
+
 ## Authorization
 
 Every new gRPC endpoint MUST include authorization checks using `crate::grpc::authorize`. Before any business logic:

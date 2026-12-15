@@ -7,20 +7,19 @@ use serde_json::Value;
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
+use forest_domain::triggers::{TriggerPatterns, TriggerTargets};
+
 use crate::{
     State,
-    domains::{
-        policy::validate_policy_config,
-        trigger::{TriggerPatterns, TriggerTargets},
-    },
+    domains::policy::validate_policy_config,
     services::{
         policy_aggregate::PolicyAggregateServiceState,
         release_pipeline::{
             CreatePipelineParams, PipelineStages, ReleasePipelineRegistryState,
             UpdatePipelineParams, validate_pipeline,
         },
-        trigger_aggregate::TriggerAggregateServiceState,
     },
+    state::TriggerFeaturesState,
 };
 
 pub const RESOURCE_POLICY: &str = "policy";
@@ -518,9 +517,10 @@ impl OrgRuleSetRegistry {
                 .await?
             {
                 self.state
-                    .trigger_aggregate_service()
-                    .update(
-                        &project_id,
+                    .trigger_features()
+                    .update
+                    .handle_in_project(
+                        project_id,
                         &rule.name,
                         Some(rule.enabled),
                         Some(patterns),
@@ -545,8 +545,9 @@ impl OrgRuleSetRegistry {
 
         let rec = self
             .state
-            .trigger_aggregate_service()
-            .create(
+            .trigger_features()
+            .create
+            .handle_in_project(
                 project_id,
                 rule.name.clone(),
                 patterns,
@@ -559,8 +560,9 @@ impl OrgRuleSetRegistry {
 
         if !rule.enabled {
             self.state
-                .trigger_aggregate_service()
-                .update(&project_id, &rule.name, Some(false), None, None, None, None)
+                .trigger_features()
+                .update
+                .handle_in_project(project_id, &rule.name, Some(false), None, None, None, None)
                 .await
                 .context("disable materialized trigger")?;
         }
@@ -786,12 +788,13 @@ impl OrgRuleSetRegistry {
                     .delete(&materialization.project_id, &materialization.resource_name)
                     .await
             }
-            RESOURCE_TRIGGER => {
-                self.state
-                    .trigger_aggregate_service()
-                    .delete(&materialization.project_id, &materialization.resource_name)
-                    .await
-            }
+            RESOURCE_TRIGGER => self
+                .state
+                .trigger_features()
+                .delete
+                .handle_in_project(materialization.project_id, &materialization.resource_name)
+                .await
+                .map_err(Into::into),
             RESOURCE_RELEASE_PIPELINE => {
                 self.state
                     .release_pipeline_registry()

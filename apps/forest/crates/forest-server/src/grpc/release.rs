@@ -14,9 +14,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Response;
 use uuid::Uuid;
 
+use forest_domain::triggers::AnnotationMatchData;
+use forest_features::EvaluateTriggers;
+
 use crate::{
     actor::Actor,
-    domains::trigger::AnnotationMatchData,
     grpc::{artifacts::GrpcErrorExt, authorize},
     persistence::projections::release_intent_lookup::last_notice,
     queries::get_release_intent::committed_receipt,
@@ -36,7 +38,6 @@ use crate::{
         release_owner,
         release_pipeline::ReleasePipelineRegistryState,
         release_registry::{self, ReleaseAnnotation, ReleaseDestination, ReleaseRegistryState},
-        trigger_aggregate::TriggerAggregateServiceState,
         users::UserServiceState,
     },
     state::State,
@@ -44,6 +45,9 @@ use crate::{
 
 pub struct ReleaseServer {
     pub state: State,
+    /// Built once at the mount: annotating a release evaluates triggers on every call, and rebuilding
+    /// the trigger group for each one would rebuild five handlers and both port adapters.
+    pub evaluate: EvaluateTriggers,
 }
 
 impl ReleaseServer {
@@ -298,7 +302,13 @@ impl ReleaseService for ReleaseServer {
             }));
         }
 
-        let match_data = AnnotationMatchData::from_parts(&source, &art_context, &reference);
+        let match_data = AnnotationMatchData {
+            branch: reference.commit_branch.clone(),
+            title: art_context.title.clone(),
+            author: source.username.clone(),
+            commit_message: reference.commit_message.clone(),
+            source_type: source.source_type.clone(),
+        };
 
         tracing::debug!(
             branch = ?match_data.branch,
@@ -322,12 +332,7 @@ impl ReleaseService for ReleaseServer {
             }
         };
 
-        match self
-            .state
-            .trigger_aggregate_service()
-            .evaluate(&project_id, &match_data)
-            .await
-        {
+        match self.evaluate.handle(&project_id, &match_data).await {
             Ok(trigger_matches) => {
                 tracing::debug!(count = trigger_matches.len(), "triggers evaluated");
                 for trigger_match in trigger_matches {
