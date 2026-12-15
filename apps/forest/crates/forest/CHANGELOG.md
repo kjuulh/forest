@@ -1,5 +1,56 @@
 # Changelog
 
+## [0.3.22](https://github.com/understory-io/forest/compare/v0.3.21...v0.3.22) (2026-12-15)
+
+
+### Features
+
+* **cli:** list release attempts and select exact intent IDs ([#441](https://github.com/understory-io/forest/issues/441)) ([13d9535](https://github.com/understory-io/forest/commit/13d9535e0bc384911165b7d3e416b8ed9f3d560c))
+* **forage:** DM a release's author when an approval is requested ([#429](https://github.com/understory-io/forest/issues/429)) ([c1c3d0f](https://github.com/understory-io/forest/commit/c1c3d0f9e0c1b24a10e8a7c7f11c0f218f9befaa))
+* **forage:** follow approvals on a durable subscription ([#428](https://github.com/understory-io/forest/issues/428)) ([3282ff8](https://github.com/understory-io/forest/commit/3282ff8dd936e4f0cadc551392c6bf2c63dabcdd))
+* **forage:** keep a long plan in a bounded box with its summary pinned on top ([#465](https://github.com/understory-io/forest/issues/465)) ([1ff234a](https://github.com/understory-io/forest/commit/1ff234aedcc3f885c3ab012d6c79cd4f1875fdd0))
+* **forage:** read and write event sinks through Forest and move stored sinks there ([#400](https://github.com/understory-io/forest/issues/400)) ([4e602f0](https://github.com/understory-io/forest/commit/4e602f0715a06e254ef7878176737fe9fb13bc36))
+* **forest-server:** a deploy waits for the release step a replica holds ([#403](https://github.com/understory-io/forest/issues/403)) ([f1de4ce](https://github.com/understory-io/forest/commit/f1de4ce29f2b7ec897e22c4707295041865c1155))
+* **forest-server:** an interrupted release step is requeued and retried (release runners 3a) ([#406](https://github.com/understory-io/forest/issues/406)) ([df2d644](https://github.com/understory-io/forest/commit/df2d6443ce5f947861c7fa8f94bfe8bea08660e2))
+* **forest-server:** event sinks are a Forest aggregate with a gRPC API ([#398](https://github.com/understory-io/forest/issues/398)) ([1751f24](https://github.com/understory-io/forest/commit/1751f248b3f00a6da97760bdd9f1bbc65f26a93b))
+* **forest-server:** offered release jobs whose release left the queue are withdrawn (release runners 4a) ([#410](https://github.com/understory-io/forest/issues/410)) ([1320c55](https://github.com/understory-io/forest/commit/1320c55c38beea6cd977c1872dbf469e6577c2b7))
+* **forest-server:** plan stages and approval policies name approvers ([#422](https://github.com/understory-io/forest/issues/422)) ([045d875](https://github.com/understory-io/forest/commit/045d87568c8eb4b28789826ac0f40b6599bd2f9b))
+* **forest-server:** read approvals through ApprovalService ([#423](https://github.com/understory-io/forest/issues/423)) ([#426](https://github.com/understory-io/forest/issues/426)) ([b39aea5](https://github.com/understory-io/forest/commit/b39aea5d5e28183da99962e5abefac40a91c124d))
+* **forest-server:** record approval DM deliveries in Forest ([#427](https://github.com/understory-io/forest/issues/427)) ([1d31eb5](https://github.com/understory-io/forest/commit/1d31eb531bf37784423e06bd665c29398beca56b))
+* **forest-server:** record deploys waiting on approval policies as approvals ([#421](https://github.com/understory-io/forest/issues/421)) ([5a5d8ca](https://github.com/understory-io/forest/commit/5a5d8caf02149526b682053669b26899c08a27b2))
+* **forest-server:** record plan approvals on a forest-approval stream ([#420](https://github.com/understory-io/forest/issues/420)) ([8d40370](https://github.com/understory-io/forest/commit/8d403701c4db836f4eeb014b9590bdb03d430dbe))
+* **forest-server:** record refreshed state after each successful apply ([#414](https://github.com/understory-io/forest/issues/414)) ([8025a4f](https://github.com/understory-io/forest/commit/8025a4fd5ee3303f6fb07c16eccda147c6bbd7aa))
+* **forest-server:** releases run as leased, fenced jobs behind FOREST_RELEASE_JOBS ([#404](https://github.com/understory-io/forest/issues/404)) ([70eef89](https://github.com/understory-io/forest/commit/70eef897a52f620d9a30002a2f8db50a34ba2a09))
+* **forest:** pipeline list marks destroy plan stages ([#413](https://github.com/understory-io/forest/issues/413)) ([c3a12d2](https://github.com/understory-io/forest/commit/c3a12d2dcfbe4637c3046fe8871574d6b0f6d772))
+* **forest:** release show takes an intent prefix, and lists without a TTY ([#412](https://github.com/understory-io/forest/issues/412)) ([9c865f5](https://github.com/understory-io/forest/commit/9c865f5dd77c5b9be0e2fae2eded3da8cd4505d6))
+* **policy:** add a pipeline policy stage that records the route it would take ([#402](https://github.com/understory-io/forest/issues/402)) ([a834ebc](https://github.com/understory-io/forest/commit/a834ebc6a0d6304e268adadef51e3ea2a873549a))
+* **policy:** decide a release from a redacted plan with a sandboxed Rhai policy ([#394](https://github.com/understory-io/forest/issues/394)) ([51fc132](https://github.com/understory-io/forest/commit/51fc13266d9bb44c061e7db5e536f80281cfa611))
+* **policy:** evaluate a plan stage's approval policies in shadow mode ([#399](https://github.com/understory-io/forest/issues/399)) ([fb6906d](https://github.com/understory-io/forest/commit/fb6906dc18e537da57b1283af2da5057ba2cd424))
+* **policy:** record a redacted plan for policies when a plan stage saves it ([#395](https://github.com/understory-io/forest/issues/395)) ([6948ee6](https://github.com/understory-io/forest/commit/6948ee6376b8c6f1d550d41d700a933b39c4e73d))
+* **policy:** store org release-decision policies and test them locally ([#396](https://github.com/understory-io/forest/issues/396)) ([7578415](https://github.com/understory-io/forest/commit/75784159b2965873270197d7b117db90b348360a))
+* **project:** show the immutable project UUID to organisation members ([#463](https://github.com/understory-io/forest/issues/463)) ([8ab2610](https://github.com/understory-io/forest/commit/8ab261030e999d3f9c3f4cac6fe90dc46a362985))
+* **releases:** build fenced display projection in shadow ([#443](https://github.com/understory-io/forest/issues/443)) ([7ac32b9](https://github.com/understory-io/forest/commit/7ac32b911404ffab82a0b7ebc25c6a9a9c6e0066))
+* **releases:** capture release display changes with source writes ([#442](https://github.com/understory-io/forest/issues/442)) ([542f655](https://github.com/understory-io/forest/commit/542f655ceefebaa6c71d35b2d2500326de191621))
+* **releases:** read exact attempts without scanning project history ([#440](https://github.com/understory-io/forest/issues/440)) ([939ef6d](https://github.com/understory-io/forest/commit/939ef6dfc2af990d094c3872e79823b1a34b9108))
+* **releases:** read projected intents and wait for committed display updates ([#444](https://github.com/understory-io/forest/issues/444)) ([bdf72f4](https://github.com/understory-io/forest/commit/bdf72f4c485281d8f0b4c69e5f1ecc8ab71d3e3c))
+* **releases:** report projection readiness and shadow parity ([#449](https://github.com/understory-io/forest/issues/449)) ([f2aca16](https://github.com/understory-io/forest/commit/f2aca162888af15e3d82f3636be8e89dbd106240))
+* **service-release:** check the image exists, and default to CLI v0.3.21 ([#411](https://github.com/understory-io/forest/issues/411)) ([990e786](https://github.com/understory-io/forest/commit/990e7869f682ba86aa9ce774e0fc11279f430bc6))
+* **state:** add the nested two-key Terraform envelope codec ([#435](https://github.com/understory-io/forest/issues/435)) ([4f2f63f](https://github.com/understory-io/forest/commit/4f2f63f8f767f4ee545e6e41b1e258c026e47526))
+* **state:** allow locking plans over a private operator origin without state writes ([#455](https://github.com/understory-io/forest/issues/455)) ([f0c8a7e](https://github.com/understory-io/forest/commit/f0c8a7ee7709f722c999f65c55d501adb6713d3c))
+* **terraform-provider:** manage organisation event sinks as forest_event_sink ([#401](https://github.com/understory-io/forest/issues/401)) ([76e595d](https://github.com/understory-io/forest/commit/76e595de7171328b9fdc192f20d75d557f77cb58))
+* **terraform:** select mirrored OpenTofu per project and environment ([#457](https://github.com/understory-io/forest/issues/457)) ([cf7901e](https://github.com/understory-io/forest/commit/cf7901e9144da31214a879e2ba991f7ba6551cd6))
+
+
+### Bug Fixes
+
+* **forage:** a secret-reference metadata row keeps the editor's columns and controls ([#462](https://github.com/understory-io/forest/issues/462)) ([950489b](https://github.com/understory-io/forest/commit/950489b782bf205964a03bbfaad17d243d91d173))
+* **forage:** dark mode gives every palette shade a dark counterpart ([#451](https://github.com/understory-io/forest/issues/451)) ([d0db8b5](https://github.com/understory-io/forest/commit/d0db8b5e78e2442f2776f3b86ef3b6c0a9f75ab2))
+* **forage:** metadata editor rows share one set of columns, so a hidden row's key no longer collapses ([#464](https://github.com/understory-io/forest/issues/464)) ([922773c](https://github.com/understory-io/forest/commit/922773c41fc08dd7fd1fe55621115f5d83e122ed))
+* **forest-server:** a listener whose cursor read fails is refused, not started at 0 ([#417](https://github.com/understory-io/forest/issues/417)) ([745c1fe](https://github.com/understory-io/forest/commit/745c1fe1fa339c19f7df166e8534d0dc819099d1))
+* **forest-server:** hold terraform roots to their committed lock file, per destination ([#425](https://github.com/understory-io/forest/issues/425)) ([cf4637b](https://github.com/understory-io/forest/commit/cf4637ba9ef6a7ebf5e8812805bc3889dbdd98f9))
+* **releases:** batch retry history for intent state reads ([#437](https://github.com/understory-io/forest/issues/437)) ([dbf0a4c](https://github.com/understory-io/forest/commit/dbf0a4ca52695c74912ee4e37c7948933405faa7))
+* **server:** time out database statements, lock waits and idle transactions ([#446](https://github.com/understory-io/forest/issues/446)) ([be67025](https://github.com/understory-io/forest/commit/be670253125e77715aa3a9721bdaa211c9c50c52))
+
 ## [0.3.21](https://github.com/understory-io/forest/compare/v0.3.20...v0.3.21) (2026-12-03)
 
 
