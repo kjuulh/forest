@@ -262,9 +262,14 @@ impl RunnerService for RunnerServer {
 
         let artifact_registry = self.state.artifact_staging_registry();
         let files = artifact_registry
-            .get_files_for_release(&scope.artifact_id, &scope.environment)
+            .execution_files(scope.release_id, scope.artifact_id, &scope.environment)
             .await
-            .map_err(|e| tonic::Status::internal(format!("failed to get release files: {e}")))?;
+            .map_err(|e| {
+                if let Some(reason) = e.downcast_ref::<forest_domain::native_route::Refused>() {
+                    return tonic::Status::failed_precondition(reason.to_string());
+                }
+                tonic::Status::internal(format!("failed to get release files: {e}"))
+            })?;
 
         let (tx, rx) = mpsc::channel(32);
 

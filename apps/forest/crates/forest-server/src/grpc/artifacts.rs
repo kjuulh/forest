@@ -193,6 +193,9 @@ pub trait GrpcErrorExt<T> {
 impl<T> GrpcErrorExt<T> for anyhow::Result<T> {
     fn to_internal_error(self) -> Result<T, tonic::Status> {
         self.map_err(|e| {
+            if let Some(refused) = e.downcast_ref::<forest_domain::native_route::Refused>() {
+                return tonic::Status::failed_precondition(refused.to_string());
+            }
             if let Some(not_found) = e
                 .chain()
                 .find_map(|c| c.downcast_ref::<crate::services::release_registry::NotFound>())

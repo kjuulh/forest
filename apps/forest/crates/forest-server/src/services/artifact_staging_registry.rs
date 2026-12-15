@@ -13,6 +13,7 @@ use crate::{actor::Actor, state::State};
 pub struct ArtifactStagingRegistry {
     db: PgPool,
     object_store: crate::object_store::ObjectStore,
+    routes: forest_domain::native_route::Catalog,
 }
 
 impl ArtifactStagingRegistry {
@@ -122,6 +123,47 @@ impl ArtifactStagingRegistry {
         Ok(())
     }
 
+    /// Verify the actual in-memory bytes before the first file is returned to either
+    /// executor. A staging object may have changed since scheduler admission.
+    pub async fn execution_files(
+        &self,
+        release: uuid::Uuid,
+        artifact: uuid::Uuid,
+        env: &str,
+    ) -> anyhow::Result<Vec<(PathBuf, String)>> {
+        let receipt =
+            forest_persistence::native_route::execution_receipt(&self.db, release, artifact)
+                .await?;
+        let Some(receipt) = receipt else {
+            return self.get_files_for_release(&artifact, env).await;
+        };
+        let route = self.routes.execution_route(artifact, env, &receipt)?;
+        let files = self.verified_deployment(artifact, route).await?;
+        Ok(files
+            .into_iter()
+            .map(|f| (PathBuf::from(f.file_name), f.content))
+            .collect())
+    }
+
+    pub(crate) async fn verified_deployment(
+        &self,
+        artifact: uuid::Uuid,
+        route: &forest_domain::native_route::Route,
+    ) -> anyhow::Result<Vec<ArtifactFileEntry>> {
+        let files = self
+            .read_artifact_files(&artifact, Some("deployment"), true)
+            .await?;
+        route.verify_files(files.iter().map(|f| {
+            (
+                f.file_name.as_str(),
+                f.env.as_str(),
+                f.destination.as_str(),
+                f.content.as_str(),
+            )
+        }))?;
+        Ok(files)
+    }
+
     pub async fn get_files_for_release(
         &self,
         id: &uuid::Uuid,
@@ -188,6 +230,15 @@ impl ArtifactStagingRegistry {
         artifact_id: &uuid::Uuid,
         category: Option<&str>,
     ) -> anyhow::Result<Vec<ArtifactFileEntry>> {
+        self.read_artifact_files(artifact_id, category, false).await
+    }
+
+    async fn read_artifact_files(
+        &self,
+        artifact_id: &uuid::Uuid,
+        category: Option<&str>,
+        require_content: bool,
+    ) -> anyhow::Result<Vec<ArtifactFileEntry>> {
         let rec = sqlx::query!(
             "SELECT artifact_id FROM artifacts WHERE id = $1",
             artifact_id
@@ -216,8 +267,14 @@ impl ArtifactStagingRegistry {
         for r in recs {
             let content = self
                 .file_content(&staging_id, &r.env, &r.destination, &r.file_name)
-                .await
-                .unwrap_or_default();
+                .await;
+            let content = if require_content {
+                content.ok_or(forest_domain::native_route::Refused(
+                    "missing deployment bytes",
+                ))?
+            } else {
+                content.unwrap_or_default()
+            };
 
             entries.push(ArtifactFileEntry {
                 file_name: r.file_name,
@@ -344,6 +401,7 @@ impl ArtifactStagingRegistryState for State {
         ArtifactStagingRegistry {
             db: self.db.clone(),
             object_store: self.object_store.clone(),
+            routes: self.config.native_routes.clone(),
         }
     }
 }

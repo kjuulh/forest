@@ -132,6 +132,21 @@ impl Scheduler {
 }
 
 impl SchedulerInner {
+    async fn reject_queued(&self, release_id: Uuid, reason: String) -> anyhow::Result<()> {
+        self.release_event_store
+            .emit_event(
+                release_id,
+                ReleaseEventType::Failed,
+                EventPayload {
+                    error_message: Some(reason),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn handle_release(&self, release_id: Uuid) -> anyhow::Result<()> {
         if let Err(closed) = self.drain.accepting_work() {
             tracing::info!(%release_id, "{closed} — leaving release queued for another replica");
@@ -158,12 +173,25 @@ impl SchedulerInner {
 
         tracing::info!(%release_id, project_id = %release_state.project_id, destination_id = %release_state.destination_id, "processing queued release");
 
-        let mut dest = self
+        let target = self
             .destination_registry
             .get(&release_state.destination_id)
-            .await?
-            .context("failed to find a destination")?;
+            .await?;
 
+        // Every attempt, including a retry, must still have its admission authority.
+        let branch = match self
+            .release_registry
+            .dispatch_branch(&release_state, target.as_ref())
+            .await
+        {
+            Ok(branch) => branch,
+            Err(error) => {
+                let reason = error.downcast::<forest_domain::native_route::Refused>()?;
+                return self.reject_queued(release_id, reason.to_string()).await;
+            }
+        };
+
+        let mut dest = target.context("failed to find a destination")?;
         let retry = match self.release_jobs_mode {
             ReleaseJobsMode::On => self.release_jobs.retry_attempt(release_id).await?,
             ReleaseJobsMode::Off => None,
@@ -225,17 +253,6 @@ impl SchedulerInner {
             }
         }
 
-        let branch: Option<String> = sqlx::query_scalar(
-            "SELECT a.ref->>'commit_branch'
-             FROM release_intents i
-             JOIN annotations a ON a.id = i.annotation_id
-             WHERE i.id = $1",
-        )
-        .bind(release_state.release_intent_id)
-        .fetch_one(&self.release_event_store.db)
-        .await
-        .context("load the queued release annotation branch")?;
-
         let evaluations = match self
             .policy_registry
             .evaluate_for_environment(
@@ -263,18 +280,7 @@ impl SchedulerInner {
             .find(|eval| !eval.passed && eval.policy_type == PolicyType::BranchRestriction)
         {
             let reason = format!("blocked by policy '{}': {}", eval.policy_name, eval.reason);
-            self.release_event_store
-                .emit_event(
-                    release_id,
-                    ReleaseEventType::Failed,
-                    EventPayload {
-                        error_message: Some(reason),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await?;
-            return Ok(());
+            return self.reject_queued(release_id, reason).await;
         }
         for eval in evaluations.iter().filter(|_| retry.is_none()) {
             if !eval.passed && eval.policy_type == PolicyType::SoakTime {

@@ -128,6 +128,24 @@ Build metadata used by built binary components. `forest run build` and built-bin
 
 ## Server Configuration
 
+### Protected native releases (unreleased; check server help)
+
+Check `forest-server --help` for `--native-routes`. `FOREST_NATIVE_ROUTES` is a path to an operator-owned, read-only JSON array, not project metadata. Omit it for installations without native routes. A configured file must be readable, nonempty and unambiguous. Mount the same reviewed version on every API and scheduler replica before enabling any protected pipeline. Disable pipelines and drain work before changing enrollment. Do not mix guarded and older replicas.
+
+Each row has these fields:
+
+| Field | Value |
+|---|---|
+| `organisation`, `project`, `project_id` | Exact Forest names and project UUID |
+| `repository`, `git_ref` | Canonical `https://github.com/owner/repo` and protected `refs/heads/branch`. Names use lowercase letters, digits and hyphens. No patterns, tags or PR refs. |
+| `environment`, `environment_id` | Environment name and UUID, not the destination |
+| `destination`, `destination_id`, `pipeline_id` | Exact Terraform v1 destination name and UUID, plus UUID of the pipeline named like the destination |
+| `approved` | Omit to reserve the route but deny releases. Otherwise an object with `artifact_id` (UUID), `commit` (full lowercase Git SHA-1) and `files` (relative path to lowercase SHA-256). |
+
+An operator independent of the submitter must verify the protected ref and commit against the source host, reproduce the selected deployment from that commit, and match the uploaded artifact before admitting it. Do not copy identity or hashes from a submitted annotation. Build `files` from the trusted preparation manifest's `files` values (`sha256` only), plus `forest/config.json` from `config_sha256`. Include the provider lock. Do not use recovery overlays. Forest checks the exact deployment inventory against this attestation at admission and dispatch. It does not contact GitHub or follow a moving ref. Revoke stale builds by removing `approved`, not by removing the route.
+
+Use an explicit pipeline and exactly one environment. The named pipeline must be enabled and the only enabled one targeting that environment. Its stages are `plan-DESTINATION` (manual approval, no destroy) then `deploy-DESTINATION` depending on that plan, both in the selected environment. The artifact declares just that exact destination. Triggers, direct targets and force are denied. A changed binding or missing receipt stops dispatch, including retries. Both executors verify the bytes they consume against that receipt before staging or streaming files. Existing branch policies and release permissions still apply. This is not a PR preview or the [terminal no-promotion policy](https://github.com/understory-io/forest/pull/475).
+
 ### `.env`
 
 Local development environment variables:

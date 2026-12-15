@@ -58,7 +58,8 @@ Useful flags:
 - `--source-type ci` matches triggers configured for `^ci$`. Without it, CI may be detected or `local` used; inspect the actual filters rather than assuming a laptop annotation cannot deploy.
 - `--detect` attributes the release to the commit author in CI rather than the token's owner.
 - `--no-wait` returns once the intent is staged. `--no-health` skips the post-release health watch, and "Health watch timed out" still exits 0.
-- `release release --pipeline` retains the environment-selection prompt unless a target is supplied. Use `-e <env>` in noninteractive commands, but it does not fence the pipeline to that environment; inspect every stage.
+- `release release --pipeline` retains the environment-selection prompt unless a target is supplied. Use `-e <env>` in noninteractive commands. For ordinary projects this does not fence the pipeline to that environment; inspect every stage.
+- Unreleased (after v0.3.22): check `forest-server --help` for `--native-routes` and confirm enrollment with the operator. Protected native projects require `--pipeline -e <env>` for one independently attested artifact and a manual plan → deploy pair named for its destination. No direct target, trigger or force. `native_route_mismatch` means stop and check the operator's approved source, inventory and live bindings; do not retry with another destination. A branch annotation is not proof. This does not implement [terminal no-promotion](https://github.com/understory-io/forest/pull/475).
 
 ## Promotion and rollback
 

@@ -1,8 +1,14 @@
 use std::collections::HashMap;
 
 use crate::repositories::error::DbError;
+use crate::services::artifact_staging_registry::{
+    ArtifactStagingRegistry, ArtifactStagingRegistryState,
+};
+use crate::services::release_pipeline::PipelineStages;
 use anyhow::Context;
+use forest_domain::native_route::{Catalog, QueuedTarget, Refused, Route};
 use forest_models::{Destination, OrganisationName, ProjectName, ReleaseStatus};
+use forest_persistence::native_route;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -22,6 +28,14 @@ pub struct NotFound(pub String);
 #[derive(Clone)]
 pub struct ReleaseRegistry {
     db: PgPool,
+    routes: Catalog,
+    artifacts: ArtifactStagingRegistry,
+}
+
+#[derive(Clone, Copy)]
+pub enum Routing {
+    Explicit(bool),
+    Trigger(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -232,7 +246,7 @@ impl ReleaseRegistry {
         actor: &Actor,
         event_store: &crate::services::release_event_store::ReleaseEventStore,
         force: bool,
-        use_pipeline: bool,
+        routing: Routing,
         pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         let annotation_rec = sqlx::query!(
@@ -253,13 +267,16 @@ impl ReleaseRegistry {
 
         let (organisation, project) = self.get_project_context(&project_id).await?;
 
-        if use_pipeline {
-            let pipeline = pipeline_registry
-                .get_enabled_for_project(&project_id)
-                .await
-                .context("check for pipeline")?
-                .context("no enabled release pipeline found for this project")?;
-
+        if self.routes.enrolled(project_id, &organisation, &project) {
+            let route = self.routes.select(
+                project_id,
+                &environments,
+                &destinations,
+                matches!(routing, Routing::Explicit(true)) && !force,
+            )?;
+            let snapshot = self
+                .native_snapshot(route, *artifact_id, annotation_id)
+                .await?;
             return self
                 .release_with_pipeline(
                     artifact_id,
@@ -269,8 +286,34 @@ impl ReleaseRegistry {
                     &project,
                     actor,
                     event_store,
-                    force,
-                    pipeline,
+                    snapshot,
+                    true,
+                )
+                .await;
+        }
+
+        if matches!(routing, Routing::Explicit(true) | Routing::Trigger(true)) {
+            let pipeline = pipeline_registry
+                .get_enabled_for_project(&project_id)
+                .await
+                .context("check for pipeline")?
+                .context("no enabled release pipeline found for this project")?;
+
+            let stages: PipelineStages =
+                serde_json::from_value(pipeline.stages).context("parse pipeline stages")?;
+            self.check_unbound_pipeline(&organisation, artifact_id, &stages)
+                .await?;
+            return self
+                .release_with_pipeline(
+                    artifact_id,
+                    &annotation_id,
+                    &project_id,
+                    &organisation,
+                    &project,
+                    actor,
+                    event_store,
+                    serde_json::to_value(stages)?,
+                    false,
                 )
                 .await;
         }
@@ -283,6 +326,7 @@ impl ReleaseRegistry {
         let destination_recs = self
             .resolve_destinations(&organisation, &destinations, &environments, &declared)
             .await?;
+        self.reject_reserved(&organisation, &destination_recs)?;
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
@@ -358,16 +402,132 @@ impl ReleaseRegistry {
         })
     }
 
-    async fn resolve_destinations(
+    fn reject_reserved(
+        &self,
+        organisation: &str,
+        targets: &[DestinationRec],
+    ) -> anyhow::Result<()> {
+        if targets
+            .iter()
+            .any(|d| self.routes.reserved(organisation, d.id, &d.name))
+        {
+            return Err(Refused("destination reserved for a native pipeline").into());
+        }
+        Ok(())
+    }
+
+    async fn check_unbound_pipeline(
+        &self,
+        org: &str,
+        artifact: &Uuid,
+        stages: &PipelineStages,
+    ) -> anyhow::Result<()> {
+        use crate::services::release_pipeline::StageConfig;
+        if !self.routes.protects_org(org) {
+            return Ok(());
+        }
+        let envs: Vec<_> = stages
+            .values()
+            .filter_map(|s| match &s.config {
+                StageConfig::Plan { environment, .. } | StageConfig::Deploy { environment } => {
+                    Some(environment.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut candidates = self.destination_candidates(org, &[], &envs).await?;
+        candidates.retain(|d| self.routes.reserved(org, d.id, &d.name));
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let declared = destination_selector::recorded_declaration(&self.db, artifact)
+            .await?
+            .unwrap_or_default();
+        // A stage matching nothing is still the coordinator's decision. A match
+        // on a reserved destination, including implicit fan-out, is ours.
+        for target in candidates {
+            let env = target.environment.as_str();
+            if destination_selector::narrow_to_declared(vec![&target], &declared, env, |rec| {
+                (rec.name.as_str(), rec.destination_type.as_str())
+            })
+            .is_ok_and(|v| !v.is_empty())
+            {
+                return Err(Refused("pipeline selects a reserved native destination").into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn native_snapshot(
+        &self,
+        route: &Route,
+        artifact: Uuid,
+        annotation: Uuid,
+    ) -> anyhow::Result<serde_json::Value> {
+        let authority = native_route::authority(&self.db, route, artifact, annotation).await?
+            .ok_or(Refused("missing or ambiguous native project, annotation, environment, destination or pipeline"))?;
+        route.verify_source(
+            artifact,
+            &authority.reference,
+            authority.items.as_ref().ok_or(Refused("no deployment"))?,
+        )?;
+        let stages: PipelineStages =
+            serde_json::from_value(authority.stages).map_err(|_| Refused("invalid pipeline"))?;
+        let snapshot = route.snapshot(&serde_json::to_value(stages)?)?;
+        self.artifacts.verified_deployment(artifact, route).await?;
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn dispatch_branch(
+        &self,
+        release: &crate::services::release_event_store::ReleaseState,
+        dest: Option<&Destination>,
+    ) -> anyhow::Result<Option<String>> {
+        let job = native_route::dispatch(&self.db, release.release_id).await?;
+        let Some(route) = self.routes.dispatch_route(QueuedTarget {
+            project_id: release.project_id,
+            organisation: &job.organisation,
+            project: &job.project,
+            destination_id: release.destination_id,
+            destination: dest.map(|d| d.name.as_str()),
+            environment: dest.map_or("", |d| d.environment.as_str()),
+            terraform: dest.is_some_and(|d| {
+                d.organisation == job.organisation
+                    && d.destination_type.organisation == "forest"
+                    && d.destination_type.name == "terraform"
+                    && d.destination_type.version == 1
+            }),
+            active: job.active,
+            receipted: job.stages.is_some(),
+        })?
+        else {
+            return Ok(job.branch);
+        };
+        route.check_dispatch(
+            &release.mode,
+            job.stage.as_deref(),
+            job.states
+                .as_ref()
+                .ok_or(Refused("missing native receipt"))?,
+            release.release_id,
+        )?;
+        let current = self
+            .native_snapshot(route, release.artifact_id, job.annotation_id)
+            .await?;
+        if job.stages.as_ref() != Some(&current) {
+            return Err(Refused("native binding changed since admission").into());
+        }
+        Ok(job.branch)
+    }
+
+    async fn destination_candidates(
         &self,
         organisation: &str,
         destinations: &[String],
         environments: &[String],
-        declared: &[crate::services::destination_selector::DeploymentItem],
     ) -> anyhow::Result<Vec<DestinationRec>> {
         let by_name = !destinations.is_empty();
-
-        let recs = sqlx::query_as!(
+        sqlx::query_as!(
             DestinationRec,
             r#"
             SELECT DISTINCT d.id, d.name, d.environment,
@@ -388,8 +548,20 @@ impl ReleaseRegistry {
         )
         .fetch_all(&self.db)
         .await
-        .context("resolve destinations")?;
+        .context("resolve destinations")
+    }
 
+    async fn resolve_destinations(
+        &self,
+        organisation: &str,
+        destinations: &[String],
+        environments: &[String],
+        declared: &[crate::services::destination_selector::DeploymentItem],
+    ) -> anyhow::Result<Vec<DestinationRec>> {
+        let by_name = !destinations.is_empty();
+        let recs = self
+            .destination_candidates(organisation, destinations, environments)
+            .await?;
         if by_name {
             let found: std::collections::BTreeSet<&str> =
                 recs.iter().map(|r| r.name.as_str()).collect();
@@ -484,6 +656,9 @@ impl ReleaseRegistry {
         let project_id = annotation_rec.project_id;
 
         let (organisation, project) = self.get_project_context(&project_id).await?;
+        if self.routes.enrolled(project_id, &organisation, &project) {
+            return Err(Refused("direct failure reports cannot create native intents").into());
+        }
 
         let declared = destination_selector::recorded_declaration(&self.db, artifact_id)
             .await
@@ -493,6 +668,7 @@ impl ReleaseRegistry {
         let destination_recs = self
             .resolve_destinations(&organisation, &destinations, &environments, &declared)
             .await?;
+        self.reject_reserved(&organisation, &destination_recs)?;
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
@@ -585,16 +761,13 @@ impl ReleaseRegistry {
         project: &str,
         actor: &Actor,
         event_store: &crate::services::release_event_store::ReleaseEventStore,
-        _force: bool,
-        pipeline_rec: crate::services::release_pipeline::PipelineRecord,
+        stages_json: serde_json::Value,
+        guarded: bool,
     ) -> anyhow::Result<CreatedReleaseIntent> {
-        use crate::services::release_pipeline::{PipelineStages, init_stage_states};
+        use crate::services::release_pipeline::init_stage_states;
 
-        let stages: PipelineStages =
-            serde_json::from_value(pipeline_rec.stages).context("parse pipeline stages")?;
-
+        let stages = PipelineStages::deserialize(&stages_json).context("parse pipeline stages")?;
         let stage_states = init_stage_states(&stages);
-        let stages_json = serde_json::to_value(&stages)?;
         let stage_states_json = serde_json::to_value(&stage_states)?;
 
         let actor_id = actor.actor_id();
@@ -620,6 +793,18 @@ impl ReleaseRegistry {
         .fetch_one(&mut **scope.tx())
         .await
         .context("create pipeline release_intent")?;
+        if guarded
+            && !native_route::same_intent(
+                scope.tx(),
+                release_intent.id,
+                *annotation_id,
+                *project_id,
+                &stages_json,
+            )
+            .await?
+        {
+            return Err(Refused("another active intent has a different native binding").into());
+        }
         crate::persistence::repositories::release_intent_display_capture::capture(
             &mut scope,
             &[release_intent.id],
@@ -1308,6 +1493,8 @@ impl ReleaseRegistryState for State {
     fn release_registry(&self) -> ReleaseRegistry {
         ReleaseRegistry {
             db: self.db.clone(),
+            routes: self.config.native_routes.clone(),
+            artifacts: self.artifact_staging_registry(),
         }
     }
 }

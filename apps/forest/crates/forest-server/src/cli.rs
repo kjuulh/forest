@@ -30,6 +30,10 @@ struct Command {
     #[arg(long, env = "FOREST_TERRAFORM_V1_OPERATOR_HOST")]
     terraform_operator_host: Option<String>,
 
+    /// Read-only operator catalog of protected native routes and verified builds.
+    #[arg(long, env = "FOREST_NATIVE_ROUTES")]
+    native_routes: Option<std::path::PathBuf>,
+
     #[arg(long, env = "PASSWORD_SECRET_KEY")]
     password_secret_key: String,
 
@@ -157,6 +161,15 @@ pub async fn execute(
         external_host: cli.external_host.clone(),
         terraform_external_host: cli.terraform_external_host.clone(),
         terraform_operator_host: cli.terraform_operator_host,
+        native_routes: cli
+            .native_routes
+            .map(|path| {
+                let bytes = std::fs::read(path).context("read FOREST_NATIVE_ROUTES")?;
+                forest_domain::native_route::Catalog::parse(&bytes)
+                    .context("validate FOREST_NATIVE_ROUTES")
+            })
+            .transpose()?
+            .unwrap_or_default(),
 
         password_secret_key: cli.password_secret_key,
         refresh_token_secret_key: BASE64_STANDARD

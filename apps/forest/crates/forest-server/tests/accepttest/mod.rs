@@ -18,6 +18,7 @@ mod fixtures;
 mod global_tools_flow;
 mod integration_events;
 mod intent_access;
+mod native_route;
 mod not_found_status;
 mod notification_preferences;
 mod notification_recipient;

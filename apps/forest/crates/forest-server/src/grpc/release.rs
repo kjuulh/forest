@@ -389,7 +389,7 @@ impl ReleaseService for ReleaseServer {
                             &actor,
                             &self.state.release_event_store(),
                             trigger_match.force_release,
-                            trigger_match.use_pipeline,
+                            release_registry::Routing::Trigger(trigger_match.use_pipeline),
                             &self.state.release_pipeline_registry(),
                         )
                         .await
@@ -715,7 +715,7 @@ impl ReleaseService for ReleaseServer {
                 &actor,
                 &self.state.release_event_store(),
                 req.force,
-                req.use_pipeline,
+                release_registry::Routing::Explicit(req.use_pipeline),
                 &self.state.release_pipeline_registry(),
             )
             .await

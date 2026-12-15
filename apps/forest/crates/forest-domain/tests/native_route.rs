@@ -1,0 +1,236 @@
+use forest_domain::native_route::{Catalog, TERRAFORM};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+fn catalog(rows: &Value) -> Result<Catalog, forest_domain::native_route::Refused> {
+    Catalog::parse(&serde_json::to_vec(rows).unwrap())
+}
+
+fn bindings() -> Value {
+    let rows = [
+        (
+            "data",
+            "data-dev",
+            "data-dev",
+            "f398de0a-ccab-4089-82b4-2d5914b3d18c",
+        ),
+        (
+            "data",
+            "data",
+            "data-prod",
+            "80e7ef8c-25c6-48ff-9f29-38aaa6b5e5b9",
+        ),
+        (
+            "platform",
+            "dev",
+            "platform-dev",
+            "4b2f8ef0-a9ae-4d71-9b72-10ac2befe857",
+        ),
+        (
+            "platform",
+            "prod",
+            "platform-prod",
+            "95ad1687-0a7b-47e0-9301-d78df5d637f2",
+        ),
+    ];
+    Value::Array(rows.into_iter().enumerate().map(|(i,(project,env,dest,env_id))| {
+        let n = i as u128;
+        json!({
+            "organisation":"understory", "project":format!("infrastructure-{project}"), "project_id":Uuid::from_u128(1+n/2),
+            "repository":format!("https://github.com/understory-io/infrastructure-{project}"), "git_ref":format!("refs/heads/{env}"),
+            "environment":env,"environment_id":env_id,"destination":dest,"destination_id":Uuid::from_u128(10+n),
+            "pipeline_id":Uuid::from_u128(20+n), "approved":{"artifact_id":Uuid::from_u128(30+n), "commit":"a".repeat(40),
+                "files":{".terraform.lock.hcl":format!("{:x}",Sha256::digest("lock")),"forest/config.json":format!("{:x}",Sha256::digest("config"))}}
+        })
+    }).collect())
+}
+
+#[test]
+fn a_shared_project_accepts_only_the_selected_protected_build() {
+    let rows = bindings();
+    let routes = catalog(&rows).unwrap();
+    for (i, row) in rows.as_array().unwrap().iter().enumerate() {
+        let env = row["environment"].as_str().unwrap();
+        let dest = row["destination"].as_str().unwrap();
+        let project = Uuid::from_u128(1 + i as u128 / 2);
+        let artifact = Uuid::from_u128(30 + i as u128);
+        let route = routes.select(project, &[env.into()], &[], true).unwrap();
+        let reference =
+            json!({"repo_url":row["repository"],"commit_sha":"a".repeat(40),"commit_branch":env});
+        let mut items =
+            json!([{"env":env,"destination":format!("^{dest}$"),"destination_type":TERRAFORM}]);
+        route.verify_source(artifact, &reference, &items).unwrap();
+        for (field, wrong) in [
+            (
+                "repo_url",
+                json!("https://github.com/fork/infrastructure-data"),
+            ),
+            ("commit_branch", rows[i ^ 1]["environment"].clone()),
+            ("commit_sha", json!("b".repeat(40))),
+            ("commit_sha", json!("aaaaaaa")),
+        ] {
+            let mut forged = reference.clone();
+            forged[field] = wrong;
+            assert!(route.verify_source(artifact, &forged, &items).is_err());
+        }
+        assert!(
+            route
+                .verify_source(Uuid::nil(), &reference, &items)
+                .is_err()
+        );
+        assert!(
+            route
+                .verify_source(artifact, &reference, &json!([items[0], items[0]]))
+                .is_err()
+        );
+        items[0]["destination"] = json!("^.*$");
+        assert!(route.verify_source(artifact, &reference, &items).is_err());
+        assert!(
+            routes
+                .select(project, &[env.into()], &[dest.into()], true)
+                .is_err()
+        );
+        assert!(routes.select(project, &[env.into()], &[], false).is_err());
+        assert!(
+            routes
+                .select(project, &[env.into(), env.into()], &[], true)
+                .is_err()
+        );
+        assert!(routes.select(project, &[], &[], true).is_err());
+        assert!(
+            routes
+                .select(Uuid::nil(), &[env.into()], &[], true)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn collisions_and_missing_attestations_cannot_select_another_branch() {
+    for field in [
+        "destination",
+        "destination_id",
+        "environment",
+        "environment_id",
+        "pipeline_id",
+        "git_ref",
+    ] {
+        let mut rows = bindings();
+        rows[1][field] = rows[0][field].clone();
+        assert!(catalog(&rows).is_err(), "{field}");
+    }
+    let mut rows = bindings();
+    rows[0]["approved"] = Value::Null;
+    let routes = catalog(&rows).unwrap();
+    let route = routes
+        .select(Uuid::from_u128(1), &["data-dev".into()], &[], true)
+        .unwrap();
+    assert!(
+        route
+            .verify_source(Uuid::from_u128(30), &json!({}), &json!([]))
+            .is_err()
+    );
+    assert!(routes.reserved("understory", Uuid::nil(), "data-dev"));
+    assert!(!routes.reserved("elsewhere", Uuid::nil(), "data-dev"));
+}
+
+#[test]
+fn altered_incomplete_duplicate_and_foreign_deployments_are_refused() {
+    let routes = catalog(&bindings()).unwrap();
+    let route = routes
+        .select(Uuid::from_u128(2), &["prod".into()], &[], true)
+        .unwrap();
+    let lock = (
+        "prod/^platform-prod$/forest/terraform@1/.terraform.lock.hcl",
+        "prod",
+        "^platform-prod$",
+        "lock",
+    );
+    let config = (
+        "prod/^platform-prod$/forest/terraform@1/forest/config.json",
+        "prod",
+        "^platform-prod$",
+        "config",
+    );
+    route.verify_files([lock, config].into_iter()).unwrap();
+    assert!(route.verify_files([lock].into_iter()).is_err());
+    assert!(
+        route
+            .verify_files([lock, lock, config].into_iter())
+            .is_err()
+    );
+    for bad in [
+        (lock.0, lock.1, lock.2, "changed"),
+        (lock.0, "dev", lock.2, "lock"),
+        ("other", lock.1, lock.2, "lock"),
+    ] {
+        assert!(route.verify_files([bad, config].into_iter()).is_err());
+    }
+}
+
+#[test]
+fn pipelines_cannot_skip_approval_or_widen_to_another_environment() {
+    let routes = catalog(&bindings()).unwrap();
+    let route = routes
+        .select(Uuid::from_u128(1), &["data".into()], &[], true)
+        .unwrap();
+    let stages = json!({
+        "plan-data-prod":{"type":"plan","environment":"data","destroy":false,"auto_approve":false,"depends_on":[]},
+        "deploy-data-prod":{"type":"deploy","environment":"data","depends_on":["plan-data-prod"]}
+    });
+    let receipt = route.snapshot(&stages).unwrap();
+    let mut changed = bindings();
+    changed[1]["pipeline_id"] = json!(Uuid::from_u128(88));
+    let replacement = catalog(&changed).unwrap();
+    let new_route = replacement
+        .select(Uuid::from_u128(1), &["data".into()], &[], true)
+        .unwrap();
+    assert_ne!(receipt, new_route.snapshot(&stages).unwrap());
+    for (stage, key, value) in [
+        ("plan-data-prod", "auto_approve", json!(true)),
+        ("plan-data-prod", "destroy", json!(true)),
+        ("deploy-data-prod", "environment", json!("data-dev")),
+        ("deploy-data-prod", "depends_on", json!([])),
+        ("extra", "type", json!("deploy")),
+    ] {
+        let mut bad = stages.clone();
+        bad[stage][key] = value;
+        assert!(route.snapshot(&bad).is_err());
+    }
+}
+
+#[test]
+fn deploy_needs_the_active_step_and_approved_predecessor() {
+    let routes = catalog(&bindings()).unwrap();
+    let route = routes
+        .select(Uuid::from_u128(1), &["data".into()], &[], true)
+        .unwrap();
+    let release = Uuid::from_u128(44);
+    let mut states = json!({"plan-data-prod":{"status":"SUCCEEDED","approval_status":"APPROVED"},"deploy-data-prod":{"status":"ACTIVE","release_ids":[release]}});
+    let stage = Some("deploy-data-prod");
+    route
+        .check_dispatch("deploy", stage, &states, release)
+        .unwrap();
+    assert!(
+        route
+            .check_dispatch("deploy", None, &states, release)
+            .is_err()
+    );
+    assert!(
+        route
+            .check_dispatch("plan", stage, &states, release)
+            .is_err()
+    );
+    assert!(
+        route
+            .check_dispatch("deploy", stage, &states, Uuid::nil())
+            .is_err()
+    );
+    states["plan-data-prod"]["approval_status"] = json!("AWAITING_APPROVAL");
+    assert!(
+        route
+            .check_dispatch("deploy", stage, &states, release)
+            .is_err()
+    );
+}

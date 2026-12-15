@@ -85,6 +85,7 @@ fn base_test_config() -> forest_server::Config {
         external_host: "http://localhost:0".into(),
         terraform_external_host: "http://localhost:0".into(),
         terraform_operator_host: None,
+        native_routes: Default::default(),
         password_secret_key: "test-password-secret-key-32chars".into(),
         access_token_secret_key: b"test-access-token-secret-key-32b".to_vec(),
         refresh_token_secret_key: b"test-refresh-token-secret-key32b".to_vec(),
@@ -197,7 +198,20 @@ async fn serve_fixture(
 }
 
 pub async fn fixture_without_scheduler(db: sqlx::PgPool) -> anyhow::Result<Fixture> {
+    isolated_fixture(db, None).await
+}
+
+pub async fn isolated_fixture(
+    db: sqlx::PgPool,
+    routes: Option<forest_domain::native_route::Catalog>,
+) -> anyhow::Result<Fixture> {
     let mut state = FIXTURE_RUNTIME.spawn(fixture()).await??.state;
+    if let Some(routes) = routes {
+        use sha2::Digest;
+        state.config.native_routes = routes;
+        state.config.service_account_token_hash =
+            Some(sha2::Sha256::digest(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY.as_bytes()).to_vec());
+    }
     let dns = std::sync::Arc::new(forest_server::dns::MockDnsResolver::new());
     state.dns_resolver = dns.clone();
     state.db = db.clone();

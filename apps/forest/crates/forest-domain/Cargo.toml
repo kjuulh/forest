@@ -13,4 +13,4 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
-uuid = "1.7.0"
+uuid = { version = "1.7.0", features = ["serde"] }

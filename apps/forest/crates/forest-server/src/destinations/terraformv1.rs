@@ -1364,7 +1364,7 @@ impl TerraformV1Destination {
         let root: std::path::PathBuf = (*temp).clone();
         let files = self
             .artifact_files
-            .get_files_for_release(&release.artifact, &destination.environment)
+            .execution_files(release.id, release.artifact, &destination.environment)
             .await
             .context("get files for release")?;
 
