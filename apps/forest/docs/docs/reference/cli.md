@@ -357,6 +357,19 @@ Manage projects.
 forest project create --organisation <ORG> --name <NAME>
 ```
 
+### `forest project id`
+
+```bash
+forest project id --organisation <ORG> --project <PROJECT>
+```
+
+Print the immutable project UUID and a newline to stdout. Both names are
+required. You must belong to the organisation. This read-only command does not
+create a missing project or change the output of `project list`.
+
+Available after v0.3.21; check `forest project id --help`. If the server is too
+old to return the UUID, the command exits nonzero without printing an ID.
+
 ### `forest project init`
 
 Initialize from `forest.cue`.

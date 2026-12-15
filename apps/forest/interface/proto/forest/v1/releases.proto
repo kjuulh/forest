@@ -122,6 +122,8 @@ message GetProjectRequest {
 }
 message GetProjectResponse {
   Project project = 1;
+  // Immutable UUID for this organisation's project. Older servers return an empty string.
+  string project_id = 2;
 }
 
 message UpdateProjectRequest {

@@ -55,6 +55,13 @@ forest release release <slug> -o <org> -p <project> -e prod
 - Since v0.3.17, `release release` and its `release` shorthand reject `--ref` / `-r` during argument parsing, before release side effects. Older CLIs accepted but ignored them. Select an existing artifact by its annotation slug or `--artifact-id <artifact-uuid>`; a git branch is not an artifact identity.
 - `-d <destination>` releases to named destinations. A server with the v0.3.17 change checks branch restriction for their environments; an older one does not. Never use `-d` to get around a policy.
 
+## Looking up a project UUID
+
+After v0.3.21, check for `forest project id --help`, then run
+`forest project id -o <org> -p <project>` as an organisation member. It prints
+only the project UUID to stdout. Stop on failure: an older server may not
+return IDs. A project name, release UUID or destination ID is not a substitute.
+
 ## Observing a release
 
 Use a snapshot to read a parked plan; `--follow` intentionally waits through approval until the release is terminal.

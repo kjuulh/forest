@@ -4,6 +4,7 @@ use crate::{
         policy::PolicyCommand, publish::PublishCommand, releases::ReleasesCommand,
         trigger::TriggerCommand,
     },
+    grpc::GrpcClientState,
     state::State,
 };
 
@@ -26,6 +27,13 @@ pub struct ProjectCommand {
 enum Commands {
     /// Create a project in an organisation
     Create(CreateCommand),
+    /// Print the project's immutable UUID
+    Id {
+        #[arg(long, short = 'o')]
+        organisation: String,
+        #[arg(long, short = 'p')]
+        project: String,
+    },
     /// Scaffold project files locally (forest.cue + cue.mod) for a fresh checkout
     Init(InitCommand),
     /// Publish the current project's metadata to the registry (org + name + visibility)
@@ -46,7 +54,7 @@ impl ProjectCommand {
     pub fn is_mutation(&self) -> bool {
         match &self.commands {
             Commands::Create(_) | Commands::Init(_) | Commands::Publish(_) => true,
-            Commands::List(_) | Commands::Releases(_) => false,
+            Commands::Id { .. } | Commands::List(_) | Commands::Releases(_) => false,
             Commands::Trigger(c) => c.is_mutation(),
             Commands::Policy(c) => c.is_mutation(),
             Commands::Pipeline(c) => c.is_mutation(),
@@ -56,6 +64,17 @@ impl ProjectCommand {
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
         match &self.commands {
             Commands::Create(cmd) => cmd.execute(state).await,
+            Commands::Id {
+                organisation,
+                project,
+            } => {
+                let id = state
+                    .grpc_client()
+                    .project_id(organisation, project)
+                    .await?;
+                println!("{id}");
+                Ok(())
+            }
             Commands::Init(cmd) => cmd.execute(state).await,
             Commands::Publish(cmd) => cmd.execute(state).await,
             Commands::List(cmd) => cmd.execute(state).await,

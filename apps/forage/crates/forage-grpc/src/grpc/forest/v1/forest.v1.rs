@@ -2848,6 +2848,9 @@ pub struct GetProjectRequest {
 pub struct GetProjectResponse {
     #[prost(message, optional, tag="1")]
     pub project: ::core::option::Option<Project>,
+    /// Immutable UUID for this organisation's project. Older servers return an empty string.
+    #[prost(string, tag="2")]
+    pub project_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateProjectRequest {

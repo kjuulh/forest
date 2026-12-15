@@ -1533,8 +1533,10 @@ func (x *GetProjectRequest) GetProject() string {
 }
 
 type GetProjectResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Project       *Project               `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Project *Project               `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	// Immutable UUID for this organisation's project. Older servers return an empty string.
+	ProjectId     string `protobuf:"bytes,2,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1574,6 +1576,13 @@ func (x *GetProjectResponse) GetProject() *Project {
 		return x.Project
 	}
 	return nil
+}
+
+func (x *GetProjectResponse) GetProjectId() string {
+	if x != nil {
+		return x.ProjectId
+	}
+	return ""
 }
 
 type UpdateProjectRequest struct {
@@ -4580,9 +4589,11 @@ const file_forest_v1_releases_proto_rawDesc = "" +
 	"\aproject\x18\x01 \x01(\v2\x12.forest.v1.ProjectR\aproject\"Q\n" +
 	"\x11GetProjectRequest\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x18\n" +
-	"\aproject\x18\x02 \x01(\tR\aproject\"B\n" +
+	"\aproject\x18\x02 \x01(\tR\aproject\"a\n" +
 	"\x12GetProjectResponse\x12,\n" +
-	"\aproject\x18\x01 \x01(\v2\x12.forest.v1.ProjectR\aproject\"\xb1\x02\n" +
+	"\aproject\x18\x01 \x01(\v2\x12.forest.v1.ProjectR\aproject\x12\x1d\n" +
+	"\n" +
+	"project_id\x18\x02 \x01(\tR\tprojectId\"\xb1\x02\n" +
 	"\x14UpdateProjectRequest\x12\"\n" +
 	"\forganisation\x18\x01 \x01(\tR\forganisation\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x1b\n" +

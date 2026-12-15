@@ -2021,6 +2021,26 @@ impl GrpcClient {
         Ok(resp.projects.into_iter().map(|r| r.into()).collect())
     }
 
+    pub async fn project_id(&self, organisation: &str, project: &str) -> anyhow::Result<Uuid> {
+        let response = self
+            .release_client()
+            .await?
+            .get_project(GetProjectRequest {
+                organisation: organisation.into(),
+                project: project.into(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("get project ID")?
+            .into_inner();
+
+        anyhow::ensure!(
+            !response.project_id.is_empty(),
+            "this Forest server does not report project IDs; upgrade the server"
+        );
+        Uuid::parse_str(&response.project_id).context("invalid project ID from Forest")
+    }
+
     pub async fn create_project(&self, organisation: &str, project: &str) -> anyhow::Result<()> {
         let mut client = self.release_client().await?;
 

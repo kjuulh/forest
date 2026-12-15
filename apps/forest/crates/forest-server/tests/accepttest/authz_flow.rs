@@ -153,6 +153,49 @@ async fn unauthenticated_cannot_create_destination() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn project_id_matches_the_registered_project_and_is_private_to_its_org() {
+    let fixture = fixture().await.unwrap();
+    let mut releases = fixture.releases();
+    let member = register_user(&fixture).await;
+    let other = register_user(&fixture).await;
+    let org = create_org(&fixture, &member).await;
+    let lookup = GetProjectRequest {
+        organisation: org.clone(),
+        project: "service".into(),
+    };
+    releases
+        .create_project(authed_request(
+            &member,
+            CreateProjectRequest {
+                organisation: org.clone(),
+                project: lookup.project.clone(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM projects WHERE organisation = $1 AND project = $2")
+            .bind(&org)
+            .bind(&lookup.project)
+            .fetch_one(&fixture.db)
+            .await
+            .unwrap();
+    let response = releases
+        .get_project(authed_request(&member, lookup.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.project_id, id.to_string());
+
+    let error = releases
+        .get_project(authed_request(&other, lookup))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn user_cannot_list_projects_in_other_org() {
     let fixture = fixture().await.unwrap();
 

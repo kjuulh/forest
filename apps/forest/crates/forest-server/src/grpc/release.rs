@@ -1277,6 +1277,7 @@ impl ReleaseService for ReleaseServer {
         };
 
         Ok(Response::new(GetProjectResponse {
+            project_id: rec.id.to_string(),
             project: Some(project_record_to_proto(rec)),
         }))
     }
