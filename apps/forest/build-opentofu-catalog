@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Build a fresh, image-local baseline. Never edit a deployed operator catalog.
+set -euo pipefail
+export LC_ALL=C
+manifest=$1
+out=$2
+mkdir "$out"
+mkdir "$out/versions" "$out/sha256"
+# The runtime selector refuses matched bindings on other platforms. Do not
+# ship an amd64 executable (or even fetch a key) for those images.
+[[ $(dpkg --print-architecture) == amd64 ]] || exit 0
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+fetch() {
+    curl --fail --silent --show-error --location --proto '=https' --max-time 180 "$1" -o "$work/$2"
+}
+
+fetch https://get.opentofu.org/opentofu.gpg release.gpg
+while read -r version zip_digest digest rest; do
+    [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+    [[ $zip_digest =~ ^[0-9a-f]{64}$ && $digest =~ ^[0-9a-f]{64}$ ]]
+    [[ -z $rest && ! -e $out/versions/$version ]]
+    base="https://github.com/opentofu/opentofu/releases/download/v$version/tofu_$version"
+    archive="tofu_${version}_linux_amd64.zip"
+    fetch "${base}_SHA256SUMS" sums
+    fetch "${base}_SHA256SUMS.gpgsig" sums.gpgsig
+    # The downloaded keyring is not itself a trust anchor.
+    gpgv --homedir "$work" --keyring "$work/release.gpg" --status-fd 1 "$work/sums.gpgsig" "$work/sums" |
+        awk '$2 == "VALIDSIG" && $NF == "E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80" { n++ } END { exit n != 1 }'
+    [[ $(awk -v file="$archive" '$2 == file { print $1 }' "$work/sums") == "$zip_digest" ]]
+    fetch "${base}_linux_amd64.zip" "$archive"
+    printf '%s  %s\n' "$zip_digest" "$work/$archive" | sha256sum --strict -c -
+    unzip -p "$work/$archive" tofu >"$work/tofu"
+    printf '%s  %s\n' "$digest" "$work/tofu" | sha256sum --strict -c -
+    install -D -m 0555 "$work/tofu" "$out/sha256/$digest/tofu"
+    printf '%s\n' "$digest" >"$out/versions/$version"
+    chmod 0444 "$out/versions/$version"
+done <"$manifest"
+# Reject an empty manifest, including a truncated single line without a newline.
+[[ -z $version && -z $zip_digest && -z $digest && -z $rest ]]
+compgen -G "$out/versions/*" >/dev/null

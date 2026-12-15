@@ -229,6 +229,13 @@ mod tests {
         std::fs::write(index, &digest).unwrap();
         let release = root.join("sha256").join(digest);
         std::fs::create_dir_all(&release).unwrap();
+        let missing = select().await.unwrap_err();
+        assert_eq!(
+            missing.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        let other = || OpenTofu::select(root, Some(BINDING), Uuid::max(), "hubspot");
+        assert!(other().await.unwrap().is_none());
         std::fs::write(release.join("tofu"), "different binary").unwrap();
         assert!(
             select()
@@ -237,6 +244,7 @@ mod tests {
                 .to_string()
                 .contains("SHA-256 mismatch")
         );
+        assert!(other().await.unwrap().is_none());
     }
 
     #[tokio::test]

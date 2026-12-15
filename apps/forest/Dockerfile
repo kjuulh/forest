@@ -54,6 +54,15 @@ RUN mirror="/out/registry.terraform.io/understory-io/forest/${TERRAFORM_PROVIDER
         -ldflags "-s -w -X main.version=${TERRAFORM_PROVIDER_VERSION}" \
         -o "$mirror/terraform-provider-forest_v${TERRAFORM_PROVIDER_VERSION}" .
 
+# Fargate's embedded runner has no external catalog mount. Publish only the
+# checked executables and index; the archive/keyring stay in this build stage.
+FROM debian:13-slim AS opentofu-catalog
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl gpgv unzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY build-opentofu-catalog opentofu-linux-amd64.txt /build/
+RUN bash /build/build-opentofu-catalog /build/opentofu-linux-amd64.txt /catalog
+
 FROM debian:13-slim AS production
 
 ENV TERRAFORM_EXE=tofu
@@ -81,6 +90,7 @@ WORKDIR /app
 COPY --from=builder /app/target/release/forest-server /usr/local/bin/forest-server
 COPY --from=builder /app/target/release/forest-event-migration /usr/local/bin/forest-event-migration
 COPY --from=terraform-provider /out /usr/local/share/forest/terraform-providers
+COPY --from=opentofu-catalog /catalog /usr/local/share/forest/opentofu/linux_amd64
 ENV FOREST_TERRAFORM_BUNDLED_PROVIDERS=/usr/local/share/forest/terraform-providers
 
 RUN groupadd -r appuser && useradd -r -g appuser appuser \

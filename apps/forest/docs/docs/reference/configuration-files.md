@@ -150,17 +150,27 @@ missing or mismatched release fail the job. Empty, unset or no matching entry
 uses the existing `TERRAFORM_EXE` or executable search. This metadata key is
 not forwarded to Terraform. HashiCorp Terraform is not in this catalog.
 
-The operator mounts a trusted mirror read-only at
-`/usr/local/share/forest/opentofu/linux_amd64` on each eligible runner.
-The mirror is independent of Forest images and of provider caches:
+The embedded runner image includes a read-only Linux amd64 catalog at
+`/usr/local/share/forest/opentofu/linux_amd64`. Its build reads
+`apps/forest/opentofu-linux-amd64.txt` (stable version, zip SHA-256,
+executable SHA-256 per line), starting with 1.13.11. On arm64 the build
+skips the catalog and jobs selecting a pin fail. The production `tofu`
+default remains 1.12.6. An operator-managed read-only mount at that path replaces
+the **entire** image catalog. Operators can add versions that way without
+a Forest release. Remote runners need their own catalog. Provider caches
+are separate.
 
 | Relative path | Content |
 |---|---|
 | `sha256/<digest>/tofu` | Immutable Linux amd64 executable. The digest is the lowercase SHA-256 of the binary, not the release archive. |
 | `versions/<version>` | The 64-character digest, with an optional trailing newline. |
 
-The publisher verifies the official signed release checksums and archive
-before extracting the executable. Publish the immutable binary first, then
+The catalog is populated from signature-verified upstream releases; the
+runtime checks the digest. The catalog itself is not signed.
+The image builder checks the release checksum signature against OpenTofu
+signing key `E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80`, verifies the
+archive and compares the extracted executable with the reviewed digest.
+External publishers must make the same checks. Publish the immutable binary first, then
 atomically publish the version file. Never modify a digest directory or
 allow a job to write the mirror. No runner downloads an engine. The
 operator's mirror is the trust anchor; Forest checks the binary against it,

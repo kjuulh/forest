@@ -26,9 +26,17 @@ COPY . .
 
 RUN --mount=type=ssh cargo build --release --bin forest-server
 
-FROM debian:13-slim AS production
+FROM debian:13-slim AS opentofu-catalog
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl gpgv unzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY build-opentofu-catalog opentofu-linux-amd64.txt /build/
+RUN bash /build/build-opentofu-catalog /build/opentofu-linux-amd64.txt /catalog
+
+FROM debian:13-slim AS terraform-runtime
 
 ENV TERRAFORM_EXE=tofu
+ARG TOFU_VERSION=1.12.6
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl apt-transport-https gnupg \
@@ -43,9 +51,12 @@ deb-src [signed-by=/etc/apt/keyrings/opentofu.gpg,/etc/apt/keyrings/opentofu-rep
   tee /etc/apt/sources.list.d/opentofu.list > /dev/null \
     && chmod a+r /etc/apt/sources.list.d/opentofu.list \
     && apt-get update \
-    && apt-get install -y tofu \
-    && tofu --help
+    && apt-get install -y "tofu=${TOFU_VERSION}" \
+    && tofu version | grep -q "v${TOFU_VERSION}"
 
+COPY --from=opentofu-catalog /catalog /usr/local/share/forest/opentofu/linux_amd64
+
+FROM terraform-runtime AS production
 WORKDIR /app
 
 COPY --from=builder /app/target/release/forest-server /app/forest-server
