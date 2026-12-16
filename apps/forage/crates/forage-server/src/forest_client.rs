@@ -37,6 +37,9 @@ use tonic::transport::Channel;
 /// Deadline for unary calls forage makes to forest on behalf of background
 /// work, so one slow call cannot outlast a delivery lease.
 pub(crate) const FOREST_CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+// Forest persists each file before reading the next one, so even a healthy
+// tracked-root stream can outlast the unary budget.
+const ARTIFACT_UPLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) fn service_request<T>(token: &str, msg: T) -> Result<Request<T>, String> {
     let mut req = bearer_request(token, msg)?;
@@ -245,8 +248,10 @@ impl GrpcForestClient {
             file.upload_id.clone_from(&staging_id);
             file
         }));
+        let mut upload = bearer_request(token, stream)?;
+        upload.set_timeout(ARTIFACT_UPLOAD_DEADLINE);
         client
-            .upload_artifact(service_request(token, stream)?)
+            .upload_artifact(upload)
             .await
             .map_err(|e| format!("gRPC upload_artifact: {}", e.code()))?;
         let committed = client
