@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use forage_core::integrations::github_pr::{
-    CheckConclusion, CheckState, PrTarget, RenderedAnnotation, RepositoryTarget,
+    CheckConclusion, CheckPhase, CheckState, PrTarget, RenderedAnnotation, RepositoryTarget,
 };
 use reqwest::header::HeaderValue;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::GitHubApp;
 
+mod attempts;
 pub mod pr_inputs;
 mod transport;
 pub mod validation;
@@ -141,6 +142,7 @@ impl GitHubApp {
             .find_check(target.head_sha(), &target.external_id())
             .await?;
         Ok(found
+            .map(|(_, run)| run)
             .filter(|run| run.status == "completed")
             .and_then(|run| run.output?.summary))
     }
@@ -149,9 +151,10 @@ impl GitHubApp {
         &self,
         target: &PrTarget,
         rendered: &RenderedAnnotation<'_>,
+        rerun: Option<NonZeroU64>,
         guard: impl Fn() -> F,
     ) -> Result<(), GitHubAnnotationError> {
-        self.upsert_guarded_pr_check(target, rendered, async || guard().await)
+        self.upsert_guarded_pr_check(target, rendered, rerun, async || guard().await)
             .await?;
         self.upsert_guarded_pr_comment(target, rendered, async || guard().await)
             .await?;
@@ -217,39 +220,42 @@ impl GitHubApp {
         target: &PrTarget,
         rendered: &RenderedAnnotation<'_>,
     ) -> Result<NonZeroU64, GitHubAnnotationError> {
-        self.upsert_guarded_pr_check(target, rendered, async || Ok(true))
+        self.upsert_guarded_pr_check(target, rendered, None, async || Ok(true))
             .await
     }
 
-    /// Upsert a check on this head and generation. Completed runs are immutable.
-    pub async fn upsert_guarded_pr_check(
+    /// Publish only the latest attempt of this App's exact head and generation.
+    async fn upsert_guarded_pr_check(
         &self,
         target: &PrTarget,
         rendered: &RenderedAnnotation<'_>,
+        rerun: Option<NonZeroU64>,
         before_write: impl AsyncFnOnce() -> Result<bool, GitHubAnnotationError>,
     ) -> Result<NonZeroU64, GitHubAnnotationError> {
         let session = self
             .annotation_session(target, rendered, Permission::ChecksWrite)
             .await?;
-        let external_id = target.external_id();
+        let mut external_id = target.external_id();
         let head = target.head_sha();
         let desired = CheckOutput::from_rendered(rendered);
         let check_path = format!("{}/check-runs", session.repo_path);
         let found = session.find_check(head, &external_id).await?;
-        let (request, status, expected_id) = if let Some(found) = found {
-            if !found.needs_update(&desired)? {
-                return Ok(found.id);
+        let action = attempts::select(found, &mut external_id, &desired, rendered.phase(), rerun)?;
+        let (request, status, expected_id) = match action {
+            attempts::Action::Unchanged(id) => return Ok(id),
+            attempts::Action::Update(id) => {
+                let request = session.request(Method::PATCH, &format!("{check_path}/{id}"));
+                (request.json(&desired), StatusCode::OK, Some(id))
             }
-            let request = session.request(Method::PATCH, &format!("{check_path}/{}", found.id));
-            (request.json(&desired), StatusCode::OK, Some(found.id))
-        } else {
-            let request = session.request(Method::POST, &check_path).json(&NewCheck {
-                head_sha: head,
-                name: &rendered.check_name(),
-                external_id: &external_id,
-                update: &desired,
-            });
-            (request, StatusCode::CREATED, None)
+            attempts::Action::Create => {
+                let request = session.request(Method::POST, &check_path).json(&NewCheck {
+                    head_sha: head,
+                    name: &rendered.check_name(),
+                    external_id: &external_id,
+                    update: &desired,
+                });
+                (request, StatusCode::CREATED, None)
+            }
         };
         if !before_write().await? {
             return Err(GitHubAnnotationError::StalePublication);
@@ -339,7 +345,7 @@ impl AnnotationSession<'_> {
                 if !comment.belongs_to(issue_url) {
                     return Err(GitHubAnnotationError::InvalidResponse);
                 }
-                Ok(comment.owned_by(self.app_id, marker))
+                Ok(comment.owned_by(self.app_id, marker).then_some(comment))
             },
         )
         .await
@@ -349,17 +355,23 @@ impl AnnotationSession<'_> {
         &self,
         head: &str,
         external_id: &str,
-    ) -> Result<Option<CheckRun>, GitHubAnnotationError> {
-        // GitHub defaults to `latest`, which can hide the intended generation.
+    ) -> Result<Option<(u64, CheckRun)>, GitHubAnnotationError> {
+        // Parallel heads and re-requests can share a name. GitHub's "latest"
+        // filter and page order are not authoritative for this generation.
+        let mut latest = None;
         let path = format!("{}/commits/{head}/check-runs", self.repo_path);
         scan_pages(
             self,
             &path,
             &[("filter", "all")],
             |page: CheckPage| (page.check_runs, Some(page.total_count)),
-            |run| Ok(run.owned_by(self.app_id, head, external_id)),
+            |run| {
+                attempts::consider(&mut latest, run, self.app_id, head, external_id)?;
+                Ok(None)
+            },
         )
-        .await
+        .await?;
+        Ok(latest)
     }
 }
 
@@ -400,6 +412,7 @@ struct CheckRun {
     status: String,
     #[serde(deserialize_with = "nullable")]
     conclusion: Option<String>,
+    details_url: Option<String>,
     output: Option<PublishedOutput>,
 }
 
@@ -422,24 +435,12 @@ impl CheckRun {
             && self.external_id.as_deref() == Some(external_id)
     }
 
-    fn needs_update(&self, desired: &CheckOutput<'_>) -> Result<bool, GitHubAnnotationError> {
-        if self.matches_output(desired) {
-            return Ok(false);
-        }
-        match self.status.as_str() {
-            "completed" => Err(GitHubAnnotationError::CompletedCheck),
-            "queued" | "in_progress" | "waiting" | "pending" | "requested"
-                if self.conclusion.is_none() =>
-            {
-                Ok(true)
-            }
-            _ => Err(GitHubAnnotationError::InvalidResponse),
-        }
-    }
-
     fn matches_output(&self, desired: &CheckOutput<'_>) -> bool {
         self.status == desired.status
             && self.conclusion.as_deref() == desired.conclusion
+            && desired
+                .details_url
+                .is_none_or(|url| self.details_url.as_deref() == Some(url))
             && self.output.as_ref().is_some_and(|output| {
                 output.title.as_deref() == Some(desired.output.title)
                     && output.summary.as_deref() == Some(desired.output.summary)
@@ -461,6 +462,8 @@ struct CheckOutput<'a> {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     conclusion: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details_url: Option<&'a str>,
     output: OutputText<'a>,
 }
 
@@ -473,6 +476,12 @@ struct OutputText<'a> {
 impl<'a> CheckOutput<'a> {
     fn from_rendered(rendered: &'a RenderedAnnotation<'_>) -> Self {
         let (status, conclusion) = match rendered.check_state() {
+            // A merge can race the first preview publication. Use the same
+            // wire outcome whether the check is new, pending or completed.
+            // Forest still distinguishes ongoing work from a sealed result.
+            CheckState::InProgress if rendered.phase() == CheckPhase::Merged => {
+                ("completed", Some("neutral"))
+            }
             CheckState::InProgress => ("in_progress", None),
             CheckState::Completed(conclusion) => (
                 "completed",
@@ -487,6 +496,7 @@ impl<'a> CheckOutput<'a> {
         Self {
             status,
             conclusion,
+            details_url: rendered.details_url(),
             output: OutputText {
                 title: rendered.check_title(),
                 summary: rendered.check_summary(),
@@ -506,7 +516,7 @@ async fn scan_pages<T, P: DeserializeOwned>(
     path: &str,
     query: &[(&str, &str)],
     unpack: impl Fn(P) -> (Vec<T>, Option<usize>),
-    owns: impl Fn(&T) -> Result<bool, GitHubAnnotationError>,
+    mut select: impl FnMut(T) -> Result<Option<T>, GitHubAnnotationError>,
 ) -> Result<Option<T>, GitHubAnnotationError> {
     let mut seen = 0;
     for page in 1..=MAX_PAGES {
@@ -523,7 +533,7 @@ async fn scan_pages<T, P: DeserializeOwned>(
             return Err(GitHubAnnotationError::InvalidResponse);
         }
         for entry in entries {
-            if owns(&entry)? {
+            if let Some(entry) = select(entry)? {
                 return Ok(Some(entry));
             }
         }

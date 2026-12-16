@@ -329,21 +329,26 @@ impl Bot {
 
     async fn publish_stale_for_head(&self, target: &PrTarget) -> anyhow::Result<()> {
         if let Some(annotation) = self.current_head_annotation(target).await? {
-            self.publish_annotation(target, &annotation, None).await?;
+            self.publish_annotation(target, &annotation, None, None)
+                .await?;
         }
         Ok(())
     }
 
-    async fn reconcile(&self, merged_only: bool) -> anyhow::Result<()> {
+    async fn reconcile(&self, wake: Wake) -> anyhow::Result<()> {
         if self
             .provider_not_before
             .lock()
             .expect("preview rate-limit lock")
             .is_some_and(|at| Instant::now() < at)
         {
+            anyhow::ensure!(
+                wake.rerun().is_none(),
+                "defer check rerun until provider budget resets"
+            );
             return Ok(());
         }
-        let outcome = self.reconcile_once(merged_only).await;
+        let outcome = self.reconcile_once(wake).await;
         if let Err(error) = &outcome
             && let Some(GitHubAnnotationError::RateLimited(limit)) = error.downcast_ref()
         {
@@ -371,11 +376,13 @@ impl Bot {
         outcome
     }
 
-    async fn reconcile_once(&self, merged_only: bool) -> anyhow::Result<()> {
+    async fn reconcile_once(&self, wake: Wake) -> anyhow::Result<()> {
+        let rerun = wake.rerun();
         // One session-level advisory lock per enrolled PR. No open SQL
         // transaction during GitHub I/O. A cancelled/dropped connection never
         // returns to the pool still holding the lock.
         let Some(mut writer) = self.db.try_acquire() else {
+            anyhow::ensure!(rerun.is_none(), "defer check rerun until writer available");
             return Ok(());
         };
         writer.close_on_drop();
@@ -390,12 +397,21 @@ impl Bot {
             .bind(lock_key)
             .fetch_one(&mut *writer)
             .await?;
+        anyhow::ensure!(
+            owns || rerun.is_none(),
+            "defer check rerun until lock available"
+        );
         if !owns || !self.binding_is_live().await? {
             return Ok(());
         }
-        if merged_only {
+        if matches!(wake, Wake::Release) {
             return self.reconcile_merge().await;
         }
+        self.reconcile_preview(wake).await
+    }
+
+    async fn reconcile_preview(&self, wake: Wake) -> anyhow::Result<()> {
+        let rerun = wake.rerun();
         let Some(head_target) = self.current_head_target().await? else {
             return self.reconcile_merge().await;
         };
@@ -412,6 +428,11 @@ impl Bot {
         }
         let mut annotation = self.current_annotation(&target, &revision).await?;
         if annotation.is_none() {
+            // Repair a finished preview after a restart without starting work
+            // from a timer or check re-request alone.
+            if !matches!(wake, Wake::Observe) {
+                return Ok(());
+            }
             let prepared = match self.ensure_annotation(&target, &revision).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -436,14 +457,14 @@ impl Bot {
                 self.publish_stale_for_head(&target).await?;
                 return Ok(());
             };
-            self.publish_annotation(&current, &annotation, Some(&current_revision))
+            self.publish_annotation(&current, &annotation, Some(&current_revision), rerun)
                 .await?;
             return Ok(());
         }
         let Some(annotation) = annotation else {
             return Ok(());
         };
-        self.publish_annotation(&target, &annotation, Some(&revision))
+        self.publish_annotation(&target, &annotation, Some(&revision), rerun)
             .await?;
         Ok(())
     }
@@ -593,6 +614,7 @@ impl Bot {
         target: &forage_core::integrations::github_pr::PrTarget,
         annotation: &forage_grpc::Artifact,
         revision: Option<&HubspotRevision>,
+        rerun: Option<NonZeroU64>,
     ) -> anyhow::Result<()> {
         let metadata = &annotation.metadata;
         let base = metadata
@@ -621,6 +643,10 @@ impl Bot {
                 summary.as_ref(),
             ) {
                 (Some("ready"), Some(summary)) => (PreviewState::Ready, PlanView::Ready(summary)),
+                (Some("ready"), None) => (
+                    PreviewState::Failed,
+                    PlanView::Failed(FailureReason::UnsupportedSummary),
+                ),
                 (Some("failed"), _) => match metadata.get(PLAN_FAILURE_KEY).map(String::as_str) {
                     Some("unsupported_summary") => (
                         PreviewState::Failed,
@@ -697,7 +723,7 @@ impl Bot {
                 rollout,
             },
         )?;
-        self.publish(target, &rendered, || {
+        self.publish(target, &rendered, rerun, || {
             self.publication_target_matches(target, revision)
         })
         .await
@@ -707,11 +733,12 @@ impl Bot {
         &self,
         target: &PrTarget,
         rendered: &forage_core::integrations::github_pr::RenderedAnnotation<'_>,
+        rerun: Option<NonZeroU64>,
         still_current: impl Fn() -> F,
     ) -> anyhow::Result<()> {
         match self
             .github
-            .publish_rollout(target, rendered, || async {
+            .publish_rollout(target, rendered, rerun, || async {
                 Ok(still_current().await? && self.publication_consent().await?)
             })
             .await
@@ -741,6 +768,23 @@ pub(crate) enum IngestError {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+enum Wake {
+    Release,
+    Resume,
+    Observe,
+    Rerun(NonZeroU64),
+}
+
+impl Wake {
+    fn rerun(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Rerun(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct PreviewWorker(pub Arc<Bot>);
 
 impl Component for PreviewWorker {
@@ -765,10 +809,17 @@ impl Component for PreviewWorker {
                     |event| async move {
                         let github = bot.scope.wants_event(&event);
                         if github || bot.scope.wants_release(&event) {
-                            if github {
+                            let wake = if !github {
+                                Wake::Release
+                            } else if event.action == "check_rerequested" {
+                                Wake::Rerun(
+                                    event.resource_id.parse().map_err(|_| "invalid check ID")?,
+                                )
+                            } else {
                                 observed.store(true, Ordering::Relaxed);
-                            }
-                            bot.reconcile(!github)
+                                Wake::Observe
+                            };
+                            bot.reconcile(wake)
                                 .await
                                 .map_err(|_| "GitHub preview reconciliation failed".to_owned())?;
                             tracing::info!(
@@ -791,7 +842,8 @@ impl Component for PreviewWorker {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {
-                        if bot.reconcile(!observed.load(Ordering::Relaxed)).await.is_err() {
+                        let wake = if observed.load(Ordering::Relaxed) { Wake::Observe } else { Wake::Resume };
+                        if bot.reconcile(wake).await.is_err() {
                             tracing::warn!("GitHub preview reconciliation deferred");
                         }
                     }

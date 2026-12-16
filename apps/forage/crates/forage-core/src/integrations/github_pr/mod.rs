@@ -170,6 +170,13 @@ pub enum CheckConclusion {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckPhase {
+    Preview,
+    Merged,
+    Other,
+}
+
 pub struct RenderedAnnotation<'target> {
     target: &'target PrTarget,
     comment_body: String,
@@ -177,6 +184,8 @@ pub struct RenderedAnnotation<'target> {
     check_title: &'static str,
     check_summary: String,
     check_state: CheckState,
+    phase: CheckPhase,
+    details_url: Option<String>,
 }
 
 impl<'target> RenderedAnnotation<'target> {
@@ -200,6 +209,12 @@ impl<'target> RenderedAnnotation<'target> {
     }
     pub fn check_state(&self) -> CheckState {
         self.check_state
+    }
+    pub fn phase(&self) -> CheckPhase {
+        self.phase
+    }
+    pub fn details_url(&self) -> Option<&str> {
+        self.details_url.as_deref()
     }
 }
 

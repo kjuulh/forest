@@ -67,7 +67,7 @@ impl Bot {
             release.as_ref(),
         )?;
         let current = || async { Ok(self.merge_revision().await? == Some((head, merge))) };
-        let result = self.publish(&target, &rendered, current).await;
+        let result = self.publish(&target, &rendered, None, current).await;
         // A second attempt can arrive between the check PATCH and a failed
         // comment PATCH. Repair only the typed projection already sealed by
         // the App on this exact head, never select a later attempt by order.
@@ -93,7 +93,7 @@ impl Bot {
             &intents,
             &summary,
         )? {
-            self.publish(&target, &view, current).await?;
+            self.publish(&target, &view, None, current).await?;
         }
         Ok(())
     }

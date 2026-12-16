@@ -63,7 +63,7 @@ fn row(out: &mut Markdown, origin: &ForestOrigin, plan: &PreviewPlan<'_>) -> fmt
             None => {}
         }
     }
-    writeln!(out, " · [Run]({})", run(origin, plan))
+    writeln!(out, " · [View in Forest]({})", run(origin, plan))
 }
 
 pub(super) fn facts(out: &mut Markdown, plan: PlanView<'_>) -> fmt::Result {

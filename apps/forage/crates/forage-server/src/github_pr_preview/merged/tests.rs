@@ -256,6 +256,12 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
         let view = render_merge(&target, &origin, "org", merge, Some(&release)).unwrap();
         assert_eq!(view.check_state(), outcome);
         assert_eq!(view.check_title(), title);
+        assert_eq!(
+            view.details_url(),
+            Some(
+                "https://forest.example/orgs/org/projects/infrastructure-hubspot/releases/real-release"
+            )
+        );
         assert!(view.comment_body().starts_with(&target.comment_marker()));
         for output in [view.comment_body(), view.check_summary()] {
             assert!(output.contains("https://forest.example/orgs/org/projects/infrastructure-hubspot/releases/real-release"));

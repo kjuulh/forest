@@ -255,7 +255,14 @@ fn public_plan_counts_keep_imports_and_replacement_legs_without_exposing_values(
             plans: &plans,
         },
     );
-    assert_eq!(rendered.check_state(), CheckState::InProgress);
+    assert_eq!(
+        rendered.check_state(),
+        CheckState::Completed(CheckConclusion::Success)
+    );
+    assert_eq!(
+        rendered.details_url(),
+        Some("https://forest.example:8443/orgs/example/projects/infra/releases/preview-run")
+    );
     for output in [rendered.comment_body(), rendered.check_summary()] {
         let (summary, debug) = output.split_once("<summary>Debug</summary>").unwrap();
         assert!(summary.contains("1 add · 1 change · **1 destroy** · **1 replace**"));
@@ -564,7 +571,18 @@ fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_
 }
 
 #[test]
-fn preview_errors_stay_open_and_resolved_no_rollout_completes_neutral_only_after_merge() {
+fn preview_errors_finish_and_unavailable_or_stale_previews_are_neutral() {
+    for state in [PreviewState::Stale, PreviewState::Unavailable] {
+        let view = render_trusted(
+            route(RouteSnapshot::NoMatch),
+            Rollout::Open { state, plans: &[] },
+        );
+        assert_eq!(
+            view.check_state(),
+            CheckState::Completed(CheckConclusion::Neutral)
+        );
+        assert_eq!(view.details_url(), None);
+    }
     let candidate = RouteSnapshot::Unavailable(RouteUnavailable::MergeConflict);
     let comparison = RouteComparison {
         before: candidate,
@@ -577,7 +595,10 @@ fn preview_errors_stay_open_and_resolved_no_rollout_completes_neutral_only_after
             plans: &[],
         },
     );
-    assert_eq!(failed.check_state(), CheckState::InProgress);
+    assert_eq!(
+        failed.check_state(),
+        CheckState::Completed(CheckConclusion::Failure)
+    );
     assert!(failed.check_summary().contains("merge conflict"));
     assert!(!failed.check_summary().contains("No trigger matches"));
     assert!(!failed.check_summary().contains("0 to add"));
@@ -753,7 +774,7 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
     assert_eq!(answer.matches("**1 destroy**").count(), 2);
     assert_eq!(answer.matches("**Warnings: 1**").count(), 2);
     assert!(answer.contains(
-        "[Run](https://forest.example:8443/orgs/example/projects/infra/releases/destroy-run)"
+        "[View in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/destroy-run)"
     ));
     assert!(answer.contains("west") && !answer.contains(SHA));
     let (details, debug) = rest.split_once("<summary>Debug</summary>").unwrap();

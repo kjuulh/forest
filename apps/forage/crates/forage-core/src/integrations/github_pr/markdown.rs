@@ -19,6 +19,8 @@ pub(super) fn render<'target>(
     let marker = target.comment_marker();
     let mut check_name_override = None;
     let mut validation_notice = None;
+    let mut phase = CheckPhase::Other;
+    let mut details_url = None;
     let (check_title, check_state, check_summary) = match view {
         AnnotationView::ValidationOnly(status) => {
             check_name_override = Some(VALIDATION_TITLE);
@@ -70,6 +72,7 @@ pub(super) fn render<'target>(
             rollout,
         } => {
             let (title, state) = check_outcome(rollout);
+            (phase, details_url) = check_link(origin, rollout);
             let mut out = Markdown {
                 text: format!("**{title}**"),
                 limit: MAX_BYTES - marker.len() - 1 - TRUNCATED.len() - "\n</details>\n".len(),
@@ -100,6 +103,8 @@ pub(super) fn render<'target>(
         check_title,
         check_summary,
         check_state,
+        phase,
+        details_url,
     })
 }
 
@@ -199,19 +204,36 @@ fn release_url<'a>(origin: &'a ForestOrigin, stage: &StageProgress<'a>) -> Link<
     }
 }
 
+fn check_link(origin: &ForestOrigin, rollout: &Rollout<'_>) -> (CheckPhase, Option<String>) {
+    match rollout {
+        Rollout::Open { plans, .. } => (
+            CheckPhase::Preview,
+            plans
+                .first()
+                .map(|plan| plans::run(origin, plan).to_string()),
+        ),
+        Rollout::Merged { stages, .. } => (
+            CheckPhase::Merged,
+            stages
+                .first()
+                .map(|stage| release_url(origin, stage).to_string()),
+        ),
+        Rollout::ClosedUnmerged => (CheckPhase::Other, None),
+    }
+}
+
 fn check_outcome(rollout: &Rollout<'_>) -> (&'static str, CheckState) {
     use CheckState::{Completed, InProgress};
     match rollout {
-        Rollout::Open { state, .. } => (
-            match state {
-                PreviewState::Pending => "Preview pending",
-                PreviewState::Ready => "Preview ready",
-                PreviewState::Failed => "Preview failed",
-                PreviewState::Unavailable => "Preview unavailable",
-                PreviewState::Stale => "Preview stale",
-            },
-            InProgress,
-        ),
+        Rollout::Open { state, .. } => match state {
+            PreviewState::Pending => ("Preview pending", InProgress),
+            PreviewState::Ready => ("Preview ready", Completed(CheckConclusion::Success)),
+            PreviewState::Failed => ("Preview failed", Completed(CheckConclusion::Failure)),
+            PreviewState::Unavailable => {
+                ("Preview unavailable", Completed(CheckConclusion::Neutral))
+            }
+            PreviewState::Stale => ("Preview stale", Completed(CheckConclusion::Neutral)),
+        },
         Rollout::Merged { state, .. } => match state {
             MergeState::AwaitingRelease => ("Waiting for the merge release", InProgress),
             MergeState::Planning => ("Planning rollout", InProgress),

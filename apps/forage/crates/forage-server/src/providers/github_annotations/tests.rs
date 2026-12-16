@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod attempts;
 mod manifest_reads;
 mod validation_reads;
 
@@ -285,7 +286,7 @@ async fn publisher_honours_a_revoked_mutation_after_refreshing_provider_identity
     );
     assert_eq!(
         fake.app
-            .upsert_guarded_pr_check(&target, &rendered, async || Ok(false))
+            .upsert_guarded_pr_check(&target, &rendered, None, async || Ok(false))
             .await,
         Err(GitHubAnnotationError::StalePublication)
     );
@@ -543,11 +544,15 @@ async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
     .await;
     let guard = || async { Ok(true) };
     assert_eq!(
-        fake.app.publish_rollout(&target, &deployed, guard).await,
+        fake.app
+            .publish_rollout(&target, &deployed, None, guard)
+            .await,
         Err(GitHubAnnotationError::AmbiguousWrite)
     );
     assert_eq!(
-        fake.app.publish_rollout(&target, &ambiguous, guard).await,
+        fake.app
+            .publish_rollout(&target, &ambiguous, None, guard)
+            .await,
         Err(GitHubAnnotationError::CompletedCheck)
     );
     assert_eq!(
@@ -559,7 +564,7 @@ async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
         Some(deployed.check_summary())
     );
     fake.app
-        .publish_rollout(&target, &deployed, guard)
+        .publish_rollout(&target, &deployed, None, guard)
         .await
         .unwrap();
     fake.finished();
