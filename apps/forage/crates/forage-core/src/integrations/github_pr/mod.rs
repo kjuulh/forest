@@ -316,7 +316,8 @@ pub enum AnnotationView<'a> {
         origin: &'a ForestOrigin,
         /// Authenticated landing page used when the GitHub output is truncated.
         project: ProjectRef<'a>,
-        route: RouteComparison<'a>,
+        /// A preview comparison, not the actual post-merge pipeline.
+        route: Option<RouteComparison<'a>>,
         rollout: Rollout<'a>,
     },
 }
@@ -469,11 +470,15 @@ pub enum PreviewState {
     Stale,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeState {
     AwaitingRelease,
     Planning,
     WaitingForApproval,
+    Approved,
+    Rejected,
+    Superseded,
+    Stale,
     Applying,
     Succeeded,
     Failed,
@@ -530,6 +535,9 @@ pub enum ApprovalState<'a> {
 #[derive(Clone, Copy)]
 pub enum StageActivity<'a> {
     Pending,
+    Approved,
+    Rejected,
+    Superseded,
     Plan(PlanView<'a>),
     Applying,
     /// A completed service deployment with no Terraform state or counts.

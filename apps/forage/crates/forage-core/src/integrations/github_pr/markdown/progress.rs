@@ -76,6 +76,9 @@ fn approval_facts(
 fn activity_facts(out: &mut Markdown, activity: StageActivity<'_>) -> fmt::Result {
     match activity {
         StageActivity::Pending => out.write_str("  - Pending.\n"),
+        StageActivity::Approved => out.write_str("  - Plan approved.\n"),
+        StageActivity::Rejected => out.write_str("  - Plan rejected.\n"),
+        StageActivity::Superseded => out.write_str("  - Superseded.\n"),
         StageActivity::Plan(plan) => plans::facts(out, plan),
         StageActivity::Applying => out.write_str("  - Apply in progress.\n"),
         StageActivity::Deployed => out.write_str("  - Deployed.\n"),

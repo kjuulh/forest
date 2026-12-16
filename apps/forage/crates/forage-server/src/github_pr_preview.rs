@@ -281,9 +281,12 @@ impl Bot {
         target: &PrTarget,
         revision: &HubspotRevision,
     ) -> Result<bool, GitHubAnnotationError> {
-        Ok(self.current_target().await?.is_some_and(|(current, current_revision)| {
-            current == *target && same_revision(&current_revision, revision)
-        }))
+        Ok(self
+            .current_target()
+            .await?
+            .is_some_and(|(current, current_revision)| {
+                current == *target && same_revision(&current_revision, revision)
+            }))
     }
 
     async fn current_head_target(&self) -> Result<Option<PrTarget>, GitHubAnnotationError> {
@@ -304,10 +307,7 @@ impl Bot {
         .map_err(|_| GitHubAnnotationError::InvalidResponse)
     }
 
-    async fn current_head_matches(
-        &self,
-        target: &PrTarget,
-    ) -> Result<bool, GitHubAnnotationError> {
+    async fn current_head_matches(&self, target: &PrTarget) -> Result<bool, GitHubAnnotationError> {
         Ok(self
             .current_head_target()
             .await?
@@ -438,7 +438,8 @@ impl Bot {
         let Some(annotation) = annotation else {
             return Ok(());
         };
-        self.publish_annotation(&target, &annotation, Some(&revision)).await?;
+        self.publish_annotation(&target, &annotation, Some(&revision))
+            .await?;
         Ok(())
     }
 
@@ -451,23 +452,25 @@ impl Bot {
             .project_annotations(&self.scope.organisation, PROJECT)
             .await
             .map_err(anyhow::Error::msg)?;
-        let installation = self.scope.repository.installation_id().to_string();
-        let repository = self.scope.repository.repository_id().to_string();
-        let number = self.scope.pull_request.to_string();
-        Ok(annotations.into_iter().find(|artifact| {
-            let metadata = &artifact.metadata;
-            metadata.get(MARKER_KEY).map(String::as_str) == Some(MARKER_VALUE)
-                && metadata.get(HEAD_KEY).map(String::as_str) == Some(target.head_sha())
-                && metadata.get(TARGET_BRANCH_KEY).map(String::as_str) == Some(TARGET_BRANCH)
-                && metadata.get(INSTALLATION_KEY) == Some(&installation)
-                && metadata.get(REPOSITORY_KEY) == Some(&repository)
-                && metadata.get(NUMBER_KEY) == Some(&number)
-                && artifact
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.source_type.as_deref())
-                    == Some("github_pr_preview")
-        }))
+        Ok(annotations
+            .into_iter()
+            .find(|a| self.matches_preview(target, a)))
+    }
+
+    fn matches_preview(&self, target: &PrTarget, artifact: &forage_grpc::Artifact) -> bool {
+        let metadata = &artifact.metadata;
+        let number = |key| metadata.get(key).and_then(|v| v.parse::<u64>().ok());
+        metadata.get(MARKER_KEY).map(String::as_str) == Some(MARKER_VALUE)
+            && metadata.get(HEAD_KEY).map(String::as_str) == Some(target.head_sha())
+            && metadata.get(TARGET_BRANCH_KEY).map(String::as_str) == Some(TARGET_BRANCH)
+            && number(INSTALLATION_KEY) == Some(self.scope.repository.installation_id())
+            && number(REPOSITORY_KEY) == Some(self.scope.repository.repository_id())
+            && number(NUMBER_KEY) == Some(self.scope.pull_request.get())
+            && artifact
+                .source
+                .as_ref()
+                .and_then(|s| s.source_type.as_deref())
+                == Some("github_pr_preview")
     }
 
     async fn current_annotation(
@@ -480,25 +483,12 @@ impl Bot {
             .project_annotations(&self.scope.organisation, PROJECT)
             .await
             .map_err(anyhow::Error::msg)?;
-        let installation = self.scope.repository.installation_id().to_string();
-        let repository = self.scope.repository.repository_id().to_string();
-        let number = self.scope.pull_request.to_string();
         Ok(annotations.into_iter().find(|artifact| {
-            let metadata = &artifact.metadata;
-            metadata.get(MARKER_KEY).map(String::as_str) == Some(MARKER_VALUE)
-                && metadata.get(HEAD_KEY).map(String::as_str) == Some(target.head_sha())
-                && metadata.get(BASE_KEY).map(String::as_str) == Some(revision.base().as_str())
-                && metadata.get(CANDIDATE_KEY).map(String::as_str)
+            self.matches_preview(target, artifact)
+                && artifact.metadata.get(BASE_KEY).map(String::as_str)
+                    == Some(revision.base().as_str())
+                && artifact.metadata.get(CANDIDATE_KEY).map(String::as_str)
                     == Some(revision.candidate().as_str())
-                && metadata.get(TARGET_BRANCH_KEY).map(String::as_str) == Some(TARGET_BRANCH)
-                && metadata.get(INSTALLATION_KEY) == Some(&installation)
-                && metadata.get(REPOSITORY_KEY) == Some(&repository)
-                && metadata.get(NUMBER_KEY) == Some(&number)
-                && artifact
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.source_type.as_deref())
-                    == Some("github_pr_preview")
         }))
     }
 
@@ -693,15 +683,26 @@ impl Bot {
             &AnnotationView::Trusted {
                 origin: &self.origin,
                 project: project_ref,
-                route,
+                route: Some(route),
                 rollout,
             },
         )?;
+        self.publish(target, &rendered, || {
+            self.publication_target_matches(target, revision)
+        })
+        .await
+    }
+
+    async fn publish<F: Future<Output = Result<bool, GitHubAnnotationError>>>(
+        &self,
+        target: &PrTarget,
+        rendered: &forage_core::integrations::github_pr::RenderedAnnotation<'_>,
+        still_current: impl Fn() -> F,
+    ) -> anyhow::Result<()> {
         match self
             .github
-            .upsert_guarded_pr_check(target, &rendered, async || {
-                Ok(self.publication_target_matches(target, revision).await?
-                    && self.publication_consent().await?)
+            .upsert_guarded_pr_check(target, rendered, async || {
+                Ok(still_current().await? && self.publication_consent().await?)
             })
             .await
         {
@@ -711,9 +712,8 @@ impl Bot {
         }
         match self
             .github
-            .upsert_guarded_pr_comment(target, &rendered, async || {
-                Ok(self.publication_target_matches(target, revision).await?
-                    && self.publication_consent().await?)
+            .upsert_guarded_pr_comment(target, rendered, async || {
+                Ok(still_current().await? && self.publication_consent().await?)
             })
             .await
         {

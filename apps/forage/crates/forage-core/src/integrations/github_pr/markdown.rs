@@ -80,7 +80,7 @@ pub(super) fn render<'target>(
                 text: String::new(),
                 limit,
             };
-            if render_facts(&mut out, origin, target, route, rollout, title).is_err() {
+            if render_facts(&mut out, origin, target, route.as_ref(), rollout, title).is_err() {
                 out.text.push_str(TRUNCATED);
             }
             out.text.push_str(&footer);
@@ -219,8 +219,12 @@ fn check_outcome(rollout: &Rollout<'_>) -> (&'static str, CheckState) {
             MergeState::AwaitingRelease => ("Waiting for the merge release", InProgress),
             MergeState::Planning => ("Planning rollout", InProgress),
             MergeState::WaitingForApproval => ("Waiting for approval", InProgress),
-            MergeState::Applying => ("Applying rollout", InProgress),
-            MergeState::Succeeded => ("Rollout succeeded", Completed(CheckConclusion::Success)),
+            MergeState::Approved => ("Approved", InProgress),
+            MergeState::Rejected => ("Plan rejected", Completed(CheckConclusion::Failure)),
+            MergeState::Superseded => ("Rollout superseded", Completed(CheckConclusion::Cancelled)),
+            MergeState::Stale => ("Plan stale", InProgress),
+            MergeState::Applying => ("Deploying", InProgress),
+            MergeState::Succeeded => ("Deployed", Completed(CheckConclusion::Success)),
             MergeState::Failed => ("Rollout failed", Completed(CheckConclusion::Failure)),
             MergeState::NoRollout => ("No rollout", Completed(CheckConclusion::Neutral)),
             MergeState::Cancelled => ("Rollout cancelled", Completed(CheckConclusion::Cancelled)),
@@ -236,11 +240,15 @@ fn render_facts(
     out: &mut Markdown,
     origin: &ForestOrigin,
     target: &PrTarget,
-    route: &RouteComparison<'_>,
+    route: Option<&RouteComparison<'_>>,
     rollout: &Rollout<'_>,
     title: &str,
 ) -> fmt::Result {
-    routes::comparison(out, target, route, title)?;
+    if let Some(route) = route {
+        routes::comparison(out, target, route, title)?;
+    } else {
+        writeln!(out, "**{title}**\n\nHead: {}", Label(target.head_sha()))?;
+    }
     match rollout {
         Rollout::Open { plans: [], .. } => return Ok(()),
         Rollout::Open { plans, .. } => plans::previews(out, plans)?,

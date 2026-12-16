@@ -93,7 +93,7 @@ fn render_trusted<'a>(
         &AnnotationView::Trusted {
             origin: &ForestOrigin::new("https://forest.example:8443/").unwrap(),
             project: project(),
-            route,
+            route: Some(route),
             rollout,
         },
     )

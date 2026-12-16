@@ -459,14 +459,14 @@ fn closed_annotation(target: &PrTarget) -> RenderedAnnotation<'_> {
                 organisation: ForestId::new("org").unwrap(),
                 project: ForestId::new("project").unwrap(),
             },
-            route: RouteComparison {
+            route: Some(RouteComparison {
                 target_branch: Label::new("main").unwrap(),
                 base_sha: CommitSha::parse(target.head_sha()).unwrap(),
                 resolved_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
                 before: RouteSnapshot::NoMatch,
                 candidate: RouteSnapshot::NoMatch,
                 registered: None,
-            },
+            }),
             rollout: Rollout::ClosedUnmerged,
         },
     )

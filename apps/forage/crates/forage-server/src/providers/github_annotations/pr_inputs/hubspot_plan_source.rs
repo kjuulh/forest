@@ -95,7 +95,10 @@ impl GitHubApp {
         if !matches_pin(&current, &pin) {
             return Ok(None);
         }
-        let Some(files) = self.read_hubspot_root(pin.target, &current, &pr_session).await? else {
+        let Some(files) = self
+            .read_hubspot_root(pin.target, &current, &pr_session)
+            .await?
+        else {
             return Ok(None);
         };
         Ok(Some(HubspotPlanSource {
@@ -137,6 +140,21 @@ impl GitHubApp {
             return Ok(None);
         }
         Ok(Some(files))
+    }
+
+    pub(crate) async fn hubspot_merge(
+        &self,
+        repository: &RepositoryTarget,
+        number: u64,
+    ) -> Result<Option<(CommitSha, CommitSha)>, GitHubAnnotationError> {
+        if number != PR || *repository != hubspot_repository()? {
+            return Ok(None);
+        }
+        let session = self
+            .repository_session(repository, Permission::PullRequestsRead)
+            .await?;
+        let pr: PullRequest = session.get_pr_object(&format!("pulls/{PR}")).await?;
+        merged_revision(&pr)
     }
 
     /// Read the current open PR's base, head and test-merge candidate without
@@ -183,7 +201,10 @@ impl GitHubApp {
             Ok(selection) => selection,
             Err(_) => return Ok(None),
         };
-        let Some(files) = self.read_hubspot_root(&target, &current, &pr_session).await? else {
+        let Some(files) = self
+            .read_hubspot_root(&target, &current, &pr_session)
+            .await?
+        else {
             return Ok(None);
         };
         Ok(Some(HubspotPlanSource {
@@ -192,6 +213,49 @@ impl GitHubApp {
             title,
         }))
     }
+}
+
+// GitHub also supplies merge_commit_sha for open and closed-unmerged PRs.
+fn merged_revision(
+    pr: &PullRequest,
+) -> Result<Option<(CommitSha, CommitSha)>, GitHubAnnotationError> {
+    if pr.number != PR
+        || pr.state != "closed"
+        || pr.merged != Some(true)
+        || pr.base.git_ref != "main"
+        || !has_repo(&pr.base, REPOSITORY)
+        || !has_repo(&pr.head, REPOSITORY)
+    {
+        return Ok(None);
+    }
+    let merge = pr
+        .merge_commit_sha
+        .as_deref()
+        .ok_or(GitHubAnnotationError::InvalidResponse)?;
+    Ok(Some((parse_sha(&pr.head.sha)?, parse_sha(merge)?)))
+}
+
+#[test]
+fn only_a_confirmed_same_repository_main_merge_replaces_the_preview() {
+    let head = "a".repeat(40);
+    let merge = "b".repeat(40);
+    let mut pr: PullRequest = serde_json::from_value(serde_json::json!({
+        "number": PR, "state": "closed", "merged": true, "merge_commit_sha": merge,
+        "head": {"sha": head, "ref": "feature", "repo": {"id": REPOSITORY}},
+        "base": {"sha": "c".repeat(40), "ref": "main", "repo": {"id": REPOSITORY}}
+    }))
+    .unwrap();
+    let (observed_head, observed_merge) = merged_revision(&pr).unwrap().unwrap();
+    assert_eq!(observed_head.as_str(), head);
+    assert_eq!(observed_merge.as_str(), merge);
+    pr.merged = Some(false);
+    assert!(merged_revision(&pr).unwrap().is_none());
+    pr.merged = Some(true);
+    pr.base.git_ref = "other".into();
+    assert!(merged_revision(&pr).unwrap().is_none());
+    pr.base.git_ref = "main".into();
+    pr.head.repo = None;
+    assert!(merged_revision(&pr).unwrap().is_none());
 }
 
 fn hubspot_repository() -> Result<RepositoryTarget, GitHubAnnotationError> {

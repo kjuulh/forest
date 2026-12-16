@@ -70,6 +70,7 @@ struct PullRequest {
     base: PullRef,
     head: PullRef,
     mergeable: Option<bool>,
+    merged: Option<bool>,
     merge_commit_sha: Option<String>,
     #[serde(default)]
     title: Option<String>,
