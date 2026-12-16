@@ -82,7 +82,7 @@ characters and is not one Forest reserves:
 
 | Reserved | Names |
 |---|---|
-| Prefixes | `AWS_` (the phase AWS secret owns these), `TF_`, `TOFU_`, `FOREST_`, `GITHUB_`, `GIT_`, `LD_`, `DYLD_`, `XDG_`, `LC_`, `SSL_CERT_` |
+| Prefixes | `AWS_` (the phase AWS secret owns these), `TF_`, `TOFU_`, `FOREST_`, `GITHUB_` (except `GITHUB_APP_*`, for the GitHub provider's App authentication), `GIT_`, `LD_`, `DYLD_`, `XDG_`, `LC_`, `SSL_CERT_` |
 | Process | `PATH`, `HOME`, `SHELL`, `USER`, `LOGNAME`, `PWD`, `OLDPWD`, `IFS`, `ENV`, `BASH_ENV`, `_`, `TMPDIR`, `TMP`, `TEMP`, `LANG`, `LANGUAGE`, `TZ`, `TZDIR`, `CI`, `NO_COLOR`, `CHECKPOINT_DISABLE` |
 | Network | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NETRC`, `SSH_AUTH_SOCK`, `SSH_ASKPASS`, `HOSTALIASES`, `LOCALDOMAIN`, `RES_OPTIONS`, `GCONV_PATH` |
 | Go runtime | `GODEBUG`, `GOCOVERDIR`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOTRACEBACK` |

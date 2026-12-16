@@ -78,7 +78,7 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   literal for a plain setting
   (`{"DATADOG_API_KEY":"secret://acme/dd-plan","DD_HOST":"https://api.datadoghq.eu"}`).
   Forest has no provider list: any `^[A-Z_][A-Z0-9_]*$` name works except the
-  reserved ones (`AWS_*`, `TF_*`, `TOFU_*`, `FOREST_*`, `GITHUB_*`, `GIT_*`,
+  reserved ones (`AWS_*`, `TF_*`, `TOFU_*`, `FOREST_*`, `GITHUB_*` except `GITHUB_APP_*` (after v0.3.25), `GIT_*`,
   `LD_*`, `DYLD_*`, `XDG_*`, `LC_*`, `SSL_CERT_*`, `PATH`, `HOME`, `SHELL`,
   `NETRC`, proxies and the rest of the [reserved names](../../../../docs/docs/reference/organisation-secrets.md#terraform-phase-credentials)).
   A literal under a credential-like name (`*_TOKEN`, `*_KEY`, `*_CERTIFICATE`,

@@ -69,9 +69,10 @@ pub enum Refused {
 /// replace it.
 pub fn reserved(name: &str) -> bool {
     RESERVED.contains(&name)
-        || RESERVED_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        || (!name.starts_with("GITHUB_APP_")
+            && RESERVED_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix)))
 }
 
 pub fn validate_name(name: &str) -> Result<(), Refused> {
@@ -106,6 +107,9 @@ mod tests {
             "S3_ENDPOINT",
             "LDAP_BIND_PASSWORD",
             "TFE_TOKEN",
+            "GITHUB_APP_ID",
+            "GITHUB_APP_INSTALLATION_ID",
+            "GITHUB_APP_PEM_FILE",
         ] {
             assert_eq!(validate_name(name), Ok(()), "{name}");
         }
@@ -149,6 +153,8 @@ mod tests {
             "AWS_PROFILE",
             "FOREST_TERRAFORM_PROVIDER_MIRROR_URL",
             "GITHUB_TOKEN",
+            "GITHUB_OWNER",
+            "GITHUB_BASE_URL",
             "GIT_SSH_COMMAND",
             "XDG_CONFIG_HOME",
             "SSL_CERT_FILE",
