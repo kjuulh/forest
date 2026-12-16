@@ -837,10 +837,7 @@ fn short_plan_is_inline_with_literal_native_text_and_one_highlight() {
     .unwrap();
     for body in [view.comment_body(), view.check_summary()] {
         let summary = "**Plan: 1 to add, 0 to change, 0 to destroy; 2 to forget, 0 to replace.**";
-        let inline = format!(
-            "<pre><code>{}</code></pre>",
-            display.replace("<team>", "&lt;team&gt;")
-        );
+        let inline = format!("```diff\n{display}```");
         let (_, after_summary) = body.split_once(summary).unwrap();
         assert!(!after_summary.contains(summary));
         assert!(after_summary.contains(&inline));
@@ -879,7 +876,7 @@ fn a_large_plan_folds_with_literal_output_and_links_to_its_log() {
         diff: Some(&diff),
     };
     let west_display = format!(
-        "OpenTofu will perform the following actions:\n\n  # example.gone will be destroyed\n  - resource \"example\" \"gone\" {{\n      - old = <<-EOT\n{}        EOT\n    }}\n\nPlan: 0 to add, 0 to change, 1 to destroy.\n",
+        "OpenTofu will perform the following actions:\n\n  # example.gone will be destroyed\n  - resource \"example\" \"gone\" {{\n      - old = <<-EOT\n{}          ~ literal, not an action\n        EOT -> null\n    }}\n   ```\n  ~ changed = \"a\" -> \"b\"\n  + added = \"<value>\"\n\nPlan: 0 to add, 0 to change, 1 to destroy.\n",
         "          old text\n".repeat(32)
     );
     let west_diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&west_display);
@@ -942,11 +939,13 @@ fn a_large_plan_folds_with_literal_output_and_links_to_its_log() {
     assert_eq!(details.matches("OpenTofu plan").count(), 2);
     assert_eq!(details.matches("Plan excerpt truncated.").count(), 1);
     assert!(details.contains("Warning: example diagnostic\n\nOpenTofu"));
-    assert!(details.contains("old = \"value\" -&gt; null"));
-    assert!(details.contains(&format!(
-        "<pre><code>{}</code></pre>",
-        west_display.replace('<', "&lt;")
-    )));
+    assert!(details.contains("old = \"value\" -> null"));
+    let expected = west_display
+        .replace("  - resource", "-   resource")
+        .replace("      - old", "-       old")
+        .replace("  ~ changed", "!   changed")
+        .replace("  + added", "+   added");
+    assert!(details.contains(&format!("````diff\n{expected}````")));
     let merged = render_trusted(
         route(RouteSnapshot::NoMatch),
         Rollout::Merged {
@@ -966,28 +965,51 @@ fn a_large_plan_folds_with_literal_output_and_links_to_its_log() {
         assert!(output.len() <= 32 * 1024);
         assert!(output.contains(plan_summary) && output.contains("/destroy-run#logs"));
         assert_eq!(
-            output.matches("<details>").count(),
-            output.matches("</details>").count()
+            output.lines().filter(|line| *line == "<details>").count(),
+            output.lines().filter(|line| *line == "</details>").count()
         );
         assert_eq!(
-            output.matches("<pre><code>").count(),
-            output.matches("</code></pre>").count()
+            output
+                .lines()
+                .filter(|line| line.ends_with("`diff"))
+                .count(),
+            output
+                .lines()
+                .filter(|line| matches!(*line, "```" | "````"))
+                .count()
         );
-        assert_eq!(output.matches("```").count() % 2, 0);
-        assert!(!output.contains("@team"));
     }
     assert!(details.contains("/destroy-run#logs)") && details.contains("/west-run#logs)"));
     assert!(debug.contains(SHA) && !debug.contains("resource#"));
-    assert!(details.contains("&#96;&#96;&#96; &#64;team"));
-    assert!(!body.contains("@team"));
+    assert!(details.contains("\"</code></pre></details> ``` @team\""));
     assert!(body.len() < 32 * 1024);
     assert_eq!(body.matches("<details>").count(), 3);
-    assert_eq!(body.matches("</details>").count(), 3);
+    assert_eq!(body.lines().filter(|line| *line == "</details>").count(), 3);
+    assert_eq!(body.matches("`diff\n").count(), 2);
     assert_eq!(
-        body.matches("<pre><code>").count(),
-        body.matches("</code></pre>").count()
+        body.lines()
+            .filter(|line| matches!(*line, "```" | "````"))
+            .count(),
+        2
     );
-    assert_eq!(body.matches("```").count() % 2, 0);
+
+    let long_fence = format!("{west_display}{}\n@team\n", "`".repeat(4096));
+    let large_diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&long_fence);
+    let truncated = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Open {
+            state: PreviewState::Ready,
+            plans: &[PreviewPlan {
+                diff: Some(&large_diff),
+                ..other
+            }],
+        },
+    );
+    let body = truncated.comment_body();
+    assert!(body.contains(&format!(
+        "````diff\n{expected}````\n\nPlan excerpt truncated."
+    )));
+    assert!(!body.contains("@team"));
 }
 
 #[test]

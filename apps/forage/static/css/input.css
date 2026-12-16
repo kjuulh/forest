@@ -44,6 +44,11 @@ svg {
 .json-pretty .json-punct  { color: #9ca3af; }
 .json-pretty .json-raw    { color: #f87171; }
 
+[data-plan-output] .hljs-addition { color: var(--color-green-700); }
+[data-plan-output] .hljs-deletion { color: var(--color-red-700); }
+[data-plan-output] .hljs-change { color: var(--color-yellow-700); }
+[data-plan-output] .hljs-section { font-weight: 600; }
+
 .code-surface {
   background-color: #0a0a0a !important;
   color: #d1d5db !important;

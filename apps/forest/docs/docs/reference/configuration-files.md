@@ -194,6 +194,11 @@ Forage shows OpenTofu's own plan text for proposed and saved Terraform plans,
 with a summary above it. Long plans fold or link to the full Forest log. The
 old `forest_pr_plan_excerpt` setting no longer controls visibility.
 
+After v0.3.25, the PR excerpt uses a diff code block: action markers move to
+the start of the line, and `~` is displayed as `!`. In Forest, the release plan
+and live logs highlight additions, removals, changes and resource headers
+without moving markers or changing the text.
+
 After v0.3.25, Forest uses OpenTofu's `-concise` for plan and apply on OpenTofu
 1.7 and newer. OpenTofu 1.10 and newer omit per-resource refresh, read, and
 apply progress from PR excerpts and release logs, while still showing the

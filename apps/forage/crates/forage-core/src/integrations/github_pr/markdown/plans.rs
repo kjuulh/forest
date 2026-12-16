@@ -7,8 +7,6 @@ const INLINE_BYTES: usize = 4 * 1024;
 const INLINE_LINES: usize = 30;
 const EXCERPT_BYTES: usize = 12 * 1024;
 const CLOSE_DETAILS: &str = "\n</details>\n\n";
-const OPEN_CODE: &str = "<pre><code>";
-const CLOSE_CODE: &str = "</code></pre>\n";
 
 pub(super) fn render<'a>(
     out: &mut Markdown,
@@ -44,9 +42,8 @@ pub(super) fn previous(
         .checked_sub(CLOSE_DETAILS.len())
         .filter(|&n| n >= out.text.len())
         .ok_or(fmt::Error)?;
-    let result = display(out, origin, plan, true);
+    let _ = out.block(|out| display(out, origin, plan, true));
     out.limit = limit;
-    result?;
     out.write_str(CLOSE_DETAILS)
 }
 
@@ -100,15 +97,17 @@ fn display(
     if text.is_empty() {
         return Ok(());
     }
+    let (excerpt, fence) = fenced_text(text);
     out.write_str("\n")?;
     if !diff.truncated()
+        && excerpt.len() == text.len()
         && text.len() <= INLINE_BYTES
         && text.lines().take(INLINE_LINES + 1).count() <= INLINE_LINES
         && out
             .block(|out| {
-                out.write_str(OPEN_CODE)?;
+                writeln!(out, "{fence}diff")?;
                 code(out, text)?;
-                out.write_str(CLOSE_CODE)
+                writeln!(out, "{fence}")
             })
             .is_ok()
     {
@@ -122,36 +121,81 @@ fn display(
         )?;
     }
     writeln!(out, "[Full plan in Forest]({}#logs)\n", run(origin, plan))?;
-    out.write_str(OPEN_CODE)?;
     const CUT_NOTICE: &str = "\nPlan excerpt truncated.\n";
     let end = if already_folded { "" } else { CLOSE_DETAILS };
     let limit = out.limit;
-    out.limit = limit
-        .checked_sub(CLOSE_CODE.len() + CUT_NOTICE.len() + end.len())
-        .filter(|&n| n >= out.text.len())
-        .ok_or(fmt::Error)?
-        .min(out.text.len() + EXCERPT_BYTES);
-    let cut = code(out, text).is_err();
-    out.limit = limit;
-    out.write_str(CLOSE_CODE)?;
-    if cut || diff.truncated() {
-        out.write_str(CUT_NOTICE)?;
+    if limit - out.text.len() >= 2 * fence.len() + 6 + CUT_NOTICE.len() + end.len() {
+        writeln!(out, "{fence}diff")?;
+        out.limit = (limit - fence.len() - 1 - CUT_NOTICE.len() - end.len())
+            .min(out.text.len() + EXCERPT_BYTES);
+        let cut = code(out, excerpt).is_err();
+        out.limit = limit;
+        writeln!(out, "{fence}")?;
+        if cut || diff.truncated() || excerpt.len() < text.len() {
+            out.write_str(CUT_NOTICE)?;
+        }
     }
     out.write_str(end)
 }
 
-// An HTML code block keeps arbitrary runs of backticks literal. Write entities
-// atomically so even a budget cut cannot produce markup or a mention.
-fn code(out: &mut Markdown, text: &str) -> fmt::Result {
-    for ch in text.chars() {
-        match ch {
-            '<' => out.write_str("&lt;")?,
-            '>' => out.write_str("&gt;")?,
-            '&' => out.write_str("&amp;")?,
-            '@' => out.write_str("&#64;")?,
-            '`' => out.write_str("&#96;")?,
-            _ => out.write_char(ch)?,
+fn fenced_text(text: &str) -> (&str, String) {
+    // Bound the fence overhead even when native text contains long literal runs.
+    const MAX_FENCE: usize = 16;
+    let mut fence = 3;
+    let mut end = 0;
+    for line in text.split_inclusive(['\r', '\n']) {
+        let rest = line.trim_start_matches(' ');
+        if line.len() - rest.len() <= 3 {
+            let min = rest.bytes().take_while(|&byte| byte == b'`').count() + 1;
+            if min > MAX_FENCE {
+                break;
+            }
+            fence = fence.max(min);
         }
+        end += line.len();
+    }
+    (&text[..end], "`".repeat(fence))
+}
+
+fn code(out: &mut Markdown, text: &str) -> fmt::Result {
+    let mut heredoc_indent = None;
+    for line in text.split_inclusive('\n') {
+        out.block(|out| {
+            let rest = line.trim_start_matches(' ');
+            let indent = line.len() - rest.len();
+            if let Some(open_indent) = heredoc_indent {
+                if indent <= open_indent
+                    && matches!(
+                        rest.trim_end(),
+                        "EOT" | "EOT," | "EOT -> null" | "EOT -> null,"
+                    )
+                {
+                    heredoc_indent = None;
+                }
+                out.write_str(line)?;
+            } else {
+                let action = rest
+                    .split_once(' ')
+                    .filter(|(marker, _)| matches!(*marker, "+" | "-" | "~" | "-/+" | "+/-"));
+                let trimmed = rest.trim_end();
+                if trimmed.ends_with("<<-EOT") || trimmed.ends_with("<<-EOT # forces replacement") {
+                    heredoc_indent =
+                        Some(indent + action.map_or(0, |(marker, _)| marker.len() + 1));
+                }
+                if let Some((marker, tail)) = action {
+                    out.write_str(if marker == "~" { "!" } else { marker })?;
+                    out.write_str(&line[..indent])?;
+                    out.write_char(' ')?;
+                    out.write_str(tail)?;
+                } else {
+                    out.write_str(line)?;
+                }
+            }
+            if !line.ends_with('\n') {
+                out.write_char('\n')?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

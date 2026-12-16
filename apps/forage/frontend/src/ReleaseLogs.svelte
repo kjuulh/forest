@@ -2,6 +2,7 @@
 
 <script>
   import { subscribe } from "./lib/log-stream.js";
+  import { highlightPlanLine } from "./lib/plan-highlight.js";
   import { createLog, groupsOf, hasOutput, label, result as resultOf } from "./lib/release-logs.js";
 
   let { url = "", stage = "", open = false, result = true } = $props();
@@ -186,7 +187,8 @@
     </div>
 
     <div class="logs-output" bind:this={logContainer} onscroll={handleScroll}>
-      {#each activeLines as entry, i}
+      {#each activeLines as entry (entry)}
+        {@const highlighted = entry.channel === "stdout" ? highlightPlanLine(entry.line) : null}
         <div
           class="logs-line"
           class:stderr={entry.channel === "stderr"}
@@ -195,7 +197,7 @@
           {#if showTimestamps}
             <span class="logs-ts" title={formatWallClock(entry.timestamp)}>{formatElapsed(entry.timestamp, activeBaseTime)}</span>
           {/if}
-          <span class="logs-text">{entry.line}</span>
+          <span class="logs-text">{#if highlighted}{@html highlighted}{:else}{entry.line}{/if}</span>
         </div>
       {/each}
     </div>
@@ -210,6 +212,11 @@
 {/if}
 
 <style>
+  .logs-text :global(.hljs-addition) { color: #86efac; }
+  .logs-text :global(.hljs-deletion) { color: #fca5a5; }
+  .logs-text :global(.hljs-change) { color: #fcd34d; }
+  .logs-text :global(.hljs-section) { font-weight: 600; }
+
   .stage-bar {
     display: flex;
     align-items: center;

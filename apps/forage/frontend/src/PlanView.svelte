@@ -1,6 +1,7 @@
 <script>
   import { tick } from "svelte";
   import { parsePlan } from "./lib/plan.js";
+  import { highlightPlan } from "./lib/plan-highlight.js";
 
   let { text, label = "Plan output", logsHref } = $props();
 
@@ -78,7 +79,7 @@
       >{expanded ? "Exit full screen" : "Full screen"}</button>
     </div>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <pre bind:this={pre} tabindex="0" aria-label={label}>{plan.body}</pre>
+    <pre bind:this={pre} tabindex="0" aria-label={label}>{@html highlightPlan(plan.body)}</pre>
   </div>
 </details>
 

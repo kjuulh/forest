@@ -11,6 +11,8 @@ const NATIVE_PLAN =
   "data.aws_iam_policy.read: Read complete after 0s [id=arn]\n" +
   "\n  # aws_s3_bucket.old will be destroyed\n" +
   '  - resource "aws_s3_bucket" "old" {}\n' +
+  '  + output = "<img src=x>"\n' +
+  '  ~ old = "a" -> "b"\n' +
   "\nPlan: 0 to add, 1 to change, 1 to destroy.\n";
 const PLAN = `${SUMMARY}\n\n${NATIVE_PLAN}`;
 
@@ -65,6 +67,11 @@ describe("the timeline's plan view", () => {
     expect([...summaries].map((s) => s.textContent)).toEqual([SUMMARY]);
     expect(out.querySelector("[data-plan-output]").open).toBe(true);
     expect(out.querySelector("pre").textContent).toBe(NATIVE_PLAN);
+    expect(out.querySelector(".hljs-section").textContent).toBe("  # aws_s3_bucket.old will be destroyed");
+    expect(out.querySelector(".hljs-deletion").textContent).toBe('  - resource "aws_s3_bucket" "old" {}');
+    expect(out.querySelector(".hljs-addition").textContent).toBe('  + output = "<img src=x>"');
+    expect(out.querySelector(".hljs-change").textContent).toBe('  ~ old = "a" -> "b"');
+    expect(out.querySelector("pre img")).toBeNull();
   });
 
   it("folds long output but shows the summary and a link to the release logs", async () => {
