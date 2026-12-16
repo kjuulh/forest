@@ -269,6 +269,37 @@ fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
 }
 
 #[test]
+fn the_required_check_only_passes_when_a_plan_is_ready() {
+    let destination = destination();
+    let route = configured(&destination);
+    let target = target(&route, 712);
+    let mut proposal = proposed("a", 712, HEAD);
+    for (state, failure, expected) in [
+        ("pending", "", ("in_progress", None)),
+        ("ready", "", ("completed", Some("success"))),
+        ("failed", "stale", ("completed", Some("failure"))),
+        ("failed", "unavailable", ("completed", Some("failure"))),
+        ("failed", "timed_out", ("completed", Some("failure"))),
+    ] {
+        proposal
+            .metadata
+            .insert(PLAN_STATE_KEY.into(), state.into());
+        proposal
+            .metadata
+            .insert(PLAN_SUMMARY_KEY.into(), counts("update"));
+        proposal
+            .metadata
+            .insert("forest_pr_plan_failure".into(), failure.into());
+        let rendered = render_proposal(&origin(), &route, &target, &proposal).unwrap();
+        assert_eq!(
+            preview_gate_status(rendered.check_state()),
+            expected,
+            "{state}/{failure}"
+        );
+    }
+}
+
+#[test]
 fn pipeline_images_serve_any_configured_destination_but_only_one() {
     let destination = destination();
     let route = configured(&destination);
@@ -688,7 +719,7 @@ fn a_successful_merge_check_explains_its_policy_approval() {
         ("plan-staging", "plan", "SUCCEEDED", Some("APPROVED")),
         ("deploy-staging", "deploy", "SUCCEEDED", None),
     ]);
-    let reason = "auto-approved by policy: no destroys/replaces";
+    let reason = "auto-approved by policy: GitHub merge";
     run.stages[0].approval_reason = Some(reason.into());
     let runs = [run];
     let stages = commit_stages("infra-ledger", &released, &runs).unwrap();

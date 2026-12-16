@@ -531,7 +531,7 @@ async fn a_plan_held_by_another_release_says_who_it_waits_for_not_that_it_failed
 
 #[tokio::test]
 async fn a_policy_approved_plan_explains_why_without_an_approval_button() {
-    let reason = "auto-approved by policy: no destroys/replaces";
+    let reason = "auto-approved by policy: GitHub merge";
     let plan = PipelineRunStageState {
         approval_status: Some("APPROVED".into()),
         approval_reason: Some(reason.into()),

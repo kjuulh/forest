@@ -4029,9 +4029,9 @@ impl DestinationEdge for TerraformV1Destination {
             forest_models::MetadataFieldSchema {
                 name: crate::services::release_policy::MERGE_AUTO_APPROVAL_KEY.into(),
                 label: "Merge plan approval".into(),
-                description: "\"no-destroys-replaces\" auto-approves a verified GitHub merge \
-                              plan with only creates, updates or no changes. Otherwise, \
-                              approval stays manual. Pull request previews never apply."
+                description: "\"on-merge\" auto-approves a successful plan from a verified GitHub \
+                              merge, regardless of planned actions. Otherwise approval stays \
+                              manual. Pull request previews never apply."
                     .into(),
                 required: false,
                 field_type: "text".into(),

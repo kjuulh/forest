@@ -130,20 +130,19 @@ pub async fn execution(db: &PgPool, release: Uuid, artifact: Uuid) -> anyhow::Re
     execution.ok_or_else(|| ReleaseRefused("release cannot execute this annotation").into())
 }
 
-/// All destination releases in the plan stage, including any that did not
-/// opt in. A missing destination record is not an opt-in.
-pub async fn merge_approval_candidates(
+/// Every destination in the plan stage must opt in; an empty stage cannot opt in.
+pub async fn merge_approval_opted_in(
     db: &PgPool,
     intent_id: Uuid,
     stage_id: &str,
     metadata_key: &str,
     policy: &str,
-) -> sqlx::Result<Vec<(Uuid, Uuid, bool)>> {
-    sqlx::query_as(
-        "SELECT rs.release_id, rs.destination_id,
-                COALESCE(d.type_organisation = 'forest' AND d.type_name = 'terraform'
-                         AND d.type_version = 1 AND d.metadata ? $3
-                         AND d.metadata ->> $4 = $5, false)
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(COALESCE(
+                    d.type_organisation = 'forest' AND d.type_name = 'terraform'
+                    AND d.type_version = 1 AND d.metadata ? $3
+                    AND d.metadata ->> $4 = $5, false)), false)
          FROM release_states rs LEFT JOIN destinations d ON d.id = rs.destination_id
          WHERE rs.release_intent_id = $1 AND rs.stage_id = $2",
     )
@@ -152,7 +151,7 @@ pub async fn merge_approval_candidates(
     .bind(forest_domain::pr_preview::GITHUB_SOURCE)
     .bind(metadata_key)
     .bind(policy)
-    .fetch_all(db)
+    .fetch_one(db)
     .await
 }
 

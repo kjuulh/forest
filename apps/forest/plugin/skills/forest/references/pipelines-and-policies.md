@@ -121,14 +121,16 @@ pipeline's `auto_approve` flag. The selected pipeline must cover all trigger
 environments; Forest runs the full graph.
 
 A Terraform destination may set `forest_merge_auto_approval` to
-`no-destroys-replaces`. A pipeline triggered by a GitHub merge approves its
-plan stage only if it is the only plan stage for that environment, every
-destination in it opts in, and each saved plan contains only creates, updates,
-or no changes. Deletes, replacements, unknown
-actions, and missing plan evidence require manual approval. Direct pushes,
-manual replays, and PR previews do not use this policy. The release and the
-GitHub rollout checks show `auto-approved by policy: no destroys/replaces`
-when the policy actually approved the plan.
+`on-merge`. A verified GitHub merge approves its successful plan stage when
+it is the only plan stage for that environment and every destination in it
+opts in. The policy does not inspect the planned actions. Require the Forest
+preview check on the protected branch so the pull request's plan is reviewed
+before merge. Require `Forest preview / <destination> (<branch>)` from the
+Forest GitHub App, with the branch required to be up to date. The check is
+published on GitHub's test merge commit and only passes after the preview is
+ready. Direct pushes, manual replays, and PR previews do not use this policy.
+The release and GitHub rollout checks show
+`auto-approved by policy: GitHub merge` when the policy approved the plan.
 
 A merge gets a separate normal release and its own plan; never approve or apply
 the preview. Keep source paths and the lock file committed. Forage uses the

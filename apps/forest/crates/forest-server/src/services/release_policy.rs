@@ -6,100 +6,29 @@ use uuid::Uuid;
 use crate::domains::release_policy::{ReleasePolicy, ReleasePolicyEvent};
 
 pub(crate) const MERGE_AUTO_APPROVAL_KEY: &str = "forest_merge_auto_approval";
-pub(crate) const MERGE_AUTO_APPROVAL_REASON: &str = "auto-approved by policy: no destroys/replaces";
-const SAFE_MERGE_POLICY: &str = "no-destroys-replaces";
+pub(crate) const MERGE_AUTO_APPROVAL_REASON: &str = "auto-approved by policy: GitHub merge";
+const MERGE_AUTO_APPROVAL_POLICY: &str = "on-merge";
 
-/// Called while the coordinator holds the intent lock, which also fences
-/// supersession. Unavailable evidence leaves the existing manual gate in place.
+/// Called after planning succeeds and while the coordinator holds the intent lock.
 pub(crate) async fn may_auto_approve_merge(
     state: &crate::State,
     intent_id: Uuid,
     stage_id: &str,
 ) -> bool {
-    match merge_plans_are_safe(state, intent_id, stage_id).await {
-        Ok(safe) => safe,
-        Err(_) => {
-            tracing::warn!(%intent_id, stage_id, "could not verify merge plan; manual approval required");
-            false
-        }
-    }
-}
-
-async fn merge_plans_are_safe(
-    state: &crate::State,
-    intent_id: Uuid,
-    stage_id: &str,
-) -> anyhow::Result<bool> {
-    use crate::destinations::{
-        terraform_plans::TerraformPlanStore, terraformv1::saved_plans_digest,
-    };
-
-    let releases = forest_persistence::repositories::release_intents::merge_approval_candidates(
+    match forest_persistence::repositories::release_intents::merge_approval_opted_in(
         &state.db,
         intent_id,
         stage_id,
         MERGE_AUTO_APPROVAL_KEY,
-        SAFE_MERGE_POLICY,
+        MERGE_AUTO_APPROVAL_POLICY,
     )
-    .await?;
-    if releases.is_empty() || releases.iter().any(|(_, _, enabled)| !enabled) {
-        return Ok(false);
-    }
-
-    let plans = TerraformPlanStore::new(state.db.clone());
-    let policies = ReleasePolicies::new(state.event_store.clone());
-    for (release_id, destination_id, _) in releases {
-        let saved = plans.load(intent_id, destination_id).await?;
-        if saved.is_empty() {
-            return Ok(false);
+    .await
+    {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            tracing::warn!(%intent_id, stage_id, "could not read merge approval policy; manual approval required");
+            false
         }
-        let plan = policies
-            .plan(release_id, &saved_plans_digest(&saved))
-            .await?;
-        if !plan.as_ref().is_some_and(merge_plan_is_safe) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn merge_plan_is_safe(plan: &Plan) -> bool {
-    plan.summary.delete == 0
-        && plan.summary.replace == 0
-        && plan.summary.other == 0
-        && !plan.has_destroy
-        && plan.changes.iter().all(|change| {
-            matches!(change.actions.as_slice(), [action] if action == "create" || action == "update")
-        })
-}
-
-#[cfg(test)]
-mod merge_approval_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn only_known_non_destructive_merge_plans_qualify() {
-        for (actions, expected) in [
-            (vec!["no-op"], true),
-            (vec!["read"], true),
-            (vec!["create"], true),
-            (vec!["update"], true),
-            (vec!["delete"], false),
-            (vec!["delete", "create"], false),
-            (vec!["create", "delete"], false),
-            (vec!["forget"], false),
-            (vec!["create", "forget"], false),
-        ] {
-            let plan = forest_policy::reduce(&json!({
-                "resource_changes": [{"change": {"actions": actions}}]
-            }))
-            .unwrap();
-            assert_eq!(merge_plan_is_safe(&plan), expected, "{actions:?}");
-        }
-        assert!(merge_plan_is_safe(
-            &forest_policy::reduce(&json!({})).unwrap()
-        ));
     }
 }
 

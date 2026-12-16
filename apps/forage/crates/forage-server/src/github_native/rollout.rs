@@ -395,6 +395,16 @@ fn render_proposal<'t>(
     )?)
 }
 
+fn preview_gate_status(state: CheckState) -> (&'static str, Option<&'static str>) {
+    match state {
+        CheckState::InProgress => ("in_progress", None),
+        CheckState::Completed(CheckConclusion::Success) => ("completed", Some("success")),
+        // GitHub accepts neutral checks as passing, so an unavailable preview
+        // cannot use the conclusion shown on the informational rollout check.
+        CheckState::Completed(_) => ("completed", Some("failure")),
+    }
+}
+
 impl Publisher {
     pub(crate) fn new(
         origin: ForestOrigin,
@@ -691,7 +701,46 @@ impl Publisher {
         let rendered = render_proposal(&self.origin, route, &target, proposed.annotation)?;
         let _writer = self.lock_pull(&target).await?;
         self.publish(route.organisation, &target, &rendered, open)
-            .await
+            .await?;
+        if !open().await?
+            || !self
+                .binding_is_live(route.organisation, &route.repository)
+                .await?
+        {
+            return Ok(());
+        }
+        let Some(details_url) = rendered.details_url() else {
+            return Ok(());
+        };
+        let (status, conclusion) = preview_gate_status(rendered.check_state());
+        // The merge candidate covers both parents. A successful preview of an
+        // older base on the same PR head must not satisfy branch protection.
+        self.github
+            .upsert_commit_check(
+                &route.repository,
+                candidate,
+                &CommitCheck {
+                    name: &format!(
+                        "Forest preview / {} ({})",
+                        route.destination,
+                        route.branch()
+                    ),
+                    external_id: &format!(
+                        "forest/preview/{}/{}/{}/{}",
+                        route.organisation,
+                        route.destination,
+                        route.branch(),
+                        number
+                    ),
+                    status,
+                    conclusion,
+                    title: rendered.check_title(),
+                    summary: rendered.check_summary(),
+                    details_url,
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     async fn merged_pull(

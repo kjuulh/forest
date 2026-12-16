@@ -105,15 +105,22 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
             Some(Uuid::now_v7()),
         ),
         ("d", "release/next", "Docs: manual merge", false, true, None),
-        ("f", "main", "Docs: safe merge", false, true, None),
+        ("f", "main", "Docs: merge", false, true, None),
         ("1", "main", "Docs: direct push", false, true, None),
         ("2", "main", "Docs: replacement merge", false, true, None),
-        ("3", "main", "Docs: unverified merge", false, true, None),
+        (
+            "3",
+            "main",
+            "Docs: merge without policy plan summary",
+            false,
+            true,
+            None,
+        ),
         ("e", "main", "Docs: shared pipeline", true, true, None),
         ("4", "main", "Docs: competing plans", false, true, None),
     ] {
         if revision == "f" {
-            sqlx::query("UPDATE destinations SET metadata = metadata || '{\"forest_merge_auto_approval\":\"no-destroys-replaces\"}' WHERE id=$1")
+            sqlx::query("UPDATE destinations SET metadata = metadata || '{\"forest_merge_auto_approval\":\"on-merge\"}' WHERE id=$1")
                 .bind(destination).execute(&db).await?;
         }
         if revision == "4" {
@@ -277,22 +284,19 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
             TerraformPlanStore::new(db.clone())
                 .save(*intent, destination, &saved)
                 .await?;
-            let actions = if revision == "2" {
-                vec!["create", "delete"]
-            } else {
-                vec!["update"]
-            };
-            let reduced = forest_policy::reduce(&json!({
-                "resource_changes": [{"change": {"actions": actions}}]
-            }))?;
-            let digest = if revision == "3" {
-                "not the saved plan".into()
-            } else {
-                saved_plans_digest(&saved)
-            };
-            ReleasePolicies::new(fixture.state.event_store.clone())
-                .record_plan(release, reduced, 1, digest)
-                .await?;
+            if revision != "3" {
+                let actions = if revision == "2" {
+                    vec!["create", "delete"]
+                } else {
+                    vec!["update"]
+                };
+                let reduced = forest_policy::reduce(&json!({
+                    "resource_changes": [{"change": {"actions": actions}}]
+                }))?;
+                ReleasePolicies::new(fixture.state.event_store.clone())
+                    .record_plan(release, reduced, 1, saved_plans_digest(&saved))
+                    .await?;
+            }
         }
         sqlx::query("UPDATE release_states SET status='SUCCEEDED' WHERE release_id=$1")
             .bind(release)
@@ -332,12 +336,12 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
                     1
                 );
             }
-        } else if revision == "f" {
+        } else if matches!(revision, "f" | "2" | "3") {
             assert_eq!(states[stage]["status"], "SUCCEEDED");
             assert_eq!(states[stage]["approval_status"], "APPROVED");
             assert_eq!(
                 states[stage]["approval_reason"],
-                "auto-approved by policy: no destroys/replaces"
+                "auto-approved by policy: GitHub merge"
             );
             assert_eq!(states["pause"]["status"], "ACTIVE");
         } else {
