@@ -30,6 +30,11 @@ pub(crate) enum PrRevision {
 }
 
 #[derive(Deserialize)]
+struct Comparison {
+    status: String,
+}
+
+#[derive(Deserialize)]
 struct LiveRepository {
     id: u64,
     full_name: String,
@@ -110,18 +115,46 @@ impl GitHubApp {
             return Ok(PrRevision::Ineligible);
         }
         let details = pr.details();
-        Ok(match pr.select(target)? {
-            Ok(selection) if selection.base == base_tip => PrRevision::Current(
-                NativeRevision {
-                    base: selection.base,
-                    head: selection.head,
-                    candidate: selection.candidate,
-                },
-                Box::new(details),
-            ),
-            Ok(_) | Err(ManifestUnavailable::MergePending) => PrRevision::Pending,
-            Err(_) => PrRevision::Ineligible,
-        })
+        let selection = match pr.select(target)? {
+            Ok(selection) => selection,
+            Err(ManifestUnavailable::MergePending) => return Ok(PrRevision::Pending),
+            Err(_) => return Ok(PrRevision::Ineligible),
+        };
+        // GitHub keeps a test merge on the base it was made from when the
+        // branch moves on. Plan that merge; its own first parent is the base.
+        let contents = self
+            .repository_session(target.repository(), Permission::ContentsRead)
+            .await?;
+        let merge = contents.git_commit(selection.candidate).await?;
+        let [base, head] = merge.parents.as_slice() else {
+            return Ok(PrRevision::Pending);
+        };
+        if parse_sha(&head.sha)? != selection.head {
+            return Ok(PrRevision::Pending);
+        }
+        let base = parse_sha(&base.sha)?;
+        // A retargeted pull request can briefly keep a merge with its old
+        // base. Only a commit the protected branch contains may be the base.
+        if base != base_tip {
+            let behind: Comparison = contents
+                .get_pr_object(&format!(
+                    "compare/{}...{}",
+                    base.as_str(),
+                    base_tip.as_str()
+                ))
+                .await?;
+            if behind.status != "ahead" {
+                return Ok(PrRevision::Pending);
+            }
+        }
+        Ok(PrRevision::Current(
+            NativeRevision {
+                base,
+                head: selection.head,
+                candidate: selection.candidate,
+            },
+            Box::new(details),
+        ))
     }
 }
 

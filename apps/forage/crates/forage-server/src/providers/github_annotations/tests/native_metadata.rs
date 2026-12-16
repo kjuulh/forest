@@ -5,6 +5,8 @@ use crate::providers::github_annotations::pr_inputs::native::{
 
 const PARENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MERGE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const EARLIER_BASE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const PULLS: &str = "/repos/acme/demo/commits/0123456789abcdef0123456789abcdef01234567/pulls";
 
 fn sha(value: &str) -> CommitSha {
@@ -185,13 +187,16 @@ async fn a_refused_pull_request_lookup_names_nobody_and_only_a_retryable_failure
 }
 
 #[tokio::test]
-async fn a_preview_revision_carries_the_pull_request_title_author_and_source_branch() {
-    for (user, author) in [
+async fn a_preview_revision_keeps_githubs_merge_on_an_earlier_commit_of_the_branch_and_its_details()
+{
+    for (user, author, ancestry) in [
         (
             json!({"login":"octo-author","id":1001}),
             Some("octo-author"),
+            "ahead",
         ),
-        (json!("unexpected"), None),
+        (json!("unexpected"), None, "ahead"),
+        (json!("unexpected"), None, "diverged"),
     ] {
         let fake = FakeGitHub::start(|_| {
             vec![
@@ -208,22 +213,41 @@ async fn a_preview_revision_carries_the_pull_request_title_author_and_source_bra
                     }),
                 )
                 .bearer(PR_READ_TOKEN),
+                mint_scoped("contents", "read"),
+                Step::json(
+                    Method::GET,
+                    format!("/repos/acme/demo/git/commits/{MERGE}"),
+                    StatusCode::OK,
+                    json!({"sha":MERGE,"tree":{"sha":TREE},
+                        "parents":[{"sha":EARLIER_BASE},{"sha":SHA}]}),
+                )
+                .bearer(CONTENTS_TOKEN),
+                Step::json(
+                    Method::GET,
+                    format!("/repos/acme/demo/compare/{EARLIER_BASE}...{PARENT}"),
+                    StatusCode::OK,
+                    json!({"status": ancestry}),
+                )
+                .bearer(CONTENTS_TOKEN),
             ]
         })
         .await;
-        let PrRevision::Current(revision, details) = fake
+        let found = fake
             .app
             .native_pr_revision(&target(), "main", sha(PARENT))
             .await
-            .unwrap()
-        else {
-            panic!("expected a current revision")
+            .unwrap();
+        fake.finished();
+        let PrRevision::Current(revision, details) = found else {
+            assert!(matches!(found, PrRevision::Pending) && ancestry == "diverged");
+            continue;
         };
+        assert_eq!(ancestry, "ahead");
         assert!(revision.candidate == sha(MERGE) && revision.head == sha(SHA));
+        assert!(revision.base == sha(EARLIER_BASE));
         assert_eq!(details.number, 42);
         assert_eq!(details.title.as_deref(), Some("Move the ledger"));
         assert_eq!(details.author.map(|a| a.login).as_deref(), author);
         assert_eq!(details.branch.as_deref(), Some("feature/ledger"));
-        fake.finished();
     }
 }
