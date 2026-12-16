@@ -282,11 +282,7 @@ pub(crate) async fn mark_preview_failed(
     };
     let (environment, destination) = match destination_registry.get(&release.destination_id).await {
         Ok(Some(dest)) => (dest.environment, dest.name),
-        _ if preview.configured() => return,
-        _ => (
-            forest_domain::pr_preview::ENVIRONMENT.to_string(),
-            forest_domain::pr_preview::DESTINATION.to_string(),
-        ),
+        _ => return,
     };
     event_bus
         .emit(OrgEventPayload {

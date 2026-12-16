@@ -2,13 +2,20 @@
 type: Decision
 title: Terraform state and saved plans use a nested two-key envelope
 description: A shared codec binds exact Terraform bytes to an immutable record and requires both its scope KMS key and an exact class KEK version to open them.
-resource: https://github.com/understory-io/forest/tree/main/apps/forest/crates/forest-state-envelope
+resource: https://github.com/understory-io/forest/pull/466
 tags: [terraform, state, security, recovery]
-status: stable
+status: draft
 generated: { by: claude-code/claude-opus-5-5, at: 2026-12-15T13:30:00Z }
 ---
 
-Use the same v2 codec for Terraform state, saved binary plans with their lockfile presence preserved, and plan text. A scope is derived from immutable organisation, environment, project and binding UUIDs, not names. Forest, the converter and offline recovery must agree on the bytes even when no Forest server is available.
+Status: historical design. Forest no longer ships the standalone codec and
+did not deploy it for live Terraform state or plans.
+
+The design used the same v2 codec for Terraform state, saved binary plans
+with their lockfile presence preserved, and plan text. The scope was derived
+from immutable organisation, environment, project and binding UUIDs, not names.
+Forest, the converter and offline recovery needed to agree on the bytes even
+without a running Forest server.
 
 ## Why nested keys
 

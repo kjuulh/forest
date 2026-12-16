@@ -238,7 +238,7 @@ impl ReleaseService for ReleaseServer {
             .contains_key(forest_domain::github_source::TARGET);
         if github
             || source.source_type.as_deref() == Some(forest_domain::github_source::PUSH)
-            || preview.as_ref().is_some_and(|p| p.configured())
+            || preview.is_some()
         {
             if !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil())
             {
@@ -351,7 +351,7 @@ impl ReleaseService for ReleaseServer {
             )
             .await
             .map_err(|error| {
-                match error.downcast_ref::<forest_domain::native_route::Refused>() {
+                match error.downcast_ref::<forest_domain::direct_route::ReleaseRefused>() {
                     Some(reason) if github => tonic::Status::failed_precondition(reason.0),
                     Some(reason) => tonic::Status::invalid_argument(reason.0),
                     None => {
@@ -458,16 +458,6 @@ impl ReleaseService for ReleaseServer {
             if github {
                 return Err(refused);
             }
-            if let Some(preview) = &preview {
-                fail_preview_annotation(
-                    &self.state,
-                    artifact.id,
-                    preview,
-                    &proj.organisation,
-                    &proj.project,
-                )
-                .await;
-            }
             return Ok(Response::new(AnnotateReleaseResponse {
                 artifact: Some(artifact.into()),
             }));
@@ -502,23 +492,13 @@ impl ReleaseService for ReleaseServer {
                         "GitHub project is unavailable",
                     ));
                 }
-                if let Some(preview) = &preview {
-                    fail_preview_annotation(
-                        &self.state,
-                        artifact.id,
-                        preview,
-                        &proj.organisation,
-                        &proj.project,
-                    )
-                    .await;
-                }
                 return Ok(Response::new(AnnotateReleaseResponse {
                     artifact: Some(artifact.into()),
                 }));
             }
         };
 
-        let mut preview_release_started = false;
+        let mut trigger_started = false;
         match self
             .features
             .evaluate
@@ -600,7 +580,7 @@ impl ReleaseService for ReleaseServer {
                             );
                             // Pipeline releases return an intent before the coordinator
                             // creates per-stage release rows.
-                            preview_release_started = true;
+                            trigger_started = true;
                             self.notify_release_started(&artifact_id, &created).await;
                             if trigger_match.use_pipeline {
                                 let _ = self
@@ -627,7 +607,7 @@ impl ReleaseService for ReleaseServer {
             }
         }
         if github
-            && !preview_release_started
+            && !trigger_started
             && !forest_persistence::repositories::github_source::started(
                 &mut *self
                     .state
@@ -646,19 +626,6 @@ impl ReleaseService for ReleaseServer {
                 "no eligible GitHub trigger started this release",
             ));
         }
-        if let Some(preview) = &preview
-            && !preview_release_started
-        {
-            fail_preview_annotation(
-                &self.state,
-                artifact.id,
-                preview,
-                &proj.organisation,
-                &proj.project,
-            )
-            .await;
-        }
-
         Ok(Response::new(AnnotateReleaseResponse {
             artifact: Some(artifact.into()),
         }))
@@ -2950,45 +2917,6 @@ mod tests {
             !states.iter().any(|row| row.release_id == release_id),
             "validation must not replace the current deployment"
         );
-    }
-}
-
-async fn fail_preview_annotation(
-    state: &State,
-    annotation_id: Uuid,
-    preview: &forest_domain::pr_preview::PullRequestPreview,
-    organisation: &str,
-    project: &str,
-) {
-    match forest_persistence::repositories::pr_preview::fail_preview_plan_if_pending(
-        &state.db,
-        annotation_id,
-        "unavailable",
-    )
-    .await
-    {
-        Ok(true) => {
-            state
-                .event_bus()
-                .emit(EventPayload {
-                    organisation: organisation.to_string(),
-                    project: project.to_string(),
-                    resource_type: "github_pr_observation",
-                    action: "preview_plan_updated",
-                    resource_id: preview.number.clone(),
-                    metadata: preview.event_metadata(
-                        project,
-                        forest_domain::pr_preview::ENVIRONMENT,
-                        forest_domain::pr_preview::DESTINATION,
-                        "unavailable",
-                    ),
-                })
-                .await;
-        }
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(%annotation_id, error = %error, "failed to record preview route failure");
-        }
     }
 }
 

@@ -1,6 +1,5 @@
 use std::{collections::HashMap, sync::Arc};
 
-use forest_infrastructure::ports::terraform::reader;
 use forest_models::{Destination, SecretReference, secret_policy::SecretUse};
 use zeroize::Zeroizing;
 
@@ -36,6 +35,7 @@ mod terraform {
         role: "aws_apply_role_arn",
         inputs: "forest_apply_private_inputs_secret",
     };
+
     const PREVIEW_INPUTS: &str = "forest_preview_private_inputs_secret";
     const PREVIEW_PROVIDERS: &str = "forest_preview_provider_env";
 
@@ -287,12 +287,6 @@ mod terraform {
     ) -> Result<([PhaseRefs<'a>; 2], PreviewRefs), String> {
         if kind != ("forest", "terraform", 1) {
             return Err("Terraform phase credentials require forest/terraform@1".into());
-        }
-        if metadata.contains_key(forest_infrastructure::ports::terraform::reader::KEY) {
-            return Err(
-                "Terraform phase credentials cannot be combined with native preview metadata"
-                    .into(),
-            );
         }
         let single = metadata.contains_key(PLAN.role) || metadata.contains_key(APPLY.role);
         for (key, value) in metadata {
@@ -757,10 +751,6 @@ mod terraform {
                 ("forest_role_arns", "{}"),
                 ("aws_account_id", "secret://example/account"),
                 ("alias", "secret://example/apply"),
-                (
-                    forest_infrastructure::ports::terraform::reader::KEY,
-                    "required",
-                ),
             ] {
                 let mut invalid = config.clone();
                 invalid.insert(key.into(), value.into());
@@ -1088,97 +1078,6 @@ fn reference_for(
     Ok(Some(reference))
 }
 
-/// Check the raw destination, before dispatch or any substitution. A generic
-/// reference could otherwise produce the same text as an approved literal.
-pub(crate) fn validate_preview(destination: &Destination) -> anyhow::Result<()> {
-    if !destination.metadata.contains_key(reader::KEY) {
-        return Ok(());
-    }
-    let kind = &destination.destination_type;
-    anyhow::ensure!(
-        kind.organisation == "forest" && kind.name == "terraform" && kind.version == 1,
-        "invalid native preview destination"
-    );
-    validate_preview_metadata(&destination.metadata)
-}
-
-pub(crate) fn validate_preview_metadata(metadata: &HashMap<String, String>) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        metadata
-            .get(reader::KEY)
-            .is_some_and(|mode| mode == "required"),
-        "invalid native preview destination"
-    );
-    anyhow::ensure!(
-        !metadata.values().any(|v| SecretReference::is_reference(v)),
-        "native preview metadata must not contain secret references"
-    );
-    Ok(())
-}
-
-/// Replace every destination credential with only the approved read-only
-/// HubSpot plan grant. A preview never resolves or forwards the deploy secret.
-pub async fn resolve_hubspot_preview(
-    store: &SecretStore,
-    destination: &mut Destination,
-    project: &str,
-    preview: &forest_domain::pr_preview::PullRequestPreview,
-    purpose: &str,
-) -> anyhow::Result<Resolved> {
-    preview
-        .validate_route(
-            &destination.organisation,
-            project,
-            &destination.name,
-            &destination.environment,
-        )
-        .map_err(anyhow::Error::msg)?;
-    let mut kept = HashMap::new();
-    for (key, value) in &destination.metadata {
-        match key.as_str() {
-            "hubspot_access_token" => {
-                if !SecretReference::parse(value).is_some_and(|reference| reference.is_ok()) {
-                    anyhow::bail!(
-                        "preview destination must reference the approved HubSpot plan grant"
-                    );
-                }
-            }
-            "terraform_lock_file" | "tf_parallelism" => {
-                kept.insert(key.clone(), value.clone());
-            }
-            _ => anyhow::bail!(
-                "destination metadata key '{key}' is not allowed for a pull request preview"
-            ),
-        }
-    }
-    destination.metadata = kept;
-    let secret = store
-        .resolve_hubspot_preview_reader(purpose)
-        .await
-        .map_err(|e| {
-            resolve_error(
-                "hubspot_access_token",
-                &SecretReference::new("understory", reader::hubspot::READER_SECRET),
-                e,
-            )
-        })?;
-    destination.metadata.insert(
-        "hubspot_access_token".to_string(),
-        secret.value.as_str().to_string(),
-    );
-    let used = vec![(
-        "hubspot_access_token".to_string(),
-        SecretReference::new("understory", reader::hubspot::READER_SECRET),
-        secret.version,
-    )];
-    Ok(Resolved {
-        masks: Masks::new([secret.value]),
-        keys: vec!["hubspot_access_token".to_string()],
-        used,
-        ..Default::default()
-    })
-}
-
 /// Overwrites each referenced metadata value in place with the plaintext, and
 /// audits every resolve under `purpose`. `project` is checked against the
 /// secrets' `project:` selectors; `None` matches none of them.
@@ -1192,10 +1091,6 @@ pub async fn resolve_destination(
         !has_phase_credentials(&destination.metadata),
         "Terraform phase credential resolution requires an explicit execution phase"
     );
-    if destination.metadata.contains_key(reader::KEY) {
-        validate_preview(destination)?;
-        return Ok(Resolved::default());
-    }
     let used_by = SecretUse {
         destination: Some(destination.name.clone()),
         environment: Some(destination.environment.clone()),

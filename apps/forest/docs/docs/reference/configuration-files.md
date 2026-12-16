@@ -132,26 +132,6 @@ Build metadata used by built binary components. `forest run build` and built-bin
 
 ## Server Configuration
 
-### Protected native releases (unreleased; check server help)
-
-Check `forest-server --help` for `--native-routes`. `FOREST_NATIVE_ROUTES` is a path to an operator-owned, read-only JSON array, not project metadata. Omit it for installations without native routes. A configured file must be readable, nonempty and unambiguous. Mount the same reviewed version on every API and scheduler replica before enabling any protected pipeline. Disable pipelines and drain work before changing enrollment. Do not mix guarded and older replicas.
-
-Each row has these fields:
-
-| Field | Value |
-|---|---|
-| `organisation`, `project`, `project_id` | Exact Forest names and project UUID |
-| `repository`, `git_ref` | Canonical `https://github.com/owner/repo` and protected `refs/heads/branch`. Names use lowercase letters, digits and hyphens. No patterns, tags or PR refs. |
-| `environment`, `environment_id` | Environment name and UUID, not the destination |
-| `destination`, `destination_id`, `pipeline_id` | Exact Terraform v1 destination name and UUID, plus UUID of the pipeline named like the destination |
-| `approved` | Omit to reserve the route but deny releases. Otherwise an object with `artifact_id` (UUID), `commit` (full lowercase Git SHA-1) and `files` (relative path to lowercase SHA-256). |
-
-An operator independent of the submitter must verify the protected ref and commit against the source host, reproduce the selected deployment from that commit, and match the uploaded artifact before admitting it. Do not copy identity or hashes from a submitted annotation. Build `files` from the trusted preparation manifest's `files` values (`sha256` only), plus `forest/config.json` from `config_sha256`. Include the provider lock. Do not use recovery overlays. Forest checks the exact deployment inventory against this attestation at admission and dispatch. It does not contact GitHub or follow a moving ref. Revoke stale builds by removing `approved`, not by removing the route.
-
-For an explicitly included ZIP, [annotation](cli.md#forest-release-annotate) and `GetArtifactFiles` use the ordinary deployment path and category. The text content is `forest-native-zip-v1:` followed by lowercase hex, with no separators or newline. This prefix is reserved in native deployments. Check the exact file set, decode the ZIP field and compare its byte length and SHA-256 with the independent manifest. Do not approve the encoded text's hash. Admission, dispatch and worker staging check the original bytes.
-
-Use an explicit pipeline and exactly one environment. The named pipeline must be enabled and the only enabled one targeting that environment. Its stages are `plan-DESTINATION` (manual approval, no destroy) then `deploy-DESTINATION` depending on that plan, both in the selected environment. The artifact declares just that exact destination. Triggers, direct targets and force are denied. A changed binding or missing receipt stops dispatch, including retries. Both executors verify the bytes they consume against that receipt before staging or streaming files. Existing branch policies and release permissions still apply. This is not a PR preview or the [terminal no-promotion policy](https://github.com/understory-io/forest/pull/475).
-
 ### `.env`
 
 Local development environment variables:
@@ -186,10 +166,9 @@ An engine version binding by itself does **not** scope a destination.
 
 After v0.3.25, on servers that admit the `forest_github_source` destination
 setting, GitHub pull requests use their destination's plan-only pipeline.
-The root needs a committed `.terraform.lock.hcl` and an existing plaintext
-state version in Forest. A protected state binding is not used as a
-plaintext fallback. The state copy limit is 16 MiB and the plan JSON limit is
-64 MiB per root; larger inputs fail the preview rather than truncating it.
+The root needs a committed `.terraform.lock.hcl` and an existing state version
+in Forest. The state copy limit is 16 MiB and the plan JSON limit is 64 MiB per
+root; larger inputs fail the preview rather than truncating it.
 
 Use this only for private repositories whose same-repository authors you trust
 with plan execution. Forks are not eligible. The proposed root must keep the
@@ -374,66 +353,8 @@ apply use the same staged sources. Saved apply refuses added, missing or
 changed pins and requires a fresh plan.
 
 The [operator guide](../guides/mirror-terraform-modules.md) covers provisioning
-and safe activation. This mount is separate from the native parity worker
-overlay. It contains no providers, state, plans or Git credentials.
-
-### Native parity previews
-
-**Rollout prerequisite: verify both startup indexes.** Start one migrator first. Before allowing traffic, check these rows on the writer in the application schema:
-
-```sql
-SELECT c.relname, i.indisvalid, i.indisready, pg_get_indexdef(c.oid),
-       m.version, m.success
-FROM (VALUES ('release_intents_native_intake_idx', 20261216090001),
-             ('artifacts_upload_idx', 20261216090002)) AS expected(name, version)
-LEFT JOIN pg_class c ON c.oid = to_regclass(expected.name)
-LEFT JOIN pg_index i ON i.indexrelid = c.oid
-LEFT JOIN _sqlx_migrations m ON m.version = expected.version;
-```
-
-Both must be ready, valid and recorded successful. Match the definitions against the migration files: nonunique btree on `release_intents (artifact)` with only the `jsonb_path_exists(stages, '$.*.native_intake')` predicate, and nonunique btree on `artifacts (artifact_id, id)` without a predicate. If startup was interrupted, stop all migrators and check that no build is active in `pg_stat_progress_create_index`. For an **unrecorded** migration only, verify ownership, schema and definition first. Drop its exact matching index with `DROP INDEX CONCURRENTLY` outside a transaction, whether invalid or already valid. If absent, skip the drop. Restart one migrator to rebuild and record the migration; repeat the checks above before proceeding. Stop for a different definition, a failed migration row or a missing/invalid index with a successful migration row. Escalate to the database owner; never edit migration history. Before rolling back to older workers, drain all previews and reconcile every pending cleanup lock.
-
-**Off by default.** Intake is a one-use comparison, not a proposal. Drain work first. On every replica, bind the protected source and exact target in `FOREST_NATIVE_ROUTES`. For intake, add `intake_sha256` to the approved build: the lowercase SHA-256 of the exact **clearance** file, which in turn pins the approval and reader review. A worker with a different clearance refuses the run, even if both files are valid. The only allowed pipeline is a single `plan-<destination>` stage for that environment, with no auto-approval, destroy or dependencies. Require `forest_native_preview=required` on a dedicated `forest/terraform@1` destination. Never enroll on a mixed-version fleet.
-
-A route approval cannot extend the plaintext exception. Only `understory` Data (`data-dev` and `data`), Platform (`dev` and `prod`), Finance (`finance`, from `main`) and Core (`dev` to `core-dev`, `prod` to `core-prod`) on the corresponding `understory-io/infrastructure-*` branches qualify. The state must already belong to that organisation and destination. Never enroll a protected locator or a fleet running mixed storage schemas. The five-route worker overlay is opt-in and does not by itself clear a route. Each reservation remains blocked until its own reviewed artifact, mirror and clearance match.
-
-**Core.** Pin the reviewed roots with `removed` blocks and `destroy = false` for `upstash_redis_database.product_insights_cache`, `upstash_redis_database.software_spend_dashboard` and the four dependent Vercel KV URL/token variables. These six live objects were never imported. They are reported as accepted skips, not no-ops. Do not configure the Upstash provider, a count switch or `-exclude`: refresh the entire managed graph including Algolia. Stop if the snapshot, approved actions or refreshed inventory includes any of the six, even indexed. Never use this path to forget an imported resource.
-
-In account `115578597962` require exactly `forest-iac-core-dev-plan`, `forest-vercel-core-dev-plan`, `forest-algolia-core-dev-plan` and `forest-core-dev-inputs-plan`. The last is one private JSON variable file containing `e2e_test_password`, `linear_api_key`, `linear_webhook_secret`, `hubspot_linear_sync_access_token`, `hubspot_linear_sync_client_secret`, `hubspot_linear_sync_linear_api_key` and `restore_data_dev_gateway_keys` (only `understory_agent_gateway_key` and `api_tracking_data_gateway_key`). Each version requires independent review and only `destination:core-dev`. No Upstash grant.
-
-Core prod (account `189949407637`) uses the corresponding four `core-prod` grants, with the six common private variables and `incident_io_endpoint` instead of `restore_data_dev_gateway_keys`. Platform dev requires `forest-platform-dev-inputs-plan` containing only `linear_agent_oauth_credentials`: the three keys `engineering`, `qa`, `groundskeeper` each have `client_id`, `client_secret`, and `webhook_secret`. Core prod's endpoint and Platform dev's Linear credentials are non-ephemeral. Their temporary variables, state copy, and plan stay in the private worker workspace. Neither raw plan nor values become job output or a remote artifact. Never put these inputs in destination metadata. Creating or updating either destination with its private input key fails before metadata is stored (`native_preview_private_input`). Finance and Platform prod accept only the two AWS and Cloudflare plan grants; Platform dev adds only the named private grant.
-
-**Core vendor exception.** The Vercel plan token can write and reading Algolia keys needs Admin. Each exact Core vendor plan grant requires explicit `write-capable-accepted` evidence for that grant and destination, never a claim of read-only access. The plan process receives `VERCEL_API_TOKEN` and `ALGOLIA_API_KEY` from them and `ALGOLIA_APP_ID` from the exact non-secret metadata. None is a Terraform input. The plan cannot resolve apply grants. Core private inputs, Core vendor prefixes and `forest-platform-dev-inputs-` are reserved against generic resolution. This capability does not itself accept a Core prod vendor credential or authorize an apply.
-
-Forest holds the existing state lock. OpenTofu gets a disposable copy of the exact locked head and **no Forest backend credential**. Only this copy switches from the empty HTTP backend to a local backend. The server checks live authority before init, plan, inspection and publication. Removing the preview marker or disabling the pipeline prevents the next handoff and publication. Lease loss stops the child. No approval, remote assignment, saved plan or retry. A second artifact ID for the same upload does not reset its purpose. A fresh upload still needs independent production approval for this target.
-
-**Cleanup pending.** Only a completed comparison after confirmed workspace deletion and process-group teardown can automatically release the lock, in the same transaction that checks the owner and head and publishes the value-free result. Failure, cancellation, a disconnected worker or an uncertain transaction can leave the lock held. Neither lease expiry nor `forest state unlock` clears it. On `intake_teardown_pending`, keep writers stopped. Confirm that the exact job is terminal and that all descendants and private storage are gone, then verify the head against the original receipt. A human organisation admin can then use [`forest state release-native-preview-lock`](cli.md#forest-state) for that exact intent and lock. Do not retry the job.
-
-On each eligible Linux worker, mount the following operator-controlled files read-only, independent of submitted source:
-
-- `/usr/local/share/forest/previews/<destination-uuid>.json`: exact approval, described below. An absent approval refuses the preview.
-- The [engine catalog](#embedded-terraform-runner) and an unpacked, executable provider mirror at `/usr/local/share/forest/providers/<registry>/<publisher>/<provider>/<version>/linux_amd64/`. Use only independently verified publishers and packages. No symlinks, zip archives or writable cache. The approved `.terraform.lock.hcl` names each exact provider address and version and includes the Linux package's `h1:` checksum. OpenTofu checks the package against that lock with `init -lockfile=readonly`. There is no direct registry fallback. A matching checksum does not authenticate a publisher.
-- For modules, `/usr/local/share/forest/git-modules/<owner>/<repo>.git`: a self-contained operator mirror. The installer copies approved module files and resolves nested sources before offline init. No Git credential or shared object store reaches the child.
-
-An approval has `organisation`, `project_id`, `destination_id`, `destination`, `environment`, `artifact` (UUID), `git_sha` (full reviewed protected head), `state_id` (canonical existing binding), `state_version` (Forest version, not serial), `state_sha256` (exact bytes), `reader_review_sha256` (digest of the independent provider-permissions review for this account and these secret versions), `account_id`, `engine` (`opentofu-<version> linux_amd64 sha256:<binary digest>`), plus:
-
-- `inputs`: exact string-valued destination metadata after Forest checks and removes `forest_release_project_id`, except `forest_native_preview` and `forest_opentofu_versions`. Include `aws_account_id`. Finance, Platform and Core preview routes require the live owner pin. No ambient profiles, static credentials, role override or secret references.
-- `core_public_inputs`: optional, Core-only non-secret Terraform JSON projection (e.g. reviewed restore identifiers, switches and payload revision counters). It is covered by the immutable approval digest. It cannot replace a live metadata key or contain any private variable.
-- `files`: path to lowercase SHA-256 for every reviewed file relative to the selected root, including `.terraform.lock.hcl` and `forest/config.json`. A missing, extra or changed file fails admission.
-- `modules`: optional list of `{project_id, environment, repository, pins}`. Use `owner/repo` and exact `{tag, commit, subdirectory}` HTTPS Git pins or `{source, version, commit, subdirectory}` registry pins, with full lowercase Git SHA-1s. Pin every remote call including nested sources. Local paths must remain inside the approved package.
-- `versions`: exact secret names to current positive integer versions. For destination `D`, `forest-iac-D-plan` holds the JSON pair `access_key_id` and `secret_access_key`. The role is `ForestNative<PascalCaseDestination>Plan` in `account_id`. Optional `forest-cloudflare-D-plan`, `forest-stripe-{es,dk}-D-plan` and `forest-stripe-{es,dk}-ingest-D` supply provider and ephemeral application inputs. Require exactly one literal selector `destination:D`. The `forest-iac-`, `forest-cloudflare-`, `forest-stripe-es-`, `forest-stripe-dk-` and `forest-linear-agents-` prefixes are reserved: generic references and integration resolves are refused, including for writer secrets.
-- `managed`: count of distinct managed addresses including no-ops. `inventory_sha256`: lowercase SHA-256 of all those addresses sorted by UTF-8 bytes and joined with LF, no trailing LF. `changes`: exact managed non-no-op address to ordered action array. Outputs must be unchanged except for the exact output-only creates of `tunnel_auth_host` and `tunnel_domain` on the two Platform baselines. Their resource action map must still match exactly. A match never permits an apply.
-
-**Not cleared for production use.** The listed scopes run directly on a normal unprivileged Linux worker with in-process execution, `FOREST_RELEASE_JOBS=on`, Git, `/bin/sh`, `/bin/rm` and sufficient space on the `/dev/shm` tmpfs. Each job gets a new mode `0700` directory there, including its own home, temporary files, state copy, provider data and binary plan. There is no ordinary-disk fallback. Commands inherit neither worker environment nor extra file descriptors. Only `plan` receives provider credentials and input variables. The server removes the private variable files before inspection. Cancellation or expiry stops the job group. A helper watches for worker loss and attempts to remove the directory and kill the group; a crash is not proof of cleanup.
-
-**Trust boundary.** There is no sandbox or namespace requirement. Reviewed code and trusted providers run as the worker's user with its filesystem and network access. Directory permissions and process groups do not isolate other processes with that user ID, stop a program from detaching, or block metadata endpoints. Stronger isolation (for example, bubblewrap if feasible on Fargate, or a separate task per run) is deferred. This exception does not cover other destinations.
-
-**Independent clearance.** The catalog and approval alone are insufficient. Mount two additional immutable files under `/usr/local/share/forest`, each named `<destination-uuid>.json`. Use RFC 3339 times and a maximum 24-hour validity window. The earliest expiry across admission, worker catalog and freshly loaded execution documents governs every command. Expiry stops a running command even if its job lease has been renewed. Never include a key value in either file.
-
-- `reader-reviews/`: an independent review of `organisation`, `project_id`, `destination_id`, `destination`, `environment`, `artifact`, `git_sha`, `versions`, `reviewer`, `reviewed_at`, `expires_at`, `bootstrap_assume_only` (the exact plan role ARN), `role_permissions` (`read-only`) and `vendor_permissions` (each non-AWS grant name mapped to `read-only` except the two Core vendor plan grants above). The exact file digest must equal `reader_review_sha256`.
-- `clearances/`: pin `approval_sha256`, `reader_review_sha256`, `versions`, `issued_at` and `expires_at`. Issue after review. Module retrieval is disabled without an exception. The offline installer uses a standing Git mirror and rewrites staged sources, **not** the approved HTTPS acquisition mechanism in #476. To use it requires separate approval of `offline_mirror_exception` with `decision` (`#476`), exact `artifact`, `git_sha`, `reason` and `expires_at`. No such exception is granted by installing this release. Stripe uses private, plan-only variable files instead of secret `TF_VAR_*` values.
-
-The operator, not the runner, checks the protected Git head independently, keeps it frozen, and verifies effective provider permissions and the exact allowed role before attesting. Neither a grant name nor the review digest proves cloud permissions. If a provider cannot operate with approved reader rights, stop. The runner compares the pinned build and annotation, not a live GitHub branch lookup. Drain jobs before replacing the catalog. Rotation or disabling prevents new resolutions and publication; it cannot retract credentials already delivered. Stop the job and revoke upstream for immediate revocation.
+and safe activation. This mount contains no providers, state, plans or Git
+credentials.
 
 ### `docker-compose.yaml`
 

@@ -11,23 +11,6 @@ pub(crate) fn scope_for_execution(
     dest: &mut forest_models::Destination,
     project: uuid::Uuid,
 ) -> Result<(), &'static str> {
-    if dest
-        .metadata
-        .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
-        && matches!(
-            dest.name.as_str(),
-            "finance"
-                | "platform-dev"
-                | "platform-prod"
-                | "core-dev"
-                | "core-prod"
-                | "stripe-dev"
-                | "stripe-prod"
-        )
-        && !dest.metadata.contains_key(RELEASE_PROJECT)
-    {
-        return Err("native preview requires its owning project pin");
-    }
     if crate::secret_refs::has_phase_credentials(&dest.metadata)
         && !dest.metadata.contains_key(RELEASE_PROJECT)
     {
@@ -295,15 +278,14 @@ mod tests {
     };
 
     #[test]
-    fn expanded_preview_refuses_missing_or_foreign_owner_at_dispatch() {
+    fn phase_credentials_refuse_a_missing_or_foreign_project_owner() {
         let project = uuid::Uuid::from_u128(1);
         let another = uuid::Uuid::from_u128(2);
-        let preview = forest_infrastructure::ports::terraform::reader::KEY;
         let mut dest = forest_models::Destination::new(
-            "understory",
-            "finance",
-            "finance",
-            [(preview.into(), "required".into())].into(),
+            "test",
+            "terraform",
+            "test",
+            [("forest_plan_secret".into(), "secret://test/plan".into())].into(),
             forest_models::DestinationType {
                 organisation: "forest".into(),
                 name: "terraform".into(),

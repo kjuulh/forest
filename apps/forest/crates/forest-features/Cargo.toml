@@ -15,29 +15,23 @@ connectrpc.workspace = true
 forest-domain.workspace = true
 forest-grpc-interface.workspace = true
 forest-grpc-mapping.workspace = true
-forest-hubspot-pr-source = { path = "../forest-hubspot-pr-source" }
 forest-infrastructure.workspace = true
 forest-persistence.workspace = true
 forest-pipeline.workspace = true
 forest-plan-summary = { path = "../forest-plan-summary" }
 forest-release-intents-proto.workspace = true
 futures.workspace = true
-hmac = "0.12.1"
 notmad.workspace = true
 opentelemetry = "0.31"
-rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10.9"
 sqlx.workspace = true
-subtle = "2"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7.15", features = ["rt"] }
 tonic.workspace = true
 tracing.workspace = true
 uuid = { version = "1.7.0", features = ["v7"] }
-zeroize = "1.8"
 
 [dev-dependencies]
 forest-persistence = { workspace = true, features = ["testing"] }

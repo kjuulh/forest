@@ -150,15 +150,9 @@ that can reach the backend. A private HTTPS proxy can provide that path
 without putting state on Forest's public API. Its operator and the network
 between the proxy and Forest can see plaintext state and credentials.
 
-The encrypted backend is exercised only in tests. It does not convert existing
-state or plans, or protect existing backups. A registered protected binding
-never returns to plaintext if its settings are unavailable.
-
 | Server variable | |
 |---|---|
 | `FOREST_TERRAFORM_V1_EXTERNAL_HOST` | Base URL used by releases and, by default, operators. |
-| `FOREST_PROTECTED_STATE_ENABLED` | Default `false` (`--protected-state-enabled`). Allows the protected backend for registered test bindings with an installed provider. It does not register or activate a binding. |
-| `FOREST_PROTECTED_STATE_GC_ENABLED` | Default `false` (`--protected-state-gc-enabled`). Allows object deletion in isolated tests only. Do not enable on a live or restored installation: recovery cannot yet prove which abandoned objects are safe to delete. |
 | `FOREST_TERRAFORM_V1_OPERATOR_HOST` | After v0.3.21 (`--terraform-operator-host` in server help). Optional `https://host[:port]` for the state, lock and unlock URLs returned by `forest state env` only. No user information, path prefix, query or fragment. An invalid value stops startup. Does not create a route or change which credentials the backend accepts. |
 | `FOREST_TERRAFORM_STATE_SIGNING_KEY` | Base64, at least 32 bytes. Signs state credentials. Its own secret, so rotating `ACCESS_TOKEN_SECRET_KEY` does not revoke state credentials and rotating this does not sign anybody out. **Optional:** unset, forest derives the key from `ACCESS_TOKEN_SECRET_KEY` and logs a warning at startup. Rotating it revokes every outstanding state credential, including a running apply's, so rotate when nothing is applying. |
 | `FOREST_TERRAFORM_STALE_LOCK_MINUTES` | Default 15 (flag `--terraform-stale-lock-minutes`). How long a lock with no recorded holder must have been held before a release may clear it; never less than 60 minutes; see [State locks](#state-locks). Forest-server after v0.3.18. |

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use forest_domain::{
+    direct_route::ReleaseRefused as Refused,
     github_source::{CONFIG, DESTINATION_ID, Deployment, Revision, same_revision},
-    native_route::Refused,
     release_pipelines::PipelineStages,
 };
 use serde_json::{Value, json};
@@ -107,7 +107,7 @@ pub async fn load(
          WHERE p.id=$1 AND a.actor_type='service_account' AND a.actor_id=$4
            AND a.deployment_items IS NOT NULL AND a.source->>'source_type' IS NOT NULL
            AND d.type_organisation='forest' AND d.type_name='terraform' AND d.type_version=1
-           AND d.metadata ? 'forest_github_source' AND NOT (d.metadata ? 'forest_native_preview')
+           AND d.metadata ? 'forest_github_source'
            AND d.metadata->>'forest_release_project_id'=p.id::text
            AND d.metadata->>'terraform_lock_file'='require' AND d.metadata ? 'forest_opentofu_versions'
            AND ((d.metadata ? 'forest_plan_secret' AND d.metadata ? 'forest_apply_secret') OR
@@ -261,7 +261,7 @@ pub async fn state_head(
          FROM scope CROSS JOIN LATERAL (
            SELECT id, content FROM terraform_states WHERE state_id = scope.state_id
            ORDER BY id DESC LIMIT 1
-         ) s WHERE terraform_legacy_locator_available(scope.state_id)",
+         ) s",
     )
     .bind(destination_id)
     .bind(organisation)

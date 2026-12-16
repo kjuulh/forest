@@ -4,7 +4,6 @@
 pub mod evaluate_triggers;
 pub mod get_policy_script;
 pub mod get_projection_settings;
-pub mod get_terraform_state;
 pub mod list_policy_scripts;
 pub mod list_triggers;
 

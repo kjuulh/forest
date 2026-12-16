@@ -39,7 +39,8 @@ async fn github_push_and_preview_accept_private_input_only_destinations(
 }
 
 async fn verify_github_source_delivery(db: sqlx::PgPool, private_only: bool) -> anyhow::Result<()> {
-    let fixture = isolated_fixture(db.clone(), Some(Default::default())).await?;
+    let fixture =
+        isolated_fixture(db.clone(), Some(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY)).await?;
     let project = Uuid::now_v7();
     let source = json!({"project":"infrastructure-aws","repository":"tools/cloud","repository_id":792,"installation_id":35,"branch":"main"}).to_string();
     let pinned = Uuid::now_v7();
@@ -53,6 +54,7 @@ async fn verify_github_source_delivery(db: sqlx::PgPool, private_only: bool) -> 
         .execute(&db)
         .await?;
     let mut inputs = json!({"forest_release_project_id":project,"terraform_lock_file":"require","forest_github_source":source,
+        "forest_native_preview":"required",
         "forest_opentofu_versions":json!([{"project_id":project,"environment":"aws","version":"1.13.11"}]).to_string()});
     if private_only {
         inputs["forest_plan_private_inputs_secret"] =

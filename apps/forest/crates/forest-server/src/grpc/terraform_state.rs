@@ -324,13 +324,9 @@ impl TerraformStateService for TerraformStateServer {
             .state
             .terraform_state_store()
             .force_unlock(&state_id)
-            .await;
-        if let Err(error) = &removed
-            && error.is::<crate::destinations::terraformv1::IntakeHeld>()
-        {
-            return Err(tonic::Status::failed_precondition(error.to_string()));
-        }
-        let removed = removed.to_internal_error()?.unwrap_or_default();
+            .await
+            .to_internal_error()?
+            .unwrap_or_default();
 
         self.audit(
             &actor,
@@ -344,86 +340,6 @@ impl TerraformStateService for TerraformStateServer {
         Ok(Response::new(ForceUnlockTerraformStateResponse {
             state_id,
             removed_lock_id: removed,
-        }))
-    }
-
-    async fn release_native_preview_lock(
-        &self,
-        request: tonic::Request<ReleaseNativePreviewLockRequest>,
-    ) -> Result<tonic::Response<ReleaseNativePreviewLockResponse>, tonic::Status> {
-        use forest_persistence::repositories::native_preview_lock::{Recovery, Refusal};
-
-        let actor = authorize::extract_actor(&request)?;
-        let req = request.into_inner();
-        let reference = reference(req.state)?;
-        let Actor::User { user_id } = actor else {
-            return Err(tonic::Status::permission_denied(
-                "native preview recovery requires a human organisation admin",
-            ));
-        };
-        let authz = authorize::require_org_access(
-            &self.state.db,
-            &actor,
-            &reference.organisation,
-            authorize::OrgRole::Admin,
-        )
-        .await?;
-
-        let intent = uuid::Uuid::parse_str(&req.release_intent_id)
-            .map_err(|_| tonic::Status::invalid_argument("release_intent_id must be a UUID"))?;
-        let lock = uuid::Uuid::parse_str(&req.lock_id)
-            .map_err(|_| tonic::Status::invalid_argument("lock_id must be a UUID"))?
-            .to_string();
-        if reference.destination.is_empty() || req.expected_head_version <= 0 {
-            return Err(tonic::Status::invalid_argument(
-                "destination and a positive expected_head_version are required",
-            ));
-        }
-        if !req.teardown_confirmed {
-            return Err(tonic::Status::failed_precondition(
-                "intake_teardown_unconfirmed",
-            ));
-        }
-
-        let state_id = self.resolve(&reference).await?;
-        Recovery {
-            state_id: &state_id,
-            organisation: &reference.organisation,
-            organisation_id: authz.organisation_id,
-            project: &reference.project,
-            environment: &reference.environment,
-            destination: &reference.destination,
-            user_id,
-            intent,
-            lock_id: &lock,
-            head_version: req.expected_head_version,
-        }
-        .release(&self.state.db)
-        .await
-        .map_err(|err| {
-            if err
-                .downcast_ref::<sqlx::Error>()
-                .and_then(sqlx::Error::as_database_error)
-                .and_then(|err| err.code())
-                .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014"))
-            {
-                return tonic::Status::aborted("native_preview_recovery_busy");
-            }
-            super::error::to_status(err)
-        })?
-        .map_err(|refusal| match refusal {
-            Refusal::Admin => tonic::Status::permission_denied("admin access required"),
-            Refusal::Owner => tonic::Status::failed_precondition(
-                "native_preview_lock_not_owned_by_terminal_intent",
-            ),
-            Refusal::Head => tonic::Status::failed_precondition("native_preview_head_changed"),
-        })?;
-
-        self.state.event_bus().notify(&reference.organisation).await;
-
-        Ok(Response::new(ReleaseNativePreviewLockResponse {
-            state_id,
-            removed_lock_id: lock,
         }))
     }
 }

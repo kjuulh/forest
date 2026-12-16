@@ -10,9 +10,6 @@ service TerraformStateService {
   rpc ListTerraformStateVersions(ListTerraformStateVersionsRequest) returns (ListTerraformStateVersionsResponse);
 
   rpc ForceUnlockTerraformState(ForceUnlockTerraformStateRequest) returns (ForceUnlockTerraformStateResponse);
-
-  // Recovery only: releases one retained native-preview lock without writing state.
-  rpc ReleaseNativePreviewLock(ReleaseNativePreviewLockRequest) returns (ReleaseNativePreviewLockResponse);
 }
 
 message TerraformStateRef {
@@ -96,22 +93,6 @@ message ForceUnlockTerraformStateRequest {
 }
 
 message ForceUnlockTerraformStateResponse {
-  string state_id = 1;
-  string removed_lock_id = 2;
-}
-
-message ReleaseNativePreviewLockRequest {
-  // The destination is required; recovery never guesses the owner.
-  TerraformStateRef state = 1;
-  string release_intent_id = 2;
-  string lock_id = 3;
-  // The original locked Forest state version from the operator's receipt.
-  int64 expected_head_version = 4;
-  // The admin has independently verified process and private workspace teardown.
-  bool teardown_confirmed = 5;
-}
-
-message ReleaseNativePreviewLockResponse {
   string state_id = 1;
   string removed_lock_id = 2;
 }

@@ -43,23 +43,26 @@ pub async fn conflicting_proposal(
     .await
 }
 
-/// Public artifact IDs can alias a staging upload. Serialize on that upload,
-/// then check again using a fresh snapshot after any competing writer commits.
-pub async fn check_annotation(
-    conn: &mut PgConnection,
-    artifact: Uuid,
-    proposed: bool,
-) -> anyhow::Result<()> {
-    let Some(upload) = sqlx::query_scalar!(
+/// Serialize admission and annotation on the upload, not a public artifact alias.
+pub async fn lock_upload(conn: &mut PgConnection, artifact: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar!(
         r#"SELECT artifact_id AS "upload!" FROM (
              SELECT artifact_id, pg_advisory_xact_lock(hashtextextended('forest:upload:' || artifact_id::text, 0))
              FROM artifacts WHERE id = $1
          ) locked"#,
         artifact
     )
-    .fetch_optional(&mut *conn)
-    .await?
-    else {
+    .fetch_optional(conn)
+    .await
+}
+
+/// Validate using a fresh snapshot after any competing writer commits.
+pub async fn check_annotation(
+    conn: &mut PgConnection,
+    artifact: Uuid,
+    proposed: bool,
+) -> anyhow::Result<()> {
+    let Some(upload) = lock_upload(conn, artifact).await? else {
         anyhow::ensure!(!proposed, "a proposed release requires an upload");
         return Ok(());
     };
@@ -105,20 +108,6 @@ pub async fn release_preview_metadata(
     Ok(Some((id, metadata)))
 }
 
-pub async fn annotation_preview_metadata(
-    pool: &PgPool,
-    annotation_id: Uuid,
-) -> anyhow::Result<Option<HashMap<String, String>>> {
-    let value: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT metadata FROM annotations WHERE id = $1")
-            .bind(annotation_id)
-            .fetch_optional(pool)
-            .await?;
-    value
-        .map(|value| serde_json::from_value(value).map_err(anyhow::Error::from))
-        .transpose()
-}
-
 /// The same reserved, ingress-stripped fields as a preview, but bound to
 /// the exact plan step. A retry must not inherit another attempt's display.
 pub struct ReleasePlan {
@@ -156,15 +145,6 @@ pub async fn record_release_plan(
     Ok(())
 }
 
-pub async fn set_preview_plan_ready(
-    pool: &PgPool,
-    annotation_id: Uuid,
-    summary_json: &str,
-    diff_json: &str,
-) -> anyhow::Result<()> {
-    record_preview_ready(pool, annotation_id, summary_json, diff_json).await
-}
-
 pub async fn record_preview_ready<'a>(
     executor: impl sqlx::PgExecutor<'a>,
     annotation_id: Uuid,
@@ -185,27 +165,6 @@ pub async fn record_preview_ready<'a>(
     .bind(summary_json)
     .bind(diff_json)
     .execute(executor)
-    .await?;
-    Ok(())
-}
-
-pub async fn set_preview_plan_failed(
-    pool: &PgPool,
-    annotation_id: Uuid,
-    reason: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "UPDATE annotations
-         SET metadata = (metadata - 'forest_pr_plan_summary' - 'forest_pr_plan_diff')
-             || jsonb_build_object(
-                    'forest_pr_plan_state', 'failed',
-                    'forest_pr_plan_failure', $2
-                )
-         WHERE id = $1",
-    )
-    .bind(annotation_id)
-    .bind(reason)
-    .execute(pool)
     .await?;
     Ok(())
 }

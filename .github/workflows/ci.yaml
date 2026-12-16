@@ -57,7 +57,6 @@ jobs:
             forage:
               - 'apps/forage/**'
               - 'apps/forest/crates/forest-plan-summary/**'
-              - 'apps/forest/crates/forest-hubspot-pr-source/**'
               - 'apps/forest/crates/forest-manifest/**'
               - 'apps/forest/Cargo.toml'
               - '.github/workflows/ci.yaml'
@@ -518,13 +517,12 @@ jobs:
 
       # The suite keeps running under the next steps; the report step below
       # prints its output and carries its result.
-      - name: Start the acceptance suite and faults
+      - name: Start the acceptance suite
         id: acceptance
         env:
           DATABASE_URL: postgresql://devuser:devpassword@localhost:15432/dev
           NATS_URL: nats://localhost:14222
           S3_ENDPOINT: http://localhost:19000
-          FOREST_STATE_TEST_S3_ADDR: 127.0.0.1:19000
         run: |
           set -euo pipefail
           $ACCEPTANCE_COMPOSE up -d --wait postgres nats minio
@@ -562,7 +560,7 @@ jobs:
           profile: test
           save-key: ${{ steps.workspace_cache.outputs.key }}
 
-      - name: Report the acceptance suite and faults
+      - name: Report the acceptance suite
         if: always() && steps.acceptance.outputs.pid != ''
         timeout-minutes: 15
         env:
@@ -723,7 +721,6 @@ jobs:
           build-contexts: |
             terraform-provider-src=apps/terraform-provider-forest
             forest-plan-summary-src=apps/forest/crates/forest-plan-summary
-            forest-hubspot-pr-source-src=apps/forest/crates/forest-hubspot-pr-source
             forest-workspace-src=apps/forest
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.image_tags.outputs.tags }}

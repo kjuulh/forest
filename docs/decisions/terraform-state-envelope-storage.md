@@ -8,7 +8,10 @@ status: draft
 generated: { by: claude-code/openai-codex-gpt-6.2-sol, at: 2026-12-10T14:16:26Z }
 ---
 
-Status: accepted build direction (ENV-3, contracts C3 and C5); not implemented or deployed by this record.
+Status: historical design (ENV-3, contracts C3 and C5). The backend was
+fixture-only and is no longer served by forest-server. Existing migrations
+remain; a database with protected state is rejected on upgrade, not converted
+to ordinary Terraform state.
 
 ## Context
 

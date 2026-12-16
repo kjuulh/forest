@@ -14,18 +14,14 @@ use uuid::Uuid;
 mod local_backend;
 mod module_mirror;
 mod private_inputs;
-pub mod reader;
 pub use local_backend::use_disposable_backend;
-pub use module_mirror::{
-    MODULE_CATALOG, MODULE_MIRROR_KEY, ModuleMirror, NORMAL_MODULE_CATALOG,
-    NORMAL_MODULE_MIRROR_KEY, stage_normal_modules,
-};
+pub use module_mirror::{NORMAL_MODULE_CATALOG, NORMAL_MODULE_MIRROR_KEY, stage_normal_modules};
 pub use private_inputs::{private_input_names, require_ephemeral_inputs};
 
 /// Check a GitHub deployment without a mirror before OpenTofu can fetch
 /// module code. Nested calls must stay inside the verified package too.
 pub fn require_local_modules(root: &Path) -> anyhow::Result<()> {
-    module_mirror::stage_modules(root, None)
+    module_mirror::stage_local_modules(root)
 }
 
 pub const PROFILE_KEY: &str = "forest_opentofu_versions";

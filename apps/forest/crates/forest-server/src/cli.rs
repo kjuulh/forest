@@ -30,10 +30,6 @@ struct Command {
     #[arg(long, env = "FOREST_TERRAFORM_V1_OPERATOR_HOST")]
     terraform_operator_host: Option<String>,
 
-    /// Read-only operator catalog of protected native routes and verified builds.
-    #[arg(long, env = "FOREST_NATIVE_ROUTES")]
-    native_routes: Option<std::path::PathBuf>,
-
     #[arg(long, env = "PASSWORD_SECRET_KEY")]
     password_secret_key: String,
 
@@ -58,18 +54,6 @@ struct Command {
     /// <organisation>:<installation-id>:<repository-id>:<pr-number>. Off when unset.
     #[arg(long, env = "FOREST_GITHUB_PR_OBSERVATION_SCOPE")]
     github_pr_observation_scope: Option<crate::state::GithubPrObservationScope>,
-
-    /// Permit encrypted state for explicitly attested bindings with an installed provider.
-    #[arg(long, env = "FOREST_PROTECTED_STATE_ENABLED", default_value_t = false)]
-    protected_state_enabled: bool,
-
-    /// Fixture-only destructive collection. Do not enable until ENV-7 can prove abandonment after restore.
-    #[arg(
-        long,
-        env = "FOREST_PROTECTED_STATE_GC_ENABLED",
-        default_value_t = false
-    )]
-    protected_state_gc_enabled: bool,
 
     #[arg(
         long,
@@ -178,20 +162,6 @@ pub async fn execute(
         external_host: cli.external_host.clone(),
         terraform_external_host: cli.terraform_external_host.clone(),
         terraform_operator_host: cli.terraform_operator_host,
-        native_routes: cli
-            .native_routes
-            .map(|path| {
-                let bytes = std::fs::read(path).context("read FOREST_NATIVE_ROUTES")?;
-                forest_domain::native_route::Catalog::load(
-                    &bytes,
-                    forest_infrastructure::ports::terraform::reader::check_activation,
-                )
-                .context("validate FOREST_NATIVE_ROUTES and independent intake clearance")
-            })
-            .transpose()?
-            .unwrap_or_default(),
-        protected_state_enabled: cli.protected_state_enabled,
-        protected_state_gc_enabled: cli.protected_state_gc_enabled,
 
         password_secret_key: cli.password_secret_key,
         refresh_token_secret_key: BASE64_STANDARD

@@ -42,9 +42,7 @@ forest-lifecycle = { path = "crates/forest-lifecycle" }
 forest-runner = { path = "crates/forest-runner" }
 forest-sdk = { path = "crates/forest-sdk" }
 forest-sdk-codegen = { path = "crates/forest-sdk-codegen" }
-forest-state-envelope = { path = "crates/forest-state-envelope" }
 mire = { version = "0.7.0", default-features = false, features = ["postgres"] }
-mire-sagas = { version = "0.7.0", default-features = false, features = ["postgres"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 sqlx = { version = "=0.9.0", features = [
   "chrono",

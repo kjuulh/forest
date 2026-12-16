@@ -53,6 +53,6 @@ with a reviewed snapshot.
 
 ## Mount and verify
 
-1. Mount the finished catalog read-only at `/usr/local/share/forest/terraform-modules` on every eligible embedded worker using your normal deployment tooling. Do not install the native parity archive. Make the bundle readable by the Forest worker user.
+1. Mount the finished catalog read-only at `/usr/local/share/forest/terraform-modules` on every eligible embedded worker using your normal deployment tooling. Make the bundle readable by the Forest worker user.
 2. In your destination configuration set `terraform_module_mirror = "required"`. Keep the destination's project owner and trusted source settings. Do not change the root's module source declarations.
 3. Run a plan using your normal pipeline. Check that the plan reflects the expected module contents. Review a new plan before applying if you change the bundle. Keep the mirror enabled while plans are pending; reject or drain them before disabling it or rolling back to a server that ignores the setting.

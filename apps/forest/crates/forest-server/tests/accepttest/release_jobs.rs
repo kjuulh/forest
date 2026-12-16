@@ -278,69 +278,6 @@ async fn claimed_job(f: &Fixture) -> (Uuid, JobScope) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_backend_writer_cannot_publish_or_unlock_using_the_intake_lock_id() {
-    let f = fixture().await.unwrap();
-    let (release, job) = claimed_job(&f).await;
-    let store = f.state.terraform_state_store();
-    let state_id = format!("test.intake.{release}");
-    sqlx::query(
-        "INSERT INTO terraform_state_locks(state_id, lock_id, operation, principal, release_id)
-                 VALUES($1,'held','native-preview',$2,$3)",
-    )
-    .bind(&state_id)
-    .bind(job.principal())
-    .bind(release)
-    .execute(&f.db)
-    .await
-    .unwrap();
-    let password = store.job_credential(&state_id, &job);
-    let write = call(
-        &f,
-        Method::POST,
-        format!("/{state_id}?ID=held"),
-        &password,
-        "{}".into(),
-    )
-    .await;
-    assert!(!write.is_success());
-    let unlock = call(
-        &f,
-        Method::POST,
-        format!("/{state_id}/unlock"),
-        &password,
-        lock_body("held"),
-    )
-    .await;
-    assert!(!unlock.is_success());
-    assert!(store.get(&state_id).await.unwrap().is_none());
-    assert_eq!(
-        store
-            .current_lock(&state_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .lock_id,
-        "held"
-    );
-    end_lease(&f, &job, EXPIRY_GRACE + Duration::from_secs(1)).await;
-    f.state
-        .release_jobs()
-        .expire(&job)
-        .await
-        .unwrap()
-        .expect("expired");
-    // Lease expiry is not evidence that the worker's sandbox is gone.
-    assert!(store.force_unlock(&state_id).await.is_err());
-    let held = store
-        .current_lock(&state_id)
-        .await
-        .unwrap()
-        .expect("cleanup pending");
-    assert_eq!(held.lock_id, "held");
-    assert_eq!(held.principal, Some(job.principal()));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_state_backend_refuses_a_dead_fence_and_serves_the_live_one() {
     let f = fixture().await.unwrap();
     let (_, job) = claimed_job(&f).await;

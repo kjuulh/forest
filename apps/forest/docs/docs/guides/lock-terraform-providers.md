@@ -62,7 +62,7 @@ config: terraform: {
 
 Run `tofu init -backend=false -input=false -lockfile=readonly` and `tofu validate` in the printed tree's root **only with networking disabled** and approved providers and modules already available offline. Disabling the backend does not prevent downloads. Keep credentials and state out. Check that the lock bytes did not change. Remove the preview directory afterwards. Do not use the release steps below for this local preview.
 
-For a hosted validation-only check without state, annotate a reviewed package normally and run `forest release <slug> --validate-only -d <destination>`. It runs backendless `init` and `validate` synchronously in the handling server worker with the destination's pinned engine, provider setup and normal proxy/network settings; it does not queue a release job, read or write state, plan or apply, or wait for health. Native ZIP envelopes are decoded for validation staging, but the worker does not verify an independent raw ZIP pin; verify the manifest and raw hashes before upload. Older servers reject the request before creating a release.
+For a hosted validation-only check without state, use an existing annotation of a reviewed package and run `forest release <slug> --validate-only -d <destination>`. It runs backendless `init` and `validate` synchronously in the handling server worker with the destination's pinned engine, provider setup and normal proxy/network settings; it does not queue a release job, read or write state, plan or apply, or wait for health. ZIP envelopes are decoded for validation, but the worker does not independently verify the raw ZIP hash; verify it before uploading. Older servers reject the request before creating a release.
 
 ## Upgrade a provider
 

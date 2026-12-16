@@ -4,6 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const TERRAFORM: &str = "forest/terraform@1";
+
+#[derive(Debug, thiserror::Error)]
+#[error("release_refused: {0}")]
+pub struct ReleaseRefused(pub &'static str);
+
 #[cfg(test)]
 mod tests;
 

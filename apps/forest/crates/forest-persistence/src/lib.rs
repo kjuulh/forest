@@ -9,8 +9,6 @@
 //! SQL lives here and nowhere else: a missing row never proves something is gone, and queries are
 //! plain SELECTs. This crate depends on the domain, never on the features or the server.
 
-pub mod native_route;
 pub mod outbox;
 pub mod projections;
 pub mod repositories;
-pub mod terraform_state;

@@ -5,6 +5,8 @@ use std::{
 };
 
 use anyhow::Context;
+use forest_domain::direct_route::ReleaseRefused;
+use forest_persistence::repositories::{github_source, release_intents};
 use sqlx::PgPool;
 
 use crate::{actor::Actor, state::State};
@@ -13,7 +15,6 @@ use crate::{actor::Actor, state::State};
 pub struct ArtifactStagingRegistry {
     db: PgPool,
     object_store: crate::object_store::ObjectStore,
-    routes: forest_domain::native_route::Catalog,
 }
 
 impl ArtifactStagingRegistry {
@@ -141,10 +142,8 @@ impl ArtifactStagingRegistry {
         artifact: uuid::Uuid,
         env: &str,
     ) -> anyhow::Result<(Vec<(PathBuf, String)>, bool)> {
-        if let Some(bound) =
-            forest_persistence::repositories::github_source::execution(&self.db, release, artifact)
-                .await?
-        {
+        release_intents::require_replayable(&self.db, artifact).await?;
+        if let Some(bound) = github_source::execution(&self.db, release, artifact).await? {
             anyhow::ensure!(
                 env == bound.deployment.environment,
                 "wrong GitHub deployment environment"
@@ -168,86 +167,14 @@ impl ArtifactStagingRegistry {
                 true,
             ));
         }
-        let (project, receipt) =
-            forest_persistence::native_route::execution_receipt(&self.db, release, artifact)
-                .await?;
-        let Some(receipt) = receipt else {
-            let files = self.get_files_for_release(&artifact, project, env).await?;
-            return Ok((files, false));
-        };
-        let route = self.routes.execution_route(artifact, env, &receipt)?;
-        if route.intake().is_some() {
-            return Err(forest_domain::native_route::Refused(
-                "intake cannot use the normal executor",
-            )
-            .into());
-        }
-        let files = self.verified_deployment(artifact, route).await?;
-        let files = files
-            .into_iter()
-            .map(|f| (PathBuf::from(f.file_name), f.content))
-            .collect();
-        Ok((files, true))
-    }
-
-    pub(crate) async fn intake_route(
-        &self,
-        release: uuid::Uuid,
-        artifact: uuid::Uuid,
-        env: &str,
-    ) -> anyhow::Result<&forest_domain::native_route::Route> {
-        let (_, receipt) =
-            forest_persistence::native_route::execution_receipt(&self.db, release, artifact)
-                .await?;
-        let receipt = receipt.context("missing intake receipt")?;
-        Ok(self.routes.execution_route(artifact, env, &receipt)?)
-    }
-
-    /// The intake copy fence compares storage bytes irrespective of file names.
-    /// Keep the route and reader approvals on raw hashes, but freeze the canonical
-    /// wire hash for that comparison, including when a copy renames the ZIP.
-    pub(crate) async fn verified_copy_pins(
-        &self,
-        artifact: uuid::Uuid,
-        route: &forest_domain::native_route::Route,
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        use sha2::{Digest, Sha256};
-
-        let files = self.verified_deployment(artifact, route).await?;
-        let mut pins = Vec::new();
-        if route.intake().is_some() {
-            for file in files {
-                if let Some(name) = forest_manifest::native_asset::deployment_zip(&file.file_name) {
-                    pins.push((name.into(), format!("{:x}", Sha256::digest(&file.content))));
-                }
-            }
-        }
-        Ok(pins)
-    }
-
-    pub(crate) async fn verified_deployment(
-        &self,
-        artifact: uuid::Uuid,
-        route: &forest_domain::native_route::Route,
-    ) -> anyhow::Result<Vec<ArtifactFileEntry>> {
-        let files = self
-            .read_artifact_files(&artifact, Some("deployment"), true)
-            .await?;
-        route.verify_files(files.iter().map(|f| {
-            (
-                f.file_name.as_str(),
-                f.env.as_str(),
-                f.destination.as_str(),
-                f.content.as_str(),
-            )
-        }))?;
-        Ok(files)
+        release_intents::ordinary_execution_branch(&self.db, release, artifact).await?;
+        let files = self.get_files_for_release(&artifact, env).await?;
+        Ok((files, false))
     }
 
     pub async fn get_files_for_release(
         &self,
         id: &uuid::Uuid,
-        project: uuid::Uuid,
         env: &str,
     ) -> anyhow::Result<Vec<(PathBuf, String)>> {
         let rec = sqlx::query!("SELECT artifact_id FROM artifacts WHERE id = $1", id)
@@ -255,12 +182,6 @@ impl ArtifactStagingRegistry {
             .await
             .context("get artifact id")?;
         let artifact_id = rec.artifact_id;
-        let scope = forest_persistence::native_route::require_unconsumed(
-            &self.db,
-            artifact_id,
-            Some(project),
-        )
-        .await?;
 
         let recs = sqlx::query!(
             "SELECT file_name, env, destination
@@ -280,20 +201,6 @@ impl ArtifactStagingRegistry {
             {
                 result.push((PathBuf::from(r.file_name), content));
             }
-        }
-        if let Some(org) = scope {
-            use sha2::{Digest, Sha256};
-            let hashes: Vec<_> = result
-                .iter()
-                .map(|(_, content)| format!("{:x}", Sha256::digest(content)))
-                .collect();
-            forest_persistence::native_route::reject_intake_copy(
-                &self.db,
-                &org,
-                artifact_id,
-                Some(&hashes),
-            )
-            .await?;
         }
         Ok(result)
     }
@@ -370,9 +277,7 @@ impl ArtifactStagingRegistry {
                 .file_content(&staging_id, &r.env, &r.destination, &r.file_name)
                 .await;
             let content = if require_content {
-                content.ok_or(forest_domain::native_route::Refused(
-                    "missing deployment bytes",
-                ))?
+                content.ok_or(ReleaseRefused("missing deployment bytes"))?
             } else {
                 content.unwrap_or_default()
             };
@@ -389,9 +294,6 @@ impl ArtifactStagingRegistry {
     }
 
     pub async fn commit_staging(&self, id: &StagingArtifactID) -> anyhow::Result<ArtifactID> {
-        // Refuse re-publication before touching file attribution. An alias
-        // created before or concurrently with intake is fenced at admission.
-        forest_persistence::native_route::require_unconsumed(&self.db, *id.id(), None).await?;
         if let Err(e) = self.reattribute_deployment_files(id).await {
             return Err(e.context("attribute this artifact's deployment files"));
         }
@@ -505,7 +407,6 @@ impl ArtifactStagingRegistryState for State {
         ArtifactStagingRegistry {
             db: self.db.clone(),
             object_store: self.object_store.clone(),
-            routes: self.config.native_routes.clone(),
         }
     }
 }

@@ -1,11 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use forest_domain::protected_terraform_state::StateFact;
 use forest_ecs_task::{EcsLifecycle, LocalTask, Timing};
-use forest_features::commands::relay_outbox::{EventTypes, OutboxRelay};
-use forest_infrastructure::ports::mire_append::MireAppend;
 use forest_lifecycle::{Lifecycle, NoLifecycle};
-use forest_persistence::outbox::PgOutbox;
 use notmad::stage;
 
 use crate::{
@@ -226,9 +222,6 @@ impl ServeCommand {
             ),
         )
         .and(IntentCoordinator::new(state));
-        if let Some(collector) = state.protected_state_gc() {
-            at_sigterm = at_sigterm.and(collector);
-        }
         if state.secret_store.is_configured() {
             at_sigterm = at_sigterm.and(crate::secrets::rotator::SecretRotator::new(
                 state.secret_store.clone(),
@@ -277,14 +270,6 @@ impl ServeCommand {
         .and(TempDirCleanup::new(state.temp_cleanup.clone()));
         if let Some(ecs) = ecs {
             after_drain = after_drain.and(ecs);
-        }
-
-        if state.protected_state().is_some() {
-            after_drain = after_drain.and(OutboxRelay::new(
-                PgOutbox::new(state.db.clone()),
-                MireAppend::event_store(state.event_store.clone()),
-                EventTypes::new(StateFact::EVENT_TYPES),
-            ));
         }
 
         staged_shutdown(drain, at_sigterm, after_drain)

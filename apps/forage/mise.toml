@@ -45,7 +45,7 @@ run = "cargo fmt -- --check"
 
 [tasks."docker:build"]
 description = "Build forage-server Docker image"
-run = "docker build --ssh default --build-context forest-plan-summary-src=../forest/crates/forest-plan-summary --build-context forest-hubspot-pr-source-src=../forest/crates/forest-hubspot-pr-source --build-context forest-workspace-src=../forest -t forage/forage-server:dev ."
+run = "docker build --ssh default --build-context forest-plan-summary-src=../forest/crates/forest-plan-summary --build-context forest-workspace-src=../forest -t forage/forage-server:dev ."
 
 [tasks."docker:publish"]
 description = "Build and publish Docker image with tags"
@@ -55,7 +55,6 @@ TIMESTAMP=$(date +%Y%m%d%H%M%S)
 REGISTRY=${CI_REGISTRY:-registry.forage.sh}
 IMAGE=${CI_IMAGE_NAME:-forage/forage-server}
 docker build --ssh default --build-context forest-plan-summary-src=../forest/crates/forest-plan-summary \
-  --build-context forest-hubspot-pr-source-src=../forest/crates/forest-hubspot-pr-source \
   --build-context forest-workspace-src=../forest \
   -t $REGISTRY/$IMAGE:latest \
   -t $REGISTRY/$IMAGE:$COMMIT \

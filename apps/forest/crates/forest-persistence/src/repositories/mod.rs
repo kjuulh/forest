@@ -7,7 +7,6 @@
 pub mod actor_labels;
 pub mod github_pr_observations;
 pub mod github_source;
-pub mod native_preview_lock;
 pub mod org_presets;
 pub mod organisations;
 pub mod policy_scripts;

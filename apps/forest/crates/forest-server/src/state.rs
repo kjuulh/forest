@@ -4,12 +4,10 @@ use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
 mod github_pr_observations;
-mod hubspot_preview_job;
 mod policy_scripts;
 mod projection_settings;
 
 pub use github_pr_observations::GithubPrObservationScope;
-pub use hubspot_preview_job::HubspotPreviewJobState;
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
@@ -65,10 +63,6 @@ pub struct State {
     pub dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
     pub secret_store: crate::secrets::SecretStore,
     pub(crate) projections: crate::observability::projection_freshness::ProjectionRegistry,
-    protected_state:
-        Option<std::sync::Arc<forest_features::commands::write_terraform_state::ProtectedState>>,
-    protected_state_gc:
-        Option<std::sync::Arc<forest_features::commands::write_terraform_state::StateGc>>,
     in_process_disabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     release_drain: std::sync::Arc<std::sync::OnceLock<crate::release_drain::ReleaseDrain>>,
     validation_slots: std::sync::Arc<tokio::sync::Semaphore>,
@@ -81,9 +75,6 @@ pub struct Config {
     pub external_host: String,
     pub terraform_external_host: String,
     pub terraform_operator_host: Option<String>,
-    pub native_routes: forest_domain::native_route::Catalog,
-    pub protected_state_enabled: bool,
-    pub protected_state_gc_enabled: bool,
     pub password_secret_key: String,
     pub access_token_secret_key: Vec<u8>,
     pub refresh_token_secret_key: Vec<u8>,
@@ -222,6 +213,18 @@ async fn connect_and_migrate() -> anyhow::Result<PgPool> {
         .connect_with(base)
         .await?;
     sqlx::migrate!("./migrations/").run(&migrator).await?;
+    let (native_work, protected_state) =
+        forest_persistence::repositories::release_intents::native_lane_blockers(&migrator)
+            .await
+            .context("check retired Terraform lane")?;
+    anyhow::ensure!(
+        !native_work,
+        "drain native Terraform release intents and recover preview locks before upgrading Forest"
+    );
+    anyhow::ensure!(
+        !protected_state,
+        "recover protected Terraform state with the old Forest server before upgrading"
+    );
     EventStore::new(migrator.clone())
         .migrate()
         .await
@@ -235,34 +238,6 @@ async fn connect_and_migrate() -> anyhow::Result<PgPool> {
 }
 
 impl State {
-    pub fn with_protected_state(
-        mut self,
-        service: forest_features::commands::write_terraform_state::ProtectedState,
-        collector: Option<forest_features::commands::write_terraform_state::StateGc>,
-    ) -> Self {
-        self.protected_state = Some(std::sync::Arc::new(service));
-        self.protected_state_gc = collector.map(std::sync::Arc::new);
-        self
-    }
-
-    pub(crate) fn protected_state(
-        &self,
-    ) -> Option<&forest_features::commands::write_terraform_state::ProtectedState> {
-        self.protected_state
-            .as_deref()
-            .filter(|_| self.config.protected_state_enabled)
-    }
-
-    pub(crate) fn protected_state_gc(
-        &self,
-    ) -> Option<forest_features::commands::write_terraform_state::StateGc> {
-        self.protected_state()?;
-        self.protected_state_gc
-            .as_deref()
-            .filter(|_| self.config.protected_state_gc_enabled)
-            .cloned()
-    }
-
     pub(crate) fn set_in_process_disabled(&self, disabled: bool) {
         self.in_process_disabled
             .store(disabled, std::sync::atomic::Ordering::SeqCst);
@@ -326,8 +301,6 @@ impl State {
             dns_resolver,
             secret_store,
             projections: Default::default(),
-            protected_state: None,
-            protected_state_gc: None,
             in_process_disabled: Default::default(),
             release_drain: Default::default(),
             validation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -376,8 +349,6 @@ impl State {
             dns_resolver,
             secret_store,
             projections: Default::default(),
-            protected_state: None,
-            protected_state_gc: None,
             in_process_disabled: Default::default(),
             release_drain: Default::default(),
             validation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -397,12 +368,9 @@ pub(crate) mod tests {
             external_host: "http://localhost:0".into(),
             terraform_external_host: "http://localhost:0".into(),
             terraform_operator_host: None,
-            native_routes: Default::default(),
             password_secret_key: "test-password-secret-key-32chars".into(),
             access_token_secret_key: b"test-access-token-secret-key-32b".to_vec(),
             terraform_state_signing_key: None,
-            protected_state_enabled: false,
-            protected_state_gc_enabled: false,
             terraform_stale_lock_after:
                 crate::destinations::terraform_locks::DEFAULT_STALE_LOCK_AFTER,
             replica_gone_after: crate::replicas::DEFAULT_GONE_AFTER,

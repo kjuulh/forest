@@ -140,20 +140,7 @@ struct DispatchTarget {
     destination: forest_models::Destination,
     branch: Option<String>,
     retry: Option<i32>,
-    preview: Option<forest_domain::pr_preview::PullRequestPreview>,
-}
-
-// Both readers and proposals rely on a local job lease and an operator-mounted catalog.
-fn single_local_attempt(dest: &forest_models::Destination, project: Uuid) -> bool {
-    dest.metadata
-        .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
-        || forest_domain::native_route::bootstrap::protected_project(project)
-}
-
-fn local_only(dest: &forest_models::Destination, project: Uuid) -> bool {
-    dest.metadata
-        .contains_key(forest_infrastructure::ports::terraform::NORMAL_MODULE_MIRROR_KEY)
-        || single_local_attempt(dest, project)
+    preview: bool,
 }
 
 impl SchedulerInner {
@@ -187,21 +174,14 @@ impl SchedulerInner {
             .destination_registry
             .get(&release.destination_id)
             .await?;
-        if let Some(dest) = &target
-            && let Err(error) = secret_refs::validate_preview(dest)
-        {
-            self.reject_queued(release.release_id, error.to_string())
-                .await?;
-            return Ok(None);
-        }
-        let branch = match self
+        let (branch, preview) = match self
             .release_registry
-            .dispatch_branch(release, target.as_ref())
+            .dispatch_authority(release, target.as_ref())
             .await
         {
-            Ok(branch) => branch,
+            Ok(authority) => authority,
             Err(error) => {
-                let reason = error.downcast::<forest_domain::native_route::Refused>()?;
+                let reason = error.downcast::<forest_domain::direct_route::ReleaseRefused>()?;
                 self.reject_queued(release.release_id, reason.to_string())
                     .await?;
                 return Ok(None);
@@ -220,36 +200,10 @@ impl SchedulerInner {
             ReleaseJobsMode::On => self.release_jobs.retry_attempt(release.release_id).await?,
             ReleaseJobsMode::Off => None,
         };
-        let preview = match forest_persistence::repositories::pr_preview::release_preview_metadata(
-            &self.release_event_store.db,
-            release.release_intent_id,
-            release.artifact_id,
-            release.project_id,
-        )
-        .await?
-        {
-            Some((_, metadata)) => {
-                forest_domain::pr_preview::PullRequestPreview::from_metadata(&metadata)
-                    .map_err(anyhow::Error::msg)?
-            }
-            None => None,
-        };
-        if preview.is_some() && release.mode != "plan" {
+        if preview && (self.release_jobs_mode != ReleaseJobsMode::On || self.disable_in_process) {
             self.reject_queued(
                 release.release_id,
-                "pull request previews only run a plan".into(),
-            )
-            .await?;
-            return Ok(None);
-        }
-        if (single_local_attempt(&destination, release.project_id) || preview.is_some())
-            && (retry.is_some()
-                || self.release_jobs_mode != ReleaseJobsMode::On
-                || self.disable_in_process)
-        {
-            self.reject_queued(
-                release.release_id,
-                "local operation requires one leased local attempt".into(),
+                "pull request previews require a leased local plan".into(),
             )
             .await?;
             return Ok(None);
@@ -345,7 +299,7 @@ impl SchedulerInner {
             return Ok(());
         }
 
-        let collapse = if retry.is_some() || preview.is_some() {
+        let collapse = if retry.is_some() || preview {
             Ok((crate::services::supersede::Verdict::Proceed, Vec::new()))
         } else {
             crate::services::supersede::collapse_queue_with_superseded(
@@ -436,7 +390,7 @@ impl SchedulerInner {
         }
 
         if retry.is_none()
-            && preview.is_none()
+            && !preview
             && crate::services::plan_guard::waits_for_outstanding_plan(
                 &self.release_event_store.db,
                 &self.event_store,
@@ -479,10 +433,13 @@ impl SchedulerInner {
             }
         };
 
-        // Remote assignments do not carry the local reader's admission and lease checks.
-        if preview.is_none()
+        // Previews require a local lease; phase credentials and module mirrors
+        // are also configured only for the in-process executor.
+        if !preview
             && !secret_refs::has_phase_credentials(&dest.metadata)
-            && !local_only(&dest, release_state.project_id)
+            && !dest
+                .metadata
+                .contains_key(forest_infrastructure::ports::terraform::NORMAL_MODULE_MIRROR_KEY)
             && let Some((runner_id, work_sender)) =
                 self.runner_manager.try_assign(&dest_index).await
         {
@@ -736,31 +693,20 @@ impl SchedulerInner {
                     "Terraform phase credentials require a saved plan from this release"
                 );
             }
-            let credentials = if let Some(preview) = preview.as_ref().filter(|p| !p.configured()) {
-                secret_refs::resolve_hubspot_preview(
-                    &self.secret_store,
-                    &mut dest,
-                    &release_item.project,
-                    preview,
-                    &purpose,
-                )
-                .await
-            } else {
-                secret_refs::resolve_for_phase(
-                    &self.secret_store,
-                    &mut dest,
-                    Some(&release_item.project),
-                    &purpose,
-                    if preview.is_some() {
-                        TerraformPhase::Preview
-                    } else if is_plan_mode || reconcile {
-                        TerraformPhase::Plan
-                    } else {
-                        TerraformPhase::Apply
-                    },
-                )
-                .await
-            }?;
+            let credentials = secret_refs::resolve_for_phase(
+                &self.secret_store,
+                &mut dest,
+                Some(&release_item.project),
+                &purpose,
+                if preview {
+                    TerraformPhase::Preview
+                } else if is_plan_mode || reconcile {
+                    TerraformPhase::Plan
+                } else {
+                    TerraformPhase::Apply
+                },
+            )
+            .await?;
             Ok::<_, anyhow::Error>((credentials, reconcile))
         }
         .await;
@@ -962,50 +908,46 @@ impl SchedulerInner {
         let work = release_jobs::with_job(Some(current), async {
             let (resolved, reconcile) = resolved?;
             secret_refs::log_used(&logger, &resolved);
-            resolved.scope(async {
-            if dest
-                .metadata
-                .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
-            {
-                anyhow::ensure!(is_plan_mode, "intake requires plan mode");
-                return dest_svc.intake(&release_item, &dest).await.map(Some);
-            }
-            if is_plan_mode {
-                if !dest_svc.supports_plan() {
-                    dest_svc.prepare(&logger, &release_item, &dest).await?;
-                }
-                let plan_output = dest_svc.plan(&logger, &release_item, &dest).await?;
-                if let Some(output) = plan_output {
-                    let output = logger.mask(&output);
-                    self.release_jobs
-                        .write_plan_output(&job, release_id, &output)
-                        .await?;
-                }
-            } else {
-                if reconcile {
-                    verify_interrupted_apply(dest_svc, &logger, &release_item, &dest).await?;
-                } else {
-                    dest_svc.prepare(&logger, &release_item, &dest).await?;
-                    dest_svc.release(&logger, &release_item, &dest).await?;
-                }
+            resolved
+                .scope(async {
+                    if is_plan_mode {
+                        if !dest_svc.supports_plan() {
+                            dest_svc.prepare(&logger, &release_item, &dest).await?;
+                        }
+                        let plan_output = dest_svc.plan(&logger, &release_item, &dest).await?;
+                        if let Some(output) = plan_output {
+                            let output = logger.mask(&output);
+                            self.release_jobs
+                                .write_plan_output(&job, release_id, &output)
+                                .await?;
+                        }
+                    } else {
+                        if reconcile {
+                            verify_interrupted_apply(dest_svc, &logger, &release_item, &dest)
+                                .await?;
+                        } else {
+                            dest_svc.prepare(&logger, &release_item, &dest).await?;
+                            dest_svc.release(&logger, &release_item, &dest).await?;
+                        }
 
-                if let Err(e) = crate::services::release_health::seed_pending(
-                    &self.release_event_store.db,
-                    &self.nats,
-                    release_item.release_intent_id,
-                    release_item.id,
-                    &dest.name,
-                    &dest.environment,
-                    &dest.organisation,
-                    &release_item.project,
-                )
+                        if let Err(e) = crate::services::release_health::seed_pending(
+                            &self.release_event_store.db,
+                            &self.nats,
+                            release_item.release_intent_id,
+                            release_item.id,
+                            &dest.name,
+                            &dest.environment,
+                            &dest.organisation,
+                            &release_item.project,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%release_id, error = %e, "failed to seed health observation");
+                        }
+                    }
+                    Ok(())
+                })
                 .await
-                {
-                    tracing::warn!(%release_id, error = %e, "failed to seed health observation");
-                }
-            }
-            Ok(None)
-            }).await
         });
         let result = self.drain.run_release_stoppable(work, stop).await;
 
@@ -1030,7 +972,7 @@ impl SchedulerInner {
         &self,
         job: &JobScope,
         keeper: LeaseKeeper,
-        result: anyhow::Result<Option<crate::destinations::terraformv1::Intake>>,
+        result: anyhow::Result<()>,
         capped: bool,
         release_item: &ReleaseItem,
         logger: &DestinationLogger,
@@ -1073,21 +1015,6 @@ impl SchedulerInner {
             return Ok(());
         }
 
-        let result = match result {
-            Ok(Some(intake)) if !capped => {
-                match self.release_jobs.complete_intake(job, intake).await {
-                    Ok(Completion::Released) => {
-                        self.notify_outcome(release_item, ReleaseStatus::Succeeded, None)
-                            .await;
-                        return Ok(());
-                    }
-                    Ok(_) => return Ok(()),
-                    Err(error) => Err(error),
-                }
-            }
-            Ok(Some(_)) => Err(anyhow::anyhow!("intake exceeded the run cap")),
-            other => other.map(|_| ()),
-        };
         let (outcome, error) = match &result {
             Ok(()) => (Outcome::Succeeded, None),
             Err(e) if capped => (

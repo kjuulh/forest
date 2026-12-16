@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, net::SocketAddr, process::Stdio, sync::Arc};
+use std::{net::SocketAddr, process::Stdio, sync::Arc};
 
 use anyhow::Context;
 use axum::{
@@ -8,15 +8,13 @@ use axum::{
     routing::post,
 };
 use axum::{response::IntoResponse, routing::get};
-use forest_domain::native_route::{Route, bootstrap};
 use forest_domain::pr_preview::PullRequestPreview;
 use forest_domain::terraform_output_values::OutputValues;
 use forest_domain::terraform_state::{Operation, Scope};
 use forest_features::sagas::pr_preview_plan::PreviewReport;
-use forest_infrastructure::ports::terraform::reader::proposal::{Phase, Run as ProposalRun};
 use forest_infrastructure::ports::terraform::{
     CATALOG, NORMAL_MODULE_CATALOG, NORMAL_MODULE_MIRROR_KEY, OpenTofu, PROFILE_KEY,
-    approved_plan_with_modules, read_plan_with_modules, reader, stage_normal_modules,
+    approved_plan_with_modules, read_plan_with_modules, stage_normal_modules,
 };
 use forest_models::Destination;
 
@@ -58,8 +56,7 @@ mod proposed {
             if !enabled(destination) {
                 return Ok(false);
             }
-            // Destination metadata is not authority to bypass the bootstrap worker.
-            // Only a trusted admission froze this destination on the plan stage.
+            // Only trusted admission freezes this destination on the release.
             let bound = forest_persistence::repositories::github_source::execution(
                 &self.tf_state.db,
                 release.id,
@@ -203,8 +200,6 @@ mod proposed {
                             failure("execution_failed", "proposed Terraform plan failed")
                         }
                     })?;
-                // Without the owner's opt-in the display is empty: never publish
-                // arbitrary provider output from a proposed root.
                 let summary = self.preview_report(destination, &plan, &display)?;
                 for line in summary.resources.lines() {
                     logger.log_stdout(line);
@@ -578,62 +573,16 @@ pub struct TerraformStateStore {
     pub external_url: String,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("protected Terraform state is held")]
-struct ProtectedStateHeld;
-
-#[derive(Debug, thiserror::Error)]
-#[error("bootstrap proposal state head changed")]
-struct ProposalHeadChanged;
-
-async fn require_legacy(db: impl sqlx::PgExecutor<'_>, state_id: &str) -> anyhow::Result<()> {
-    legacy_result(
-        forest_persistence::terraform_state::legacy_locator_available(db, state_id)
-            .await
-            .context("check protected Terraform state binding")?,
-        (),
-    )
-}
-
-fn legacy_result<T>(allowed: bool, result: T) -> anyhow::Result<T> {
-    if !allowed {
-        return Err(ProtectedStateHeld.into());
-    }
-    Ok(result)
-}
-
-type LockColumns = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    chrono::DateTime<chrono::Utc>,
-);
-
 impl TerraformStateStore {
     pub async fn get(&self, project_id: &str) -> anyhow::Result<Option<String>> {
         tracing::debug!(project_id, "get state");
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
-                SELECT fence.allowed AS "allowed!", v.content AS "content?"
-                FROM fence
-                LEFT JOIN LATERAL (
-                    SELECT content FROM terraform_states
-                    WHERE fence.allowed AND state_id = $1
-                    ORDER BY id DESC LIMIT 1
-                ) v ON TRUE
-            "#,
-            project_id,
+        sqlx::query_scalar(
+            "SELECT content FROM terraform_states WHERE state_id = $1 ORDER BY id DESC LIMIT 1",
         )
-        .fetch_one(&self.db)
+        .bind(project_id)
+        .fetch_optional(&self.db)
         .await
-        .context("read terraform state")?;
-        legacy_result(row.allowed, row.content)
+        .context("read terraform state")
     }
 
     pub async fn add(
@@ -647,23 +596,13 @@ impl TerraformStateStore {
         if let Some(job) = job_scope(principal) {
             job.check(&mut tx).await?;
         }
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
-                SELECT fence.allowed AS "allowed!", l.lock_id AS "lock_id?"
-                FROM fence
-                LEFT JOIN LATERAL (
-                    SELECT lock_id FROM terraform_state_locks
-                    WHERE fence.allowed AND state_id = $1 AND operation <> 'native-preview'
-                    FOR SHARE
-                ) l ON TRUE
-            "#,
-            project_id,
+        let lock: Option<String> = sqlx::query_scalar(
+            "SELECT lock_id FROM terraform_state_locks WHERE state_id = $1 FOR SHARE",
         )
-        .fetch_one(&mut *tx)
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
         .await
         .context("read terraform state lock")?;
-        let lock = legacy_result(row.allowed, row.lock_id)?;
         if lock.as_deref() != Some(lock_id) {
             anyhow::bail!("lock id doesn't match the currently held lock for project");
         }
@@ -707,69 +646,53 @@ impl TerraformStateStore {
         .await
         .context("claim legacy terraform state id")?;
 
-        let binding = sqlx::query!(
-            r#"SELECT destination, bound_at,
-                      CASE WHEN destination = $2 THEN terraform_legacy_locator_available($1)
-                           ELSE TRUE END AS "allowed!"
-               FROM terraform_state_bindings WHERE state_id = $1"#,
-            legacy,
-            destination.name,
+        let (owner, bound_at): (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+            "SELECT destination, bound_at FROM terraform_state_bindings WHERE state_id = $1",
         )
+        .bind(&legacy)
         .fetch_one(&self.db)
         .await
         .context("read legacy terraform state binding")?;
 
-        if binding.destination == destination.name {
-            return legacy_result(binding.allowed, legacy);
+        if owner == destination.name {
+            return Ok(legacy);
         }
 
         let project_uuid: uuid::Uuid = project_id
             .parse()
             .context("terraform state: project id is not a uuid")?;
-        let scoped =
-            Self::destination_state_id(&destination.environment, project_id, &destination.name);
-        let scope = sqlx::query!(
-            r#"
-                WITH history AS (
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM release_states rs
-                        JOIN destinations d ON d.id = rs.destination_id
-                        WHERE rs.project_id = $1
-                          AND d.organisation = $2
-                          AND d.name = $3
-                          AND rs.completed_at IS NOT NULL
-                          AND rs.completed_at < $4
-                    ) AS shared
-                )
-                SELECT shared AS "shared!",
-                       CASE WHEN shared THEN TRUE
-                            ELSE terraform_legacy_locator_available($5) END AS "allowed!"
-                FROM history
-            "#,
-            project_uuid,
-            destination.organisation,
-            destination.name,
-            binding.bound_at,
-            scoped,
+        let shared: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM release_states rs
+                 JOIN destinations d ON d.id = rs.destination_id
+                 WHERE rs.project_id = $1 AND d.organisation = $2 AND d.name = $3
+                   AND rs.completed_at < $4
+             )",
         )
+        .bind(project_uuid)
+        .bind(&destination.organisation)
+        .bind(&destination.name)
+        .bind(bound_at)
         .fetch_one(&self.db)
         .await
         .context("check for releases under the shared state id")?;
 
-        if scope.shared {
+        if shared {
             anyhow::bail!(
                 "destination '{}' released this project into environment '{}' while its terraform \
-                 state was shared under '{legacy}', which now belongs to destination '{}'. A fresh \
+                 state was shared under '{legacy}', which now belongs to destination '{owner}'. A fresh \
                  state here would plan to re-create what already exists (understory-io/forest#285). \
                  Move this destination's resources into their own state by hand first.",
                 destination.name,
                 destination.environment,
-                binding.destination,
             );
         }
 
-        legacy_result(scope.allowed, scoped)
+        Ok(Self::destination_state_id(
+            &destination.environment,
+            project_id,
+            &destination.name,
+        ))
     }
 
     pub async fn lookup_state_id(
@@ -851,15 +774,11 @@ impl TerraformStateStore {
     }
 
     async fn exists(&self, state_id: &str) -> anyhow::Result<bool> {
-        sqlx::query_scalar!(
-            r#"
-                SELECT CASE WHEN terraform_legacy_locator_available($1)
-                            THEN EXISTS (SELECT 1 FROM terraform_states WHERE state_id = $1)
-                              OR EXISTS (SELECT 1 FROM terraform_state_locks WHERE state_id = $1)
-                            ELSE TRUE END AS "exists!"
-            "#,
-            state_id,
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM terraform_states WHERE state_id = $1)
+                 OR EXISTS (SELECT 1 FROM terraform_state_locks WHERE state_id = $1)",
         )
+        .bind(state_id)
         .fetch_one(&self.db)
         .await
         .context("check for terraform state")
@@ -870,41 +789,16 @@ impl TerraformStateStore {
         state_id: &str,
         version: i64,
     ) -> anyhow::Result<Option<(i64, chrono::DateTime<chrono::Utc>, String)>> {
-        Self::version_in(&mut *self.db.acquire().await?, state_id, version).await
-    }
-
-    async fn version_in(
-        conn: &mut sqlx::PgConnection,
-        state_id: &str,
-        version: i64,
-    ) -> anyhow::Result<Option<(i64, chrono::DateTime<chrono::Utc>, String)>> {
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
-                SELECT fence.allowed AS "allowed!", v.id AS "id?", v.created_at AS "created_at?",
-                       v.content AS "content?"
-                FROM fence
-                LEFT JOIN LATERAL (
-                    SELECT id, created_at, content
-                    FROM terraform_states
-                    WHERE fence.allowed AND state_id = $1 AND ($2::BIGINT = 0 OR id = $2)
-                    ORDER BY id DESC
-                    LIMIT 1
-                ) v ON TRUE
-            "#,
-            state_id,
-            version,
+        sqlx::query_as(
+            "SELECT id, created_at, content FROM terraform_states
+             WHERE state_id = $1 AND ($2::BIGINT = 0 OR id = $2)
+             ORDER BY id DESC LIMIT 1",
         )
-        .fetch_one(conn)
+        .bind(state_id)
+        .bind(version)
+        .fetch_optional(&self.db)
         .await
-        .context("read terraform state version")?;
-        legacy_result(
-            row.allowed,
-            row.id
-                .zip(row.created_at)
-                .zip(row.content)
-                .map(|((id, created_at), content)| (id, created_at, content)),
-        )
+        .context("read terraform state version")
     }
 
     pub async fn versions(
@@ -912,33 +806,15 @@ impl TerraformStateStore {
         state_id: &str,
         limit: i64,
     ) -> anyhow::Result<Vec<(i64, chrono::DateTime<chrono::Utc>, i64)>> {
-        let rows = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
-                SELECT fence.allowed AS "allowed!", v.id AS "id?", v.created_at AS "created_at?", v.size
-                FROM fence
-                LEFT JOIN LATERAL (
-                    SELECT id, created_at, octet_length(content)::BIGINT AS size
-                    FROM terraform_states
-                    WHERE fence.allowed AND state_id = $1
-                    ORDER BY id DESC
-                    LIMIT $2
-                ) v ON TRUE
-                ORDER BY v.id DESC
-            "#,
-            state_id,
-            limit,
+        sqlx::query_as(
+            "SELECT id, created_at, octet_length(content)::BIGINT AS size
+             FROM terraform_states WHERE state_id = $1 ORDER BY id DESC LIMIT $2",
         )
+        .bind(state_id)
+        .bind(limit)
         .fetch_all(&self.db)
         .await
-        .context("list terraform state versions")?;
-        if rows.first().is_some_and(|r| !r.allowed) {
-            return Err(ProtectedStateHeld.into());
-        }
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| Some((r.id?, r.created_at?, r.size?)))
-            .collect())
+        .context("list terraform state versions")
     }
 
     pub fn legacy_state_id(environment: &str, project_id: &str) -> String {
@@ -1041,65 +917,19 @@ impl TerraformStateStore {
     }
 
     pub async fn current_lock(&self, state_id: &str) -> anyhow::Result<Option<StateLock>> {
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
-                SELECT fence.allowed AS "allowed!",
-                       CASE WHEN l.state_id IS NOT NULL THEN ROW(
-                           l.state_id, l.lock_id, l.operation, l.who, l.info, l.tf_version,
-                           l.tf_created, l.path, l.acquired_at
-                       ) END AS "lock?: LockColumns",
-                       l.principal AS "principal?", l.release_id AS "release_id?", l.replica AS "replica?"
-                FROM fence
-                LEFT JOIN terraform_state_locks l ON fence.allowed AND l.state_id = $1
-            "#,
-            state_id,
+        sqlx::query_as(
+            "SELECT state_id, lock_id, operation, who, info, tf_version, tf_created, path,
+                    principal, release_id, replica, acquired_at
+             FROM terraform_state_locks WHERE state_id = $1",
         )
-        .fetch_one(&self.db)
+        .bind(state_id)
+        .fetch_optional(&self.db)
         .await
-        .context("read terraform state lock")?;
-        legacy_result(
-            row.allowed,
-            row.lock.map(
-                |(
-                    state_id,
-                    lock_id,
-                    operation,
-                    who,
-                    info,
-                    tf_version,
-                    tf_created,
-                    path,
-                    acquired_at,
-                )| StateLock {
-                    state_id,
-                    lock_id,
-                    operation,
-                    who,
-                    info,
-                    tf_version,
-                    tf_created,
-                    path,
-                    principal: row.principal,
-                    release_id: row.release_id,
-                    replica: row.replica,
-                    acquired_at,
-                },
-            ),
-        )
+        .context("read terraform state lock")
     }
 
     pub async fn force_unlock(&self, state_id: &str) -> anyhow::Result<Option<String>> {
-        let removed = self.remove_lock(state_id, None).await?;
-        if removed.is_none()
-            && self
-                .current_lock(state_id)
-                .await?
-                .is_some_and(|lock| lock.operation == INTAKE_OPERATION)
-        {
-            return Err(IntakeHeld.into());
-        }
-        Ok(removed)
+        self.remove_lock(state_id, None).await
     }
 
     async fn remove_lock(
@@ -1107,26 +937,16 @@ impl TerraformStateStore {
         state_id: &str,
         lock_id: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed),
-                removed AS (
-                    DELETE FROM terraform_state_locks
-                    USING fence
-                    WHERE fence.allowed AND state_id = $1 AND ($2::TEXT IS NULL OR lock_id = $2)
-                      AND operation <> 'native-preview'
-                    RETURNING lock_id
-                )
-                SELECT fence.allowed AS "allowed!", removed.lock_id AS "lock_id?"
-                FROM fence LEFT JOIN removed ON TRUE
-            "#,
-            state_id,
-            lock_id,
+        sqlx::query_scalar(
+            "DELETE FROM terraform_state_locks
+             WHERE state_id = $1 AND ($2::TEXT IS NULL OR lock_id = $2)
+             RETURNING lock_id",
         )
-        .fetch_one(&self.db)
+        .bind(state_id)
+        .bind(lock_id)
+        .fetch_optional(&self.db)
         .await
-        .context("remove terraform state lock")?;
-        legacy_result(row.allowed, row.lock_id)
+        .context("remove terraform state lock")
     }
 
     pub async fn release_locks_held_by(
@@ -1136,7 +956,6 @@ impl TerraformStateStore {
         let released = sqlx::query_as::<_, (String, String)>(
             "DELETE FROM terraform_state_locks
              WHERE release_id = $1 AND principal LIKE 'release:%' AND replica = $2
-               AND terraform_legacy_locator_available(state_id)
              RETURNING state_id, lock_id",
         )
         .bind(release_id)
@@ -1264,79 +1083,43 @@ impl TerraformStateStore {
     }
 
     async fn get_lock(&self, project_id: &str) -> anyhow::Result<Option<String>> {
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
-                SELECT fence.allowed AS "allowed!", l.lock_id AS "lock_id?"
-                FROM fence
-                LEFT JOIN terraform_state_locks l ON fence.allowed AND l.state_id = $1
-            "#,
-            project_id,
-        )
-        .fetch_one(&self.db)
-        .await
-        .context("read terraform state lock id")?;
-        legacy_result(row.allowed, row.lock_id)
+        sqlx::query_scalar("SELECT lock_id FROM terraform_state_locks WHERE state_id = $1")
+            .bind(project_id)
+            .fetch_optional(&self.db)
+            .await
+            .context("read terraform state lock id")
     }
 
     async fn attempt_lock(
         &self,
-        project_id: String,
-        info: &LockInfo,
-        verified: &Verified,
-    ) -> anyhow::Result<LockState> {
-        let mut tx = self.db.begin().await.context("begin lock tx")?;
-        let outcome = Self::lock_in(&mut tx, &project_id, info, verified).await?;
-        tx.commit().await.context("commit lock tx")?;
-        Ok(outcome)
-    }
-
-    async fn lock_in(
-        tx: &mut sqlx::PgConnection,
         project_id: &str,
         info: &LockInfo,
         verified: &Verified,
     ) -> anyhow::Result<LockState> {
+        let mut tx = self.db.begin().await.context("begin lock tx")?;
         let principal = verified.principal.as_str();
         let lock_id = info.id.as_str();
         let holder = Holder::parse(Some(principal));
         let release_id = holder.release_id();
         let replica = holder.replica().map(str::to_string);
         if let Some(job) = job_scope(principal) {
-            let authority = if info.operation == INTAKE_OPERATION || verified.head.is_some() {
-                job.check_leased(tx).await
-            } else {
-                job.check(tx).await
-            };
-            match authority {
+            match job.check(&mut tx).await {
                 Ok(()) => {}
                 Err(e) if release_jobs::is_fenced(&e) => return Ok(LockState::Fenced),
                 Err(e) => return Err(e),
             }
-        } else if verified.head.is_some() {
-            return Ok(LockState::Fenced);
         }
 
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed)
-                SELECT fence.allowed AS "allowed!", l.matches AS "matches?"
-                FROM fence
-                LEFT JOIN LATERAL (
-                    SELECT lock_id = $2 AND ($3::TEXT IS NULL OR principal IS NOT DISTINCT FROM $3) AS matches
-                    FROM terraform_state_locks
-                    WHERE fence.allowed AND state_id = $1
-                    FOR UPDATE
-                ) l ON TRUE
-            "#,
-            project_id,
-            lock_id,
-            verified.scope.required_owner(principal),
+        let existing: Option<bool> = sqlx::query_scalar(
+            "SELECT lock_id = $2 AND ($3::TEXT IS NULL OR principal IS NOT DISTINCT FROM $3)
+             FROM terraform_state_locks WHERE state_id = $1 FOR UPDATE",
         )
-        .fetch_one(&mut *tx)
+        .bind(project_id)
+        .bind(lock_id)
+        .bind(verified.scope.required_owner(principal))
+        .fetch_optional(&mut *tx)
         .await
         .context("select state lock for update")?;
-        let existing = legacy_result(row.allowed, row.matches)?;
 
         let outcome = match existing {
             Some(true) => LockState::Held,
@@ -1369,130 +1152,13 @@ impl TerraformStateStore {
             }
         };
 
-        if let (LockState::Held, Some(head)) = (&outcome, &verified.head) {
-            // A new READ COMMITTED statement sees the latest write after
-            // acquiring the lock, including writes done while the child started.
-            let matches: Option<bool> = sqlx::query_scalar(
-                "SELECT id=$2 AND encode(sha256(convert_to(content, 'UTF8')), 'hex')=$3
-                 FROM terraform_states WHERE state_id=$1 ORDER BY id DESC LIMIT 1",
-            )
-            .bind(project_id)
-            .bind(head.version)
-            .bind(&head.sha256)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if matches != Some(true) {
-                // Return an error, not a conflict outcome: roll back the insert.
-                return Err(ProposalHeadChanged.into());
-            }
-        }
-        if info.operation == INTAKE_OPERATION {
-            let job = job_scope(principal).context("intake needs a release job")?;
-            Intake::check_deadline(tx, &job).await?;
-        }
+        tx.commit().await.context("commit lock tx")?;
         Ok(outcome)
-    }
-
-    // Operator uploads do not bind locators. Only an explicitly project-owned
-    // route may make that first claim, under its preview lock. Never reassign
-    // a locator or infer ownership from a matching environment name.
-    async fn bind_seed(
-        conn: &mut sqlx::PgConnection,
-        intake: &Intake,
-        stage: impl FnOnce(&str, &str) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let (version, _, snapshot) = Self::version_in(conn, &intake.state_id, 0)
-            .await?
-            .context("missing preview seed")?;
-        anyhow::ensure!(version == intake.version, "intake state version changed");
-        // scope_for_execution deliberately strips routing metadata. Use the
-        // release's actual destination row and hold its owner through commit.
-        sqlx::query(
-            "INSERT INTO terraform_state_bindings(state_id,organisation,destination)
-             SELECT $1,d.organisation,d.name FROM release_states r
-             JOIN destinations d ON d.id=r.destination_id
-             WHERE r.release_id=$2 AND d.organisation=$3 AND d.name=$4
-               AND d.environment || '.' || r.project_id::text = $1
-               AND d.metadata->>'forest_release_project_id'=r.project_id::text
-               AND d.type_organisation='forest' AND d.type_name='terraform' AND d.type_version=1
-             FOR SHARE OF r,d
-             ON CONFLICT(state_id) DO NOTHING",
-        )
-        .bind(&intake.state_id)
-        .bind(intake.release)
-        .bind(&intake.organisation)
-        .bind(&intake.destination)
-        .execute(&mut *conn)
-        .await?;
-        Self::require_plaintext(
-            conn,
-            &intake.state_id,
-            &intake.organisation,
-            &intake.destination,
-        )
-        .await?;
-        stage(&intake.state_id, &snapshot)
-    }
-
-    // Subsequent checks must never recreate a missing binding.
-    async fn require_plaintext(
-        conn: &mut sqlx::PgConnection,
-        state_id: &str,
-        organisation: &str,
-        destination: &str,
-    ) -> anyhow::Result<()> {
-        require_legacy(&mut *conn, state_id).await?;
-        sqlx::query(
-            "SELECT 1 FROM terraform_state_bindings
-             WHERE state_id=$1 AND organisation=$2 AND destination=$3 FOR SHARE",
-        )
-        .bind(state_id)
-        .bind(organisation)
-        .bind(destination)
-        .fetch_optional(&mut *conn)
-        .await?
-        .context("missing plaintext pilot binding")?;
-        Ok(())
-    }
-
-    // Same lock as the ordinary backend. A missing lock is *not* success for an
-    // intake: the exact owner must still protect the original version.
-    async fn check_intake_lock(
-        conn: &mut sqlx::PgConnection,
-        job: &JobScope,
-        intake: &Intake,
-    ) -> anyhow::Result<()> {
-        Self::require_plaintext(
-            conn,
-            &intake.state_id,
-            &intake.organisation,
-            &intake.destination,
-        )
-        .await?;
-        sqlx::query_scalar::<_, String>(
-            "SELECT lock_id FROM terraform_state_locks
-             WHERE state_id=$1 AND lock_id=$2 AND principal=$3 AND operation='native-preview'
-             FOR SHARE NOWAIT",
-        )
-        .bind(&intake.state_id)
-        .bind(&intake.lock_id)
-        .bind(job.principal())
-        .fetch_optional(&mut *conn)
-        .await?
-        .context("intake no longer owns the state lock")?;
-        let head: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM terraform_states WHERE state_id=$1 ORDER BY id DESC LIMIT 1",
-        )
-        .bind(&intake.state_id)
-        .fetch_optional(conn)
-        .await?;
-        anyhow::ensure!(head == Some(intake.version), "intake state version changed");
-        Ok(())
     }
 
     async fn attempt_unlock(
         &self,
-        project_id: String,
+        project_id: &str,
         lock_id: &str,
         verified: &Verified,
     ) -> anyhow::Result<UnlockState> {
@@ -1506,28 +1172,19 @@ impl TerraformStateStore {
             }
         }
 
-        let row = sqlx::query!(
-            r#"
-                WITH fence AS MATERIALIZED (SELECT terraform_legacy_locator_available($1) AS allowed),
-                removed AS (
-                    DELETE FROM terraform_state_locks
-                    USING fence
-                    WHERE fence.allowed AND state_id = $1 AND lock_id = $2
-                      AND operation <> 'native-preview'
-                      AND ($3::TEXT IS NULL OR principal = $3)
-                    RETURNING 1
-                )
-                SELECT fence.allowed AS "allowed!", EXISTS (SELECT 1 FROM removed) AS "deleted!"
-                FROM fence
-            "#,
-            project_id,
-            lock_id,
-            verified.scope.required_owner(principal),
+        let deleted = sqlx::query(
+            "DELETE FROM terraform_state_locks
+             WHERE state_id = $1 AND lock_id = $2
+               AND ($3::TEXT IS NULL OR principal = $3)",
         )
-        .fetch_one(&mut *tx)
+        .bind(project_id)
+        .bind(lock_id)
+        .bind(verified.scope.required_owner(principal))
+        .execute(&mut *tx)
         .await
-        .context("delete state lock")?;
-        let deleted = legacy_result(row.allowed, row.deleted)?;
+        .context("delete state lock")?
+        .rows_affected()
+            != 0;
 
         let held_by_other = !deleted
             && sqlx::query_scalar!(
@@ -1683,38 +1340,15 @@ impl TerraformV1Server {
         Ok(verified)
     }
 
-    async fn protected_request<'a>(
-        state: &'a State,
-        state_id: &str,
-    ) -> Result<Option<forest_features::commands::write_terraform_state::StateRequest<'a>>, ApiError>
-    {
-        let Some(service) = state.protected_state() else {
-            return Ok(None);
-        };
-        service
-            .resolve(state_id)
-            .await
-            .map_err(|error| ApiError::Protected(error.into()))
-    }
-
     async fn get_state(
         AState(state): AState<State>,
         Path(state_id): Path<String>,
         headers: http::HeaderMap,
     ) -> Result<axum::response::Response, ApiError> {
-        if let Some(request) = Self::protected_request(&state, &state_id).await? {
-            return request
-                .http_get(&headers)
-                .await
-                .map_err(ApiError::Protected);
-        }
         Self::authorise(&state, &state_id, &headers, Operation::Get)?;
 
         let content = match state.terraform_state_store().get(&state_id).await {
             Ok(content) => content,
-            Err(error) if error.is::<ProtectedStateHeld>() => {
-                return Err(ApiError::protected_held());
-            }
             Err(_) => {
                 tracing::info!(state_id, "failed to request state");
                 return Err(ApiError::BadRequest);
@@ -1734,17 +1368,11 @@ impl TerraformV1Server {
         Path(state_id): Path<String>,
         request: Request,
     ) -> Result<axum::response::Response, ApiError> {
-        if let Some(protected) = Self::protected_request(&state, &state_id).await? {
-            return protected
-                .http_post(request)
-                .await
-                .map_err(ApiError::Protected);
-        }
         let Query(req) = match Query::<LockRequest>::try_from_uri(request.uri()) {
             Ok(query) => query,
             Err(error) => return Ok(error.into_response()),
         };
-        let (body, headers) = match legacy_body::<String>(request).await {
+        let (body, headers) = match extract_body::<String>(request).await {
             Ok(extracted) => extracted,
             Err(response) => return Ok(response),
         };
@@ -1755,9 +1383,6 @@ impl TerraformV1Server {
             .add(&state_id, &req.lock_id, &body, &verified.principal)
             .await
         {
-            if e.is::<ProtectedStateHeld>() {
-                return Err(ApiError::protected_held());
-            }
             if release_jobs::is_fenced(&e) {
                 tracing::warn!(state_id, principal = %verified.principal, "terraform state write refused: {e}");
                 return Err(ApiError::Conflict);
@@ -1774,28 +1399,13 @@ impl TerraformV1Server {
         Path(state_id): Path<String>,
         request: Request,
     ) -> Result<axum::response::Response, ApiError> {
-        if let Some(protected) = Self::protected_request(&state, &state_id).await? {
-            return protected
-                .http_lock(request)
-                .await
-                .map_err(ApiError::Protected);
-        }
-        let (body, headers) = match legacy_body::<Bytes>(request).await {
+        let (body, headers) = match extract_body::<Bytes>(request).await {
             Ok(extracted) => extracted,
             Err(response) => return Ok(response),
         };
-        Self::legacy_lock(&state, state_id, &headers, &body).await
-    }
-
-    async fn legacy_lock(
-        state: &State,
-        state_id: String,
-        headers: &http::HeaderMap,
-        body: &[u8],
-    ) -> Result<axum::response::Response, ApiError> {
-        let verified = Self::authorise(state, &state_id, headers, Operation::Lock)?;
-        let info: LockInfo = serde_json::from_slice(body).map_err(|_| ApiError::BadRequest)?;
-        if info.id.is_empty() || info.operation == INTAKE_OPERATION {
+        let verified = Self::authorise(&state, &state_id, &headers, Operation::Lock)?;
+        let info: LockInfo = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+        if info.id.is_empty() {
             return Err(ApiError::BadRequest);
         }
         tracing::info!(
@@ -1808,12 +1418,8 @@ impl TerraformV1Server {
         );
 
         let store = state.terraform_state_store();
-        let lock = match store.attempt_lock(state_id.clone(), &info, &verified).await {
+        let lock = match store.attempt_lock(&state_id, &info, &verified).await {
             Ok(lock) => lock,
-            Err(error) if error.is::<ProtectedStateHeld>() => {
-                return Err(ApiError::protected_held());
-            }
-            Err(error) if error.is::<ProposalHeadChanged>() => return Err(ApiError::Locked),
             Err(e) => {
                 tracing::warn!("failed to lock state: {e:#}");
                 return Err(ApiError::InternalServerError);
@@ -1857,13 +1463,7 @@ impl TerraformV1Server {
         Path(state_id): Path<String>,
         request: Request,
     ) -> Result<axum::response::Response, ApiError> {
-        if let Some(protected) = Self::protected_request(&state, &state_id).await? {
-            return protected
-                .http_unlock(request)
-                .await
-                .map_err(ApiError::Protected);
-        }
-        let (body, headers) = match legacy_body::<Bytes>(request).await {
+        let (body, headers) = match extract_body::<Bytes>(request).await {
             Ok(extracted) => extracted,
             Err(response) => return Ok(response),
         };
@@ -1873,13 +1473,10 @@ impl TerraformV1Server {
 
         let lock = match state
             .terraform_state_store()
-            .attempt_unlock(state_id, &req.lock_id, &verified)
+            .attempt_unlock(&state_id, &req.lock_id, &verified)
             .await
         {
             Ok(lock) => lock,
-            Err(error) if error.is::<ProtectedStateHeld>() => {
-                return Err(ApiError::protected_held());
-            }
             Err(_) => {
                 tracing::warn!("failed to unlock state");
                 return Err(ApiError::InternalServerError);
@@ -1895,7 +1492,7 @@ impl TerraformV1Server {
     }
 }
 
-async fn legacy_body<T: FromRequest<()>>(
+async fn extract_body<T: FromRequest<()>>(
     request: Request,
 ) -> Result<(T, http::HeaderMap), axum::response::Response> {
     let (mut parts, body) = request.into_parts();
@@ -1918,8 +1515,6 @@ impl LockRequest {
     }
 }
 
-struct StatePath {}
-
 pub enum ApiError {
     BadRequest,
     NotFound,
@@ -1928,21 +1523,11 @@ pub enum ApiError {
     Forbidden,
     Conflict,
     Locked,
-    Protected(forest_features::commands::write_terraform_state::http::HttpStateError),
-}
-
-impl ApiError {
-    fn protected_held() -> Self {
-        Self::Protected(
-            forest_features::commands::write_terraform_state::http::HttpStateError::Held,
-        )
-    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         match self {
-            ApiError::Protected(error) => return error.into_response(),
             ApiError::BadRequest => (StatusCode::BAD_REQUEST, "invalid request"),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "found no plan"),
             ApiError::InternalServerError => {
@@ -2001,419 +1586,6 @@ impl TerraformV1ServerState for State {
     }
 }
 
-const INTAKE_OPERATION: &str = "native-preview";
-
-#[derive(Debug, thiserror::Error)]
-#[error("intake_teardown_pending: fence the worker and confirm cleanup before recovery")]
-pub(crate) struct IntakeHeld;
-
-/// Only the local, fenced intake job constructs this. No state or plan bytes.
-pub struct Intake {
-    state_id: String,
-    lock_id: String,
-    version: i64,
-    organisation: String,
-    destination: String,
-    release: uuid::Uuid,
-    git_sha: String,
-    policy_sha256: String,
-    cleared_until: chrono::DateTime<chrono::Utc>,
-    grants: Vec<reader::Grant>,
-    pub(crate) report: String,
-}
-
-impl Intake {
-    pub(crate) async fn check(
-        &self,
-        conn: &mut sqlx::PgConnection,
-        job: &JobScope,
-    ) -> anyhow::Result<()> {
-        let admitted_until =
-            crate::services::release_registry::check_live_intake(conn, self.release).await?;
-        anyhow::ensure!(
-            self.cleared_until <= admitted_until,
-            "intake clearance shortened"
-        );
-        self.check_authority(conn, job).await?;
-        crate::secrets::check_reader_grants(conn, &self.organisation, &self.grants).await?;
-        anyhow::ensure!(
-            self.cleared_until > chrono::Utc::now(),
-            "intake clearance expired"
-        );
-        Self::check_deadline(conn, job).await
-    }
-
-    // Only the owner returning a completed comparison can discharge this lock.
-    // A disconnected DB session, an aborted future or watchdog expiry cannot
-    // establish that the job group and its private files are gone.
-    pub(crate) async fn release_after_teardown(
-        self,
-        conn: &mut sqlx::PgConnection,
-        job: &JobScope,
-    ) -> anyhow::Result<()> {
-        let released = sqlx::query(
-            "DELETE FROM terraform_state_locks
-             WHERE state_id=$1 AND lock_id=$2 AND principal=$3 AND operation='native-preview'
-               AND terraform_legacy_locator_available(state_id)",
-        )
-        .bind(self.state_id)
-        .bind(self.lock_id)
-        .bind(job.principal())
-        .execute(conn)
-        .await?;
-        anyhow::ensure!(released.rows_affected() == 1, "intake lost its state lock");
-        Ok(())
-    }
-
-    async fn check_authority(
-        &self,
-        conn: &mut sqlx::PgConnection,
-        job: &JobScope,
-    ) -> anyhow::Result<()> {
-        // The job row is already locked. Check the live intent and the approved
-        // annotation, not a branch label supplied by the child.
-        let current: Option<uuid::Uuid> = sqlx::query_scalar(
-            "SELECT r.release_id FROM release_states r
-             JOIN release_intents i ON i.id=r.release_intent_id AND i.artifact=r.artifact_id
-             JOIN annotations a ON a.id=i.annotation_id AND a.artifact_id=i.artifact
-             JOIN release_jobs j ON j.release_state_id=r.release_id
-             WHERE r.release_id=$1 AND i.status='ACTIVE' AND r.mode='plan'
-               AND r.status IN ('RUNNING','SUCCEEDED') AND j.id=$2 AND j.fence=$3 AND j.attempt=1
-               AND i.stages->r.stage_id->>'native_intake'=$4 AND a.ref->>'commit_sha'=$5
-               AND NOT EXISTS (SELECT 1 FROM annotations a2 WHERE a2.artifact_id=i.artifact AND a2.id<>a.id)
-             FOR SHARE OF r,i,a"
-        ).bind(self.release).bind(&job.job_id).bind(job.fence).bind(&self.policy_sha256)
-            .bind(&self.git_sha).fetch_optional(&mut *conn).await?;
-        anyhow::ensure!(current.is_some(), "intake authority changed");
-        TerraformStateStore::check_intake_lock(conn, job, self).await
-    }
-
-    async fn fence<'a>(
-        &self,
-        db: &'a PgPool,
-        job: &JobScope,
-    ) -> anyhow::Result<sqlx::Transaction<'a, sqlx::Postgres>> {
-        let mut tx = db.begin().await?;
-        job.check_leased(&mut tx).await?;
-        self.check(&mut tx, job).await?;
-        Ok(tx)
-    }
-
-    async fn check_deadline(conn: &mut sqlx::PgConnection, job: &JobScope) -> anyhow::Result<()> {
-        let live: bool = sqlx::query_scalar(
-            "SELECT leased_until > clock_timestamp() FROM release_jobs WHERE id=$1",
-        )
-        .bind(&job.job_id)
-        .fetch_one(conn)
-        .await?;
-        anyhow::ensure!(live, "intake lease expired");
-        Ok(())
-    }
-}
-
-// Leave enough lease for the next probe, a database timeout and teardown.
-// A long plan can span many renewals, but may never run on an assumed renewal.
-async fn check_child_lease(conn: &mut sqlx::PgConnection, job: &JobScope) -> anyhow::Result<()> {
-    use release_jobs::{HEARTBEAT_EVERY, HEARTBEAT_TIMEOUT, KILL_MARGIN};
-    let remaining = HEARTBEAT_EVERY + HEARTBEAT_TIMEOUT + KILL_MARGIN;
-    let check = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM release_jobs WHERE id=$1 AND fence=$2
-         AND state='claimed' AND attempt=1
-         AND leased_until > clock_timestamp() + make_interval(secs => $3))",
-    )
-    .bind(&job.job_id)
-    .bind(job.fence)
-    .bind(remaining.as_secs_f64())
-    .fetch_one(conn);
-    anyhow::ensure!(
-        tokio::time::timeout(HEARTBEAT_TIMEOUT, check).await??,
-        "intake child lost its lease"
-    );
-    Ok(())
-}
-
-async fn run_intake_child(
-    pin: &mut sqlx::PgConnection,
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-    job: &JobScope,
-    cleared_until: chrono::DateTime<chrono::Utc>,
-    mut command: tokio::process::Command,
-) -> anyhow::Result<Vec<u8>> {
-    check_child_lease(&mut tx, job).await?;
-    crate::release_drain::ensure_not_interrupted()?;
-    let deadline = child_deadline(cleared_until)?;
-    let mut child = command.kill_on_drop(true).spawn()?;
-    drop(command);
-    let commit_by = deadline.min(tokio::time::Instant::now() + release_jobs::HEARTBEAT_TIMEOUT);
-    if let Err(error) = tokio::time::timeout_at(commit_by, tx.commit())
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result.map_err(Into::into))
-    {
-        child.kill().await?;
-        return Err(error);
-    }
-    wait_for_intake_child(pin, job, deadline, &mut child).await
-}
-
-fn child_deadline(until: chrono::DateTime<chrono::Utc>) -> anyhow::Result<tokio::time::Instant> {
-    let now = tokio::time::Instant::now();
-    let remaining = until - chrono::Utc::now();
-    anyhow::ensure!(
-        remaining > chrono::Duration::zero(),
-        "intake clearance expired"
-    );
-    Ok(now + remaining.to_std()?)
-}
-
-async fn wait_for_intake_child(
-    pin: &mut sqlx::PgConnection,
-    job: &JobScope,
-    deadline: tokio::time::Instant,
-    child: &mut tokio::process::Child,
-) -> anyhow::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let mut stdout = child.stdout.take();
-    let mut output = Vec::new();
-    let result = tokio::select! {
-        biased;
-        _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("intake clearance expired")),
-        lost = async {
-            loop {
-                check_child_lease(pin, job).await?;
-                tokio::time::sleep(release_jobs::HEARTBEAT_EVERY).await;
-            }
-        } => lost,
-        done = async {
-            let read = async {
-                if let Some(stdout) = &mut stdout {
-                    stdout.read_to_end(&mut output).await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let (status, ()) = tokio::try_join!(crate::release_drain::wait_interruptible(child), read)?;
-            anyhow::ensure!(status.success(), "intake command failed");
-            Ok(())
-        } => done,
-    };
-    if let Err(error) = result {
-        if child.id().is_some() {
-            child.kill().await?;
-        }
-        return Err(error);
-    }
-    Ok(output)
-}
-
-struct ProposalJob<'a> {
-    server: &'a TerraformV1Destination,
-    route: &'a Route,
-    release: &'a ReleaseItem,
-    job: JobScope,
-    state_id: String,
-    run: ProposalRun<'a>,
-    report: Option<String>,
-}
-
-fn proposal_report(saved: &[SavedPlan], run: &ProposalRun<'_>) -> String {
-    use std::fmt::Write as _;
-    let contract = run.contract;
-    let summary = match run.root {
-        bootstrap::Root::Aws => {
-            "AWS targeted plan. Update aws_backup_global_settings.cross_account in place; cross-account backup remains enabled."
-        }
-        bootstrap::Root::IamCore => {
-            "IAM Core targeted plan. Create 7 inline policies and replace 7 ViewOnlyAccess attachments with ReadOnlyAccess (create before delete)."
-        }
-    };
-    let mut report = format!(
-        "{summary} No other changes. State version: {}.\nSaved plan SHA-256: {}\n",
-        contract.state_version,
-        saved_plans_digest(saved),
-    );
-    for (address, policy) in &contract.inline_policy_contracts {
-        let _ = writeln!(
-            report,
-            "{address}: {} ({})",
-            policy.role, policy.policy_sha256
-        );
-    }
-    report
-}
-
-fn check_apply_window(
-    expires: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        expires - now >= chrono::Duration::minutes(30),
-        "insufficient time to start bootstrap apply"
-    );
-    Ok(())
-}
-
-impl ProposalJob<'_> {
-    async fn fence(&self) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
-        let mut tx = self.server.tf_state.db.begin().await?;
-        crate::services::release_registry::ReleaseRegistry::check_proposal(
-            &mut tx,
-            self.route,
-            self.release,
-            &self.job,
-            self.run.phase.mode(),
-            self.report.as_deref(),
-        )
-        .await?;
-        TerraformStateStore::require_plaintext(
-            &mut tx,
-            &self.state_id,
-            &self.route.organisation,
-            &self.route.destination,
-        )
-        .await?;
-        crate::secrets::check_reader_grants(
-            &mut tx,
-            &self.route.organisation,
-            std::slice::from_ref(&self.run.grant),
-        )
-        .await?;
-        Ok(tx)
-    }
-
-    async fn child(
-        &self,
-        mut cmd: tokio::process::Command,
-        scope: Option<Scope>,
-    ) -> anyhow::Result<Vec<u8>> {
-        let mut tx = self.fence().await?;
-        let expires = self.run.contract.expires_at.parse()?;
-        if let Some(scope) = scope {
-            let state = &self.server.tf_state;
-            let password = state.key.issue_pinned(
-                &self.state_id,
-                scope,
-                &self.job.principal(),
-                self.run.contract.state_version,
-                &self.run.contract.state_sha256,
-            );
-            proposal_backend(&mut cmd, state, &self.state_id, password);
-        }
-        if scope == Some(Scope::ReadWrite) {
-            // Expiry gates admission, not a running mutating process. The
-            // scheduler's existing drain/lease-loss signal interrupts OpenTofu
-            // gracefully so it can write state and unlock before teardown.
-            check_child_lease(&mut tx, &self.job).await?;
-            crate::release_drain::ensure_not_interrupted()?;
-            check_apply_window(expires, chrono::Utc::now())?;
-            let mut child = cmd.spawn()?;
-            drop(cmd);
-            let fence = tx.commit().await;
-            let status = crate::release_drain::wait_interruptible(&mut child).await?;
-            fence?;
-            anyhow::ensure!(
-                status.success(),
-                "bootstrap apply failed; reconcile before retry"
-            );
-            return Ok(Vec::new());
-        }
-        let mut pin = self.server.tf_state.db.acquire().await?;
-        run_intake_child(&mut pin, tx, &self.job, expires, cmd).await
-    }
-
-    async fn action(&self) -> anyhow::Result<()> {
-        let mut cmd = self.run.action()?;
-        self.fence().await?.commit().await?;
-        let scope = match self.run.phase {
-            Phase::Plan => Scope::Plan,
-            Phase::Apply => {
-                check_apply_window(self.run.contract.expires_at.parse()?, chrono::Utc::now())?;
-                release_jobs::apply_starting().await?;
-                Scope::ReadWrite
-            }
-        };
-        let purpose = format!(
-            "native-proposal:{}:{}",
-            self.run.phase.mode(),
-            self.job.principal()
-        );
-        let grant = &self.run.grant;
-        let secret = self
-            .server
-            .secrets
-            .resolve_reader(&self.route.organisation, &purpose, grant)
-            .await?;
-        grant.inject(&mut cmd, &secret.value)?;
-        drop(secret);
-        self.child(cmd, Some(scope)).await?;
-        Ok(())
-    }
-
-    async fn inspect(&self) -> anyhow::Result<serde_json::Value> {
-        let output = self.child(self.run.show(), None).await?;
-        let plan = serde_json::from_slice(&output)
-            .map_err(|_| anyhow::anyhow!("invalid proposal plan JSON"))?;
-        self.run.contract.check_plan(self.run.root, &plan)?;
-        Ok(plan)
-    }
-
-    async fn execute(mut self) -> anyhow::Result<String> {
-        let (intent, destination) = (self.release.release_intent_id, self.release.destination_id);
-        let plans = &self.server.plans;
-        let mut saved = plans.load(intent, destination).await?;
-        if self.run.phase == Phase::Apply {
-            let [plan] = saved.as_slice() else {
-                anyhow::bail!("requires exactly one saved plan")
-            };
-            anyhow::ensure!(
-                plan.has_changes && plan.work_dir == ".",
-                "invalid proposal root"
-            );
-            self.report = Some(proposal_report(&saved, &self.run));
-            self.run.restore(&plan.plan, plan.lock_file.as_deref())?;
-        } else {
-            anyhow::ensure!(saved.is_empty(), "proposal already planned");
-        }
-        self.child(self.run.init(), Some(Scope::Plan)).await?;
-        if self.run.phase == Phase::Apply {
-            self.inspect().await?;
-            self.run.verify_approved_bytes(&saved[0].plan).await?;
-            self.action().await?;
-            self.run.close()?;
-            plans
-                .discard_fenced(intent, destination, Some(&self.job))
-                .await?;
-            return Ok(String::new());
-        }
-
-        self.action().await?;
-        let (bytes, lock) = self.run.saved().await?;
-        let plan = self.inspect().await?;
-        self.run.verify_approved_bytes(&bytes).await?;
-        saved.push(SavedPlan {
-            work_dir: ".".into(),
-            plan: bytes,
-            lock_file: Some(lock),
-            has_changes: true,
-        });
-        let report = proposal_report(&saved, &self.run);
-        self.fence().await?.commit().await?;
-        self.run.close()?;
-        self.server
-            .release_policies
-            .record_plan(
-                self.release.id,
-                forest_policy::reduce(&plan)?,
-                1,
-                saved_plans_digest(&saved),
-            )
-            .await?;
-        plans
-            .save_fenced(intent, destination, &saved, Some(&self.job), None)
-            .await?;
-        Ok(report)
-    }
-}
-
 struct PreviewPlanFailure {
     code: &'static str,
     error: anyhow::Error,
@@ -2429,7 +1601,6 @@ impl PreviewPlanFailure {
 }
 
 pub struct TerraformV1Destination {
-    pub(crate) secrets: crate::secrets::SecretStore,
     pub temp: TempDirectories,
     pub artifact_files: ArtifactStagingRegistry,
     pub tf_state: TerraformStateStore,
@@ -2478,14 +1649,6 @@ async fn work_dirs(
     }
 
     legacy_work_dirs(temp_dir, destination).await
-}
-
-fn refuse_preview_execution(destination: &Destination) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !destination.metadata.contains_key(reader::KEY),
-        "native preview destinations allow only a leased plan"
-    );
-    Ok(())
 }
 
 fn ensure_one_root(dirs: &[std::path::PathBuf], destination: &Destination) -> anyhow::Result<()> {
@@ -2916,218 +2079,6 @@ impl TerraformV1Destination {
         }
     }
 
-    async fn proposal(
-        &self,
-        release: &ReleaseItem,
-        destination: &Destination,
-        phase: Phase,
-    ) -> anyhow::Result<String> {
-        let job = release_jobs::current()
-            .context("missing local proposal job")?
-            .job;
-        let route = self
-            .artifact_files
-            .intake_route(release.id, release.artifact, &destination.environment)
-            .await?;
-        anyhow::ensure!(
-            route.proposal().is_some()
-                && route.project_id == release.project_id
-                && route.destination_id == release.destination_id
-                && route.destination == destination.name
-                && route.organisation == destination.organisation
-                && !self.plans.is_destroy_plan(release.id).await?
-                && !self
-                    .plans
-                    .intent_destroys(release.release_intent_id, release.destination_id)
-                    .await?,
-            "no matching proposal for this operation"
-        );
-        let profile = destination
-            .metadata
-            .get(PROFILE_KEY)
-            .context("missing engine binding")?;
-        let files = self.native_files(release, destination, route).await?;
-        let run = ProposalRun::prepare(route, profile, phase, files).await?;
-        let state_id =
-            TerraformStateStore::legacy_state_id(&route.environment, &route.project_id.to_string());
-        ProposalJob {
-            server: self,
-            route,
-            release,
-            job,
-            state_id,
-            run,
-            report: None,
-        }
-        .execute()
-        .await
-    }
-
-    async fn preview(
-        &self,
-        release: &ReleaseItem,
-        destination: &Destination,
-    ) -> anyhow::Result<Intake> {
-        let job = release_jobs::current()
-            .context("preview requires a leased plan job")?
-            .job;
-        anyhow::ensure!(
-            crate::domains::release_job::parse_job_id(&job.job_id)
-                .is_some_and(|(id, attempt)| id == release.id && attempt == 1)
-                && !self.plans.is_destroy_plan(release.id).await?,
-            "preview requires this release's normal plan job"
-        );
-        let route = self
-            .artifact_files
-            .intake_route(release.id, release.artifact, &destination.environment)
-            .await?;
-        let (git_sha, policy_sha256) = route.intake().context("missing intake purpose")?;
-        let mut tx = self.tf_state.db.begin().await?;
-        job.check_leased(&mut tx).await?;
-        let admitted_until =
-            crate::services::release_registry::check_live_intake(&mut tx, release.id).await?;
-        tx.commit().await?;
-        let catalog_until = route.intake_clearance(chrono::Utc::now())?;
-        let files = self.native_files(release, destination, route).await?;
-        let (mut preview, cleared_until) = reader::Preview::prepare(
-            reader::Request {
-                organisation: &destination.organisation,
-                project_id: release.project_id,
-                destination_id: release.destination_id,
-                destination: &destination.name,
-                environment: &destination.environment,
-                artifact: release.artifact,
-                git_sha,
-                policy_sha256,
-                metadata: &destination.metadata,
-            },
-            files,
-            admitted_until.min(catalog_until),
-        )
-        .await?;
-        let state_id = TerraformStateStore::legacy_state_id(
-            &destination.environment,
-            &release.project_id.to_string(),
-        );
-        let owner = Verified {
-            principal: job.principal(),
-            scope: Scope::Plan,
-            // Internal operation, never signed or converted into a bearer.
-            expires_at: 0,
-            head: None,
-        };
-        let lock = LockInfo {
-            id: uuid::Uuid::new_v4().to_string(),
-            operation: INTAKE_OPERATION.into(),
-            ..Default::default()
-        };
-        let mut tx = self.tf_state.db.begin().await?;
-        anyhow::ensure!(
-            matches!(
-                TerraformStateStore::lock_in(&mut tx, &state_id, &lock, &owner).await?,
-                LockState::Held
-            ),
-            "preview could not acquire the state lock"
-        );
-        let mut intake = Intake {
-            version: preview.state_version(),
-            state_id,
-            lock_id: lock.id,
-            organisation: destination.organisation.clone(),
-            destination: destination.name.clone(),
-            release: release.id,
-            git_sha: git_sha.to_owned(),
-            policy_sha256: policy_sha256.to_owned(),
-            cleared_until,
-            grants: std::mem::take(&mut preview.grants),
-            report: String::new(),
-        };
-        TerraformStateStore::bind_seed(&mut tx, &intake, |id, snapshot| {
-            preview.stage_snapshot(id, snapshot)
-        })
-        .await?;
-        // Recheck the live route (including its owner), grants, lease and head
-        // before making either the new binding or the lock visible.
-        intake.check(&mut tx, &job).await?;
-        tx.commit().await?;
-        // From here retain the durable lock on any uncertain exit.
-        self.locked_preview(preview, &job, &mut intake).await?;
-        Ok(intake)
-    }
-
-    async fn native_files(
-        &self,
-        release: &ReleaseItem,
-        destination: &Destination,
-        route: &Route,
-    ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
-        let mut files: Vec<_> = self
-            .artifact_files
-            .verified_deployment(release.artifact, route)
-            .await?
-            .into_iter()
-            .map(|file| (std::path::PathBuf::from(file.file_name), file.content))
-            .collect();
-        let items = crate::services::destination_selector::parse_items(&files)?;
-        let [item] = items.as_slice() else {
-            anyhow::bail!("preview requires one native root")
-        };
-        anyhow::ensure!(
-            item.item.env == destination.environment
-                && item.item.destination == format!("^{}$", destination.name)
-                && item.item.destination_type == "forest/terraform@1",
-            "preview destination mismatch"
-        );
-        for (path, _) in &mut files {
-            *path = path
-                .strip_prefix(&item.root)
-                .context("file outside native root")?
-                .to_owned();
-        }
-        Ok(files)
-    }
-
-    async fn locked_preview(
-        &self,
-        preview: reader::Preview,
-        job: &JobScope,
-        intake: &mut Intake,
-    ) -> anyhow::Result<()> {
-        let db = &self.tf_state.db;
-        let mut pin = db.acquire().await?;
-        let tx = intake.fence(db, job).await?;
-        run_intake_child(&mut pin, tx, job, intake.cleared_until, preview.init()).await?;
-
-        intake.fence(db, job).await?.commit().await?;
-        let mut command = preview.plan()?;
-        let purpose = format!("native-preview:{}", job.principal());
-        for grant in &intake.grants {
-            let secret = self
-                .secrets
-                .resolve_reader(&intake.organisation, &purpose, grant)
-                .await?;
-            grant.inject(&mut command, &secret.value)?;
-        }
-        run_intake_child(
-            &mut pin,
-            intake.fence(db, job).await?,
-            job,
-            intake.cleared_until,
-            command,
-        )
-        .await?;
-        let output = run_intake_child(
-            &mut pin,
-            intake.fence(db, job).await?,
-            job,
-            intake.cleared_until,
-            preview.show()?,
-        )
-        .await?;
-        intake.report = preview.compare(&output)?;
-        Ok(())
-    }
-
     async fn preview_metadata(
         &self,
         release: &ReleaseItem,
@@ -3146,63 +2097,6 @@ impl TerraformV1Destination {
         match PullRequestPreview::from_metadata(&metadata).map_err(anyhow::Error::msg)? {
             Some(preview) => Ok(Some((annotation_id, preview))),
             None => Ok(None),
-        }
-    }
-
-    async fn run_preview_plan(
-        &self,
-        logger: &DestinationLogger,
-        release: &ReleaseItem,
-        destination: &Destination,
-        annotation_id: uuid::Uuid,
-        preview: &PullRequestPreview,
-    ) -> anyhow::Result<()> {
-        preview
-            .validate_route(
-                &destination.organisation,
-                &release.project,
-                &destination.name,
-                &destination.environment,
-            )
-            .map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(
-            !destination
-                .metadata
-                .values()
-                .any(|value| forest_models::SecretReference::is_reference(value)),
-            "preview destination contains an unresolved secret reference"
-        );
-        match self.preview_plan(logger, release, destination).await {
-            Ok(report) => {
-                forest_persistence::repositories::pr_preview::set_preview_plan_ready(
-                    &self.tf_state.db,
-                    annotation_id,
-                    &report.summary_json,
-                    &report.diff_json,
-                )
-                .await?;
-                for line in report.resources.lines() {
-                    logger.log_stdout(line);
-                }
-                self.emit_preview_event(release, destination, preview, "ready")
-                    .await;
-                Ok(())
-            }
-            Err(failure) => {
-                if let Err(e) =
-                    forest_persistence::repositories::pr_preview::set_preview_plan_failed(
-                        &self.tf_state.db,
-                        annotation_id,
-                        failure.code,
-                    )
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to record preview plan failure");
-                }
-                self.emit_preview_event(release, destination, preview, failure.code)
-                    .await;
-                Err(failure.error)
-            }
         }
     }
 
@@ -3230,208 +2124,6 @@ impl TerraformV1Destination {
             .await;
     }
 
-    async fn preview_plan(
-        &self,
-        logger: &DestinationLogger,
-        release: &ReleaseItem,
-        destination: &Destination,
-    ) -> Result<PreviewReport, PreviewPlanFailure> {
-        use forest_persistence::native_route::hubspot_state;
-
-        let current = hubspot_state::read_current_pilot_snapshot(
-            &self.tf_state.db,
-            release.project_id,
-            release.destination_id,
-        )
-        .await
-        .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?
-        .ok_or_else(|| {
-            PreviewPlanFailure::new("unavailable", anyhow::anyhow!("no approved HubSpot state"))
-        })?;
-        self.secrets
-            .check_hubspot_preview_reader()
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
-        let temp = self
-            .temp
-            .create_emphemeral_temp()
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        let base = (*temp).clone();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
-                .await
-                .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        }
-        let result = self
-            .preview_plan_in_temp(
-                logger,
-                release,
-                destination,
-                &base,
-                current.snapshot.as_bytes(),
-                &current.pin,
-            )
-            .await;
-        let cleanup = tokio::fs::remove_dir_all(&base).await;
-        drop(temp);
-        if let Err(e) = cleanup
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(PreviewPlanFailure::new("unavailable", e));
-        }
-        result
-    }
-
-    async fn preview_plan_in_temp(
-        &self,
-        logger: &DestinationLogger,
-        release: &ReleaseItem,
-        destination: &Destination,
-        base: &std::path::Path,
-        state: &[u8],
-        pin: &forest_persistence::native_route::hubspot_state::Pin,
-    ) -> Result<PreviewReport, PreviewPlanFailure> {
-        use forest_infrastructure::ports::terraform::reader::hubspot;
-        use forest_persistence::native_route::hubspot_state;
-
-        let (files, _) = self
-            .artifact_files
-            .execution_deployment(release.id, release.artifact, &destination.environment)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        let items = crate::services::destination_selector::parse_items(&files)
-            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        let [parsed] = items.as_slice() else {
-            return Err(PreviewPlanFailure::new(
-                "unavailable",
-                anyhow::anyhow!("preview requires one native root"),
-            ));
-        };
-        let destination_type = destination.destination_type.qualified();
-        if parsed.item.env != destination.environment
-            || !forest_domain::direct_route::selects(
-                &parsed.item,
-                &destination.name,
-                &destination_type,
-            )
-        {
-            return Err(PreviewPlanFailure::new(
-                "unavailable",
-                anyhow::anyhow!("preview destination mismatch"),
-            ));
-        }
-        let mut root_files: BTreeMap<&'static str, String> = BTreeMap::new();
-        let mut config_seen = false;
-        for (path, content) in &files {
-            let relative = path.strip_prefix(&parsed.root).map_err(|_| {
-                PreviewPlanFailure::new("unavailable", anyhow::anyhow!("file outside preview root"))
-            })?;
-            let name = relative.to_str().ok_or_else(|| {
-                PreviewPlanFailure::new("unavailable", anyhow::anyhow!("non-UTF-8 preview path"))
-            })?;
-            if name == "forest/config.json" {
-                config_seen = true;
-                continue;
-            }
-            let Some(known) = hubspot::ROOT_FILES.iter().find(|known| **known == name) else {
-                return Err(PreviewPlanFailure::new(
-                    "unavailable",
-                    anyhow::anyhow!("unexpected preview deployment file"),
-                ));
-            };
-            if content.len() > hubspot::MAX_FILE_BYTES
-                || root_files.insert(*known, content.clone()).is_some()
-            {
-                return Err(PreviewPlanFailure::new(
-                    "unavailable",
-                    anyhow::anyhow!("invalid preview deployment file"),
-                ));
-            }
-        }
-        if !config_seen || root_files.len() != hubspot::ROOT_FILES.len() {
-            return Err(PreviewPlanFailure::new(
-                "unavailable",
-                anyhow::anyhow!("incomplete preview deployment root"),
-            ));
-        }
-        let work = base.join("work");
-        hubspot::stage_plan_root(&work, &root_files)
-            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
-        let state_path = base.join("terraform.tfstate");
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&state_path)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        file.write_all(state)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        file.flush()
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        drop(file);
-
-        for name in ["home", "tmp", "cache", "config", "data"] {
-            let dir = base.join(name);
-            tokio::fs::create_dir(&dir)
-                .await
-                .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        }
-        let mut env = self
-            .validation_env(release, destination)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
-        env.scratch = Some(base.to_path_buf());
-        init(logger, destination, &work, &env)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("execution_failed", e))?;
-        let args = [
-            "plan",
-            "-input=false",
-            "-detailed-exitcode",
-            "-lock=false",
-            "-out",
-            PLAN_FILE,
-        ];
-        let (code, display) = run_command_status(logger, destination, &work, &env, &args)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("execution_failed", e))?;
-        match code {
-            0 | 2 => {}
-            other => {
-                return Err(PreviewPlanFailure::new(
-                    "execution_failed",
-                    anyhow::anyhow!("terraform plan failed: {other}"),
-                ));
-            }
-        }
-        let plan_json = show_plan(destination, &work, &env)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("execution_failed", e))?;
-        let current = hubspot_state::is_pilot_current(&self.tf_state.db, pin)
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
-        if !current {
-            return Err(PreviewPlanFailure::new(
-                "stale",
-                anyhow::anyhow!("HubSpot state changed during the preview plan"),
-            ));
-        }
-        self.secrets
-            .check_hubspot_preview_reader()
-            .await
-            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
-        self.preview_report(destination, &plan_json, &display)
-    }
-
     fn preview_report(
         &self,
         destination: &Destination,
@@ -3453,6 +2145,7 @@ impl TerraformV1Destination {
         logger: &DestinationLogger,
         release: &ReleaseItem,
         destination: &Destination,
+        github: bool,
     ) -> anyhow::Result<String> {
         let destroy = self.plans.is_destroy_plan(release.id).await?;
         let mut env = self
@@ -3470,16 +2163,9 @@ impl TerraformV1Destination {
         )
         .await?;
 
-        // Only the private pilot permits resource attributes on a PR. Read
-        // the saved plan even on exit 0; never infer counts from log text.
-        use forest_domain::pr_preview as pilot;
-        let pilot = !proposed::enabled(destination)
-            && destination.organisation == pilot::ORGANISATION
-            && release.project == pilot::PROJECT
-            && destination.environment == pilot::ENVIRONMENT
-            && destination.name == pilot::DESTINATION;
-        let excerpt = pilot || publishes_plan_excerpt(destination);
-        let counted = excerpt || proposed::enabled(destination);
+        // Count from the saved plan even on exit 0. Resource details are opt-in.
+        let excerpt = publishes_plan_excerpt(destination);
+        let counted = github || excerpt;
         let shown = if counted && let [dir] = staged.dirs.as_slice() {
             tokio::time::timeout(POLICY_SHOW_TIMEOUT, show_plan(destination, dir, &env))
                 .await
@@ -4727,20 +3413,6 @@ fn http_backend_protocol(cmd: &mut tokio::process::Command) {
         .env("TF_HTTP_USERNAME", "forest-terraform-v1");
 }
 
-fn proposal_backend(
-    cmd: &mut tokio::process::Command,
-    state: &TerraformStateStore,
-    state_id: &str,
-    password: String,
-) {
-    let (base, lock, unlock) = state.addresses(state_id);
-    http_backend_protocol(cmd);
-    cmd.env("TF_HTTP_ADDRESS", base)
-        .env("TF_HTTP_LOCK_ADDRESS", lock)
-        .env("TF_HTTP_UNLOCK_ADDRESS", unlock)
-        .env("TF_HTTP_PASSWORD", password);
-}
-
 async fn command(
     destination: &Destination,
     path: &std::path::Path,
@@ -4824,8 +3496,7 @@ async fn command(
             && k != NORMAL_MODULE_MIRROR_KEY
             && (!split
                 || (!crate::secret_refs::phase_metadata_key(k)
-                    && k != "forest_github_source"
-                    && !k.starts_with("forest_native_")))
+                    && k != forest_domain::github_source::CONFIG))
         {
             cmd.env(format!("TF_VAR_{k}"), v);
         }
@@ -5094,7 +3765,6 @@ impl DestinationEdge for TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<()> {
-        refuse_preview_execution(destination)?;
         crate::secret_refs::require_phase(
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Apply,
@@ -5115,10 +3785,6 @@ impl DestinationEdge for TerraformV1Destination {
             !github && !crate::secret_refs::has_phase_credentials(&destination.metadata),
             "missing approved Terraform plan"
         );
-        anyhow::ensure!(
-            !bootstrap::protected_project(release.project_id),
-            "missing approved bootstrap plan"
-        );
         self.refuse_without_approved_plan(release).await?;
 
         self.run_unplanned(logger, release, destination, Mode::Prepare)
@@ -5134,7 +3800,6 @@ impl DestinationEdge for TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<()> {
-        refuse_preview_execution(destination)?;
         crate::secret_refs::require_phase(
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Apply,
@@ -5142,10 +3807,6 @@ impl DestinationEdge for TerraformV1Destination {
         let github = self.github_execution(release, destination).await?;
         if github {
             self.refuse_proposed_apply(release).await?;
-        }
-        if !github && bootstrap::protected_project(release.project_id) {
-            self.proposal(release, destination, Phase::Apply).await?;
-            return Ok(());
         }
         let (intent, dest) = (release.release_intent_id, release.destination_id);
         let saved = self.plans.load(intent, dest).await?;
@@ -5192,7 +3853,6 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<Option<usize>> {
         let (intent, dest) = (release.release_intent_id, release.destination_id);
-        refuse_preview_execution(destination)?;
         crate::secret_refs::require_phase(
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Plan,
@@ -5200,10 +3860,6 @@ impl DestinationEdge for TerraformV1Destination {
         if self.github_execution(release, destination).await? {
             self.refuse_proposed_apply(release).await?;
         }
-        anyhow::ensure!(
-            !bootstrap::protected_project(release.project_id),
-            "interrupted bootstrap apply requires reconciliation"
-        );
         let destroy = self.plans.intent_destroys(intent, dest).await?;
         let env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
@@ -5233,7 +3889,6 @@ impl DestinationEdge for TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<ValidationReport> {
-        refuse_preview_execution(destination)?;
         self.validate_roots(logger, release, destination).await
     }
 
@@ -5243,43 +3898,27 @@ impl DestinationEdge for TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Option<String>> {
-        refuse_preview_execution(destination)?;
         crate::secret_refs::require_phase(
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Plan,
         )?;
         let github = self.github_execution(release, destination).await?;
         if let Some((annotation_id, preview)) = self.preview_metadata(release).await? {
-            if github {
-                return self
-                    .run_proposed_plan(logger, release, destination, annotation_id, &preview)
-                    .await
-                    .map(Some);
-            }
-            self.run_preview_plan(logger, release, destination, annotation_id, &preview)
-                .await?;
-            return Ok(None);
-        }
-        if !github && bootstrap::protected_project(release.project_id) {
+            anyhow::ensure!(
+                github,
+                "a proposed Terraform plan requires an admitted GitHub release"
+            );
             return self
-                .proposal(release, destination, Phase::Plan)
+                .run_proposed_plan(logger, release, destination, annotation_id, &preview)
                 .await
                 .map(Some);
         }
         let output = self
-            .plan_and_save(logger, release, destination)
+            .plan_and_save(logger, release, destination, github)
             .await
             .context("terraform plan failed")?;
 
         Ok(Some(output))
-    }
-
-    async fn intake(
-        &self,
-        release: &ReleaseItem,
-        destination: &Destination,
-    ) -> anyhow::Result<Intake> {
-        self.preview(release, destination).await
     }
 
     fn supports_plan(&self) -> bool {
@@ -5292,15 +3931,10 @@ impl DestinationEdge for TerraformV1Destination {
         deployed: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Option<Vec<DriftReport>>> {
-        refuse_preview_execution(destination)?;
         crate::secret_refs::require_phase(
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Plan,
         )?;
-        anyhow::ensure!(
-            !bootstrap::protected_project(deployed.project_id),
-            "bootstrap requires an explicit plan"
-        );
         let env = self.backend_env(deployed, destination).await?;
         let staged = self.stage(deployed, destination).await?;
         let reports = drift_roots(logger, destination, &env, &staged.root, &staged.dirs).await?;
@@ -5407,806 +4041,6 @@ async fn write_aws_profile(
 mod tests {
     use super::*;
 
-    async fn intake_fixture(db: &PgPool) -> anyhow::Result<(Intake, JobScope)> {
-        let release = uuid::Uuid::now_v7();
-        let job = JobScope {
-            job_id: crate::domains::release_job::job_id(release, 1),
-            fence: 3,
-        };
-        let proof = Intake {
-            state_id: "dev.fixture".into(),
-            lock_id: "owned".into(),
-            version: 1,
-            organisation: "example".into(),
-            destination: "example-dev".into(),
-            release,
-            git_sha: "a".repeat(40),
-            policy_sha256: "d".repeat(64),
-            cleared_until: chrono::Utc::now() + chrono::Duration::minutes(10),
-            grants: Vec::new(),
-            report: "matched".into(),
-        };
-        let mut conn = db.acquire().await?;
-        sqlx::query("WITH a AS (
-            INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
-            VALUES('fixture',$1,'{}','{}','{}',gen_random_uuid(),jsonb_build_object('commit_sha',$2::text)) RETURNING *
-        ), i AS (
-            INSERT INTO release_intents(artifact,annotation_id,project_id,stages)
-            SELECT artifact_id,id,project_id,jsonb_build_object('plan',jsonb_build_object('native_intake',$3::text)) FROM a RETURNING *
-        ), r AS (
-            INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id)
-            SELECT $1,id,project_id,gen_random_uuid(),artifact,'RUNNING','plan','plan' FROM i RETURNING *
-        )
-        INSERT INTO release_jobs(id,organisation,release_state_id,attempt,destination_id,kind,state,fence,leased_until,stream_version)
-        SELECT $4,'example',release_id,1,destination_id,'plan','claimed',3,now()+interval '1 minute',3 FROM r")
-            .bind(release).bind(&proof.git_sha).bind(&proof.policy_sha256).bind(&job.job_id)
-            .execute(&mut *conn).await?;
-        sqlx::query("INSERT INTO terraform_state_bindings(state_id,organisation,destination) VALUES($1,$2,$3)")
-            .bind(&proof.state_id).bind(&proof.organisation).bind(&proof.destination).execute(&mut *conn).await?;
-        sqlx::query("INSERT INTO terraform_states(state_id,content) VALUES ($1,'{}')")
-            .bind(&proof.state_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query(
-            "INSERT INTO terraform_state_locks(state_id,lock_id,operation,principal,release_id)
-                     VALUES($1,'owned','native-preview',$2,$3)",
-        )
-        .bind(&proof.state_id)
-        .bind(job.principal())
-        .bind(release)
-        .execute(&mut *conn)
-        .await?;
-        Ok((proof, job))
-    }
-
-    async fn proposal_state(db: &PgPool) -> anyhow::Result<(JobScope, i64, String)> {
-        use sha2::Digest as _;
-        let (_, job) = intake_fixture(db).await?;
-        let seed = r#"{"version":4,"terraform_version":"1.13.11","serial":42,"lineage":"4a379b09-3b16-4291-b89f-8779b3c079d2","outputs":{},"resources":[]}"#;
-        let version = sqlx::query_scalar(
-            "INSERT INTO terraform_states(state_id,content) VALUES ('aws.fixture',$1) RETURNING id",
-        )
-        .bind(seed)
-        .fetch_one(db)
-        .await?;
-        Ok((job, version, format!("{:x}", sha2::Sha256::digest(seed))))
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_proposal_backend_lock_checks_the_exact_state_after_the_child_starts(
-        db: PgPool,
-    ) -> anyhow::Result<()> {
-        let (job, version, hash) = proposal_state(&db).await?;
-        let store = TerraformStateStore {
-            db: db.clone(),
-            key: CredentialKey::derive(b"isolated test"),
-            stale_lock_after: std::time::Duration::ZERO,
-            replica_gone_after: std::time::Duration::ZERO,
-            external_url: String::new(),
-        };
-        let id = "aws.fixture";
-        let lock = LockInfo {
-            id: "proposal".into(),
-            ..Default::default()
-        };
-        for scope in [Scope::Plan, Scope::ReadWrite] {
-            let check = |version, sha| {
-                store.key.verify(
-                    id,
-                    &store
-                        .key
-                        .issue_pinned(id, scope, &job.principal(), version, sha),
-                )
-            };
-            let exact = check(version, &hash).unwrap();
-            assert!(matches!(
-                store.attempt_lock(id.into(), &lock, &exact).await?,
-                LockState::Held
-            ));
-            assert!(matches!(
-                store.attempt_unlock(id.into(), &lock.id, &exact).await?,
-                UnlockState::Available
-            ));
-
-            for pin in [
-                check(version + 1, &hash).unwrap(),
-                check(version, &"f".repeat(64)).unwrap(),
-            ] {
-                assert!(
-                    store
-                        .attempt_lock(id.into(), &lock, &pin)
-                        .await
-                        .unwrap_err()
-                        .is::<ProposalHeadChanged>()
-                );
-                assert!(store.current_lock(id).await?.is_none());
-            }
-        }
-        let exact = store
-            .key
-            .verify(
-                id,
-                &store
-                    .key
-                    .issue_pinned(id, Scope::ReadWrite, &job.principal(), version, &hash),
-            )
-            .unwrap();
-        // Another lock holder posts different bytes with the same Terraform serial and lineage.
-        let operator = store
-            .key
-            .verify(
-                id,
-                &store.key.issue(
-                    id,
-                    Scope::ReadWrite,
-                    "operator:other",
-                    terraform_credentials::RUNNER_TTL,
-                ),
-            )
-            .unwrap();
-        assert!(matches!(
-            store.attempt_lock(id.into(), &lock, &operator).await?,
-            LockState::Held
-        ));
-        let state = store.get(id).await?.unwrap();
-        store
-            .add(id, &lock.id, &format!("{state}\n"), &operator.principal)
-            .await?;
-        store.attempt_unlock(id.into(), &lock.id, &operator).await?;
-        assert!(
-            store
-                .attempt_lock(id.into(), &lock, &exact)
-                .await
-                .unwrap_err()
-                .is::<ProposalHeadChanged>()
-        );
-        assert!(store.current_lock(id).await?.is_none());
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "set FOREST_TEST_OPENTOFU to OpenTofu 1.13.11 and provide the Forest test services"]
-    async fn opentofu_proposal_plans_and_applies_with_separate_backend_credentials(
-        db: PgPool,
-    ) -> anyhow::Result<()> {
-        use tempfile::tempdir;
-        let (job, version, hash) = proposal_state(&db).await?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let mut config = crate::state::tests::base_config();
-        config.terraform_external_host = format!("http://{}", listener.local_addr()?);
-        let state = State::with_migrated_pool(
-            config,
-            std::sync::Arc::new(crate::dns::MockDnsResolver::new()),
-            db,
-        )
-        .await?;
-        let store = state.terraform_state_store();
-        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            axum::serve(listener, TerraformV1Server::router(state)).await
-        }));
-
-        let root = tempdir()?;
-        std::fs::write(
-            root.path().join("main.tf"),
-            r#"
-terraform {
-  backend "http" {}
-}
-resource "terraform_data" "proof" {
-  input = "saved-plan"
-}
-"#,
-        )?;
-        let tofu = std::env::var("FOREST_TEST_OPENTOFU")?;
-        let id = "aws.fixture";
-        let run = |scope, args: &[&str]| {
-            let mut cmd = tokio::process::Command::new(&tofu);
-            cmd.env_clear()
-                .current_dir(root.path())
-                .kill_on_drop(true)
-                .args(args);
-            proposal_backend(
-                &mut cmd,
-                &store,
-                id,
-                store
-                    .key
-                    .issue_pinned(id, scope, &job.principal(), version, &hash),
-            );
-            async move {
-                let output =
-                    tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await??;
-                anyhow::ensure!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                Ok::<_, anyhow::Error>(())
-            }
-        };
-        run(Scope::Plan, &["init", "-input=false", "-no-color"]).await?;
-        run(
-            Scope::Plan,
-            &["plan", "-input=false", "-no-color", "-out=proposal.tfplan"],
-        )
-        .await?;
-        assert_eq!(store.version(id, 0).await?.unwrap().0, version);
-        assert!(store.current_lock(id).await?.is_none());
-        run(
-            Scope::ReadWrite,
-            &["apply", "-input=false", "-no-color", "proposal.tfplan"],
-        )
-        .await?;
-        let (next, _, content) = store.version(id, 0).await?.unwrap();
-        assert!(next > version);
-        assert!(content.contains("saved-plan"));
-        assert!(store.current_lock(id).await?.is_none());
-        drop(server);
-        Ok(())
-    }
-
-    #[test]
-    fn short_clearance_refuses_an_apply_before_the_writer_is_resolved() {
-        let now = chrono::Utc::now();
-        let expiry = now + chrono::Duration::minutes(30);
-        assert!(check_apply_window(expiry, now).is_ok());
-        assert!(check_apply_window(expiry, now + chrono::Duration::milliseconds(1)).is_err());
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn aws_proposal_requires_its_own_parity_head_and_exact_saved_plan(
-        db: PgPool,
-    ) -> anyhow::Result<()> {
-        assert_proposal_authority(db, "aws", "iam-core").await
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn iam_core_proposal_requires_its_own_parity_head_and_exact_saved_plan(
-        db: PgPool,
-    ) -> anyhow::Result<()> {
-        assert_proposal_authority(db, "iam-core", "aws").await
-    }
-
-    async fn assert_proposal_authority(
-        db: PgPool,
-        root: &str,
-        foreign: &str,
-    ) -> anyhow::Result<()> {
-        use forest_persistence::native_route::{proposal_authority, require_parity};
-        use serde_json::json;
-        use uuid::Uuid;
-        let (proof, job) = intake_fixture(&db).await?;
-        let mut conn = db.acquire().await?;
-        let stage = format!("plan-{root}");
-        let other_stage = format!("plan-{foreign}");
-        let (project, dest, intent): (Uuid, Uuid, Uuid) = sqlx::query_as(
-            "SELECT project_id, destination_id, release_intent_id FROM release_states WHERE release_id=$1"
-        ).bind(proof.release).fetch_one(&mut *conn).await?;
-        let route: Route = serde_json::from_value(json!({
-            "project_id":project, "project":"test", "organisation":"example", "git_ref":"refs/heads/main",
-            "environment_id":Uuid::now_v7(), "environment":root, "destination":root,
-            "destination_id":dest, "pipeline_id":Uuid::now_v7(), "repository":"test",
-            "approved":{"artifact_id":proof.release,"files":{},"commit":proof.git_sha,
-                "proposal":{"state_version":2, "state_sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-                 "parity_sha256":proof.policy_sha256, "plan_version":1,"apply_version":1,
-                 "parity_clearance":"{}", "parity_approval":"{}",
-                 "expires_at":proof.cleared_until, "targets":[],"inputs":{},"plan_role_arns":{},
-                 "apply_role_arns":{},"inline_policy_contracts":{}}}
-        }))?;
-        let contract = route.proposal().unwrap();
-        let state = format!("{root}.{project}");
-        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (2,$1,'{}')")
-            .bind(&state)
-            .execute(&mut *conn)
-            .await?;
-        let plan = Uuid::now_v7();
-        sqlx::query(
-            "WITH a AS (
-                INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
-                VALUES('parity',gen_random_uuid(),'{}','{}','{}',$1,'{}') RETURNING *
-            ), i AS (
-                INSERT INTO release_intents(artifact,annotation_id,project_id,stages,status)
-                SELECT artifact_id,id,project_id,$2,'SUCCEEDED' FROM a RETURNING *
-            )
-            INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id,plan_output)
-            SELECT $3,id,project_id,$4,artifact,'FAILED','plan',$5,'matched' FROM i"
-        ).bind(project).bind(json!({(&stage):{"native_intake":proof.policy_sha256,"native_destination":dest}}))
-            .bind(plan).bind(dest).bind(&other_stage).execute(&mut *conn).await?;
-        assert!(require_parity(&mut conn, &route, contract).await.is_err());
-        sqlx::query("UPDATE release_states SET status='SUCCEEDED' WHERE release_id=$1")
-            .bind(plan)
-            .execute(&mut *conn)
-            .await?;
-        assert!(require_parity(&mut conn, &route, contract).await.is_err());
-        sqlx::query("UPDATE release_states SET stage_id=$1 WHERE release_id=$2")
-            .bind(&stage)
-            .bind(plan)
-            .execute(&mut *conn)
-            .await?;
-        require_parity(&mut conn, &route, contract).await?;
-        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (3,$1,'{}')")
-            .bind(&state)
-            .execute(&mut *conn)
-            .await?;
-        assert!(require_parity(&mut conn, &route, contract).await.is_err());
-
-        let saved = Uuid::now_v7();
-        sqlx::query("UPDATE release_states SET mode='deploy',stage_id=$2 WHERE release_id=$1")
-            .bind(proof.release)
-            .bind(format!("deploy-{root}"))
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("UPDATE release_intents SET stage_states=$1 WHERE id=$2")
-            .bind(json!({(&stage):{"release_ids":[saved]}}))
-            .bind(intent)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query(
-            "INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id,plan_output)
-             VALUES($1,$2,$3,$4,$5,'SUCCEEDED','plan',$6,'digest A')"
-        ).bind(saved).bind(intent).bind(project).bind(dest).bind(proof.release).bind(stage).execute(&mut *conn).await?;
-        proposal_authority(
-            &mut conn,
-            proof.release,
-            intent,
-            &route,
-            &job.job_id,
-            "deploy",
-            Some("digest A"),
-        )
-        .await?;
-        assert!(
-            proposal_authority(
-                &mut conn,
-                proof.release,
-                intent,
-                &route,
-                &job.job_id,
-                "deploy",
-                Some("digest B")
-            )
-            .await
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn an_operator_seed_binds_only_the_reviewed_head_to_its_explicit_owner(
-        db: PgPool,
-    ) -> anyhow::Result<()> {
-        let (mut proof, job) = intake_fixture(&db).await?;
-        let project: uuid::Uuid =
-            sqlx::query_scalar("SELECT project_id FROM release_states WHERE release_id=$1")
-                .bind(proof.release)
-                .fetch_one(&db)
-                .await?;
-        proof.state_id = TerraformStateStore::legacy_state_id("dev", &project.to_string());
-        sqlx::query("DELETE FROM terraform_state_bindings")
-            .execute(&db)
-            .await?;
-        sqlx::query("UPDATE terraform_states SET state_id=$1")
-            .bind(&proof.state_id)
-            .execute(&db)
-            .await?;
-        sqlx::query("UPDATE terraform_state_locks SET state_id=$1")
-            .bind(&proof.state_id)
-            .execute(&db)
-            .await?;
-        sqlx::query("INSERT INTO organisations(id,name) VALUES(gen_random_uuid(),'example')")
-            .execute(&db)
-            .await?;
-        sqlx::query("WITH e AS (
-            INSERT INTO environments(id,organisation,name) VALUES(gen_random_uuid(),'example','dev') RETURNING id
-        ) INSERT INTO destinations(id,name,environment,organisation,type_organisation,type_name,type_version,metadata,environment_id)
-          SELECT r.destination_id,'example-dev','dev','example','forest','terraform',1,'{}',e.id
-          FROM release_states r CROSS JOIN e WHERE r.release_id=$1")
-            .bind(proof.release).execute(&db).await?;
-        let stage = |id: &str, body: &str| {
-            anyhow::ensure!(id == proof.state_id && body == "{}", "unexpected snapshot");
-            Ok(())
-        };
-        let mut tx = db.begin().await?;
-        assert!(
-            TerraformStateStore::bind_seed(&mut tx, &proof, stage)
-                .await
-                .is_err()
-        );
-        let set_owner = "UPDATE destinations SET metadata=jsonb_build_object('forest_release_project_id',$1::uuid)";
-        sqlx::query(set_owner)
-            .bind(uuid::Uuid::now_v7())
-            .execute(&mut *tx)
-            .await?;
-        assert!(
-            TerraformStateStore::bind_seed(&mut tx, &proof, stage)
-                .await
-                .is_err()
-        );
-        sqlx::query(set_owner)
-            .bind(project)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-
-        let mut tx = db.begin().await?;
-        assert!(
-            TerraformStateStore::bind_seed(&mut tx, &proof, |_, _| anyhow::bail!("wrong digest"))
-                .await
-                .is_err()
-        );
-        tx.rollback().await?;
-        let mut tx = db.begin().await?;
-        assert!(
-            TerraformStateStore::check_intake_lock(&mut tx, &job, &proof)
-                .await
-                .is_err()
-        );
-        TerraformStateStore::bind_seed(&mut tx, &proof, stage).await?;
-        TerraformStateStore::check_intake_lock(&mut tx, &job, &proof).await?;
-        tx.commit().await?;
-        let mut tx = db.begin().await?;
-        TerraformStateStore::bind_seed(&mut tx, &proof, stage).await?;
-        sqlx::query("UPDATE terraform_state_bindings SET destination='elsewhere'")
-            .execute(&mut *tx)
-            .await?;
-        assert!(
-            TerraformStateStore::bind_seed(&mut tx, &proof, |_, _| panic!(
-                "another owner's snapshot must never be staged"
-            ))
-            .await
-            .is_err()
-        );
-        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (2,$1,'{}')")
-            .bind(&proof.state_id)
-            .execute(&mut *tx)
-            .await?;
-        let changed = TerraformStateStore::bind_seed(&mut tx, &proof, stage)
-            .await
-            .unwrap_err();
-        assert!(changed.to_string().contains("version changed"));
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_lost_monitor_or_aborted_plan_cannot_release_an_unconfirmed_worker(
-        db: PgPool,
-    ) -> anyhow::Result<()> {
-        let (proof, job) = intake_fixture(&db).await?;
-        let store = TerraformStateStore {
-            db: db.clone(),
-            key: CredentialKey::derive(b"isolated test"),
-            stale_lock_after: std::time::Duration::ZERO,
-            replica_gone_after: std::time::Duration::ZERO,
-            external_url: String::new(),
-        };
-        let other = Verified {
-            scope: Scope::ReadWrite,
-            principal: "operator:other".into(),
-            expires_at: 0,
-            head: None,
-        };
-        let lock = LockInfo {
-            id: "competing".into(),
-            ..Default::default()
-        };
-        for abort in [false, true] {
-            let mut monitor = db.acquire().await?;
-            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *monitor)
-                .await?;
-            let mut child = tokio::process::Command::new("/bin/sh")
-                .env_clear()
-                .args(["-ec", "echo ready; exec /usr/bin/sleep 60"])
-                .kill_on_drop(true)
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let mut ready = String::new();
-            BufReader::new(child.stdout.take().unwrap())
-                .read_line(&mut ready)
-                .await?;
-            assert_eq!(ready, "ready\n");
-            if abort {
-                let owner = job.clone();
-                let task = tokio::spawn(async move {
-                    wait_for_intake_child(
-                        &mut monitor,
-                        &owner,
-                        child_deadline(proof.cleared_until)?,
-                        &mut child,
-                    )
-                    .await
-                });
-                task.abort();
-                assert!(task.await.unwrap_err().is_cancelled());
-            } else {
-                let closed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 2000)")
-                    .bind(pid)
-                    .fetch_one(&db)
-                    .await?;
-                assert!(closed);
-                assert!(
-                    store
-                        .force_unlock(&proof.state_id)
-                        .await
-                        .unwrap_err()
-                        .is::<IntakeHeld>()
-                );
-                assert!(child.try_wait()?.is_none());
-                assert!(
-                    wait_for_intake_child(
-                        &mut monitor,
-                        &job,
-                        child_deadline(proof.cleared_until)?,
-                        &mut child
-                    )
-                    .await
-                    .is_err()
-                );
-                assert!(child.try_wait()?.is_some());
-            }
-            assert!(
-                store
-                    .force_unlock(&proof.state_id)
-                    .await
-                    .unwrap_err()
-                    .is::<IntakeHeld>()
-            );
-            assert!(matches!(
-                store
-                    .attempt_lock(proof.state_id.clone(), &lock, &other)
-                    .await?,
-                LockState::Wait
-            ));
-            let report: Option<String> =
-                sqlx::query_scalar("SELECT plan_output FROM release_states WHERE release_id=$1")
-                    .bind(proof.release)
-                    .fetch_one(&db)
-                    .await?;
-            assert!(report.is_none());
-        }
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_live_lease_cannot_extend_a_worker_clearance(db: PgPool) -> anyhow::Result<()> {
-        let (proof, job) = intake_fixture(&db).await?;
-        let mut conn = db.acquire().await?;
-        let dir = tempfile::tempdir()?;
-        let marker = dir.path().join("launched");
-        let mut command = tokio::process::Command::new("touch");
-        command.arg(&marker);
-        let expired = run_intake_child(
-            &mut conn,
-            db.begin().await?,
-            &job,
-            chrono::Utc::now(),
-            command,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            expired.to_string().contains("clearance expired"),
-            "{expired}"
-        );
-        assert!(!marker.exists());
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("60")
-            .kill_on_drop(true)
-            .spawn()?;
-        let worker_until = chrono::Utc::now() + chrono::Duration::milliseconds(100);
-        let deadline = child_deadline(proof.cleared_until.min(worker_until))?;
-        let expired = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            wait_for_intake_child(&mut conn, &job, deadline, &mut child),
-        )
-        .await?
-        .unwrap_err();
-        assert!(
-            expired.to_string().contains("clearance expired"),
-            "{expired}"
-        );
-        assert!(!child.try_wait()?.expect("reaped on expiry").success());
-        check_child_lease(&mut conn, &job).await?;
-        proof.check_authority(&mut conn, &job).await?;
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn intake_proof_dies_with_the_lock_head_lease_or_approved_commit(
-        db: PgPool,
-    ) -> anyhow::Result<()> {
-        let (proof, job) = intake_fixture(&db).await?;
-        let mut conn = db.acquire().await?;
-        proof.check_authority(&mut conn, &job).await?;
-        Intake::check_deadline(&mut conn, &job).await?;
-        let mut pin = db.begin().await?;
-        TerraformStateStore::check_intake_lock(&mut pin, &job, &proof).await?;
-        let mut competing = db.begin().await?;
-        let refused =
-            sqlx::query("SELECT 1 FROM terraform_state_locks WHERE state_id=$1 FOR UPDATE NOWAIT")
-                .bind(&proof.state_id)
-                .execute(&mut *competing)
-                .await
-                .unwrap_err();
-        assert_eq!(
-            refused.as_database_error().unwrap().code().as_deref(),
-            Some("55P03")
-        );
-        competing.rollback().await?;
-        let (_, _, content) =
-            TerraformStateStore::version_in(&mut pin, &proof.state_id, proof.version)
-                .await?
-                .unwrap();
-        assert_eq!(content, "{}");
-        assert!(
-            TerraformStateStore::version_in(&mut pin, &proof.state_id, proof.version + 1)
-                .await?
-                .is_none()
-        );
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("60")
-            .kill_on_drop(true)
-            .spawn()?;
-        sqlx::query("UPDATE release_jobs SET leased_until=clock_timestamp() WHERE id=$1")
-            .bind(&job.job_id)
-            .execute(&mut *conn)
-            .await?;
-        let lost = wait_for_intake_child(
-            &mut pin,
-            &job,
-            child_deadline(proof.cleared_until)?,
-            &mut child,
-        )
-        .await
-        .unwrap_err();
-        assert!(lost.to_string().contains("lost its lease"), "{lost}");
-        assert!(!child.try_wait()?.expect("reaped before unlock").success());
-        let dir = tempfile::tempdir()?;
-        let marker = dir.path().join("launched");
-        let mut command = tokio::process::Command::new("touch");
-        command.arg(&marker);
-        let refused = run_intake_child(
-            &mut pin,
-            db.begin().await?,
-            &job,
-            proof.cleared_until,
-            command,
-        )
-        .await
-        .unwrap_err();
-        assert!(refused.to_string().contains("lost its lease"));
-        assert!(!marker.exists());
-        pin.rollback().await?;
-        sqlx::query("UPDATE release_jobs SET leased_until=clock_timestamp()+interval '1 minute' WHERE id=$1")
-            .bind(&job.job_id).execute(&mut *conn).await?;
-        let missing =
-            crate::secrets::check_reader_grants(&mut conn, &proof.organisation, &proof.grants)
-                .await
-                .unwrap_err();
-        assert!(
-            missing
-                .to_string()
-                .contains("missing native preview grants")
-        );
-        for (change, expected) in [
-            ("DELETE FROM terraform_state_bindings", "missing plaintext"),
-            (
-                "UPDATE terraform_state_bindings SET organisation='other'",
-                "missing plaintext",
-            ),
-            ("UPDATE release_jobs SET attempt=2", "authority changed"),
-            ("DELETE FROM terraform_state_locks", "no longer owns"),
-            (
-                "UPDATE terraform_state_locks SET principal='someone else'",
-                "no longer owns",
-            ),
-            (
-                "INSERT INTO terraform_states(id,state_id,content) VALUES (2,'dev.fixture','{}')",
-                "version changed",
-            ),
-            (
-                "UPDATE release_jobs SET leased_until=clock_timestamp()",
-                "lease expired",
-            ),
-            ("UPDATE annotations SET ref='{}'", "authority changed"),
-            (
-                "UPDATE release_intents SET status='CANCELLED'",
-                "authority changed",
-            ),
-        ] {
-            use sqlx::Acquire;
-            let mut tx = conn.begin().await?;
-            sqlx::query(change).execute(&mut *tx).await?;
-            let error = async {
-                proof.check_authority(&mut tx, &job).await?;
-                Intake::check_deadline(&mut tx, &job).await
-            }
-            .await
-            .unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
-            tx.rollback().await?;
-        }
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn native_intake_reads_only_unenrolled_locators(db: PgPool) -> anyhow::Result<()> {
-        let (proof, job) = intake_fixture(&db).await?;
-        let binding = sqlx::query_scalar::<_, uuid::Uuid>(
-            "WITH scope AS (
-                 INSERT INTO terraform_protected_scopes (
-                     scope_id, organisation_id, environment_id, project_id, destination_id,
-                     class, writer_generation
-                 ) VALUES (
-                     repeat('a', 64), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
-                     gen_random_uuid(), 'nonprod', gen_random_uuid()
-                 ) RETURNING binding_id
-             )
-             INSERT INTO terraform_protected_locators (state_id, binding_id)
-             SELECT 'other.fixture', binding_id FROM scope RETURNING binding_id",
-        )
-        .fetch_one(&db)
-        .await?;
-
-        // An enrolled locator elsewhere must not disable verified legacy intake.
-        let mut tx = db.begin().await?;
-        TerraformStateStore::check_intake_lock(&mut tx, &job, &proof).await?;
-        let (_, _, content) =
-            TerraformStateStore::version_in(&mut tx, &proof.state_id, proof.version)
-                .await?
-                .context("missing legacy fixture version")?;
-        assert_eq!(content, "{}");
-        tx.commit().await?;
-
-        let enroll = || {
-            sqlx::query(
-                "INSERT INTO terraform_protected_locators (state_id, binding_id) VALUES ($1, $2)",
-            )
-            .bind(&proof.state_id)
-            .bind(binding)
-        };
-        let refused = enroll().execute(&db).await.unwrap_err();
-        assert_eq!(
-            refused
-                .as_database_error()
-                .and_then(|error| error.code())
-                .as_deref(),
-            Some("55P03"),
-            "enrollment must refuse a live native intake lock"
-        );
-        sqlx::query("DELETE FROM terraform_state_locks WHERE state_id = $1")
-            .bind(&proof.state_id)
-            .execute(&db)
-            .await?;
-        enroll().execute(&db).await?;
-
-        for status in ["held", "reconciled"] {
-            let mut tx = db.begin().await?;
-            sqlx::query("UPDATE terraform_protected_scopes SET status = $1 WHERE binding_id = $2")
-                .bind(status)
-                .bind(binding)
-                .execute(&mut *tx)
-                .await?;
-            assert!(
-                TerraformStateStore::check_intake_lock(&mut tx, &job, &proof)
-                    .await
-                    .unwrap_err()
-                    .is::<ProtectedStateHeld>(),
-                "{status} must refuse native intake"
-            );
-            assert!(
-                TerraformStateStore::version_in(&mut tx, &proof.state_id, proof.version)
-                    .await
-                    .unwrap_err()
-                    .is::<ProtectedStateHeld>(),
-                "{status} must not return legacy bytes"
-            );
-            tx.rollback().await?;
-        }
-        Ok(())
-    }
-
     #[test]
     fn a_re_plan_counts_resource_and_output_changes_but_not_no_ops_or_reads() {
         let plan = serde_json::json!({
@@ -6252,7 +4086,7 @@ resource "terraform_data" "proof" {
         );
     }
     use forest_models::DestinationType;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     pub(super) fn destination_with(metadata: &[(&str, &str)]) -> Destination {
         Destination {

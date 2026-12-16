@@ -341,11 +341,18 @@ impl ReleaseEventStore {
         only_queued: bool,
     ) -> anyhow::Result<()> {
         let mut scope = self.events.begin_transaction().await?;
-        if only_queued
-            && !forest_persistence::native_route::lock_queued(scope.tx(), release_id).await?
-        {
-            scope.rollback().await?;
-            return Ok(());
+        if only_queued {
+            // A scheduler refusal must not fail work claimed by another replica.
+            let queued = sqlx::query_scalar::<_, bool>(
+                "SELECT true FROM release_states WHERE release_id = $1 AND status = 'QUEUED' FOR UPDATE",
+            )
+            .bind(release_id)
+            .fetch_optional(&mut **scope.tx())
+            .await?;
+            if queued.is_none() {
+                scope.rollback().await?;
+                return Ok(());
+            }
         }
         let post = self
             .emit_event_in(scope.tx(), release_id, event_type, payload, actor)
@@ -396,11 +403,22 @@ impl ReleaseEventStore {
         let destination_id = row.destination_id;
         let stage_id = row.stage_id.clone();
 
-        if event_type == ReleaseEventType::Assigned
-            && !forest_persistence::native_route::can_assign(conn, destination_id, project_id)
-                .await?
-        {
-            return Err(DestinationUnavailable.into());
+        if event_type == ReleaseEventType::Assigned {
+            // Hold the destination through commit so its ownership cannot change
+            // between the check and assignment.
+            let allowed = sqlx::query_scalar::<_, bool>(
+                "SELECT true FROM destinations
+                 WHERE id = $1 AND (NOT (metadata ? 'forest_release_project_id')
+                                     OR metadata->>'forest_release_project_id' = $2::uuid::text)
+                 FOR SHARE",
+            )
+            .bind(destination_id)
+            .bind(project_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if allowed.is_none() {
+                return Err(DestinationUnavailable.into());
+            }
         }
 
         let actor_id = actor.map(|a| a.actor_id());

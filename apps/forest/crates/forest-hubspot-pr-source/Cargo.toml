@@ -1,8 +1,0 @@
-[package]
-name = "forest-hubspot-pr-source"
-version = "0.1.0"
-edition = "2024"
-description = "Pinned HubSpot PR source contract shared by Forest and Forage"
-
-[dependencies]
-async-trait = "0.1.88"

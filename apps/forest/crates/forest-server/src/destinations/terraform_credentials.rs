@@ -19,13 +19,6 @@ pub struct Verified {
     pub scope: Scope,
     pub principal: String,
     pub expires_at: u64,
-    pub(crate) head: Option<StateHead>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StateHead {
-    pub version: i64,
-    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,25 +79,6 @@ impl CredentialKey {
         )
     }
 
-    pub(crate) fn issue_pinned(
-        &self,
-        state_id: &str,
-        scope: Scope,
-        job_principal: &str,
-        version: i64,
-        sha256: &str,
-    ) -> String {
-        // Only this leased job may use the pin. An older backend rejects the
-        // extended scope instead of accepting an unpinned credential.
-        let scope = format!("{}:{version}:{sha256}", scope.as_str());
-        self.issue_claim(
-            state_id,
-            &scope,
-            job_principal,
-            now_unix().saturating_add(RUNNER_TTL.as_secs()),
-        )
-    }
-
     fn issue_expiring_at(
         &self,
         state_id: &str,
@@ -112,10 +86,7 @@ impl CredentialKey {
         principal: &str,
         expires_at: u64,
     ) -> String {
-        self.issue_claim(state_id, scope.as_str(), principal, expires_at)
-    }
-
-    fn issue_claim(&self, state_id: &str, scope: &str, principal: &str, expires_at: u64) -> String {
+        let scope = scope.as_str();
         let principal_b64 = URL_SAFE_NO_PAD.encode(principal.as_bytes());
         let mac = self.mac(state_id, scope, expires_at, &principal_b64);
         format!(
@@ -143,10 +114,7 @@ impl CredentialKey {
         if version != VERSION {
             return Err(Rejection::Malformed);
         }
-        let (mode, pin) = scope
-            .split_once(':')
-            .map_or((scope, None), |(mode, pin)| (mode, Some(pin)));
-        let scope_parsed = Scope::parse(mode).ok_or(Rejection::Malformed)?;
+        let scope_parsed = Scope::parse(scope).ok_or(Rejection::Malformed)?;
         let expires_at: u64 = expires.parse().map_err(|_| Rejection::Malformed)?;
         let sig = URL_SAFE_NO_PAD
             .decode(sig)
@@ -166,30 +134,10 @@ impl CredentialKey {
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or(Rejection::Malformed)?;
 
-        let head = if let Some(pin) = pin {
-            let (version, sha256) = pin.split_once(':').ok_or(Rejection::Malformed)?;
-            let version = version.parse().map_err(|_| Rejection::Malformed)?;
-            if scope_parsed == Scope::ReadOnly
-                || version <= 0
-                || sha256.len() != 64
-                || !sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(Rejection::Malformed);
-            }
-            Some(StateHead {
-                version,
-                sha256: sha256.into(),
-            })
-        } else {
-            None
-        };
         Ok(Verified {
             scope: scope_parsed,
             principal,
             expires_at,
-            head,
         })
     }
 
@@ -293,31 +241,6 @@ mod tests {
             key().verify("dev.p1", &widened),
             Err(Rejection::BadSignature)
         );
-    }
-
-    #[test]
-    fn a_proposal_state_credential_cannot_drop_or_change_its_head_pin() {
-        let hash = "a".repeat(64);
-        let cred = key().issue_pinned("aws.root", Scope::Plan, "job", 41, &hash);
-        let verified = key().verify("aws.root", &cred).unwrap();
-        assert_eq!(
-            verified.head,
-            Some(StateHead {
-                version: 41,
-                sha256: hash.clone()
-            })
-        );
-        for new_scope in [
-            ".plan.".into(),
-            format!(".plan:42:{hash}."),
-            format!(".rw:41:{hash}."),
-        ] {
-            let changed = cred.replacen(&format!(".plan:41:{hash}."), &new_scope, 1);
-            assert_eq!(
-                key().verify("aws.root", &changed),
-                Err(Rejection::BadSignature)
-            );
-        }
     }
 
     #[test]

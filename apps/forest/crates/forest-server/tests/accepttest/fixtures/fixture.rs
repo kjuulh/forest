@@ -86,13 +86,10 @@ pub(crate) fn base_test_config() -> forest_server::Config {
         external_host: "http://localhost:0".into(),
         terraform_external_host: "http://localhost:0".into(),
         terraform_operator_host: None,
-        native_routes: Default::default(),
         password_secret_key: "test-password-secret-key-32chars".into(),
         access_token_secret_key: b"test-access-token-secret-key-32b".to_vec(),
         refresh_token_secret_key: b"test-refresh-token-secret-key32b".to_vec(),
         terraform_state_signing_key: None,
-        protected_state_enabled: false,
-        protected_state_gc_enabled: false,
         terraform_stale_lock_after:
             forest_server::destinations::terraform_locks::DEFAULT_STALE_LOCK_AFTER,
         replica_gone_after: forest_server::replicas::DEFAULT_GONE_AFTER,
@@ -212,14 +209,13 @@ pub async fn fixture_without_scheduler(db: sqlx::PgPool) -> anyhow::Result<Fixtu
 
 pub async fn isolated_fixture(
     db: sqlx::PgPool,
-    routes: Option<forest_domain::native_route::Catalog>,
+    service_account_key: Option<&str>,
 ) -> anyhow::Result<Fixture> {
     let mut state = FIXTURE_RUNTIME.spawn(fixture()).await??.state;
-    if let Some(routes) = routes {
+    if let Some(key) = service_account_key {
         use sha2::Digest;
-        state.config.native_routes = routes;
         state.config.service_account_token_hash =
-            Some(sha2::Sha256::digest(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY.as_bytes()).to_vec());
+            Some(sha2::Sha256::digest(key.as_bytes()).to_vec());
     }
     let dns = std::sync::Arc::new(forest_server::dns::MockDnsResolver::new());
     state.dns_resolver = dns.clone();

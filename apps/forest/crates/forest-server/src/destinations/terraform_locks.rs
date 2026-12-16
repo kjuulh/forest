@@ -153,7 +153,7 @@ impl Holder {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct StateLock {
     pub state_id: String,
     pub lock_id: String,

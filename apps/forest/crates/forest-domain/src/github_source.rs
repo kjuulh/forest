@@ -8,8 +8,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    native_route::{TERRAFORM, expect_file_digest, verified_bytes},
-    pr_preview::PullRequestPreview,
+    direct_route::{ReleaseRefused, TERRAFORM},
+    pr_preview::{PullRequestPreview, validate_plan_only_pipeline},
     release_pipelines::{PipelineStages, StageConfig},
 };
 
@@ -95,7 +95,6 @@ impl Revision<'_> {
         if let Some(pr) = &preview {
             ensure!(
                 self.source == PREVIEW
-                    && pr.configured()
                     && pr.candidate == sha
                     && pr.target_branch == config.branch
                     && pr.repository_id == config.repository_id.to_string()
@@ -203,6 +202,7 @@ impl Deployment {
             "wrong GitHub plan stage"
         );
         if self.proposed {
+            validate_plan_only_pipeline(stages).map_err(anyhow::Error::msg)?;
             ensure!(stages.len() == 1, "proposed releases can only plan");
         } else {
             let deploy = stages
@@ -235,12 +235,18 @@ impl Deployment {
                 env == self.environment && target == selector && seen.insert(name),
                 "unexpected GitHub deployment file"
             );
-            if self.source_codec {
-                let bytes = forest_manifest::native_asset::source_bytes(name, content)
-                    .map_err(anyhow::Error::msg)?;
-                expect_file_digest(&self.files, name, &bytes)?;
+            let pin = self
+                .files
+                .get(name)
+                .ok_or(ReleaseRefused("unapproved deployment file"))?;
+            let bytes = if self.source_codec {
+                forest_manifest::native_asset::source_bytes(name, content)
             } else {
-                verified_bytes(&self.files, name, content)?;
+                forest_manifest::native_asset::bytes(name, content)
+            }
+            .map_err(ReleaseRefused)?;
+            if pin != &format!("{:x}", Sha256::digest(&bytes)) {
+                return Err(ReleaseRefused("deployment files differ from approved build").into());
             }
         }
         ensure!(

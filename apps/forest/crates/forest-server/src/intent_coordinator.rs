@@ -161,9 +161,8 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     }
 
     let proposed = forest_persistence::repositories::pr_preview::proposed(tx, intent_id).await?;
-    let frozen = intent.stages.unwrap();
-    let intake = forest_domain::native_route::intake_stage(&frozen).map(str::to_owned);
-    let stages: PipelineStages = serde_json::from_value(frozen).context("parse pipeline stages")?;
+    let stages: PipelineStages =
+        serde_json::from_value(intent.stages.unwrap()).context("parse pipeline stages")?;
 
     let mut stage_states: StageStates = intent
         .stage_states
@@ -412,12 +411,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     }
                     stage_states.insert(stage_id.clone(), updated);
                     changed = true;
-                } else if finish_plan(
-                    &mut updated,
-                    proposed || intake.as_ref() == Some(stage_id),
-                    *auto_approve,
-                    &now_str,
-                ) {
+                } else if finish_plan(&mut updated, proposed, *auto_approve, &now_str) {
                     stage_states.insert(stage_id.clone(), updated);
                     changed = true;
                 }

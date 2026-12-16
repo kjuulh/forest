@@ -8,7 +8,9 @@ status: draft
 generated: { by: omp/openai-codex-gpt-6.2-sol, at: 2026-12-15T12:00:00Z }
 ---
 
-Status: fixture-only. No binding is activated by the migration or server flag. See the [updated protected storage design](https://github.com/understory-io/forest/pull/466).
+Status: historical design. The protected backend was fixture-only and is no
+longer served by forest-server. No live binding was activated by the migration.
+See the [protected storage design](https://github.com/understory-io/forest/pull/466).
 
 **A state attempt is never both publishable and collectable.** The immutable project–destination binding and its attested class select the writer, authorization and object namespace. The native locator only finds that binding; it does not select keys or grant access. Legacy body and lock transactions, including cleanup, hold a shared advisory lock keyed by locator. Enrollment takes the exclusive lock before inserting the marker and refuses while a legacy lock remains. A registered locator never falls back to plaintext, even with protected storage disabled.
 
@@ -22,7 +24,12 @@ The gate stages mutation and access-audit facts in two streams per C1 scope on `
 
 Protected HTTP handlers admit the caller before parsing parameters or reading a request body. The gate rechecks live authority transactionally, including lease expiry after waiting on the audit staging locks and immediately before committing read authorization. An unknown commit outcome returns no body and never starts decryption. Completing a response does not prove receipt by a client. The relay and Mire history are not the authority.
 
-I/O and collection require a `reconciled` gate. `FOREST_PROTECTED_STATE_GC_ENABLED` defaults to `false` and is for isolated fixtures only: collection is unsafe before ENV-7 can prove abandonment across the restore boundary. A restored `pending` row alone is not that proof. A collector pass examines at most ten attempts in the current epoch, and pins the exact abandoned version before deletion. A reservation expires after five minutes; collection waits at least another 168 hours. A missing committed object is an integrity failure, never an empty state.
+The design requires a `reconciled` gate for I/O and collection. Collection ran
+only in isolated fixtures: a restored `pending` row alone could not prove an
+object was abandoned. Each collector pass examined at most ten attempts in the
+current epoch and pinned the exact abandoned version before deletion. A
+reservation expired after five minutes; collection waited at least another 168
+hours. A missing committed object was an integrity failure, never empty state.
 
 The S3 and envelope wrappers have off implementations that refuse without opening a client. With protected state off, the server does not resolve a protected request or start its relay or collector. The legacy transaction still uses the locator fence; omitting it would allow registered scopes to fall back to plaintext.
 

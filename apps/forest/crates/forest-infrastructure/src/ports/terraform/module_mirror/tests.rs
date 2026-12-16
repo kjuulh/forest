@@ -4,7 +4,7 @@ use hcl::edit::structure::Body;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{ModuleMirror, fixture::*, stage_modules, stage_normal_modules};
+use super::{fixture::*, stage_local_modules, stage_normal_modules};
 
 fn installed(file: &Path) -> std::path::PathBuf {
     let body: Body = fs::read_to_string(file).unwrap().parse().unwrap();
@@ -20,13 +20,12 @@ fn installed(file: &Path) -> std::path::PathBuf {
     file.parent().unwrap().join(source).canonicalize().unwrap()
 }
 
-#[tokio::test]
-async fn stages_only_the_pinned_subtree_and_resolves_nested_registry_calls_locally() {
+#[test]
+fn stages_only_the_pinned_subtree_and_resolves_nested_registry_calls_locally() {
     let (root, mut bindings) = fixture(REGISTRY);
     registry(&root, &mut bindings);
-    let mirror = select(&root, &bindings).await.unwrap();
     let job = job(V1);
-    stage_modules(job.path(), Some(&mirror)).unwrap();
+    stage(&root, &bindings, &job).unwrap();
     drop(root);
     let module = installed(&job.path().join("main.tf"));
     assert!(module.starts_with(job.path().canonicalize().unwrap()));
@@ -44,28 +43,14 @@ async fn stages_only_the_pinned_subtree_and_resolves_nested_registry_calls_local
     );
 }
 
-#[tokio::test]
-async fn nested_calls_need_the_exact_source_ref_subdirectory_and_version() {
+#[test]
+fn nested_calls_need_the_exact_source_ref_subdirectory_and_version() {
     let (root, mut bindings) = fixture(REGISTRY);
-    let job_root = job(V1);
-    assert!(
-        select(&root, &bindings)
-            .await
-            .unwrap()
-            .stage(job_root.path())
-            .is_err()
-    );
+    assert!(stage(&root, &bindings, &job(V1)).is_err());
     registry(&root, &mut bindings);
     bindings[1]["pins"][0]["version"] = json!("2.0.1");
-    assert!(
-        select(&root, &bindings)
-            .await
-            .unwrap()
-            .stage(job(V1).path())
-            .is_err()
-    );
+    assert!(stage(&root, &bindings, &job(V1)).is_err());
     bindings[1]["pins"][0]["version"] = json!("2.0.0");
-    let mirror = select(&root, &bindings).await.unwrap();
     for source in [
         V1.replace("/v1", "/v3"),
         V1.replace("modules/widget", "other"),
@@ -83,17 +68,16 @@ async fn nested_calls_need_the_exact_source_ref_subdirectory_and_version() {
             format!("module \"nested\" {{ source = \"{source}\" }}\n"),
         )
         .unwrap();
-        assert!(mirror.stage(local.path()).is_err(), "{source}");
+        assert!(stage(&root, &bindings, &local).is_err(), "{source}");
     }
 }
 
-#[tokio::test]
-async fn neither_artifact_nor_mirrored_modules_can_escape_their_package() {
+#[test]
+fn neither_artifact_nor_mirrored_modules_can_escape_their_package() {
     let (root, bindings) = fixture("module \"escape\" { source = \"../../../../sibling\" }\n");
-    let mirror = select(&root, &bindings).await.unwrap();
     let escape = job(V1);
     fs::create_dir(escape.path().join("sibling")).unwrap();
-    assert!(mirror.stage(escape.path()).is_err());
+    assert!(stage(&root, &bindings, &escape).is_err());
     for source in [
         "../outside",
         "./missing/../../outside",
@@ -101,7 +85,7 @@ async fn neither_artifact_nor_mirrored_modules_can_escape_their_package() {
         "./.forest-modules/0",
         V1,
     ] {
-        assert!(stage_modules(job(source).path(), None).is_err());
+        assert!(stage_local_modules(job(source).path()).is_err());
     }
     let local = job("./child");
     let child = local.path().join("child");
@@ -112,65 +96,39 @@ async fn neither_artifact_nor_mirrored_modules_can_escape_their_package() {
         "module \"ok\" { source = \"../sibling\" }\n",
     )
     .unwrap();
-    stage_modules(local.path(), None).unwrap();
+    stage_local_modules(local.path()).unwrap();
     fs::write(child.join("override.tf.json"), "{}").unwrap();
-    assert!(stage_modules(local.path(), None).is_err());
+    assert!(stage_local_modules(local.path()).is_err());
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn symlinks_are_not_materialized_or_followed() {
+#[test]
+fn symlinks_are_not_materialized_or_followed() {
     let (root, mut bindings) = fixture("");
     bindings[0]["pins"][0]["commit"] = json!(symlink_commit(&root));
-    let mirror = select(&root, &bindings).await.unwrap();
-    assert!(mirror.stage(job(V1).path()).is_err());
+    assert!(stage(&root, &bindings, &job(V1)).is_err());
     let local = job("./link");
     std::os::unix::fs::symlink(root.path(), local.path().join("link")).unwrap();
-    assert!(stage_modules(local.path(), None).is_err());
-}
-
-#[tokio::test]
-async fn jobs_sharing_an_object_store_do_not_share_tag_bindings() {
-    let (root, bindings) = fixture("");
-    let mut other = bindings[0].clone();
-    other["environment"] = json!("other");
-    other["pins"] = json!([bindings[0]["pins"][1]]);
-    let both = json!([bindings[0], other]).to_string();
-    let select = |project, env| ModuleMirror::select(root.path(), Some(&both), project, env);
-    assert!(select(Uuid::max(), "test").await.unwrap().is_none());
-    assert!(select(Uuid::nil(), "missing").await.unwrap().is_none());
-    let first = select(Uuid::nil(), "test").await.unwrap().unwrap();
-    let second = select(Uuid::nil(), "other").await.unwrap().unwrap();
-    assert_ne!(first.identity(), second.identity());
-    first.stage(job(V1).path()).unwrap();
-    second.stage(job(V2).path()).unwrap();
-    assert!(second.stage(job(V1).path()).is_err());
+    assert!(stage_local_modules(local.path()).is_err());
 }
 
 #[test]
 fn normal_mirrors_are_granted_by_destination_project_and_environment() {
-    let (bundle, mut bindings) = fixture("");
-    let catalog = tempfile::tempdir().unwrap();
-    let destination = Uuid::now_v7();
-    let path = catalog.path().join(destination.to_string());
-    fs::rename(bundle.path(), &path).unwrap();
-    let write = |bindings: &serde_json::Value| {
-        fs::write(path.join("bindings.json"), bindings.to_string()).unwrap();
-    };
-    write(&bindings);
+    let (catalog, mut bindings) = fixture("");
+    write_bindings(&catalog, &bindings);
     let load = |dest, project, env, root: &Path| {
         stage_normal_modules(catalog.path(), root, dest, project, env)
     };
     for (dest, project, env) in [
         (Uuid::now_v7(), Uuid::nil(), "test"),
-        (destination, Uuid::now_v7(), "test"),
-        (destination, Uuid::nil(), "other"),
+        (DESTINATION, Uuid::now_v7(), "test"),
+        (DESTINATION, Uuid::nil(), "other"),
     ] {
         let staged = job(V1);
         assert!(load(dest, project, env, staged.path()).is_err());
         assert!(!staged.path().join(".forest-modules").exists());
     }
-    let stage = |staged: &tempfile::TempDir| load(destination, Uuid::nil(), "test", staged.path());
+    let stage = |staged: &tempfile::TempDir| load(DESTINATION, Uuid::nil(), "test", staged.path());
     let original = job(V1);
     let identity = stage(&original).unwrap();
     let contents = |root: &tempfile::TempDir| {
@@ -180,23 +138,29 @@ fn normal_mirrors_are_granted_by_destination_project_and_environment() {
 
     let commit = bindings[0]["pins"][1]["commit"].clone();
     bindings[0]["pins"][0]["commit"] = commit;
-    write(&bindings);
+    write_bindings(&catalog, &bindings);
     let changed = job(V1);
     assert_ne!(stage(&changed).unwrap(), identity);
     assert!(contents(&changed).contains("value = 2"));
 
-    fs::remove_file(path.join("bindings.json")).unwrap();
+    fs::remove_file(
+        catalog
+            .path()
+            .join(DESTINATION.to_string())
+            .join("bindings.json"),
+    )
+    .unwrap();
     assert!(stage(&job(V1)).is_err());
 }
 
-#[tokio::test]
-async fn refuses_missing_or_ambiguous_pins_and_non_commits() {
+#[test]
+fn refuses_missing_or_ambiguous_pins_and_non_commits() {
     let (root, bindings) = fixture("");
     let pin = &bindings[0]["pins"][0];
     let mut invalid = bindings.clone();
     for bad in [json!([]), json!([pin, pin])] {
         invalid[0]["pins"] = bad;
-        assert!(select(&root, &invalid).await.is_err());
+        assert!(stage(&root, &invalid, &job(V1)).is_err());
     }
     for (field, value) in [
         ("tag", "../main".into()),
@@ -207,7 +171,7 @@ async fn refuses_missing_or_ambiguous_pins_and_non_commits() {
     ] {
         let mut invalid = bindings.clone();
         invalid[0]["pins"][0][field] = json!(value);
-        assert!(select(&root, &invalid).await.is_err());
+        assert!(stage(&root, &invalid, &job(V1)).is_err());
     }
 }
 
@@ -216,14 +180,13 @@ async fn refuses_missing_or_ambiguous_pins_and_non_commits() {
 async fn tofu_plans_and_applies_pinned_module_versions_offline() {
     let (root, mut bindings) = fixture(REGISTRY);
     registry(&root, &mut bindings);
-    let mirror = select(&root, &bindings).await.unwrap();
     let prepare = || {
         let staged = job(V1);
         fs::write(staged.path().join("second.tf"), format!("module \"two\" {{ source = \"{V2}\" }}\noutput \"versions\" {{ value = module.one.version * 10 + module.two.version }}\n")).unwrap();
-        mirror.stage(staged.path()).unwrap();
-        staged
+        let identity = stage(&root, &bindings, &staged).unwrap();
+        (staged, identity)
     };
-    let (plan, deploy) = (prepare(), prepare());
+    let ((plan, plan_identity), (deploy, deploy_identity)) = (prepare(), prepare());
     drop(root);
     let tofu = |dir: &Path, args: &[&str]| {
         let output = Command::new("tofu")
@@ -257,15 +220,12 @@ async fn tofu_plans_and_applies_pinned_module_versions_offline() {
     );
     assert!(output.contains("versions = 12"), "{output}");
 
-    let saved = super::super::read_plan_with_modules(
-        &plan.path().join("plan"),
-        None,
-        Some(mirror.identity()),
-    )
-    .await
-    .unwrap();
+    let saved =
+        super::super::read_plan_with_modules(&plan.path().join("plan"), None, Some(&plan_identity))
+            .await
+            .unwrap();
     let approved =
-        super::super::approved_plan_with_modules(&saved, None, Some(mirror.identity())).unwrap();
+        super::super::approved_plan_with_modules(&saved, None, Some(&deploy_identity)).unwrap();
     fs::write(deploy.path().join("plan"), approved).unwrap();
     tofu(deploy.path(), init);
     tofu(

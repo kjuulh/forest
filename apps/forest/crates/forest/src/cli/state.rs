@@ -1,5 +1,5 @@
 use anyhow::Context;
-use forest_grpc_interface::{ReleaseNativePreviewLockRequest, TerraformStateRef};
+use forest_grpc_interface::TerraformStateRef;
 
 use crate::{grpc::GrpcClientState, state::State};
 
@@ -26,16 +26,11 @@ enum Commands {
     Versions(VersionsCommand),
     /// Break the state's lock, whoever holds it — for an apply that died.
     Unlock(UnlockCommand),
-    /// Release one terminal native preview's retained lock after verifying cleanup.
-    ReleaseNativePreviewLock(ReleaseNativePreviewLockCommand),
 }
 
 impl StateCommand {
     pub fn is_mutation(&self) -> bool {
-        matches!(
-            self.commands,
-            Commands::Unlock(_) | Commands::ReleaseNativePreviewLock(_)
-        )
+        matches!(self.commands, Commands::Unlock(_))
     }
 
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
@@ -45,7 +40,6 @@ impl StateCommand {
             Commands::List(cmd) => cmd.execute(state).await,
             Commands::Versions(cmd) => cmd.execute(state).await,
             Commands::Unlock(cmd) => cmd.execute(state).await,
-            Commands::ReleaseNativePreviewLock(cmd) => cmd.execute(state).await,
         }
     }
 }
@@ -249,48 +243,6 @@ impl UnlockCommand {
         } else {
             println!("{}: removed lock {}", resp.state_id, resp.removed_lock_id);
         }
-        Ok(())
-    }
-}
-
-#[derive(clap::Parser)]
-struct ReleaseNativePreviewLockCommand {
-    #[command(flatten)]
-    target: Target,
-
-    /// The exact terminal release intent UUID (not the release job ID).
-    #[arg(long)]
-    intent: uuid::Uuid,
-
-    /// The retained lock UUID from `forest state versions`.
-    #[arg(long)]
-    lock_id: uuid::Uuid,
-
-    /// The original locked Forest version, not Terraform's serial.
-    #[arg(long)]
-    expected_head_version: i64,
-
-    /// Confirm the exact worker's descendants and private workspace are gone.
-    #[arg(long, required = true, requires = "destination")]
-    teardown_confirmed: bool,
-}
-
-impl ReleaseNativePreviewLockCommand {
-    async fn execute(&self, state: &State) -> anyhow::Result<()> {
-        let response = state
-            .grpc_client()
-            .release_native_preview_lock(ReleaseNativePreviewLockRequest {
-                state: Some(self.target.resolve(state).await?),
-                release_intent_id: self.intent.to_string(),
-                lock_id: self.lock_id.to_string(),
-                expected_head_version: self.expected_head_version,
-                teardown_confirmed: self.teardown_confirmed,
-            })
-            .await?;
-        println!(
-            "{}: removed native preview lock {}",
-            response.state_id, response.removed_lock_id
-        );
         Ok(())
     }
 }

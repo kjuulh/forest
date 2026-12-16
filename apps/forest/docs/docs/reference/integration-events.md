@@ -4,19 +4,7 @@ Forest since v0.3.20. Background: [Integration Events](../concepts/integration-e
 
 ## GitHub PR rollout status
 
-After v0.3.25, for a destination with `forest_github_source`, the App's original comment and head check switch from the proposed plan to the merged release. This uses Forest release, approval and pipeline events, not an event sink. An infrastructure-only change can therefore appear on the PR without producing a deployment marker. The pinned HubSpot pilot that first did this, with `FORAGE_GITHUB_PR_PREVIEW`, is removed.
-
-The App matches the GitHub merge commit to the commit recorded on the release. This is not a build attestation. Missing or ambiguous matches have no release link in the comment. The latest completed preview check shows interim merge progress as neutral. A final deployment result cannot be replaced by a later attempt. The release link opens Forest for review; the App cannot approve the plan. **Deployed** requires a successful deploy stage and matching destination step, not just a successful plan. The status does not establish a state version or apply counts.
-
-After v0.3.24, new single-root HubSpot releases retain a separate, redacted plan summary and resource excerpt on the release annotation. It describes the saved plan for that plan step, not the PR preview or the result of applying it. Older releases do not have this excerpt. After v0.3.25, new single-root releases of any destination with `forest_github_source` retain the plan counts the same way. A resource excerpt is kept only when the destination sets [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests).
-
-**Release plan** shows the planned counts through approval and deployment. Expand **OpenTofu plan** for changed attributes. With no resource changes there is no diff to expand. **Review in Forest** opens the approval stage. **Last PR preview** keeps the last successful preview of this head separate, including while the release is still being planned. A missing release plan is never filled from the preview. Commit and intent IDs are in **Debug**.
-
-The image above the comment shows the preview alone before merge, then **Plan → Approval → Deploy**. `+`, `~` and `−` are planned additions, changes and destroys, not apply results. Each state has a new signed image URL. Anyone with that URL can see the destination, stage indicators and counts, but not the diff or release identifiers. If images are blocked, the status and plan remain in the text.
-
-## GitHub PR status for every project
-
-After v0.3.25, Forage publishes a release on its pull request for every project of an organisation with a connected GitHub installation. No repository or pull request is configured. Forest's release, approval and pipeline events select what to publish, and a pull request with no Forest release gets no check and no comment.
+Forage publishes a release on its pull request for every project of an organisation with a connected GitHub installation. There is no separate Forage setting for a repository or pull request. Forest's release, approval and pipeline events select what to publish, and a pull request with no Forest release gets no check and no comment. This works for infrastructure-only changes that do not emit a deployment event.
 
 | Release | Published on | Shows |
 |---|---|---|
@@ -24,15 +12,9 @@ After v0.3.25, Forage publishes a release on its pull request for every project 
 | Protected-branch release of a destination with `forest_github_source` | The same pull request | Plan → Approval → Deploy with plan counts and the pipeline image |
 | Proposed release of such a destination | The pull request Forest admitted it for, while that head is open and it is the newest proposal | Plan counts and the pipeline image |
 
-The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment never contains resource attributes, addresses, logs or diagnostics: a failed stage says only that it failed. A commit GitHub attributes to several pull requests and a direct push stay unlinked. Each project has its own check and comment on the pull request, so several projects released from one repository do not overwrite each other. The check stays open while any stage is running or waiting, then completes with the release's final outcome; a later re-release of the same artifact does not reopen it. Releases created before the Forage rollout are not published afterwards, and re-running the check does not start anything.
+The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment shows counts and stage states by default, never diagnostics. A commit GitHub attributes to several pull requests and a direct push stay unlinked. Each project has its own check and comment on the pull request. The check stays open while any stage is running or waiting, then completes with the release's final outcome; a later re-release of the same artifact does not reopen it.
 
-## GitHub PR previews
-
-With [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests) set on the destination, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics, and the comment shows them under **OpenTofu plan**. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. Without the setting a pull request shows counts only. The preview cannot be applied and does not produce a deployment event.
-
-The App edits one PR comment and mirrors it in the head check. The check finishes when the preview succeeds or fails. Unavailable and stale previews are neutral. Re-running the check reports the current preview on a new check, without applying it. **View in Forest** and the check details open the exact run.
-
-Each destination shows counts for add, change, destroy, replace and import. A replacement counts as both an add and a destroy. Expand **OpenTofu plan** for resource changes or **Debug** for routing and revision details. The comment is limited to 32 KiB, with up to 4 KiB per resource and 12 KiB per destination before escaping. A truncated display links to the run logs. Counts cover the whole plan.
+With [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests) set on the destination, the comment shows changed resources as OpenTofu rendered them, without the output section or provider diagnostics. Counts cover the full plan even if the excerpt is truncated. A replacement counts as both an add and a destroy. The check and comment link to the run in Forest. A proposed release cannot be approved or applied; a protected-branch release has its own plan and never substitutes the preview for a missing release plan.
 
 ## Event schema
 

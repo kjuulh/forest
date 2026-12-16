@@ -1,4 +1,4 @@
-//! Pull request identity shared by configured GitHub sources and the HubSpot pilot.
+//! Pull request identity and plan-only checks for configured GitHub sources.
 //!
 //! A preview annotation is an ordinary Forest annotation carrying server-side
 //! route metadata. The destination plan path reads its exact source and state
@@ -8,12 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::release_pipelines::{PipelineStages, StageConfig};
 
-pub const ORGANISATION: &str = "understory";
-pub const PROJECT: &str = "infrastructure-hubspot";
-pub const ENVIRONMENT: &str = "hubspot";
-pub const DESTINATION: &str = "hubspot";
 pub const MARKER_KEY: &str = "forest_pr_preview";
-pub const MARKER_VALUE: &str = "hubspot";
+pub const MARKER_VALUE: &str = "native";
 pub const HEAD_KEY: &str = "forest_pr_head";
 pub const BASE_KEY: &str = "forest_pr_base";
 pub const CANDIDATE_KEY: &str = "forest_pr_candidate";
@@ -25,9 +21,6 @@ pub const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
 pub const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
 pub const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
 pub const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
-
-pub const PLAN_STATE_READY: &str = "ready";
-pub const PLAN_STATE_FAILED: &str = "failed";
 
 /// Only a worker or the server's terminal failure path can supply preview results.
 pub fn strip_plan_results(metadata: &mut HashMap<String, String>) {
@@ -43,7 +36,6 @@ pub fn strip_plan_results(metadata: &mut HashMap<String, String>) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestPreview {
-    configured: bool,
     pub head: String,
     pub base: String,
     pub candidate: String,
@@ -60,11 +52,9 @@ impl PullRequestPreview {
         let Some(marker) = metadata.get(MARKER_KEY) else {
             return Ok(None);
         };
-        let configured = match marker.as_str() {
-            MARKER_VALUE => false,
-            "native" => true,
-            _ => return Err("unknown pull request preview marker".into()),
-        };
+        if marker != MARKER_VALUE {
+            return Err("unknown pull request preview marker".into());
+        }
         let sha = |key: &str| -> Result<String, String> {
             let value = metadata
                 .get(key)
@@ -92,10 +82,9 @@ impl PullRequestPreview {
         };
         let target_branch = metadata
             .get(TARGET_BRANCH_KEY)
-            .filter(|branch| !branch.is_empty() && (configured || branch.as_str() == "main"))
+            .filter(|branch| !branch.is_empty())
             .ok_or_else(|| "invalid preview target branch".to_owned())?;
         Ok(Some(Self {
-            configured,
             head: sha(HEAD_KEY)?,
             base: sha(BASE_KEY)?,
             candidate: sha(CANDIDATE_KEY)?,
@@ -104,30 +93,6 @@ impl PullRequestPreview {
             number: positive(NUMBER_KEY)?,
             target_branch: target_branch.clone(),
         }))
-    }
-
-    pub fn configured(&self) -> bool {
-        self.configured
-    }
-
-    /// The only approved destination for the pilot.
-    pub fn validate_route(
-        &self,
-        organisation: &str,
-        project: &str,
-        destination: &str,
-        environment: &str,
-    ) -> Result<(), String> {
-        if !self.configured
-            && organisation == ORGANISATION
-            && project == PROJECT
-            && destination == DESTINATION
-            && environment == ENVIRONMENT
-        {
-            Ok(())
-        } else {
-            Err("pull request preview is not approved for this destination".into())
-        }
     }
 
     /// Safe wake-up metadata for the Forage durable subscription.
@@ -153,28 +118,23 @@ impl PullRequestPreview {
 }
 
 /// A preview pipeline has no deploy, approval, gate, wait or policy stage.
-/// Every stage is an automatic plan for the HubSpot environment.
+/// Every stage is an automatic, non-destructive plan.
 pub fn validate_plan_only_pipeline(stages: &PipelineStages) -> Result<(), String> {
     if stages.is_empty() {
         return Err("preview pipeline has no plan stage".into());
     }
-    for (id, definition) in stages {
+    for definition in stages.values() {
         match &definition.config {
             StageConfig::Plan {
-                environment,
                 auto_approve: true,
                 destroy: false,
                 approval_policies,
                 ..
-            } if environment == "hubspot"
-                && approval_policies.is_empty()
+            } if approval_policies.is_empty()
                 && definition
                     .depends_on
                     .iter()
-                    .all(|dep| stages.contains_key(dep)) =>
-            {
-                let _ = id;
-            }
+                    .all(|dep| stages.contains_key(dep)) => {}
             _ => {
                 return Err(
                     "pull request previews require a plan-only pipeline with automatic plans"
@@ -197,10 +157,10 @@ mod tests {
             (HEAD_KEY.into(), "a".repeat(40)),
             (BASE_KEY.into(), "b".repeat(40)),
             (CANDIDATE_KEY.into(), "c".repeat(40)),
-            (INSTALLATION_KEY.into(), "182641193".into()),
-            (REPOSITORY_KEY.into(), "1231994854".into()),
-            (NUMBER_KEY.into(), "59".into()),
-            (TARGET_BRANCH_KEY.into(), "main".into()),
+            (INSTALLATION_KEY.into(), "71".into()),
+            (REPOSITORY_KEY.into(), "52".into()),
+            (NUMBER_KEY.into(), "4".into()),
+            (TARGET_BRANCH_KEY.into(), "stable".into()),
         ])
     }
 
@@ -220,25 +180,8 @@ mod tests {
     }
 
     #[test]
-    fn preview_metadata_is_bounded_to_the_approved_route() {
-        let preview = PullRequestPreview::from_metadata(&metadata())
-            .unwrap()
-            .unwrap();
-        preview
-            .validate_route("understory", "infrastructure-hubspot", "hubspot", "hubspot")
-            .unwrap();
-        for (org, project, destination, environment) in [
-            ("other", "infrastructure-hubspot", "hubspot", "hubspot"),
-            ("understory", "infrastructure-data", "hubspot", "hubspot"),
-            ("understory", "infrastructure-hubspot", "prod", "hubspot"),
-            ("understory", "infrastructure-hubspot", "hubspot", "dev"),
-        ] {
-            assert!(
-                preview
-                    .validate_route(org, project, destination, environment)
-                    .is_err()
-            );
-        }
+    fn preview_metadata_rejects_malformed_pull_request_identity() {
+        assert!(PullRequestPreview::from_metadata(&metadata()).is_ok());
         let mut bad = metadata();
         bad.insert(HEAD_KEY.into(), "short".into());
         assert!(PullRequestPreview::from_metadata(&bad).is_err());
@@ -246,7 +189,7 @@ mod tests {
         bad.insert(NUMBER_KEY.into(), "0".into());
         assert!(PullRequestPreview::from_metadata(&bad).is_err());
         let mut bad = metadata();
-        bad.insert(TARGET_BRANCH_KEY.into(), "release".into());
+        bad.insert(TARGET_BRANCH_KEY.into(), String::new());
         assert!(PullRequestPreview::from_metadata(&bad).is_err());
     }
 
@@ -255,7 +198,7 @@ mod tests {
         let plan = StageDefinition {
             depends_on: vec![],
             config: StageConfig::Plan {
-                environment: "hubspot".into(),
+                environment: "staging".into(),
                 auto_approve: true,
                 destroy: false,
                 approval_policies: vec![],
@@ -263,7 +206,7 @@ mod tests {
                 approvers: vec![],
             },
         };
-        let stages = PipelineStages::from([("plan-hubspot".to_string(), plan.clone())]);
+        let stages = PipelineStages::from([("plan-staging".to_string(), plan.clone())]);
         validate_plan_only_pipeline(&stages).unwrap();
 
         let mut manual = plan.clone();
@@ -271,13 +214,13 @@ mod tests {
             *auto_approve = false;
         }
         assert!(
-            validate_plan_only_pipeline(&PipelineStages::from([("plan-hubspot".into(), manual)]))
+            validate_plan_only_pipeline(&PipelineStages::from([("plan-staging".into(), manual)]))
                 .is_err()
         );
         let mut with_deploy = stages.clone();
         with_deploy.insert(
-            "deploy-hubspot".into(),
-            StageDefinition::deploy("hubspot", vec!["plan-hubspot".into()]),
+            "deploy-staging".into(),
+            StageDefinition::deploy("staging", vec!["plan-staging".into()]),
         );
         assert!(validate_plan_only_pipeline(&with_deploy).is_err());
         let mut destroy = plan;
@@ -285,7 +228,7 @@ mod tests {
             *destroy = true;
         }
         assert!(
-            validate_plan_only_pipeline(&PipelineStages::from([("plan-hubspot".into(), destroy)]))
+            validate_plan_only_pipeline(&PipelineStages::from([("plan-staging".into(), destroy)]))
                 .is_err()
         );
     }

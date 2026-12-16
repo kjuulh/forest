@@ -253,11 +253,7 @@ impl GenericV1Destination {
 
         let files = match self
             .artifact_files
-            .get_files_for_release(
-                &release.artifact,
-                release.project_id,
-                &destination.environment,
-            )
+            .get_files_for_release(&release.artifact, &destination.environment)
             .await
         {
             Ok(files) => files,

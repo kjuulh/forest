@@ -283,8 +283,7 @@ fn workspace_crates_only_depend_inward() {
         let allowed = allowed_crate_dependencies(name);
         for dependency in package["dependencies"].as_array().unwrap() {
             let target = dependency["name"].as_str().unwrap();
-            // The codec boundary applies to test targets too.
-            if dependency["kind"] == "dev" && target != "forest-state-envelope" {
+            if dependency["kind"] == "dev" {
                 continue;
             }
             if members.contains(target) && !allowed.contains(&target) {
@@ -326,14 +325,12 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
             "forest-domain",
             "forest-grpc-interface",
             "forest-grpc-mapping",
-            "forest-hubspot-pr-source",
             "forest-infrastructure",
             "forest-persistence",
             "forest-pipeline",
             "forest-plan-summary",
             "forest-release-intents-proto",
         ],
-        "forest-hubspot-pr-source" => &[],
         "forest-grpc-interface" => &[],
         "forest-grpc-mapping" => &[
             "forest-domain",
@@ -342,13 +339,7 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
             "forest-release-intents-proto",
         ],
         "forest-hello" => &[],
-        "forest-infrastructure" => &[
-            "forest-domain",
-            "forest-hubspot-pr-source",
-            "forest-pipeline",
-            "forest-plan-summary",
-            "forest-state-envelope",
-        ],
+        "forest-infrastructure" => &["forest-domain", "forest-pipeline"],
         "forest-lifecycle" => &[],
         "forest-manifest" => &[],
         "forest-models" => &["forest-grpc-interface"],
@@ -375,9 +366,7 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
             "forest-policy",
             "forest-release-intents-proto",
             "forest-runner",
-            "forest-state-envelope",
         ],
-        "forest-state-envelope" => &[],
         "git-commit-push" => &["forest-sdk"],
         "git-init" => &["forest-sdk"],
         "gitea-create-repo" => &["forest-sdk"],

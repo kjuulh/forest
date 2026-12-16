@@ -1,18 +1,16 @@
 use std::collections::HashMap;
 
 use crate::repositories::error::DbError;
-use crate::services::artifact_staging_registry::{
-    ArtifactStagingRegistry, ArtifactStagingRegistryState,
-};
 use anyhow::Context;
-use forest_domain::github_source::{DESTINATION_ID, PUSH, TARGET};
 use forest_domain::{
-    native_route::{Catalog, QueuedTarget, Refused, Route},
+    direct_route::{ReleaseRefused, TERRAFORM},
+    github_source::{DESTINATION_ID, PREVIEW, PUSH, TARGET},
+    pr_preview::MARKER_KEY,
     projects::{ProjectMetadata, ProjectRecord},
-    release_pipelines::{PipelineStages, StageConfig, StageType, init_stage_states},
+    release_pipelines::{PipelineStages, StageType, init_stage_states},
 };
 use forest_models::{Destination, OrganisationName, ProjectName, ReleaseStatus};
-use forest_persistence::{native_route, repositories::github_source};
+use forest_persistence::repositories::{github_source, pr_preview, release_intents};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -32,8 +30,6 @@ pub struct NotFound(pub String);
 #[derive(Clone)]
 pub struct ReleaseRegistry {
     db: PgPool,
-    routes: Catalog,
-    artifacts: ArtifactStagingRegistry,
 }
 
 #[derive(Clone, Copy)]
@@ -43,21 +39,8 @@ pub enum Routing {
 }
 
 enum PipelineSelection<'a> {
-    Native(&'a Route, Vec<(String, String)>),
     GitHub(&'a str),
     Ordinary(PipelineStages),
-}
-
-fn pin_stored_files(snapshot: &mut serde_json::Value, pins: Vec<(String, String)>) {
-    if pins.is_empty() {
-        return;
-    }
-    let stage = forest_domain::native_route::intake_stage(snapshot)
-        .expect("copy pins are only produced for intake")
-        .to_owned();
-    for (name, pin) in pins {
-        snapshot[&stage]["native_files"][name] = serde_json::Value::String(pin);
-    }
 }
 
 // A second annotation can target a different project. Serialize insertion
@@ -75,101 +58,12 @@ async fn reject_proposal_alias(
     artifact: Uuid,
     annotation: Uuid,
 ) -> anyhow::Result<()> {
-    if forest_persistence::repositories::pr_preview::conflicting_proposal(
-        conn, artifact, annotation,
-    )
-    .await?
-    {
-        return Err(Refused("cannot release another annotation of a proposed upload").into());
+    if pr_preview::conflicting_proposal(conn, artifact, annotation).await? {
+        return Err(
+            ReleaseRefused("cannot release another annotation of a proposed upload").into(),
+        );
     }
     Ok(())
-}
-
-// Lock the project before the artifact, as annotate does. The project FK
-// takes KEY SHARE for new pipelines; lock existing pipelines too, including
-// disabled ones that could otherwise be enabled for the same environment.
-// Only then take a fresh READ COMMITTED snapshot for both absence checks.
-async fn lock_intake_scope(
-    conn: &mut PgConnection,
-    project: Uuid,
-    artifact: Uuid,
-) -> anyhow::Result<()> {
-    let found = sqlx::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
-        .bind(project)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if found.is_none() {
-        return Err(Refused("missing native project").into());
-    }
-    let locked = sqlx::query(
-        "SELECT rp.id FROM artifacts ar JOIN release_pipelines rp ON rp.project_id=$1
-         WHERE ar.id=$2 ORDER BY rp.id FOR SHARE OF ar,rp",
-    )
-    .bind(project)
-    .bind(artifact)
-    .execute(conn)
-    .await?;
-    if locked.rows_affected() == 0 {
-        return Err(Refused("missing native artifact or pipeline").into());
-    }
-    Ok(())
-}
-
-/// Called under the job fence. Keep the live route locked until the child
-/// handoff or result transaction commits. The frozen receipt alone cannot
-/// attest that the operator still allows this particular preview.
-pub(crate) async fn check_live_intake(
-    conn: &mut PgConnection,
-    release: Uuid,
-) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-    let (intent, project, destination, artifact, stage): (Uuid, Uuid, Uuid, Uuid, String) =
-        sqlx::query_as(
-            "SELECT release_intent_id,project_id,destination_id,artifact_id,stage_id
-             FROM release_states WHERE release_id=$1 AND mode='plan' AND stage_id IS NOT NULL
-               AND status IN ('RUNNING','SUCCEEDED') FOR SHARE",
-        )
-        .bind(release)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(Refused("missing active intake release"))?;
-
-    lock_intake_scope(conn, project, artifact).await?;
-    let (annotation, fingerprint, organisation, admitted_until): (Uuid, String, String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
-        "SELECT annotation_id, stages->$2->>'native_authority', stages->$2->>'native_organisation',
-                (stages->$2->>'native_cleared_until')::timestamptz
-         FROM release_intents
-         WHERE id=$1 AND status='ACTIVE' AND project_id=$3 AND artifact=$4
-           AND stages->$2->>'native_authority' IS NOT NULL
-           AND stages->$2->>'native_organisation' IS NOT NULL
-           AND (stages->$2->>'native_cleared_until')::timestamptz > clock_timestamp()
-           AND stages->$2->>'native_destination'=$6::uuid::text
-           AND 'plan-' || (stages->$2->>'native_destination_name')=$2
-           AND stages->$2->>'native_receipt' IS NOT NULL AND stages->$2->>'native_intake' IS NOT NULL
-           AND stage_states->$2->>'status'='ACTIVE'
-           AND stage_states->$2->'release_ids'=jsonb_build_array($5::uuid)
-           AND stage_states->$2->>'approval_status' IS NULL
-         FOR SHARE",
-    )
-    .bind(intent)
-    .bind(&stage)
-    .bind(project)
-    .bind(artifact)
-    .bind(release)
-    .bind(destination)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(Refused("missing active intake authority"))?;
-
-    let live = native_route::authority(conn, project, destination, artifact, annotation)
-        .await?
-        .ok_or(Refused("missing or ambiguous intake authority"))?;
-    if fingerprint != live.fingerprint
-        || organisation != live.organisation
-        || stage.strip_prefix("plan-") != Some(live.destination.as_str())
-    {
-        return Err(Refused("intake authority changed").into());
-    }
-    Ok(admitted_until)
 }
 
 impl ReleaseRegistry {
@@ -190,16 +84,15 @@ impl ReleaseRegistry {
         let mut metadata = metadata.clone();
         forest_domain::pr_preview::strip_plan_results(&mut metadata);
         let trusted = metadata.contains_key(TARGET);
-        if trusted
-            != (source.source_type.as_deref() == Some(PUSH)
-                || metadata
-                    .get(forest_domain::pr_preview::MARKER_KEY)
-                    .is_some_and(|m| m == "native"))
+        let proposed = metadata.contains_key(MARKER_KEY);
+        let source_type = source.source_type.as_deref();
+        if trusted != matches!(source_type, Some(PUSH | PREVIEW))
+            || proposed != (source_type == Some(PREVIEW))
             || metadata.contains_key(DESTINATION_ID)
             || (trusted
                 && !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil()))
         {
-            return Err(Refused("invalid GitHub producer or reserved metadata").into());
+            return Err(ReleaseRefused("invalid GitHub producer or reserved metadata").into());
         }
         let mut metadata = serde_json::to_value(metadata)?;
         let deployment_items = serde_json::to_value(deployment_items)?;
@@ -261,7 +154,7 @@ impl ReleaseRegistry {
             )
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or(Refused("missing GitHub destination"))?;
+            .ok_or(ReleaseRefused("missing GitHub destination"))?;
             metadata[DESTINATION_ID] = serde_json::json!(id);
             if let Some(previous) =
                 github_source::previous(&mut tx, project_id, &metadata, &source, &reference).await?
@@ -271,15 +164,7 @@ impl ReleaseRegistry {
             }
         }
         lock_for_annotation(&mut tx, *artifact_id).await?;
-        forest_persistence::repositories::pr_preview::check_annotation(
-            &mut tx,
-            *artifact_id,
-            trusted
-                || metadata
-                    .get(forest_domain::pr_preview::MARKER_KEY)
-                    .is_some(),
-        )
-        .await?;
+        pr_preview::check_annotation(&mut tx, *artifact_id, trusted).await?;
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
@@ -409,28 +294,18 @@ impl ReleaseRegistry {
         pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
         validation_only: bool,
     ) -> anyhow::Result<CreatedReleaseIntent> {
-        let (annotation_id, project_id) =
-            native_route::releasable_annotation(&self.db, *artifact_id)
-                .await?
-                .ok_or(Refused(
-                    "missing annotation or already consumed intake artifact",
-                ))?;
-
+        let (annotation_id, project_id, metadata) =
+            release_intents::annotation(&self.db, *artifact_id).await?;
         let (organisation, project) = self.get_project_context(&project_id).await?;
         if validation_only && (!matches!(routing, Routing::Explicit(false)) || force) {
-            return Err(
-                Refused("validation-only releases must be direct and cannot use force").into(),
-            );
+            return Err(ReleaseRefused(
+                "validation-only releases must be direct and cannot use force",
+            )
+            .into());
         }
-        let metadata = forest_persistence::repositories::pr_preview::annotation_preview_metadata(
-            &self.db,
-            annotation_id,
-        )
-        .await?
-        .ok_or(Refused("missing release annotation"))?;
-        if metadata.contains_key(DESTINATION_ID) {
+        if metadata.get(DESTINATION_ID).is_some() {
             let [environment] = environments.as_slice() else {
-                return Err(Refused("expected one GitHub environment").into());
+                return Err(ReleaseRefused("expected one GitHub environment").into());
             };
             if validation_only
                 || force
@@ -438,7 +313,9 @@ impl ReleaseRegistry {
                 || !matches!(routing, Routing::Trigger(true))
                 || !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil())
             {
-                return Err(Refused("GitHub releases require a signed pipeline trigger").into());
+                return Err(
+                    ReleaseRefused("GitHub releases require a signed pipeline trigger").into(),
+                );
             }
             return self
                 .release_with_pipeline(
@@ -453,79 +330,20 @@ impl ReleaseRegistry {
                 )
                 .await;
         }
-        let preview = forest_domain::pr_preview::PullRequestPreview::from_metadata(&metadata)
-            .map_err(|_| Refused("invalid pull request preview metadata"))?;
-        if preview.is_some()
-            && (validation_only
-                || force
-                || !matches!(routing, Routing::Explicit(true) | Routing::Trigger(true)))
-        {
-            return Err(Refused("pull request previews require a plan-only pipeline").into());
-        }
-
-        if self.routes.enrolled(project_id, &organisation, &project) {
-            if preview.is_some() {
-                return Err(
-                    Refused("pull request previews cannot use protected native routes").into(),
-                );
-            }
-            if validation_only {
-                return Err(Refused(
-                    "validation-only releases are not supported for protected native routes",
-                )
-                .into());
-            }
-            let route = self.routes.select(
-                project_id,
-                &environments,
-                &destinations,
-                matches!(routing, Routing::Explicit(true)) && !force,
-            )?;
-            let pins = self
-                .artifacts
-                .verified_copy_pins(*artifact_id, route)
-                .await?;
-            return self
-                .release_with_pipeline(
-                    artifact_id,
-                    &annotation_id,
-                    &project_id,
-                    &organisation,
-                    &project,
-                    actor,
-                    event_store,
-                    PipelineSelection::Native(route, pins),
-                )
-                .await;
+        if metadata.get(MARKER_KEY).is_some() {
+            return Err(
+                ReleaseRefused("pull request previews require a signed pipeline trigger").into(),
+            );
         }
 
         if matches!(routing, Routing::Explicit(true) | Routing::Trigger(true)) {
-            let pipeline = if preview.is_some() {
-                pipeline_registry
-                    .get_enabled_plan_only_for_project(&project_id)
-                    .await
-                    .context("check for preview pipeline")?
-                    .context("no enabled plan-only release pipeline found for this project")?
-            } else {
-                pipeline_registry
-                    .get_enabled_for_project(&project_id)
-                    .await
-                    .context("check for pipeline")?
-                    .context("no enabled release pipeline found for this project")?
-            };
-
+            let pipeline = pipeline_registry
+                .get_enabled_for_project(&project_id)
+                .await
+                .context("check for pipeline")?
+                .context("no enabled release pipeline found for this project")?;
             let stages: PipelineStages =
                 serde_json::from_value(pipeline.stages).context("parse pipeline stages")?;
-            if preview.is_some()
-                && forest_domain::pr_preview::validate_plan_only_pipeline(&stages).is_err()
-            {
-                return Err(Refused(
-                    "pull request previews require a plan-only pipeline with automatic plans",
-                )
-                .into());
-            }
-            self.check_unbound_pipeline(&organisation, project_id, artifact_id, &stages)
-                .await?;
             return self
                 .release_with_pipeline(
                     artifact_id,
@@ -554,14 +372,14 @@ impl ReleaseRegistry {
                 &declared,
             )
             .await?;
-        self.reject_reserved(&organisation, &destination_recs)
-            .await?;
         if validation_only {
             if destination_recs.len() != 1 {
-                return Err(Refused("validation requires exactly one destination").into());
+                return Err(ReleaseRefused("validation requires exactly one destination").into());
             }
-            if destination_recs[0].destination_type != forest_domain::native_route::TERRAFORM {
-                return Err(Refused("validation requires a forest/terraform@1 destination").into());
+            if destination_recs[0].destination_type != TERRAFORM {
+                return Err(
+                    ReleaseRefused("validation requires a forest/terraform@1 destination").into(),
+                );
             }
         }
 
@@ -569,7 +387,8 @@ impl ReleaseRegistry {
         let actor_type = actor.actor_type();
 
         let mut scope = event_store.events.begin_transaction().await?;
-        native_route::guard_upload(scope.tx(), *artifact_id, project_id, None).await?;
+        pr_preview::lock_upload(scope.tx(), *artifact_id).await?;
+        release_intents::require_replayable(&mut **scope.tx(), *artifact_id).await?;
         reject_proposal_alias(scope.tx(), *artifact_id, annotation_id).await?;
         let release_intent = sqlx::query!(
             "
@@ -683,194 +502,12 @@ impl ReleaseRegistry {
         })
     }
 
-    async fn reject_reserved(
-        &self,
-        organisation: &str,
-        targets: &[DestinationRec],
-    ) -> anyhow::Result<()> {
-        let former = native_route::intake_targets(&self.db, organisation).await?;
-        if targets.iter().any(|d| {
-            self.routes.reserved(organisation, d.id, &d.name) || former.contains(d.id, &d.name)
-        }) {
-            return Err(Refused("destination reserved for a native pipeline").into());
-        }
-        Ok(())
-    }
-
-    async fn check_unbound_pipeline(
-        &self,
-        org: &str,
-        project_id: Uuid,
-        artifact: &Uuid,
-        stages: &PipelineStages,
-    ) -> anyhow::Result<()> {
-        let former = native_route::intake_targets(&self.db, org).await?;
-        if !self.routes.protects_org(org) && former.is_empty() {
-            return Ok(());
-        }
-        let envs: Vec<_> = stages
-            .values()
-            .filter_map(|s| match &s.config {
-                StageConfig::Plan { environment, .. } | StageConfig::Deploy { environment } => {
-                    Some(environment.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        let mut candidates = self
-            .destination_candidates(org, project_id, &[], &envs)
-            .await?;
-        candidates
-            .retain(|d| self.routes.reserved(org, d.id, &d.name) || former.contains(d.id, &d.name));
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let declared = destination_selector::recorded_declaration(&self.db, artifact)
-            .await?
-            .unwrap_or_default();
-        // A stage matching nothing is still the coordinator's decision. A match
-        // on a reserved destination, including implicit fan-out, is ours.
-        for target in candidates {
-            let env = target.environment.as_str();
-            if destination_selector::narrow_to_declared(vec![&target], &declared, env, |rec| {
-                (rec.name.as_str(), rec.destination_type.as_str())
-            })
-            .is_ok_and(|v| !v.is_empty())
-            {
-                return Err(Refused("pipeline selects a reserved native destination").into());
-            }
-        }
-        Ok(())
-    }
-
-    fn check_proposal_destination(
-        route: &Route,
-        proposal: &forest_domain::native_route::bootstrap::proposal::Proposal,
-        live: serde_json::Value,
-        dispatch: Option<&Destination>,
-    ) -> anyhow::Result<()> {
-        let metadata: HashMap<String, String> =
-            serde_json::from_value(live).map_err(|_| Refused("invalid proposal metadata"))?;
-        let profile = metadata
-            .get(forest_infrastructure::ports::terraform::PROFILE_KEY)
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-        if dispatch.is_some_and(|d| d.metadata != metadata)
-            || metadata.len() != proposal.inputs.len() + 2
-            || !proposal
-                .inputs
-                .iter()
-                .all(|(k, v)| metadata.get(k) == Some(v))
-            || metadata.get(destination_selector::RELEASE_PROJECT)
-                != Some(&route.project_id.to_string())
-            || profile
-                != Some(serde_json::json!([{"project_id":route.project_id,
-                    "environment":route.environment, "version":"1.13.11"}]))
-        {
-            return Err(Refused("proposal destination inputs, engine or owner changed").into());
-        }
-        Ok(())
-    }
-
-    async fn native_snapshot(
-        conn: &mut PgConnection,
-        route: &Route,
-        artifact: Uuid,
-        annotation: Uuid,
-        dispatch: Option<&Destination>,
-    ) -> anyhow::Result<serde_json::Value> {
-        let authority = native_route::authority(
-            conn,
-            route.project_id,
-            route.destination_id,
-            artifact,
-            annotation,
-        )
-        .await?
-        .filter(|a| {
-            a.organisation == route.organisation
-                && a.project == route.project
-                && a.environment_id == route.environment_id
-                && a.environment == route.environment
-                && a.destination == route.destination
-                && a.pipeline_id == route.pipeline_id
-        })
-        .ok_or(Refused(
-            "missing or ambiguous native project, annotation, environment, destination or pipeline",
-        ))?;
-        route.verify_source(
-            artifact,
-            &authority.reference,
-            authority.items.as_ref().ok_or(Refused("no deployment"))?,
-        )?;
-        let stages: PipelineStages =
-            serde_json::from_value(authority.stages).map_err(|_| Refused("invalid pipeline"))?;
-        let mut snapshot = route.snapshot(&serde_json::to_value(stages)?)?;
-        if let Some(stage) = forest_domain::native_route::intake_stage(&snapshot) {
-            let metadata: HashMap<String, String> = serde_json::from_value(authority.metadata)
-                .map_err(|_| Refused("invalid native preview metadata"))?;
-            crate::secret_refs::validate_preview_metadata(&metadata)
-                .map_err(|_| Refused("invalid native preview metadata"))?;
-            if dispatch.is_some_and(|d| d.metadata != metadata) {
-                return Err(Refused("native preview metadata changed during dispatch").into());
-            }
-            let until = route.intake_clearance(chrono::Utc::now())?;
-            let stage = stage.to_owned();
-            let plan = &mut snapshot[stage];
-            plan["native_cleared_until"] = serde_json::to_value(until)?;
-            plan["native_authority"] = serde_json::Value::String(authority.fingerprint);
-            plan["native_destination"] = serde_json::to_value(route.destination_id)?;
-            plan["native_destination_name"] = serde_json::Value::String(authority.destination);
-            plan["native_organisation"] = serde_json::Value::String(authority.organisation);
-        } else if let Some(proposal) = route.proposal() {
-            Self::check_proposal_destination(route, proposal, authority.metadata, dispatch)?;
-            native_route::require_parity(conn, route, proposal).await?;
-            snapshot[format!("plan-{}", route.destination)]["native_authority"] =
-                serde_json::Value::String(authority.fingerprint);
-        } else if authority
-            .metadata
-            .get(forest_infrastructure::ports::terraform::reader::KEY)
-            .is_some()
-        {
-            return Err(Refused("native purpose no longer matches destination").into());
-        }
-        Ok(snapshot)
-    }
-
-    pub(crate) async fn check_proposal(
-        conn: &mut PgConnection,
-        route: &Route,
-        release: &ReleaseItem,
-        job: &crate::services::release_jobs::JobScope,
-        mode: &str,
-        expected_report: Option<&str>,
-    ) -> anyhow::Result<()> {
-        job.check_leased(conn).await?;
-        lock_intake_scope(conn, release.project_id, release.artifact).await?;
-        let (annotation, frozen, states) = native_route::proposal_authority(
-            conn,
-            release.id,
-            release.release_intent_id,
-            route,
-            &job.job_id,
-            mode,
-            expected_report,
-        )
-        .await?;
-        let current =
-            Self::native_snapshot(conn, route, release.artifact, annotation, None).await?;
-        if frozen != current {
-            return Err(Refused("proposal binding changed").into());
-        }
-        let stage = format!("{mode}-{}", route.destination);
-        route.check_dispatch(mode, Some(&stage), &states, release.id)?;
-        Ok(())
-    }
-
-    pub(crate) async fn dispatch_branch(
+    pub(crate) async fn dispatch_authority(
         &self,
         release: &crate::services::release_event_store::ReleaseState,
         dest: Option<&Destination>,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<(Option<String>, bool)> {
+        release_intents::require_replayable(&self.db, release.artifact_id).await?;
         if let Some(bound) =
             github_source::execution(&self.db, release.release_id, release.artifact_id).await?
         {
@@ -878,73 +515,19 @@ impl ReleaseRegistry {
                 d.metadata == bound.inputs
                     && d.name == bound.deployment.destination
                     && d.environment == bound.deployment.environment
-                    && d.destination_type.qualified() == "forest/terraform@1"
+                    && d.destination_type.qualified() == TERRAFORM
             }) {
-                return Err(Refused("GitHub destination changed before dispatch").into());
+                return Err(ReleaseRefused("GitHub destination changed before dispatch").into());
             }
-            return Ok(Some(bound.deployment.branch));
+            return Ok((Some(bound.deployment.branch), bound.deployment.proposed));
         }
-        let job = native_route::dispatch(&self.db, release.release_id).await?;
-        reject_proposal_alias(
-            &mut *self.db.acquire().await?,
-            release.artifact_id,
-            job.annotation_id,
-        )
-        .await?;
-        let preview = dest.is_some_and(|d| {
-            d.metadata
-                .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
-        });
-        let Some(route) = self.routes.dispatch_route(QueuedTarget {
-            project_id: release.project_id,
-            organisation: &job.organisation,
-            project: &job.project,
-            destination_id: release.destination_id,
-            destination: dest.map(|d| d.name.as_str()),
-            environment: dest.map_or("", |d| d.environment.as_str()),
-            terraform: dest.is_some_and(|d| {
-                d.organisation == job.organisation
-                    && d.destination_type.organisation == "forest"
-                    && d.destination_type.name == "terraform"
-                    && d.destination_type.version == 1
-            }),
-            active: job.active,
-            receipted: job.stages.is_some(),
-        })?
-        else {
-            if preview {
-                return Err(Refused("preview requires an attested intake route").into());
-            }
-            return Ok(job.branch);
-        };
-        if preview != route.intake().is_some() {
-            return Err(Refused("native purpose no longer matches destination").into());
-        }
-        route.check_dispatch(
-            &release.mode,
-            job.stage.as_deref(),
-            job.states
-                .as_ref()
-                .ok_or(Refused("missing native receipt"))?,
+        let branch = release_intents::ordinary_execution_branch(
+            &self.db,
             release.release_id,
-        )?;
-        let mut current = Self::native_snapshot(
-            &mut *self.db.acquire().await?,
-            route,
             release.artifact_id,
-            job.annotation_id,
-            dest,
         )
         .await?;
-        let pins = self
-            .artifacts
-            .verified_copy_pins(release.artifact_id, route)
-            .await?;
-        pin_stored_files(&mut current, pins);
-        if job.stages.as_ref() != Some(&current) {
-            return Err(Refused("native binding changed since admission").into());
-        }
-        Ok(job.branch)
+        Ok((branch, false))
     }
 
     async fn destination_candidates(
@@ -1031,25 +614,11 @@ impl ReleaseRegistry {
         event_store: &crate::services::release_event_store::ReleaseEventStore,
         error_message: &str,
     ) -> anyhow::Result<CreatedReleaseIntent> {
-        let (annotation_id, project_id) =
-            native_route::releasable_annotation(&self.db, *artifact_id)
-                .await?
-                .ok_or(Refused(
-                    "missing annotation or already consumed intake artifact",
-                ))?;
-
+        let (annotation_id, project_id, metadata) =
+            release_intents::annotation(&self.db, *artifact_id).await?;
         let (organisation, project) = self.get_project_context(&project_id).await?;
-        if self.routes.enrolled(project_id, &organisation, &project) {
-            return Err(Refused("direct failure reports cannot create native intents").into());
-        }
-        if forest_persistence::repositories::pr_preview::annotation_preview_metadata(
-            &self.db,
-            annotation_id,
-        )
-        .await?
-        .is_some_and(|m| m.contains_key(forest_domain::pr_preview::MARKER_KEY))
-        {
-            return Err(Refused("proposed releases cannot create direct intents").into());
+        if metadata.get(MARKER_KEY).is_some() {
+            return Err(ReleaseRefused("proposed releases cannot create direct intents").into());
         }
 
         let declared = destination_selector::recorded_declaration(&self.db, artifact_id)
@@ -1066,14 +635,12 @@ impl ReleaseRegistry {
                 &declared,
             )
             .await?;
-        self.reject_reserved(&organisation, &destination_recs)
-            .await?;
-
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
 
         let mut scope = event_store.events.begin_transaction().await?;
-        native_route::guard_upload(scope.tx(), *artifact_id, project_id, None).await?;
+        pr_preview::lock_upload(scope.tx(), *artifact_id).await?;
+        release_intents::require_replayable(&mut **scope.tx(), *artifact_id).await?;
         reject_proposal_alias(scope.tx(), *artifact_id, annotation_id).await?;
         let release_intent = sqlx::query!(
             "
@@ -1168,32 +735,26 @@ impl ReleaseRegistry {
         selection: PipelineSelection<'_>,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         let mut scope = event_store.events.begin_transaction().await?;
-        let guarded = !matches!(selection, PipelineSelection::Ordinary(..));
+        let is_github = matches!(selection, PipelineSelection::GitHub(_));
         let (stages_json, stage_states) = match selection {
             PipelineSelection::GitHub(environment) => {
-                lock_intake_scope(scope.tx(), *project_id, *artifact_id).await?;
+                // Serialize duplicate delivery and admission with annotation.
+                sqlx::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
+                    .bind(project_id)
+                    .fetch_one(&mut **scope.tx())
+                    .await?;
                 let bound =
                     github_source::load(scope.tx(), *project_id, *artifact_id, *annotation_id)
                         .await?;
                 if bound.deployment.environment != environment
                     || github_source::started(scope.tx(), *annotation_id).await?
                 {
-                    return Err(Refused("wrong GitHub environment or duplicate revision").into());
+                    return Err(
+                        ReleaseRefused("wrong GitHub environment or duplicate revision").into(),
+                    );
                 }
                 let stages = PipelineStages::deserialize(&bound.snapshot)?;
                 (bound.snapshot, init_stage_states(&stages))
-            }
-            PipelineSelection::Native(route, pins) => {
-                if route.intake().is_some() || route.proposal().is_some() {
-                    lock_intake_scope(scope.tx(), *project_id, *artifact_id).await?;
-                }
-                let mut snapshot =
-                    Self::native_snapshot(scope.tx(), route, *artifact_id, *annotation_id, None)
-                        .await?;
-                pin_stored_files(&mut snapshot, pins);
-                let stages =
-                    PipelineStages::deserialize(&snapshot).context("parse pipeline stages")?;
-                (snapshot, init_stage_states(&stages))
             }
             PipelineSelection::Ordinary(stages) => {
                 (serde_json::to_value(&stages)?, init_stage_states(&stages))
@@ -1204,13 +765,8 @@ impl ReleaseRegistry {
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
 
-        native_route::guard_upload(
-            scope.tx(),
-            *artifact_id,
-            *project_id,
-            Some(&stages_json).filter(|_| guarded),
-        )
-        .await?;
+        pr_preview::lock_upload(scope.tx(), *artifact_id).await?;
+        release_intents::require_replayable(&mut **scope.tx(), *artifact_id).await?;
         reject_proposal_alias(scope.tx(), *artifact_id, *annotation_id).await?;
         let release_intent = sqlx::query!(
             "INSERT INTO release_intents (
@@ -1231,17 +787,22 @@ impl ReleaseRegistry {
         .fetch_one(&mut **scope.tx())
         .await
         .context("create pipeline release_intent")?;
-        if guarded
-            && !native_route::same_intent(
-                scope.tx(),
-                release_intent.id,
-                *annotation_id,
-                *project_id,
-                &stages_json,
+        if is_github {
+            let same: bool = sqlx::query_scalar(
+                "SELECT annotation_id = $2 AND project_id = $3 AND stages = $4
+                 FROM release_intents WHERE id = $1",
             )
-            .await?
-        {
-            return Err(Refused("another active intent has a different native binding").into());
+            .bind(release_intent.id)
+            .bind(annotation_id)
+            .bind(project_id)
+            .bind(&stages_json)
+            .fetch_one(&mut **scope.tx())
+            .await?;
+            if !same {
+                return Err(
+                    ReleaseRefused("another active intent has a different GitHub binding").into(),
+                );
+            }
         }
         crate::persistence::repositories::release_intent_display_capture::capture(
             &mut scope,
@@ -1758,8 +1319,6 @@ impl ReleaseRegistryState for State {
     fn release_registry(&self) -> ReleaseRegistry {
         ReleaseRegistry {
             db: self.db.clone(),
-            routes: self.config.native_routes.clone(),
-            artifacts: self.artifact_staging_registry(),
         }
     }
 }
@@ -1915,9 +1474,8 @@ impl AnnotationContext {
 }
 
 #[cfg(test)]
-mod intake_tests {
+mod replay_tests {
     use super::*;
-    use serde_json::json;
 
     #[sqlx::test(migrations = "./migrations")]
     async fn a_proposed_upload_cannot_be_promoted_through_an_alias(
@@ -1935,10 +1493,11 @@ mod intake_tests {
         check_annotation(&mut tx, original, true).await?;
         sqlx::query(
             "INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
-             VALUES('preview',$1,'{\"forest_pr_preview\":\"hubspot\"}','{}','{}',$2,'{}')",
+             VALUES('preview',$1,$3,'{}','{}',$2,'{}')",
         )
         .bind(original)
         .bind(Uuid::now_v7())
+        .bind(serde_json::json!({ (MARKER_KEY): forest_domain::pr_preview::MARKER_VALUE }))
         .execute(&mut *tx)
         .await?;
         for id in [original, alias] {
@@ -1961,185 +1520,54 @@ mod intake_tests {
         .fetch_one(&mut *tx)
         .await?;
         assert!(reject_proposal_alias(&mut tx, alias, legacy).await.is_err());
-        assert!(forest_persistence::repositories::pr_preview::proposed(&mut tx, intent).await?);
-        Ok(())
-    }
-
-    async fn claimed_intake(db: &PgPool) -> anyhow::Result<(Uuid, Uuid)> {
-        let project = Uuid::now_v7();
-        let environment = Uuid::now_v7();
-        let destination = Uuid::now_v7();
-        let pipeline = Uuid::now_v7();
-        let artifact = Uuid::now_v7();
-        let annotation = Uuid::now_v7();
-        let release = Uuid::now_v7();
-        let repo = "https://github.com/understory-io/infrastructure-platform";
-        let commit = "a".repeat(40);
-        let catalog = Catalog::load::<Refused>(
-            &serde_json::to_vec(&json!([{
-                "organisation":"understory", "project":"infrastructure-platform", "project_id":project,
-                "repository":repo, "git_ref":"refs/heads/prod", "environment":"prod",
-                "environment_id":environment, "destination":"platform-prod", "destination_id":destination,
-                "pipeline_id":pipeline, "approved":{"artifact_id":artifact, "commit":commit,
-                    "intake_sha256":"d".repeat(64),
-                    "files":{".terraform.lock.hcl":"b".repeat(64),"forest/config.json":"c".repeat(64)}}
-            }]))?,
-            |_| Ok(chrono::Utc::now() + chrono::Duration::minutes(10)),
-        )?;
-        let route = catalog.select(project, &["prod".into()], &[], true)?;
-        let mut tx = db.begin().await?;
-        sqlx::query("INSERT INTO organisations(id,name) VALUES(gen_random_uuid(),'understory')")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "WITH p AS (
-                INSERT INTO projects(id,organisation,project) VALUES($1,'understory','infrastructure-platform')
-            ), e AS (
-                INSERT INTO environments(id,organisation,name) VALUES($2,'understory','prod')
-            ), d AS (
-                INSERT INTO destinations(id,name,environment,organisation,type_organisation,type_name,type_version,metadata,environment_id)
-                VALUES($3,'platform-prod','prod','understory','forest','terraform',1,$7,$2)
-            ), rp AS (
-                INSERT INTO release_pipelines(id,project_id,name,stages) VALUES($4,$1,'platform-prod',$8)
-            ), ar AS (
-                INSERT INTO artifacts(id,artifact_id) VALUES($5,$5)
-            )
-            INSERT INTO annotations(id,slug,artifact_id,metadata,source,context,project_id,ref,deployment_items)
-            VALUES($6,'approved',$5,'{}','{}','{}',$1,$9,$10)",
-        )
-        .bind(project).bind(environment).bind(destination).bind(pipeline).bind(artifact).bind(annotation)
-        .bind(json!({"forest_native_preview":"required","input":"original"}))
-        .bind(json!({"plan-platform-prod":{"type":"plan","environment":"prod"}}))
-        .bind(json!({"commit_branch":"prod","commit_sha":commit,"repo_url":repo}))
-        .bind(json!([{"env":"prod","destination":"^platform-prod$","destination_type":"forest/terraform@1"}]))
-        .execute(&mut *tx).await?;
-        // Identical signed-off source and live metadata, without the
-        // independently loaded evidence. No deployer-supplied route can
-        // carry the process-local clearance through serialization.
-        let ordinary: Route = serde_json::from_value(serde_json::to_value(route)?)?;
-        let denied =
-            ReleaseRegistry::native_snapshot(&mut tx, &ordinary, artifact, annotation, None)
-                .await
-                .unwrap_err();
-        assert!(
-            denied.to_string().contains("independent intake clearance"),
-            "{denied}"
-        );
-        let stages =
-            ReleaseRegistry::native_snapshot(&mut tx, route, artifact, annotation, None).await?;
-        sqlx::query(
-            "WITH i AS (
-                INSERT INTO release_intents(artifact,annotation_id,project_id,stages,stage_states)
-                VALUES($1,$2,$3,$4,$5) RETURNING id
-            ), r AS (
-                INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id)
-                SELECT $6,id,$3,$7,$1,'RUNNING','plan','plan-platform-prod' FROM i RETURNING release_id
-            )
-            INSERT INTO release_jobs(id,organisation,release_state_id,attempt,destination_id,kind,state,fence,leased_until,stream_version)
-            SELECT $8,'understory',release_id,1,$7,'plan','claimed',1,now()+interval '1 minute',1 FROM r",
-        )
-        .bind(artifact).bind(annotation).bind(project).bind(stages)
-        .bind(json!({"plan-platform-prod":{"status":"ACTIVE","release_ids":[release]}}))
-        .bind(release).bind(destination).bind(format!("{release}:1"))
-        .execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok((release, artifact))
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_claim_does_not_freeze_live_preview_permission(db: PgPool) -> anyhow::Result<()> {
-        let (release, _) = claimed_intake(&db).await?;
-        for status in ["RUNNING", "SUCCEEDED"] {
-            sqlx::query("UPDATE release_states SET status=$1")
-                .bind(status)
-                .execute(&db)
-                .await?;
-            let mut tx = db.begin().await?;
-            check_live_intake(&mut tx, release).await?;
-            tx.rollback().await?;
-            for change in [
-                "UPDATE destinations SET metadata='{}'",
-                "UPDATE destinations SET metadata=metadata || '{\"input\":\"changed\"}'",
-                "UPDATE destinations SET type_version=2",
-                "UPDATE annotations SET ref=ref || '{\"commit_branch\":\"dev\"}'",
-                "UPDATE release_pipelines SET enabled=false",
-                "UPDATE release_pipelines SET id=gen_random_uuid()",
-                "UPDATE release_pipelines SET stages='{}'",
-                "INSERT INTO release_pipelines(project_id,name,stages) SELECT project_id,'second',stages FROM release_pipelines",
-                "UPDATE release_intents SET stages=stages #- '{plan-platform-prod,native_authority}'",
-                "UPDATE release_intents SET stages=stages #- '{plan-platform-prod,native_cleared_until}'",
-                "UPDATE release_intents SET stages=jsonb_set(stages,'{plan-platform-prod,native_cleared_until}',to_jsonb(clock_timestamp()))",
-            ] {
-                let mut tx = db.begin().await?;
-                sqlx::query(change).execute(&mut *tx).await?;
-                let denied = check_live_intake(&mut tx, release).await.unwrap_err();
-                assert!(denied.is::<Refused>(), "{status}: {change}: {denied:#}");
-                tx.rollback().await?;
-            }
-        }
+        assert!(pr_preview::proposed(&mut tx, intent).await?);
         Ok(())
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn a_pending_disable_or_cross_project_annotation_wins_before_handoff(
+    async fn a_finished_native_release_cannot_be_replayed_through_an_artifact_alias(
         db: PgPool,
     ) -> anyhow::Result<()> {
-        let (release, artifact) = claimed_intake(&db).await?;
-        for reannotate in [false, true] {
-            let mut writer = db.begin().await?;
-            if reannotate {
-                lock_for_annotation(&mut writer, artifact).await?;
-                sqlx::query(
-                    "WITH other AS (
-                        INSERT INTO projects(organisation,project) VALUES('understory','other') RETURNING id
-                    )
-                    INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
-                    SELECT 'second',$1,'{}','{}','{}',id,'{}' FROM other",
-                ).bind(artifact).execute(&mut *writer).await?;
-            } else {
-                sqlx::query("UPDATE release_pipelines SET enabled=false")
-                    .execute(&mut *writer)
-                    .await?;
-            }
-
-            // Commit only once the check has actually reached our lock. A
-            // stale NOT EXISTS evaluated in that same statement would miss
-            // the competing annotation even after the writer commits.
-            let mut worker = db.begin().await?;
-            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *worker)
+        for receipt in ["native_receipt", "native_intake", "native_proposal"] {
+            let artifact = Uuid::now_v7();
+            let alias = Uuid::now_v7();
+            let upload = Uuid::now_v7();
+            sqlx::query("INSERT INTO artifacts (id, artifact_id) VALUES ($1, $3), ($2, $3)")
+                .bind(artifact)
+                .bind(alias)
+                .bind(upload)
+                .execute(&db)
                 .await?;
-            let denied = {
-                let check = check_live_intake(&mut worker, release);
-                tokio::pin!(check);
-                let blocked = async {
-                    while !sqlx::query_scalar::<_, bool>(
-                        "SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))",
-                    )
-                    .bind(pid)
-                    .fetch_one(&mut *writer)
-                    .await?
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                    Ok::<_, sqlx::Error>(())
-                };
-                tokio::select! {
-                    early = &mut check => anyhow::bail!("authority check bypassed pending revocation: {early:?}"),
-                    result = tokio::time::timeout(std::time::Duration::from_secs(5), blocked) => result??,
-                }
-                writer.commit().await?;
-                check.await.unwrap_err()
-            };
-            assert!(denied.is::<Refused>(), "{denied:#}");
-            worker.rollback().await?;
-            if !reannotate {
-                sqlx::query("UPDATE release_pipelines SET enabled=true")
-                    .execute(&db)
-                    .await?;
+            sqlx::query(
+                "INSERT INTO release_intents (artifact, annotation_id, project_id, stages, status)
+                 VALUES ($1, $2, $3, $4, 'SUCCEEDED')",
+            )
+            .bind(artifact)
+            .bind(Uuid::now_v7())
+            .bind(Uuid::now_v7())
+            .bind(serde_json::json!({"terraform": {"type": "plan", (receipt): "old-proof"}}))
+            .execute(&db)
+            .await?;
+
+            for id in [artifact, alias] {
+                let error = release_intents::require_replayable(&db, id)
+                    .await
+                    .unwrap_err();
+                assert!(error.is::<ReleaseRefused>(), "{error:#}");
             }
         }
-        Ok(())
+
+        let fresh = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO release_intents (artifact, annotation_id, project_id, stages, status)
+             VALUES ($1, $2, $3, '{\"terraform\":{\"type\":\"plan\",\"forest_github_destination\":\"bound\"}}', 'SUCCEEDED')",
+        )
+        .bind(fresh)
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .execute(&db)
+        .await?;
+        release_intents::require_replayable(&db, fresh).await
     }
 }
 

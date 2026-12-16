@@ -19,7 +19,6 @@ ENV SQLX_OFFLINE=true
 FROM chef AS planner
 
 COPY --from=forest-plan-summary-src . /mnt/forest/crates/forest-plan-summary
-COPY --from=forest-hubspot-pr-source-src . /mnt/forest/crates/forest-hubspot-pr-source
 COPY --from=forest-workspace-src Cargo.toml /mnt/forest/Cargo.toml
 COPY --from=forest-workspace-src crates/forest-manifest /mnt/forest/crates/forest-manifest
 COPY . .

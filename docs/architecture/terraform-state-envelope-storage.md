@@ -8,7 +8,9 @@ status: draft
 generated: { by: claude-code/openai-codex-gpt-6.2-sol, at: 2026-12-10T14:16:26Z }
 ---
 
-Status: accepted build design; no active binding or live AWS verification. See [the storage decision](/decisions/terraform-state-envelope-storage.md).
+Status: historical design. Forest no longer serves the fixture-only protected
+backend described here; this is not activation or recovery guidance. See
+[the storage decision](/decisions/terraform-state-envelope-storage.md).
 
 ## Authority and identity
 

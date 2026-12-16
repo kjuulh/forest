@@ -136,27 +136,13 @@ jobs:
         id: taskdef
         env:
           PROMOTION_ORDER: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && format('{0}.{1}', github.run_number, github.run_attempt) || '' }}
-          NATIVE_WORKER: ${{ vars.FOREST_NATIVE_WORKER }}
-          DATA_DEV_CLEARANCE: ${{ vars.FOREST_NATIVE_DATA_DEV_CLEARANCE }}
-          AWS_CLEARANCE: ${{ vars.FOREST_NATIVE_AWS_CLEARANCE }}
-          AWS_PROPOSAL: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && (vars.FOREST_NATIVE_WORKER == 'bootstrap' || vars.FOREST_NATIVE_WORKER == 'combined-routes') && vars.FOREST_NATIVE_AWS_PROPOSAL || '' }}
-          IAM_CORE_CLEARANCE: ${{ vars.FOREST_NATIVE_IAM_CORE_CLEARANCE }}
-          IAM_CORE_PROPOSAL: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && (vars.FOREST_NATIVE_WORKER == 'bootstrap' || vars.FOREST_NATIVE_WORKER == 'combined-routes') && vars.FOREST_NATIVE_IAM_CORE_PROPOSAL || '' }}
-          FINANCE_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && (vars.FOREST_NATIVE_WORKER == 'native-routes' || vars.FOREST_NATIVE_WORKER == 'combined-routes') && vars.FOREST_NATIVE_FINANCE_CLEARANCE || '' }}
-          PLATFORM_DEV_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && (vars.FOREST_NATIVE_WORKER == 'native-routes' || vars.FOREST_NATIVE_WORKER == 'combined-routes') && vars.FOREST_NATIVE_PLATFORM_DEV_CLEARANCE || '' }}
-          PLATFORM_PROD_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && (vars.FOREST_NATIVE_WORKER == 'native-routes' || vars.FOREST_NATIVE_WORKER == 'combined-routes') && vars.FOREST_NATIVE_PLATFORM_PROD_CLEARANCE || '' }}
-          CORE_DEV_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && (vars.FOREST_NATIVE_WORKER == 'native-routes' || vars.FOREST_NATIVE_WORKER == 'combined-routes') && vars.FOREST_NATIVE_CORE_DEV_CLEARANCE || '' }}
-          CORE_PROD_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && (vars.FOREST_NATIVE_WORKER == 'native-routes' || vars.FOREST_NATIVE_WORKER == 'combined-routes') && vars.FOREST_NATIVE_CORE_PROD_CLEARANCE || '' }}
-          STRIPE_DEV_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && vars.FOREST_NATIVE_WORKER == 'combined-routes' && vars.FOREST_NATIVE_STRIPE_DEV_CLEARANCE || '' }}
-          STRIPE_PROD_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && vars.FOREST_NATIVE_WORKER == 'combined-routes' && vars.FOREST_NATIVE_STRIPE_PROD_CLEARANCE || '' }}
         run: |
           # Base the new revision on the family's *latest* revision, not on the
           # one the service happens to be running.
           #
-          # Terraform owns everything except the image, promotion label and
-          # Forest prod's operator-managed native reader overlay --
-          # environment, secrets, health checks, `essential`, cpu/memory, roles
-          # -- and registers a revision when any of it changes. The service is
+          # Terraform owns the base task definition (environment, secrets,
+          # health checks, `essential`, CPU/memory, roles) and registers a
+          # revision when any of it changes. The service is
           # `ignore_changes = [task_definition]`, so Terraform deliberately does
           # not roll that revision out; this deploy is what picks it up.
           #
@@ -169,20 +155,33 @@ jobs:
           aws ecs describe-task-definition --task-definition "${{ inputs.service }}" \
             --region "$AWS_REGION" --query 'taskDefinition' > td.json
 
-          # Swap only this service's own container image; leave sidecars alone.
+          # The latest Forest prod definition may still be from a deploy that
+          # installed the retired reader. Strip just that overlay before
+          # swapping the service image; leave Terraform's sidecars intact.
           jq --arg name "${{ inputs.service }}" --arg image "${{ inputs.image }}" --arg order "$PROMOTION_ORDER" '
-            .containerDefinitions = (.containerDefinitions | map(
-              if .name == $name then
+            def retired_volume:
+              IN("native-providers", "native-git-modules", "native-routes",
+                 "native-previews", "native-reader-reviews", "native-clearances");
+            if $order != "" then
+              del(.containerDefinitions[] | select(.name == "forest-native-init"))
+              | del(.volumes[]? | select(.name | retired_volume))
+            else . end
+            | .containerDefinitions |= map(
+              if .name != $name then .
+              else
                 .image = $image
-                | if $order != "" then .dockerLabels["io.understory.forest-promotion"] = $order else . end
-              else . end))
+                | if $order != "" then
+                    .dockerLabels["io.understory.forest-promotion"] = $order
+                    | del(
+                        (.mountPoints[]? | select(.sourceVolume | retired_volume)),
+                        (.dependsOn[]? | select(.containerName == "forest-native-init")),
+                        (.environment[]? | select(.name == "FOREST_NATIVE_ROUTES"))
+                      )
+                  else . end
+              end)
             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
                   .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
           ' td.json > new-td.json
-
-          if [ -n "$PROMOTION_ORDER" ]; then
-            python3 scripts/forest_prod_deploy.py install-reader new-td.json
-          fi
 
           arn=$(aws ecs register-task-definition \
             --cli-input-json file://new-td.json --region "$AWS_REGION" \

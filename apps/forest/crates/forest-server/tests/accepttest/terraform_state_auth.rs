@@ -122,32 +122,6 @@ async fn a_read_only_credential_reads_and_cannot_write_lock_or_unlock() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn backend_clients_cannot_create_a_server_owned_intake_lock() {
-    let f = fixture().await.unwrap();
-    let id = state_id();
-    for scope in [Scope::Plan, Scope::ReadWrite] {
-        let credential = operator(&f.state, &id, scope);
-        let lock = format!("/{id}/lock");
-        let body = r#"{"ID":"mine","Operation":"native-preview"}"#;
-        assert_eq!(
-            call(&f.state, Method::POST, &lock, Some(&credential), body)
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
-        let normal = r#"{"ID":"ordinary","Operation":"OperationTypePlan"}"#;
-        for uri in [&lock, &format!("/{id}/unlock")] {
-            assert_eq!(
-                call(&f.state, Method::POST, uri, Some(&credential), normal)
-                    .await
-                    .0,
-                StatusCode::OK
-            );
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn knowing_the_lock_id_does_not_let_another_plan_claim_or_release_it() {
     let f = fixture().await.unwrap();
     let id = state_id();

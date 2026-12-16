@@ -14,8 +14,6 @@ mod rewrite;
 #[cfg(test)]
 mod tests;
 
-pub const MODULE_MIRROR_KEY: &str = "forest_git_module_mirrors";
-pub const MODULE_CATALOG: &str = "/usr/local/share/forest/git-modules";
 pub const NORMAL_MODULE_CATALOG: &str = "/usr/local/share/forest/terraform-modules";
 pub const NORMAL_MODULE_MIRROR_KEY: &str = "terraform_module_mirror";
 
@@ -54,7 +52,7 @@ struct Snapshot {
 }
 
 #[derive(Debug)]
-pub struct ModuleMirror {
+struct ModuleMirror {
     snapshots: Vec<Snapshot>,
     identity: String,
 }
@@ -86,7 +84,7 @@ fn matching_bindings(
         matches
             .windows(2)
             .all(|pair| pair[0].repository != pair[1].repository),
-        "duplicate {MODULE_MIRROR_KEY} repository"
+        "duplicate Terraform module mirror repository"
     );
     Ok(matches)
 }
@@ -109,31 +107,11 @@ pub fn stage_normal_modules(
         "no Terraform module mirror binding for this project and environment"
     );
     let mirror = ModuleMirror::prepare(&bundle, bindings)?;
-    mirror.stage(root)?;
+    installer::stage(root, &mirror.snapshots)?;
     Ok(mirror.identity)
 }
 
 impl ModuleMirror {
-    /// The catalog is operator-owned and immutable through staging. No catalog
-    /// path, Git configuration, object store or credentials go to OpenTofu.
-    pub async fn select(
-        catalog: &Path,
-        bindings: Option<&str>,
-        project_id: Uuid,
-        environment: &str,
-    ) -> anyhow::Result<Option<Self>> {
-        let Some(raw) = bindings else { return Ok(None) };
-        let matches = matching_bindings(raw, project_id, environment)
-            .with_context(|| format!("select {MODULE_MIRROR_KEY} binding"))?;
-        if matches.is_empty() {
-            return Ok(None);
-        }
-        let root = catalog.to_owned();
-        tokio::task::spawn_blocking(move || Self::prepare(&root, matches))
-            .await?
-            .map(Some)
-    }
-
     fn prepare(catalog: &Path, bindings: Vec<Binding>) -> anyhow::Result<Self> {
         let catalog = catalog.canonicalize()?;
         let mut snapshots = Vec::new();
@@ -143,7 +121,7 @@ impl ModuleMirror {
             ensure!(
                 name.split_once('/')
                     .is_some_and(|(owner, repo)| valid_name(owner) && valid_name(repo)),
-                "expected a GitHub owner/repository in {MODULE_MIRROR_KEY}"
+                "expected a GitHub owner/repository in the Terraform module mirror bindings"
             );
             ensure!(!binding.pins.is_empty(), "missing module pins");
             let repository = catalog.join(format!("{name}.git"));
@@ -224,21 +202,9 @@ impl ModuleMirror {
             identity: format!("sha256:{:x}", digest.finalize()),
         })
     }
-
-    pub fn identity(&self) -> &str {
-        &self.identity
-    }
-
-    pub fn stage(&self, root: &Path) -> anyhow::Result<()> {
-        installer::stage(root, &self.snapshots)
-    }
 }
 
-/// The caller owns an approved, private, disposable source tree and must
-/// discard it on failure. Even a root without a mirror must be local-only.
-pub(super) fn stage_modules(root: &Path, mirror: Option<&ModuleMirror>) -> anyhow::Result<()> {
-    match mirror {
-        Some(mirror) => mirror.stage(root),
-        None => installer::stage(root, &[]),
-    }
+/// Check that a root without a mirror only references modules in its package.
+pub(super) fn stage_local_modules(root: &Path) -> anyhow::Result<()> {
+    installer::stage(root, &[])
 }

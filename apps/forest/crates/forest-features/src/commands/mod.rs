@@ -13,7 +13,6 @@ pub mod set_projection_settings;
 pub mod update_project;
 pub mod update_trigger;
 pub mod write_preset_policy;
-pub mod write_terraform_state;
 
 pub use create_trigger::*;
 pub use delete_trigger::*;

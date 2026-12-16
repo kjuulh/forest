@@ -74,7 +74,7 @@ impl InProcessBackend {
 impl DestinationBackend for InProcessBackend {
     async fn get_deployment_files(&self) -> anyhow::Result<Vec<(PathBuf, String)>> {
         self.artifact_files
-            .get_files_for_release(&self.artifact_id, self.project_id, &self.environment)
+            .get_files_for_release(&self.artifact_id, &self.environment)
             .await
             .context("get deployment files")
     }

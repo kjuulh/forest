@@ -1,10 +1,20 @@
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use super::ModuleMirror;
+use super::stage_normal_modules;
+
+pub(super) const DESTINATION: Uuid = Uuid::from_u128(1);
+
+fn bundle(catalog: &TempDir) -> PathBuf {
+    catalog.path().join(DESTINATION.to_string())
+}
 
 pub(super) const V1: &str =
     "git::https://github.com/example/widgets.git//modules/widget?ref=widget/v1";
@@ -38,7 +48,9 @@ fn run(dir: &Path, args: &[&str]) -> String {
 
 pub(super) fn fixture(nested: &str) -> (TempDir, Value) {
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path();
+    let dir = bundle(&root);
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.as_path();
     run(dir, &["init", "--quiet", "--template="]);
     fs::create_dir_all(dir.join("modules/widget")).unwrap();
     fs::write(dir.join("modules/widget/nested.tf"), nested).unwrap();
@@ -68,7 +80,7 @@ pub(super) fn fixture(nested: &str) -> (TempDir, Value) {
 }
 
 pub(super) fn registry(root: &TempDir, bindings: &mut Value) {
-    let dir = root.path().join("network");
+    let dir = bundle(root).join("network");
     fs::create_dir(&dir).unwrap();
     run(&dir, &["init", "--quiet", "--template="]);
     fs::write(dir.join("main.tf"), "output \"network\" { value = 42 }\n").unwrap();
@@ -85,15 +97,13 @@ pub(super) fn registry(root: &TempDir, bindings: &mut Value) {
     }));
 }
 
-pub(super) async fn select(root: &TempDir, bindings: &Value) -> anyhow::Result<ModuleMirror> {
-    ModuleMirror::select(
-        root.path(),
-        Some(&bindings.to_string()),
-        Uuid::nil(),
-        "test",
-    )
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("missing binding"))
+pub(super) fn write_bindings(catalog: &TempDir, bindings: &Value) {
+    fs::write(bundle(catalog).join("bindings.json"), bindings.to_string()).unwrap();
+}
+
+pub(super) fn stage(catalog: &TempDir, bindings: &Value, job: &TempDir) -> anyhow::Result<String> {
+    write_bindings(catalog, bindings);
+    stage_normal_modules(catalog.path(), job.path(), DESTINATION, Uuid::nil(), "test")
 }
 
 pub(super) fn job(source: &str) -> TempDir {
@@ -108,7 +118,8 @@ pub(super) fn job(source: &str) -> TempDir {
 
 #[cfg(unix)]
 pub(super) fn symlink_commit(root: &TempDir) -> String {
-    let dir = root.path();
+    let dir = bundle(root);
+    let dir = dir.as_path();
     std::os::unix::fs::symlink("../unapproved", dir.join("modules/widget/link")).unwrap();
     run(dir, &["add", "modules"]);
     run(dir, &["commit", "-qm", "link"]);
@@ -118,5 +129,5 @@ pub(super) fn symlink_commit(root: &TempDir) -> String {
 }
 
 pub(super) fn tree_oid(root: &TempDir) -> String {
-    run(root.path(), &["rev-parse", "HEAD^{tree}"])
+    run(&bundle(root), &["rev-parse", "HEAD^{tree}"])
 }

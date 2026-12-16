@@ -265,7 +265,9 @@ impl RunnerService for RunnerServer {
             .execution_files(scope.release_id, scope.artifact_id, &scope.environment)
             .await
             .map_err(|e| {
-                if let Some(reason) = e.downcast_ref::<forest_domain::native_route::Refused>() {
+                if let Some(reason) =
+                    e.downcast_ref::<forest_domain::direct_route::ReleaseRefused>()
+                {
                     return tonic::Status::failed_precondition(reason.to_string());
                 }
                 tonic::Status::internal(format!("failed to get release files: {e}"))

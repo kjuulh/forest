@@ -183,7 +183,7 @@ Use a full lowercase commit ID in the repository's storage format and a case- an
 
 The local manifest records the commit, adoption mode, project, route, relative root and SHA-256 digests of the CUE file, generated configuration and sorted source files. It is not signed. The temporary directory persists until removed. Preparation does not upload or release the source.
 
-Ordinary `prepare` omits native `forest/terraform@1` routes and refuses a native-only project. In a mixed project, `release create` requires an explicit direct `-e` for an ordinary environment with no native routes. Trigger, pipeline and destination-based releases cannot guarantee that restriction. Other destination types can still use a config key named `terraform.root`.
+Ordinary `prepare` does not package standalone OpenTofu roots declared with `terraform.root`; it fails if the project has no deployments left to prepare. In a mixed project, `release create` requires an explicit `-e` for an environment without a standalone root and does not support pipelines, destination selection or `--skip-commit`. Other destination types can still use a config key named `terraform.root`.
 
 **Examples:**
 
@@ -590,17 +590,6 @@ Each issuance owns its own plan locks. Expiry or a disconnected laptop can
 leave a lock behind; a new credential cannot remove it. `forest state versions`
 identifies the holder. `forest state unlock` is a separate admin operation:
 only use it after confirming the holder has stopped.
-
-After v0.3.24, `forest state release-native-preview-lock` recovers one
-retained native-preview lock. It requires a human organisation admin, explicit
-`--destination`, `--intent`, `--lock-id`, `--expected-head-version`, and
-`--teardown-confirmed`. Take the expected Forest version (not Terraform serial)
-from the original preview receipt. Confirm the job is terminal, its descendants
-and private workspace are gone, and the head still matches the receipt before
-running it. Forest rejects a mismatched lock or intent, a nonterminal job or
-intent, or a head different from the expected version. Forest does not store
-the original version on the retained lock; the operator supplies it from the
-receipt. It records the recovery without writing state.
 
 ---
 

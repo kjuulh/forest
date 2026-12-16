@@ -102,7 +102,6 @@ deb-src [signed-by=/etc/apt/keyrings/opentofu.gpg,/etc/apt/keyrings/opentofu-rep
 WORKDIR /app
 
 COPY --from=builder /app/target/release/forest-server /usr/local/bin/forest-server
-COPY --chmod=0555 install-native-reader /usr/local/bin/install-native-reader
 COPY --from=builder /app/target/release/forest-event-migration /usr/local/bin/forest-event-migration
 COPY --from=terraform-provider /out /usr/local/share/forest/terraform-providers
 COPY --from=opentofu-catalog /catalog /usr/local/share/forest/opentofu/linux_amd64
