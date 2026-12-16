@@ -292,6 +292,15 @@ A pipeline trigger that matches these releases with `--title`, `--author` or
 
 ### Embedded Terraform runner
 
+After v0.3.25, the embedded runner plans with up to 64 concurrent resource
+operations (`-parallelism=64`), including GitHub previews. Apply still uses
+the engine default (10) unless a destination sets `tf_parallelism` to a
+positive integer (maximum 4,294,967,295), which overrides both plan and apply.
+On older servers, leaving the field empty uses the engine default for both.
+The release log reports elapsed milliseconds for source staging, init, and
+plan (including refresh), even when Terraform output is withheld for private
+inputs. Saved plans also report the time to read, render, and persist the plan.
+
 After v0.3.21, `forest/terraform@1` destination metadata accepts
 `forest_opentofu_versions`, a JSON list of exact [engine bindings](../concepts/destinations.md#terraform-engine):
 

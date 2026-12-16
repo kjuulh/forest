@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, process::Stdio, sync::Arc};
+use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Instant};
 
 use anyhow::Context;
 use axum::{
@@ -152,12 +152,14 @@ mod proposed {
             release: &ReleaseItem,
             destination: &Destination,
         ) -> Result<(Option<i64>, PreviewReport), PreviewPlanFailure> {
+            let started = Instant::now();
             let staged = self
                 .stage_source(release, destination, false)
                 .await
                 .map_err(|_| {
                     failure("unavailable", "could not stage the proposed Terraform root")
                 })?;
+            log_plan_timing(logger, "stage source", started);
             // Staging is shared with saved plan/apply and module materialization.
             // Seal its directory before placing a state copy or credentials in it.
             let mut env = self
@@ -419,6 +421,7 @@ mod proposed {
         args: &[&str],
         capture: Output,
     ) -> anyhow::Result<(i32, Vec<u8>)> {
+        let started = Instant::now();
         crate::release_drain::ensure_not_interrupted()?;
         let (mut command, _inputs) =
             logged_command(logger, destination, dir, env, args, true).await?;
@@ -456,6 +459,7 @@ mod proposed {
                 Ok(data)
             },
         )?;
+        log_plan_timing(logger, args[0], started);
         Ok((status.code().unwrap_or(-1), data))
     }
 
@@ -2386,9 +2390,11 @@ impl TerraformV1Destination {
         let mut env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
             .await?;
+        let started = Instant::now();
         let staged = self.stage(release, destination).await?;
+        log_plan_timing(logger, "stage source", started);
         env.modules = staged.modules;
-        let (outputs, saved) = plan_roots(
+        let (mut outputs, saved) = plan_roots(
             logger,
             destination,
             &env,
@@ -2401,7 +2407,18 @@ impl TerraformV1Destination {
         // Count from the saved plan even on exit 0; never infer counts from log text.
         let excerpt = publishes_plan_excerpt(destination);
         let counted = github || excerpt;
-        let shown = if counted && let [dir] = staged.dirs.as_slice() {
+        let dir = &staged.dirs[0];
+        let started = Instant::now();
+        let shown = if crate::secret_refs::private_inputs_active() {
+            // The public count, GitHub summary and approval policy use the
+            // same private JSON document. Never render it again for the count.
+            let plan = show_plan(destination, dir, &env).await?;
+            let count = pending_changes(&plan);
+            outputs[0].1 = format!(
+                "Terraform planned {count} changes. Raw output is withheld for private inputs."
+            );
+            Some(plan)
+        } else if counted {
             tokio::time::timeout(POLICY_SHOW_TIMEOUT, show_plan(destination, dir, &env))
                 .await
                 .ok()
@@ -2409,6 +2426,9 @@ impl TerraformV1Destination {
         } else {
             None
         };
+        if shown.is_some() {
+            log_plan_timing(logger, "show JSON", started);
+        }
         let display = counted.then(
             || forest_persistence::repositories::pr_preview::ReleasePlan {
                 step: release.id,
@@ -2420,6 +2440,7 @@ impl TerraformV1Destination {
             },
         );
 
+        let started = Instant::now();
         self.plans
             .save_fenced(
                 release.release_intent_id,
@@ -2430,6 +2451,8 @@ impl TerraformV1Destination {
             )
             .await
             .context("save plans")?;
+        log_plan_timing(logger, "save plan", started);
+        let started = Instant::now();
         self.record_policy_plan(
             logger,
             release,
@@ -2442,6 +2465,7 @@ impl TerraformV1Destination {
         )
         .await;
 
+        log_plan_timing(logger, "record policy input", started);
         let output = join_plan_outputs(outputs);
         if destroy {
             return Ok(format!(
@@ -2686,6 +2710,13 @@ fn pending_changes(plan: &serde_json::Value) -> usize {
     resources + outputs
 }
 
+fn log_plan_timing(logger: &DestinationLogger, phase: &str, started: Instant) {
+    logger.log_stdout(&format!(
+        "forest: Terraform {phase} took {} ms",
+        started.elapsed().as_millis()
+    ));
+}
+
 async fn plan_roots(
     logger: &DestinationLogger,
     destination: &Destination,
@@ -2708,25 +2739,24 @@ async fn plan_roots(
     let mut outputs = Vec::new();
     let mut saved = Vec::new();
     for dir in dirs {
+        let started = Instant::now();
         init(logger, destination, dir, env)
             .await
             .context("terraform init")?;
+        log_plan_timing(logger, "init", started);
 
-        let (code, mut output) = run_command_status(logger, destination, dir, env, &plan_args)
+        let started = Instant::now();
+        let (code, output) = run_command_status(logger, destination, dir, env, &plan_args)
             .await
             .context("terraform plan")?;
+        log_plan_timing(logger, "plan", started);
         let has_changes = match code {
             0 => false,
             2 => true,
             other => anyhow::bail!("terraform plan failed: {other}"),
         };
 
-        if crate::secret_refs::private_inputs_active() {
-            let count = pending_changes(&show_plan(destination, dir, env).await?);
-            output = format!(
-                "Terraform planned {count} changes. Raw output is withheld for private inputs."
-            );
-        }
+        let started = Instant::now();
         let plan = read_plan_with_modules(
             &dir.join(PLAN_FILE),
             env.engine.as_ref(),
@@ -2741,6 +2771,7 @@ async fn plan_roots(
             lock_file.ok()
         };
 
+        log_plan_timing(logger, "read saved plan", started);
         let key = root_key(root, dir);
         outputs.push((key.clone(), output));
         saved.push(SavedPlan {
@@ -3721,10 +3752,16 @@ async fn command(
         }
     }
 
-    if let Some(n) = parallelism(destination) {
-        let arg = format!("-parallelism={n}");
-        cmd.env("TF_CLI_ARGS_plan", &arg)
-            .env("TF_CLI_ARGS_apply", &arg);
+    let override_parallelism = parallelism(destination);
+    cmd.env(
+        "TF_CLI_ARGS_plan",
+        format!(
+            "-parallelism={}",
+            override_parallelism.unwrap_or(DEFAULT_PLAN_PARALLELISM)
+        ),
+    );
+    if let Some(n) = override_parallelism {
+        cmd.env("TF_CLI_ARGS_apply", format!("-parallelism={n}"));
     }
 
     for (k, v) in &destination.metadata {
@@ -3869,6 +3906,8 @@ fn destination_aws_env(
     env
 }
 
+const DEFAULT_PLAN_PARALLELISM: u32 = 64;
+
 fn parallelism(destination: &Destination) -> Option<u32> {
     destination
         .metadata
@@ -4002,11 +4041,13 @@ impl DestinationEdge for TerraformV1Destination {
             forest_models::MetadataFieldSchema {
                 name: "tf_parallelism".into(),
                 label: "Parallelism".into(),
-                description: "Number of concurrent resource operations (terraform -parallelism)."
-                    .into(),
+                description: format!(
+                    "Overrides concurrent resource operations for plan and apply. \
+                     Unset: {DEFAULT_PLAN_PARALLELISM} for plan, engine default for apply."
+                ),
                 required: false,
                 field_type: "number".into(),
-                default_value: "10".into(),
+                default_value: String::new(),
                 sensitive: false,
             },
         ]

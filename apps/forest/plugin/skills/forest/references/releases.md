@@ -148,6 +148,12 @@ A green release says the destination provider reported success. That is good evi
 
 ## Terraform destinations
 
+After v0.3.25, the embedded runner defaults to 64 concurrent resource operations
+per plan, including GitHub previews; the apply default remains 10. Set a positive
+integer `tf_parallelism` in destination metadata to override both. Older servers
+default to 10 for both. The `forest: Terraform plan took … ms` log includes
+refresh; source staging, init and saved-plan processing are timed separately.
+
 Only enable GitHub sources for trusted same-repository authors. This is not a
 sandbox. Review changes to the provider lock. After v0.3.25, `tofu init`
 fetches modules normally on the normal and proposed paths: registry modules at
