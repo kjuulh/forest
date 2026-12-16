@@ -1,6 +1,8 @@
-//! One explicitly enrolled PR can receive validation-only previews. Reuse the
-//! signed GitHub intake, Forest's org event subscriber, and the App adapter.
+//! One explicitly enrolled PR receives a plan-only Forest preview. A signed
+//! GitHub observation wakes this worker; GitHub supplies the authoritative PR
+//! head and test-merge root, and Forest owns the annotation, plan and result.
 
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{
     Arc, Mutex,
@@ -9,9 +11,14 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forage_core::integrations::github_pr::observation::{Hint, decode_verified};
-use forage_core::integrations::github_pr::{AnnotationView, RepositoryTarget, render};
+use forage_core::integrations::github_pr::{
+    AnnotationView, CommitSha, FailureReason, ForestId, ForestOrigin, Label, PlanView, PrTarget,
+    PreviewPlan, PreviewState, ProjectRef, Provenance, RepositoryTarget, ResolvedRoute, Rollout,
+    RouteComparison, RouteDisposition, RouteSnapshot, RouteStage, Scope as RenderScope, render,
+};
 use forage_core::integrations::{IntegrationConfig, IntegrationStore};
 use forage_grpc::record_github_pr_observation_request;
+use forest_plan_summary::read_opaque_worker_summary;
 use notmad::{Component, ComponentInfo, MadError};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -20,14 +27,34 @@ use crate::durable_subscription::{DurableSubscription, run_reconnecting};
 use crate::forest_client::{GrpcForestClient, service_request};
 use crate::providers::GitHubApp;
 use crate::providers::github_annotations::GitHubAnnotationError;
-use crate::providers::github_annotations::validation::{ValidationRead, ValidationSpec};
+use crate::providers::github_annotations::pr_inputs::hubspot_plan_source::HubspotRevision;
 
 const GITHUB_ACTIONS: NonZeroU64 = NonZeroU64::new(15368).unwrap();
+/// The earlier validation-only check used generation 1 on the same head.
+const PREVIEW_GENERATION: u64 = 2;
 const SUBSCRIPTION: DurableSubscription = DurableSubscription {
     name: "forage-github-pr-preview-v1",
     resource_type: "github_pr_observation",
     from_latest: false,
 };
+const PROJECT: &str = "infrastructure-hubspot";
+const ENVIRONMENT: &str = "hubspot";
+const DESTINATION: &str = "hubspot";
+const PIPELINE: &str = "hubspot-preview";
+const PLAN_STAGE: &str = "plan-hubspot";
+const TARGET_BRANCH: &str = "main";
+const MARKER_KEY: &str = "forest_pr_preview";
+const MARKER_VALUE: &str = "hubspot";
+const HEAD_KEY: &str = "forest_pr_head";
+const BASE_KEY: &str = "forest_pr_base";
+const CANDIDATE_KEY: &str = "forest_pr_candidate";
+const INSTALLATION_KEY: &str = "forest_pr_installation_id";
+const REPOSITORY_KEY: &str = "forest_pr_repository_id";
+const NUMBER_KEY: &str = "forest_pr_number";
+const TARGET_BRANCH_KEY: &str = "forest_pr_target_branch";
+const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
+const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
+const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
 
 #[derive(Clone)]
 pub(crate) struct Scope {
@@ -90,7 +117,7 @@ impl Scope {
                 .and_then(|id| id.parse().ok())
                 == Some(self.repository.repository_id())
             && match event.action.as_str() {
-                "pull_request" => {
+                "pull_request" | "preview_plan_updated" => {
                     event.resource_id.parse::<NonZeroU64>().ok() == Some(self.pull_request)
                 }
                 "branch_moved" | "validation_finished" | "check_rerequested" => true,
@@ -101,6 +128,7 @@ impl Scope {
 
 pub(crate) struct Bot {
     scope: Scope,
+    origin: ForestOrigin,
     github: Arc<GitHubApp>,
     integrations: Arc<dyn IntegrationStore>,
     forest: Arc<GrpcForestClient>,
@@ -112,6 +140,7 @@ pub(crate) struct Bot {
 impl Bot {
     pub(crate) fn new(
         scope: Scope,
+        origin: ForestOrigin,
         github: Arc<GitHubApp>,
         integrations: Arc<dyn IntegrationStore>,
         forest: Arc<GrpcForestClient>,
@@ -128,6 +157,7 @@ impl Bot {
         );
         Ok(Self {
             scope,
+            origin,
             github,
             integrations,
             forest,
@@ -230,6 +260,78 @@ impl Bot {
             ))
     }
 
+    async fn current_target(
+        &self,
+    ) -> Result<Option<(PrTarget, HubspotRevision)>, GitHubAnnotationError> {
+        let Some(revision) = self.github.current_hubspot_revision().await? else {
+            return Ok(None);
+        };
+        let target = PrTarget::new(
+            self.scope.repository.clone(),
+            self.scope.pull_request.get(),
+            revision.head().as_str().to_string(),
+            PREVIEW_GENERATION,
+        )
+        .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
+        Ok(Some((target, revision)))
+    }
+
+    async fn current_matches(
+        &self,
+        target: &PrTarget,
+        revision: &HubspotRevision,
+    ) -> Result<bool, GitHubAnnotationError> {
+        Ok(self.current_target().await?.is_some_and(|(current, current_revision)| {
+            current == *target && same_revision(&current_revision, revision)
+        }))
+    }
+
+    async fn current_head_target(&self) -> Result<Option<PrTarget>, GitHubAnnotationError> {
+        let Some(target) = self
+            .github
+            .current_validation_target(&self.scope.repository, self.scope.pull_request)
+            .await?
+        else {
+            return Ok(None);
+        };
+        PrTarget::new(
+            self.scope.repository.clone(),
+            self.scope.pull_request.get(),
+            target.head_sha().to_string(),
+            PREVIEW_GENERATION,
+        )
+        .map(Some)
+        .map_err(|_| GitHubAnnotationError::InvalidResponse)
+    }
+
+    async fn current_head_matches(
+        &self,
+        target: &PrTarget,
+    ) -> Result<bool, GitHubAnnotationError> {
+        Ok(self
+            .current_head_target()
+            .await?
+            .is_some_and(|current| current == *target))
+    }
+
+    async fn publication_target_matches(
+        &self,
+        target: &PrTarget,
+        revision: Option<&HubspotRevision>,
+    ) -> Result<bool, GitHubAnnotationError> {
+        match revision {
+            Some(revision) => self.current_matches(target, revision).await,
+            None => self.current_head_matches(target).await,
+        }
+    }
+
+    async fn publish_stale_for_head(&self, target: &PrTarget) -> anyhow::Result<()> {
+        if let Some(annotation) = self.current_head_annotation(target).await? {
+            self.publish_annotation(target, &annotation, None).await?;
+        }
+        Ok(())
+    }
+
     async fn reconcile(&self) -> anyhow::Result<()> {
         if self
             .provider_not_before
@@ -289,29 +391,317 @@ impl Bot {
         if !owns || !self.binding_is_live().await? {
             return Ok(());
         }
-        let Some(target) = self
-            .github
-            .current_validation_target(&self.scope.repository, self.scope.pull_request)
-            .await?
-        else {
+        let Some(head_target) = self.current_head_target().await? else {
             return Ok(());
         };
-        let ValidationRead::Available(status) = self
-            .github
-            .read_validation(&target, ValidationSpec { check_id: None })
-            .await?
-        else {
+        let Some((target, revision)) = self.current_target().await? else {
+            self.publish_stale_for_head(&head_target).await?;
             return Ok(());
         };
-        let rendered = render(&target, &AnnotationView::ValidationOnly(status))?;
+        if revision.target_branch() != TARGET_BRANCH {
+            self.publish_stale_for_head(&head_target).await?;
+            return Ok(());
+        }
+        if target != head_target {
+            return Ok(());
+        }
+        let mut annotation = self.current_annotation(&target, &revision).await?;
+        if annotation.is_none() {
+            let prepared = match self.ensure_annotation(&target, &revision).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.publish_stale_for_head(&target).await?;
+                    return Err(error);
+                }
+            };
+            if !prepared {
+                self.publish_stale_for_head(&target).await?;
+                return Ok(());
+            }
+            let Some((current, current_revision)) = self.current_target().await? else {
+                self.publish_stale_for_head(&target).await?;
+                return Ok(());
+            };
+            if current != target || !same_revision(&current_revision, &revision) {
+                self.publish_stale_for_head(&target).await?;
+                return Ok(());
+            }
+            annotation = self.current_annotation(&current, &current_revision).await?;
+            let Some(annotation) = annotation else {
+                self.publish_stale_for_head(&target).await?;
+                return Ok(());
+            };
+            self.publish_annotation(&current, &annotation, Some(&current_revision))
+                .await?;
+            return Ok(());
+        }
+        let Some(annotation) = annotation else {
+            return Ok(());
+        };
+        self.publish_annotation(&target, &annotation, Some(&revision)).await?;
+        Ok(())
+    }
+
+    async fn current_head_annotation(
+        &self,
+        target: &PrTarget,
+    ) -> anyhow::Result<Option<forage_grpc::Artifact>> {
+        let annotations = self
+            .forest
+            .project_annotations(&self.scope.organisation, PROJECT)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let installation = self.scope.repository.installation_id().to_string();
+        let repository = self.scope.repository.repository_id().to_string();
+        let number = self.scope.pull_request.to_string();
+        Ok(annotations.into_iter().find(|artifact| {
+            let metadata = &artifact.metadata;
+            metadata.get(MARKER_KEY).map(String::as_str) == Some(MARKER_VALUE)
+                && metadata.get(HEAD_KEY).map(String::as_str) == Some(target.head_sha())
+                && metadata.get(TARGET_BRANCH_KEY).map(String::as_str) == Some(TARGET_BRANCH)
+                && metadata.get(INSTALLATION_KEY) == Some(&installation)
+                && metadata.get(REPOSITORY_KEY) == Some(&repository)
+                && metadata.get(NUMBER_KEY) == Some(&number)
+                && artifact
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.source_type.as_deref())
+                    == Some("github_pr_preview")
+        }))
+    }
+
+    async fn current_annotation(
+        &self,
+        target: &forage_core::integrations::github_pr::PrTarget,
+        revision: &HubspotRevision,
+    ) -> anyhow::Result<Option<forage_grpc::Artifact>> {
+        let annotations = self
+            .forest
+            .project_annotations(&self.scope.organisation, PROJECT)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let installation = self.scope.repository.installation_id().to_string();
+        let repository = self.scope.repository.repository_id().to_string();
+        let number = self.scope.pull_request.to_string();
+        Ok(annotations.into_iter().find(|artifact| {
+            let metadata = &artifact.metadata;
+            metadata.get(MARKER_KEY).map(String::as_str) == Some(MARKER_VALUE)
+                && metadata.get(HEAD_KEY).map(String::as_str) == Some(target.head_sha())
+                && metadata.get(BASE_KEY).map(String::as_str) == Some(revision.base().as_str())
+                && metadata.get(CANDIDATE_KEY).map(String::as_str)
+                    == Some(revision.candidate().as_str())
+                && metadata.get(TARGET_BRANCH_KEY).map(String::as_str) == Some(TARGET_BRANCH)
+                && metadata.get(INSTALLATION_KEY) == Some(&installation)
+                && metadata.get(REPOSITORY_KEY) == Some(&repository)
+                && metadata.get(NUMBER_KEY) == Some(&number)
+                && artifact
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.source_type.as_deref())
+                    == Some("github_pr_preview")
+        }))
+    }
+
+    async fn ensure_annotation(
+        &self,
+        target: &forage_core::integrations::github_pr::PrTarget,
+        revision: &HubspotRevision,
+    ) -> anyhow::Result<bool> {
+        let Some(source) = self
+            .github
+            .read_current_hubspot_source()
+            .await
+            .map_err(|error| anyhow::anyhow!("read HubSpot PR source: {error}"))?
+        else {
+            return Ok(false);
+        };
+        if source.head().as_str() != target.head_sha()
+            || source.target_branch() != TARGET_BRANCH
+            || source.base().as_str() != revision.base().as_str()
+            || source.candidate().as_str() != revision.candidate().as_str()
+        {
+            return Ok(false);
+        }
+        let base = source.base().as_str().to_string();
+        let candidate = source.candidate().as_str().to_string();
+        let title = source
+            .title()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("PR #{}", target.number()));
+        let root = format!("{ENVIRONMENT}/^{DESTINATION}$/forest/terraform@1");
+        let mut files = Vec::new();
+        for (name, content) in source.into_files() {
+            files.push((format!("{root}/{name}"), content));
+        }
+        files.push((
+            format!("{root}/forest/config.json"),
+            serde_json::to_string(&serde_json::json!({
+                "env": ENVIRONMENT,
+                "destination": format!("^{DESTINATION}$"),
+                "destination_type": "forest/terraform@1",
+                "config": null,
+            }))?,
+        ));
+        let artifact_id = self
+            .forest
+            .upload_preview_files(&files)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let current = self.current_target().await?;
+        if !current.is_some_and(|(current, current_revision)| {
+            current == *target && same_revision(&current_revision, revision)
+        }) {
+            return Ok(false);
+        }
+        let repository = format!(
+            "{}/{}/{}",
+            self.github.web_base,
+            self.scope.repository.owner(),
+            self.scope.repository.name()
+        );
+        let pr_url = format!("{repository}/pull/{}", target.number());
+        let metadata = HashMap::from([
+            (MARKER_KEY.to_string(), MARKER_VALUE.to_string()),
+            (HEAD_KEY.to_string(), target.head_sha().to_string()),
+            (BASE_KEY.to_string(), base),
+            (CANDIDATE_KEY.to_string(), candidate.clone()),
+            (
+                INSTALLATION_KEY.to_string(),
+                self.scope.repository.installation_id().to_string(),
+            ),
+            (
+                REPOSITORY_KEY.to_string(),
+                self.scope.repository.repository_id().to_string(),
+            ),
+            (NUMBER_KEY.to_string(), target.number().to_string()),
+            (TARGET_BRANCH_KEY.to_string(), TARGET_BRANCH.to_string()),
+        ]);
+        self.forest
+            .annotate_preview_release(
+                &self.scope.organisation,
+                PROJECT,
+                &artifact_id,
+                metadata,
+                &title,
+                &pr_url,
+                &repository,
+                &candidate,
+                TARGET_BRANCH,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(true)
+    }
+
+    async fn publish_annotation(
+        &self,
+        target: &forage_core::integrations::github_pr::PrTarget,
+        annotation: &forage_grpc::Artifact,
+        revision: Option<&HubspotRevision>,
+    ) -> anyhow::Result<()> {
+        let metadata = &annotation.metadata;
+        let base = metadata
+            .get(BASE_KEY)
+            .ok_or_else(|| anyhow::anyhow!("preview annotation has no base commit"))?;
+        let base_sha = CommitSha::parse(base)
+            .map_err(|_| anyhow::anyhow!("preview annotation has an invalid base commit"))?;
+        if let Some(revision) = revision
+            && (base_sha != revision.base()
+                || metadata.get(CANDIDATE_KEY).map(String::as_str)
+                    != Some(revision.candidate().as_str()))
+        {
+            anyhow::bail!("preview annotation revision does not match the current PR");
+        }
+        let resolved_at = chrono::DateTime::parse_from_rfc3339(&annotation.created_at)
+            .map_err(|_| anyhow::anyhow!("preview annotation has an invalid creation time"))?
+            .with_timezone(&chrono::Utc);
+        let summary = metadata
+            .get(PLAN_SUMMARY_KEY)
+            .and_then(|value| read_opaque_worker_summary(value.as_bytes()).ok());
+        let (rollout_state, plan_view) = if revision.is_none() {
+            (PreviewState::Stale, PlanView::Stale)
+        } else {
+            match (
+                metadata.get(PLAN_STATE_KEY).map(String::as_str),
+                summary.as_ref(),
+            ) {
+                (Some("ready"), Some(summary)) => (PreviewState::Ready, PlanView::Ready(summary)),
+                (Some("failed"), _) => match metadata.get(PLAN_FAILURE_KEY).map(String::as_str) {
+                    Some("unsupported_summary") => (
+                        PreviewState::Failed,
+                        PlanView::Failed(FailureReason::UnsupportedSummary),
+                    ),
+                    Some("timed_out") => (
+                        PreviewState::Failed,
+                        PlanView::Failed(FailureReason::TimedOut),
+                    ),
+                    Some("stale") => (PreviewState::Stale, PlanView::Stale),
+                    Some("unavailable") => (PreviewState::Unavailable, PlanView::Unavailable),
+                    _ => (
+                        PreviewState::Failed,
+                        PlanView::Failed(FailureReason::ExecutionFailed),
+                    ),
+                },
+                _ => (PreviewState::Pending, PlanView::Pending),
+            }
+        };
+        let organisation = ForestId::new(&self.scope.organisation)?;
+        let project = ForestId::new(PROJECT)?;
+        let project_ref = ProjectRef {
+            organisation,
+            project,
+        };
+        let environment = Label::new(ENVIRONMENT)?;
+        let destination = Label::new(DESTINATION)?;
+        let root = Some(Label::new(".")?);
+        let render_scope = RenderScope {
+            project: project_ref,
+            environment,
+            destination,
+            root,
+        };
+        let stages = [RouteStage {
+            name: Label::new(PLAN_STAGE)?,
+            depends_on: &[],
+            gates: &[],
+        }];
+        let routes = [ResolvedRoute {
+            trigger: Label::new("github-pr-preview")?,
+            provenance: Provenance::Project,
+            pipeline: Some(Label::new(PIPELINE)?),
+            disposition: RouteDisposition::Enabled(render_scope),
+            stages: &stages,
+        }];
+        let route = RouteComparison {
+            target_branch: Label::new(TARGET_BRANCH)?,
+            base_sha,
+            resolved_at,
+            before: RouteSnapshot::NoMatch,
+            candidate: RouteSnapshot::Resolved(&routes),
+            registered: None,
+        };
+        let plans = [PreviewPlan {
+            scope: render_scope,
+            plan: plan_view,
+        }];
+        let rollout = Rollout::Open {
+            state: rollout_state,
+            plans: &plans,
+        };
+        let rendered = render(
+            target,
+            &AnnotationView::Trusted {
+                origin: &self.origin,
+                project: project_ref,
+                route,
+                rollout,
+            },
+        )?;
         match self
             .github
-            .upsert_guarded_pr_check(&target, &rendered, async || {
-                let current = self
-                    .github
-                    .current_validation_target(&self.scope.repository, self.scope.pull_request)
-                    .await?;
-                Ok(current.as_ref() == Some(&target) && self.publication_consent().await?)
+            .upsert_guarded_pr_check(target, &rendered, async || {
+                Ok(self.publication_target_matches(target, revision).await?
+                    && self.publication_consent().await?)
             })
             .await
         {
@@ -319,17 +709,10 @@ impl Bot {
             Err(GitHubAnnotationError::StalePublication) => return Ok(()),
             Err(error) => return Err(error.into()),
         }
-        // Re-read the same-head validation observation after the sticky
-        // comment lookup, then check local withdrawal immediately before
-        // sending. GitHub cannot atomically condition an issue comment on a PR head.
         match self
             .github
-            .upsert_guarded_pr_comment(&target, &rendered, async || {
-                let latest = self
-                    .github
-                    .read_validation(&target, ValidationSpec::default())
-                    .await?;
-                Ok(latest == ValidationRead::Available(status)
+            .upsert_guarded_pr_comment(target, &rendered, async || {
+                Ok(self.publication_target_matches(target, revision).await?
                     && self.publication_consent().await?)
             })
             .await
@@ -345,6 +728,13 @@ impl Bot {
             GitHubAnnotationError::StalePublication
         })
     }
+}
+
+fn same_revision(left: &HubspotRevision, right: &HubspotRevision) -> bool {
+    left.target_branch() == right.target_branch()
+        && left.base() == right.base()
+        && left.head() == right.head()
+        && left.candidate() == right.candidate()
 }
 
 pub(crate) enum IngestError {
@@ -453,10 +843,19 @@ mod tests {
             resource_type: "approval".into(),
             ..event.clone()
         }));
-        let mut other_repo = event;
+        let mut other_repo = event.clone();
         other_repo
             .metadata
             .insert("repository_id".into(), "92".into());
         assert!(!scope.wants_event(&other_repo));
+        let plan = forage_grpc::OrgEvent {
+            action: "preview_plan_updated".into(),
+            ..event
+        };
+        assert!(scope.wants_event(&plan));
+        assert!(!scope.wants_event(&forage_grpc::OrgEvent {
+            resource_id: "60".into(),
+            ..plan
+        }));
     }
 }

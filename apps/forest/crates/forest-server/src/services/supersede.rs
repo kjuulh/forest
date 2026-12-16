@@ -111,22 +111,48 @@ pub async fn collapse_queue(
     destination_id: Uuid,
     environment: &str,
 ) -> anyhow::Result<Verdict> {
+    Ok(
+        collapse_queue_with_superseded(
+            event_store,
+            policy_registry,
+            nats,
+            candidate,
+            project_id,
+            destination_id,
+            environment,
+        )
+        .await?
+        .0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn collapse_queue_with_superseded(
+    event_store: &ReleaseEventStore,
+    policy_registry: &PolicyRegistry,
+    nats: &async_nats::Client,
+    candidate: Uuid,
+    project_id: Uuid,
+    destination_id: Uuid,
+    environment: &str,
+) -> anyhow::Result<(Verdict, Vec<Uuid>)> {
     let Some((policy_name, config)) = policy_registry
         .supersede_pending_for_environment(&project_id, environment)
         .await
         .context("look up supersede_pending policy")?
     else {
-        return Ok(Verdict::Proceed);
+        return Ok((Verdict::Proceed, Vec::new()));
     };
 
     let queue = pending_for_target(event_store, project_id, destination_id, candidate).await?;
     let plan = plan(candidate, &queue, config.same_branch_only);
 
     if plan.supersessions.is_empty() && plan.verdict == Verdict::Proceed {
-        return Ok(Verdict::Proceed);
+        return Ok((Verdict::Proceed, Vec::new()));
     }
 
     let mut retired = 0usize;
+    let mut superseded = Vec::new();
     for s in &plan.supersessions {
         let reason = format!(
             "superseded by release {} (supersede-pending policy '{}')",
@@ -147,6 +173,7 @@ pub async fn collapse_queue(
         {
             Ok(()) => {
                 retired += 1;
+                superseded.push(s.superseded);
                 notify_superseded(event_store, nats, s.superseded).await;
             }
             Err(e) => {
@@ -170,7 +197,7 @@ pub async fn collapse_queue(
     );
 
     if plan.verdict == Verdict::Proceed {
-        return Ok(Verdict::Proceed);
+        return Ok((Verdict::Proceed, superseded));
     }
 
     if let Some(winner) = plan.nudge {
@@ -179,7 +206,7 @@ pub async fn collapse_queue(
             .await;
     }
 
-    Ok(plan.verdict)
+    Ok((plan.verdict, superseded))
 }
 
 async fn notify_superseded(event_store: &ReleaseEventStore, nats: &async_nats::Client, id: Uuid) {
@@ -226,6 +253,10 @@ async fn pending_for_target(
                   SELECT 1 FROM release_jobs j
                    WHERE j.release_state_id = rs.release_id
                      AND j.state = 'offered' AND j.attempt > 1)
+            AND NOT EXISTS (
+                  SELECT 1 FROM annotations a
+                   WHERE a.artifact_id = rs.artifact_id
+                     AND a.metadata ? 'forest_pr_preview')
           ORDER BY rs.queued_at ASC, rs.release_id ASC"#,
         project_id,
         destination_id,

@@ -171,6 +171,145 @@ impl GrpcForestClient {
         )
     }
 
+    pub(crate) async fn project_annotations(
+        &self,
+        organisation: &str,
+        project: &str,
+    ) -> Result<Vec<forage_grpc::Artifact>, String> {
+        let token = self
+            .service_account_key()
+            .ok_or_else(|| "preview requires a Forest service account".to_owned())?;
+        let request = service_request(
+            token,
+            forage_grpc::GetArtifactsByProjectRequest {
+                project: Some(forage_grpc::Project {
+                    organisation: organisation.into(),
+                    project: project.into(),
+                    readme: String::new(),
+                    description: String::new(),
+                    metadata: None,
+                }),
+            },
+        )?;
+        let response = self
+            .release_client()
+            .get_artifacts_by_project(request)
+            .await
+            .map_err(|e| format!("gRPC get_artifacts_by_project: {}", e.code()))?;
+        Ok(response.into_inner().artifact)
+    }
+
+    pub(crate) async fn upload_preview_files(
+        &self,
+        files: &[(String, String)],
+    ) -> Result<String, String> {
+        let token = self
+            .service_account_key()
+            .ok_or_else(|| "preview requires a Forest service account".to_owned())?;
+        let mut client = self.artifact_client();
+        let upload_id = client
+            .begin_upload_artifact(service_request(
+                token,
+                forage_grpc::BeginUploadArtifactRequest {},
+            )?)
+            .await
+            .map_err(|e| format!("gRPC begin_upload_artifact: {}", e.code()))?
+            .into_inner()
+            .upload_id;
+        let (tx, rx) = tokio::sync::mpsc::channel(files.len().max(1) + 1);
+        for (file_name, file_content) in files {
+            tx.send(forage_grpc::UploadArtifactRequest {
+                upload_id: upload_id.clone(),
+                env: String::new(),
+                destination: String::new(),
+                file_name: file_name.clone(),
+                file_content: file_content.clone(),
+                category: "deployment".into(),
+            })
+            .await
+            .map_err(|_| "preview upload channel closed".to_owned())?;
+        }
+        drop(tx);
+        let mut request = Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| "invalid Forest service token".to_owned())?,
+        );
+        request.set_timeout(FOREST_CALL_DEADLINE);
+        client
+            .upload_artifact(request)
+            .await
+            .map_err(|e| format!("gRPC upload_artifact: {}", e.code()))?;
+        let committed = client
+            .commit_artifact(service_request(
+                token,
+                forage_grpc::CommitArtifactRequest { upload_id },
+            )?)
+            .await
+            .map_err(|e| format!("gRPC commit_artifact: {}", e.code()))?
+            .into_inner();
+        Ok(committed.artifact_id)
+    }
+
+    pub(crate) async fn annotate_preview_release(
+        &self,
+        organisation: &str,
+        project: &str,
+        artifact_id: &str,
+        metadata: std::collections::HashMap<String, String>,
+        title: &str,
+        pr_url: &str,
+        repo_url: &str,
+        head_sha: &str,
+        branch: &str,
+    ) -> Result<(), String> {
+        let token = self
+            .service_account_key()
+            .ok_or_else(|| "preview requires a Forest service account".to_owned())?;
+        let request = service_request(
+            token,
+            forage_grpc::AnnotateReleaseRequest {
+                artifact_id: artifact_id.into(),
+                metadata,
+                source: Some(forage_grpc::Source {
+                    user: None,
+                    email: None,
+                    source_type: Some("github_pr_preview".into()),
+                    run_url: None,
+                    user_id: None,
+                }),
+                context: Some(forage_grpc::ArtifactContext {
+                    title: title.into(),
+                    description: None,
+                    web: Some(pr_url.into()),
+                    pr: Some(pr_url.into()),
+                }),
+                project: Some(forage_grpc::Project {
+                    organisation: organisation.into(),
+                    project: project.into(),
+                    readme: String::new(),
+                    description: String::new(),
+                    metadata: None,
+                }),
+                r#ref: Some(forage_grpc::Ref {
+                    commit_sha: head_sha.into(),
+                    branch: Some(branch.into()),
+                    commit_message: None,
+                    version: None,
+                    repo_url: Some(repo_url.into()),
+                }),
+                annotation_only: false,
+            },
+        )?;
+        self.release_client()
+            .annotate_release(request)
+            .await
+            .map_err(|e| format!("gRPC annotate_release: {}", e.code()))?;
+        Ok(())
+    }
+
     fn registry_client(&self) -> RegistryServiceClient<Channel> {
         RegistryServiceClient::new(self.channel.clone())
     }

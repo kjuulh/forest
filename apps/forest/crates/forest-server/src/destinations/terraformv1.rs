@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, process::Stdio, sync::Arc};
+use std::{collections::BTreeMap, net::SocketAddr, process::Stdio, sync::Arc};
 
 use anyhow::Context;
 use axum::{
@@ -9,6 +9,7 @@ use axum::{
 };
 use axum::{response::IntoResponse, routing::get};
 use forest_domain::native_route::{Route, bootstrap};
+use forest_domain::pr_preview::HubspotPreview;
 use forest_domain::terraform_state::{Operation, Scope};
 use forest_infrastructure::ports::terraform::reader::proposal::{Phase, Run as ProposalRun};
 use forest_infrastructure::ports::terraform::{
@@ -43,6 +44,7 @@ use crate::{
     services::{
         artifact_staging_registry::ArtifactStagingRegistry,
         change_evidence,
+        event_bus::{EventBus, EventPayload},
         integration_events::IntegrationEvents,
         release_jobs::{self, JobScope},
         release_policy::ReleasePolicies,
@@ -1916,6 +1918,20 @@ impl ProposalJob<'_> {
     }
 }
 
+struct PreviewPlanFailure {
+    code: &'static str,
+    error: anyhow::Error,
+}
+
+impl PreviewPlanFailure {
+    fn new(code: &'static str, error: impl Into<anyhow::Error>) -> Self {
+        Self {
+            code,
+            error: error.into(),
+        }
+    }
+}
+
 pub struct TerraformV1Destination {
     pub(crate) secrets: crate::secrets::SecretStore,
     pub temp: TempDirectories,
@@ -1924,6 +1940,8 @@ pub struct TerraformV1Destination {
     pub plans: TerraformPlanStore,
     pub integration_events: IntegrationEvents,
     pub release_policies: ReleasePolicies,
+    pub events: EventBus,
+    pub preview_address_seed: Vec<u8>,
 }
 
 async fn work_dirs(
@@ -2110,6 +2128,7 @@ pub fn report_stale_lock_check(
 struct RunEnv {
     backend: Vec<(&'static str, String)>,
     engine: Option<OpenTofu>,
+    scratch: Option<std::path::PathBuf>,
 }
 
 const PLAN_FILE: &str = "forest.tfplan";
@@ -2224,6 +2243,7 @@ impl TerraformV1Destination {
                 ("TF_HTTP_ADDRESS", base),
                 ("TF_HTTP_PASSWORD", password),
             ],
+            ..Default::default()
         })
     }
 
@@ -2531,6 +2551,319 @@ impl TerraformV1Destination {
         .await?;
         intake.report = preview.compare(&output)?;
         Ok(())
+    }
+
+    async fn preview_metadata(
+        &self,
+        release: &ReleaseItem,
+    ) -> anyhow::Result<Option<(uuid::Uuid, HubspotPreview)>> {
+        let Some((annotation_id, metadata)) =
+            forest_persistence::repositories::pr_preview::release_preview_metadata(
+                &self.tf_state.db,
+                release.release_intent_id,
+                release.artifact,
+                release.project_id,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        match HubspotPreview::from_metadata(&metadata).map_err(anyhow::Error::msg)? {
+            Some(preview) => Ok(Some((annotation_id, preview))),
+            None => Ok(None),
+        }
+    }
+
+    async fn run_preview_plan(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+        annotation_id: uuid::Uuid,
+        preview: &HubspotPreview,
+    ) -> anyhow::Result<()> {
+        preview
+            .validate_route(
+                &destination.organisation,
+                &release.project,
+                &destination.name,
+                &destination.environment,
+            )
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !destination
+                .metadata
+                .values()
+                .any(|value| forest_models::SecretReference::is_reference(value)),
+            "preview destination contains an unresolved secret reference"
+        );
+        match self.preview_plan(logger, release, destination).await {
+            Ok(summary_json) => {
+                forest_persistence::repositories::pr_preview::set_preview_plan_ready(
+                    &self.tf_state.db,
+                    annotation_id,
+                    &summary_json,
+                )
+                .await?;
+                self.emit_preview_event(release, destination, preview, "ready")
+                    .await;
+                Ok(())
+            }
+            Err(failure) => {
+                if let Err(e) =
+                    forest_persistence::repositories::pr_preview::set_preview_plan_failed(
+                        &self.tf_state.db,
+                        annotation_id,
+                        failure.code,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "failed to record preview plan failure");
+                }
+                self.emit_preview_event(release, destination, preview, failure.code)
+                    .await;
+                Err(failure.error)
+            }
+        }
+    }
+
+    async fn emit_preview_event(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+        preview: &HubspotPreview,
+        state: &str,
+    ) {
+        self.events
+            .emit(EventPayload {
+                organisation: destination.organisation.clone(),
+                project: release.project.clone(),
+                resource_type: "github_pr_observation",
+                action: "preview_plan_updated",
+                resource_id: preview.number.clone(),
+                metadata: preview.event_metadata(
+                    &release.project,
+                    &destination.environment,
+                    &destination.name,
+                    state,
+                ),
+            })
+            .await;
+    }
+
+    async fn preview_plan(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> Result<String, PreviewPlanFailure> {
+        use forest_persistence::native_route::hubspot_state;
+
+        let current = hubspot_state::read_current_pilot_snapshot(
+            &self.tf_state.db,
+            release.project_id,
+            release.destination_id,
+        )
+        .await
+        .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?
+        .ok_or_else(|| {
+            PreviewPlanFailure::new("unavailable", anyhow::anyhow!("no approved HubSpot state"))
+        })?;
+        self.secrets
+            .check_hubspot_preview_reader()
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
+        let temp = self
+            .temp
+            .create_emphemeral_temp()
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        let base = (*temp).clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        }
+        let result = self
+            .preview_plan_in_temp(
+                logger,
+                release,
+                destination,
+                &base,
+                current.snapshot.as_bytes(),
+                &current.pin,
+            )
+            .await;
+        let cleanup = tokio::fs::remove_dir_all(&base).await;
+        drop(temp);
+        if let Err(e) = cleanup
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(PreviewPlanFailure::new("unavailable", e));
+        }
+        result
+    }
+
+    async fn preview_plan_in_temp(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+        base: &std::path::Path,
+        state: &[u8],
+        pin: &forest_persistence::native_route::hubspot_state::Pin,
+    ) -> Result<String, PreviewPlanFailure> {
+        use forest_infrastructure::ports::terraform::reader::hubspot;
+        use forest_persistence::native_route::hubspot_state;
+
+        let (files, _) = self
+            .artifact_files
+            .execution_deployment(release.id, release.artifact, &destination.environment)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        let items = crate::services::destination_selector::parse_items(&files)
+            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        let [parsed] = items.as_slice() else {
+            return Err(PreviewPlanFailure::new(
+                "unavailable",
+                anyhow::anyhow!("preview requires one native root"),
+            ));
+        };
+        let destination_type = destination.destination_type.qualified();
+        if parsed.item.env != destination.environment
+            || !forest_domain::direct_route::selects(
+                &parsed.item,
+                &destination.name,
+                &destination_type,
+            )
+        {
+            return Err(PreviewPlanFailure::new(
+                "unavailable",
+                anyhow::anyhow!("preview destination mismatch"),
+            ));
+        }
+        let mut root_files: BTreeMap<&'static str, String> = BTreeMap::new();
+        let mut config_seen = false;
+        for (path, content) in &files {
+            let relative = path.strip_prefix(&parsed.root).map_err(|_| {
+                PreviewPlanFailure::new("unavailable", anyhow::anyhow!("file outside preview root"))
+            })?;
+            let name = relative.to_str().ok_or_else(|| {
+                PreviewPlanFailure::new("unavailable", anyhow::anyhow!("non-UTF-8 preview path"))
+            })?;
+            if name == "forest/config.json" {
+                config_seen = true;
+                continue;
+            }
+            let Some(known) = hubspot::ROOT_FILES.iter().find(|known| **known == name) else {
+                return Err(PreviewPlanFailure::new(
+                    "unavailable",
+                    anyhow::anyhow!("unexpected preview deployment file"),
+                ));
+            };
+            if content.len() > hubspot::MAX_FILE_BYTES
+                || root_files.insert(*known, content.clone()).is_some()
+            {
+                return Err(PreviewPlanFailure::new(
+                    "unavailable",
+                    anyhow::anyhow!("invalid preview deployment file"),
+                ));
+            }
+        }
+        if !config_seen || root_files.len() != hubspot::ROOT_FILES.len() {
+            return Err(PreviewPlanFailure::new(
+                "unavailable",
+                anyhow::anyhow!("incomplete preview deployment root"),
+            ));
+        }
+        let work = base.join("work");
+        hubspot::stage_plan_root(&work, &root_files)
+            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
+        let state_path = base.join("terraform.tfstate");
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&state_path)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        file.write_all(state)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        file.flush()
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        drop(file);
+
+        for name in ["home", "tmp", "cache", "config", "data"] {
+            let dir = base.join(name);
+            tokio::fs::create_dir(&dir)
+                .await
+                .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        }
+        let mut env = self
+            .validation_env(release, destination)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", e))?;
+        env.scratch = Some(base.to_path_buf());
+        init(logger, destination, &work, &env)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("execution_failed", e))?;
+        let args = [
+            "plan",
+            "-input=false",
+            "-detailed-exitcode",
+            "-lock=false",
+            "-out",
+            PLAN_FILE,
+        ];
+        let (code, _) = run_command_status(logger, destination, &work, &env, &args)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("execution_failed", e))?;
+        match code {
+            0 | 2 => {}
+            other => {
+                return Err(PreviewPlanFailure::new(
+                    "execution_failed",
+                    anyhow::anyhow!("terraform plan failed: {other}"),
+                ));
+            }
+        }
+        let plan_json = show_plan(destination, &work, &env)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("execution_failed", e))?;
+        let current = hubspot_state::is_pilot_current(&self.tf_state.db, pin)
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
+        if !current {
+            return Err(PreviewPlanFailure::new(
+                "stale",
+                anyhow::anyhow!("HubSpot state changed during the preview plan"),
+            ));
+        }
+        self.secrets
+            .check_hubspot_preview_reader()
+            .await
+            .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
+        let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut hash, b"forest/pr-preview-address/v1\0");
+        sha2::Digest::update(&mut hash, destination.organisation.as_bytes());
+        sha2::Digest::update(&mut hash, &self.preview_address_seed);
+        let address_key: [u8; 32] = sha2::Digest::finalize(hash).into();
+        let summary_json =
+            forest_features::sagas::pr_preview_plan::opaque_summary_json(&plan_json, &address_key)
+                .map_err(|_| {
+                    PreviewPlanFailure::new(
+                        "unsupported_summary",
+                        anyhow::anyhow!("preview plan summary unavailable"),
+                    )
+                })?;
+        Ok(summary_json)
     }
 
     async fn plan_and_save(
@@ -3158,6 +3491,12 @@ async fn show_plan(
         .await
         .context("terraform show -json")?;
     if !output.status.success() {
+        if env.scratch.is_some() {
+            anyhow::bail!(
+                "terraform show -json failed: {}",
+                output.status.code().unwrap_or(-1)
+            );
+        }
         anyhow::bail!(
             "terraform show -json failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -3211,6 +3550,7 @@ async fn run_command_captured(
         .spawn()?;
 
     let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let quiet = tf_envs.scratch.is_some();
 
     let stdout_task = proc.stdout.take().map(|stdout| {
         let logger = logger.clone();
@@ -3218,8 +3558,10 @@ async fn run_command_captured(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", logger.mask(&line));
-                logger.log_stdout(&line);
+                if !quiet {
+                    tracing::debug!("terraform@1: {}", logger.mask(&line));
+                    logger.log_stdout(&line);
+                }
                 let mut buf = captured.lock().await;
                 if !buf.is_empty() {
                     buf.push('\n');
@@ -3234,8 +3576,10 @@ async fn run_command_captured(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", logger.mask(&line));
-                logger.log_stderr(&line);
+                if !quiet {
+                    tracing::debug!("terraform@1: {}", logger.mask(&line));
+                    logger.log_stderr(&line);
+                }
                 if capture_stderr {
                     let mut buf = captured.lock().await;
                     if !buf.is_empty() {
@@ -3509,7 +3853,7 @@ async fn validation_command(path: &std::path::Path, tf_envs: &RunEnv) -> tokio::
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("CHECKPOINT_DISABLE", "1")
         .env("CI", "true");
-    configure_provider_installation(&mut cmd, path).await;
+    configure_provider_installation(&mut cmd, path, false).await;
     cmd
 }
 
@@ -3616,13 +3960,16 @@ async fn run_command(
         .kill_on_drop(true)
         .spawn()?;
 
+    let quiet = tf_envs.scratch.is_some();
     if let Some(stdout) = proc.stdout.take() {
         let logger = logger.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", logger.mask(&line));
-                logger.log_stdout(&line);
+                if !quiet {
+                    tracing::debug!("terraform@1: {}", logger.mask(&line));
+                    logger.log_stdout(&line);
+                }
             }
         });
     }
@@ -3631,8 +3978,10 @@ async fn run_command(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", logger.mask(&line));
-                logger.log_stderr(&line);
+                if !quiet {
+                    tracing::debug!("terraform@1: {}", logger.mask(&line));
+                    logger.log_stderr(&line);
+                }
             }
         });
     }
@@ -3698,9 +4047,18 @@ async fn command(
     };
     cmd.env_clear().envs(inherited_env(std::env::vars()));
     http_backend_protocol(&mut cmd);
+    if let Some(scratch) = &tf_envs.scratch {
+        cmd.env("HOME", scratch.join("home"))
+            .env("TMPDIR", scratch.join("tmp"))
+            .env("XDG_CACHE_HOME", scratch.join("cache"))
+            .env("XDG_CONFIG_HOME", scratch.join("config"))
+            .env("XDG_DATA_HOME", scratch.join("data"))
+            .env("CHECKPOINT_DISABLE", "1");
+    }
     cmd.current_dir(path)
         .env("NO_COLOR", "1")
         .env("TF_IN_AUTOMATION", "true")
+        .env("TF_INPUT", "false")
         .env("TF_HTTP_RETRY_MAX", "10")
         .env("TF_HTTP_RETRY_WAIT_MAX", "30")
         .env("CI", "true");
@@ -3708,7 +4066,7 @@ async fn command(
         cmd.env(k, v);
     }
 
-    configure_provider_installation(&mut cmd, path).await;
+    configure_provider_installation(&mut cmd, path, tf_envs.scratch.is_some()).await;
 
     cmd.envs(destination_aws_env(destination, std::env::vars()));
     if let Some(aws_config) = write_aws_profile(path, destination).await {
@@ -3734,8 +4092,9 @@ async fn command(
 async fn configure_provider_installation(
     cmd: &mut tokio::process::Command,
     path: &std::path::Path,
+    isolated: bool,
 ) {
-    if let Some(cache) = plugin_cache_dir().await {
+    if !isolated && let Some(cache) = plugin_cache_dir().await {
         cmd.env("TF_PLUGIN_CACHE_DIR", cache);
     }
 
@@ -4097,6 +4456,19 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<Option<String>> {
         refuse_preview_execution(destination)?;
+        if let Some((annotation_id, preview)) = self.preview_metadata(release).await? {
+            preview
+                .validate_route(
+                    &destination.organisation,
+                    &release.project,
+                    &destination.name,
+                    &destination.environment,
+                )
+                .map_err(anyhow::Error::msg)?;
+            self.run_preview_plan(logger, release, destination, annotation_id, &preview)
+                .await?;
+            return Ok(None);
+        }
         if bootstrap::protected_project(release.project_id) {
             return self
                 .proposal(release, destination, Phase::Plan)

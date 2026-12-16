@@ -170,6 +170,14 @@ impl ReleaseRegistry {
         actor: &Actor,
         deployment_items: &[forest_domain::direct_route::DeploymentItem],
     ) -> anyhow::Result<ReleaseAnnotation> {
+        let mut metadata = metadata.clone();
+        for key in [
+            forest_domain::pr_preview::PLAN_STATE_KEY,
+            forest_domain::pr_preview::PLAN_SUMMARY_KEY,
+            forest_domain::pr_preview::PLAN_FAILURE_KEY,
+        ] {
+            metadata.remove(key);
+        }
         let metadata = serde_json::to_value(metadata)?;
         let deployment_items = serde_json::to_value(deployment_items)?;
         let source = serde_json::to_value(source)?;
@@ -358,8 +366,33 @@ impl ReleaseRegistry {
                 Refused("validation-only releases must be direct and cannot use force").into(),
             );
         }
+        let preview =
+            match forest_persistence::repositories::pr_preview::annotation_preview_metadata(
+                &self.db,
+                annotation_id,
+            )
+            .await?
+            {
+                Some(metadata) => {
+                    forest_domain::pr_preview::HubspotPreview::from_metadata(&metadata)
+                        .map_err(|_| Refused("invalid pull request preview metadata"))?
+                }
+                None => None,
+            };
+        if preview.is_some()
+            && (validation_only
+                || force
+                || !matches!(routing, Routing::Explicit(true) | Routing::Trigger(true)))
+        {
+            return Err(Refused("pull request previews require a plan-only pipeline").into());
+        }
 
         if self.routes.enrolled(project_id, &organisation, &project) {
+            if preview.is_some() {
+                return Err(
+                    Refused("pull request previews cannot use protected native routes").into(),
+                );
+            }
             if validation_only {
                 return Err(Refused(
                     "validation-only releases are not supported for protected native routes",
@@ -391,14 +424,30 @@ impl ReleaseRegistry {
         }
 
         if matches!(routing, Routing::Explicit(true) | Routing::Trigger(true)) {
-            let pipeline = pipeline_registry
-                .get_enabled_for_project(&project_id)
-                .await
-                .context("check for pipeline")?
-                .context("no enabled release pipeline found for this project")?;
+            let pipeline = if preview.is_some() {
+                pipeline_registry
+                    .get_enabled_plan_only_for_project(&project_id)
+                    .await
+                    .context("check for preview pipeline")?
+                    .context("no enabled plan-only release pipeline found for this project")?
+            } else {
+                pipeline_registry
+                    .get_enabled_for_project(&project_id)
+                    .await
+                    .context("check for pipeline")?
+                    .context("no enabled release pipeline found for this project")?
+            };
 
             let stages: PipelineStages =
                 serde_json::from_value(pipeline.stages).context("parse pipeline stages")?;
+            if preview.is_some()
+                && forest_domain::pr_preview::validate_plan_only_pipeline(&stages).is_err()
+            {
+                return Err(Refused(
+                    "pull request previews require a plan-only pipeline with automatic plans",
+                )
+                .into());
+            }
             self.check_unbound_pipeline(&organisation, project_id, artifact_id, &stages)
                 .await?;
             return self

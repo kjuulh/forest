@@ -1637,6 +1637,7 @@ dependencies = [
  "forage-grpc",
  "forage-ui",
  "forest-hubspot-pr-source",
+ "forest-plan-summary",
  "futures-util",
  "hmac 0.12.1",
  "image",

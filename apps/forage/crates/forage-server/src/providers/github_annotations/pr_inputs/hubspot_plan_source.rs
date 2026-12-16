@@ -19,6 +19,35 @@ pub struct HubspotSourcePin<'a> {
 pub struct HubspotPlanSource {
     pin: Selection,
     files: BTreeMap<&'static str, String>,
+    title: Option<String>,
+}
+
+/// Current open PR identity without downloading any source blobs.
+pub struct HubspotRevision {
+    pin: Selection,
+    title: Option<String>,
+}
+
+impl HubspotRevision {
+    pub fn base(&self) -> CommitSha {
+        self.pin.base
+    }
+
+    pub fn head(&self) -> CommitSha {
+        self.pin.head
+    }
+
+    pub fn candidate(&self) -> CommitSha {
+        self.pin.candidate
+    }
+
+    pub fn target_branch(&self) -> &str {
+        &self.pin.target_branch
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
 }
 
 impl HubspotPlanSource {
@@ -34,6 +63,14 @@ impl HubspotPlanSource {
         self.pin.candidate
     }
 
+    pub fn target_branch(&self) -> &str {
+        &self.pin.target_branch
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     pub fn into_files(self) -> BTreeMap<&'static str, String> {
         self.files
     }
@@ -46,6 +83,7 @@ impl GitHubApp {
         &self,
         pin: HubspotSourcePin<'_>,
     ) -> Result<Option<HubspotPlanSource>, GitHubAnnotationError> {
+        // Existing pinned-revision callers keep their exact behaviour.
         let pr_session = self
             .repository_session(pin.target.repository(), Permission::PullRequestsRead)
             .await?;
@@ -57,8 +95,24 @@ impl GitHubApp {
         if !matches_pin(&current, &pin) {
             return Ok(None);
         }
+        let Some(files) = self.read_hubspot_root(pin.target, &current, &pr_session).await? else {
+            return Ok(None);
+        };
+        Ok(Some(HubspotPlanSource {
+            pin: current,
+            files,
+            title: None,
+        }))
+    }
+
+    async fn read_hubspot_root(
+        &self,
+        target: &PrTarget,
+        current: &Selection,
+        pr_session: &AnnotationSession<'_>,
+    ) -> Result<Option<BTreeMap<&'static str, String>>, GitHubAnnotationError> {
         let contents = self
-            .repository_session(pin.target.repository(), Permission::ContentsRead)
+            .repository_session(target.repository(), Permission::ContentsRead)
             .await?;
         let candidate = contents.git_commit(current.candidate).await?;
         if !candidate.has_parents(current.base, current.head)? {
@@ -76,15 +130,78 @@ impl GitHubApp {
                 .await?;
             files.insert(path, blob.decode(id)?);
         }
-        let latest: PullRequest = pr_session.get_pr_object(&path).await?;
-        if latest.select(pin.target)?.ok().as_ref() != Some(&current) {
+        let latest: PullRequest = pr_session
+            .get_pr_object(&format!("pulls/{}", target.number()))
+            .await?;
+        if latest.select(target)?.ok().as_ref() != Some(current) {
             return Ok(None);
         }
+        Ok(Some(files))
+    }
+
+    /// Read the current open PR's base, head and test-merge candidate without
+    /// downloading any candidate blobs.
+    pub async fn current_hubspot_revision(
+        &self,
+    ) -> Result<Option<HubspotRevision>, GitHubAnnotationError> {
+        let repository = hubspot_repository()?;
+        let pr_session = self
+            .repository_session(&repository, Permission::PullRequestsRead)
+            .await?;
+        let first: PullRequest = pr_session.get_pr_object(&format!("pulls/{PR}")).await?;
+        let title = first.title.clone();
+        let head = parse_sha(&first.head.sha)?;
+        let target = PrTarget::new(repository, PR, head.as_str().to_string(), 1)
+            .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
+        let current = match first.select(&target)? {
+            Ok(selection) => selection,
+            Err(_) => return Ok(None),
+        };
+        Ok(Some(HubspotRevision {
+            pin: current,
+            title,
+        }))
+    }
+
+    /// Read the current open PR's exact test-merge candidate and seven-file
+    /// root for the ordinary PR preview annotation. A signed webhook is only
+    /// a wake-up; the head, base and candidate come from this GitHub read.
+    pub async fn read_current_hubspot_source(
+        &self,
+    ) -> Result<Option<HubspotPlanSource>, GitHubAnnotationError> {
+        let repository = hubspot_repository()?;
+        let pr_session = self
+            .repository_session(&repository, Permission::PullRequestsRead)
+            .await?;
+        let path = format!("pulls/{PR}");
+        let first: PullRequest = pr_session.get_pr_object(&path).await?;
+        let title = first.title.clone();
+        let head = parse_sha(&first.head.sha)?;
+        let target = PrTarget::new(repository, PR, head.as_str().to_string(), 1)
+            .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
+        let current = match first.select(&target)? {
+            Ok(selection) => selection,
+            Err(_) => return Ok(None),
+        };
+        let Some(files) = self.read_hubspot_root(&target, &current, &pr_session).await? else {
+            return Ok(None);
+        };
         Ok(Some(HubspotPlanSource {
             pin: current,
             files,
+            title,
         }))
     }
+}
+
+fn hubspot_repository() -> Result<RepositoryTarget, GitHubAnnotationError> {
+    RepositoryTarget::new(
+        INSTALLATION,
+        REPOSITORY,
+        "understory-io".into(),
+        "infrastructure-hubspot".into(),
+    )
+    .map_err(|_| GitHubAnnotationError::InvalidResponse)
 }
 
 #[async_trait::async_trait]

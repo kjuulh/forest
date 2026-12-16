@@ -11,6 +11,7 @@ use crate::{
     runner_manager::RunnerManager,
     services::{
         destination_registry::{DestinationRegistry, DestinationRegistryState},
+        event_bus::{EventBus, EventBusState, EventPayload as OrgEventPayload},
         notification_registry::{NotificationRegistry, NotificationRegistryState},
         release_event_store::{
             EventPayload, ReleaseEventStore, ReleaseEventStoreState, ReleaseEventType,
@@ -25,6 +26,7 @@ pub struct ReleaseReaper {
     release_registry: ReleaseRegistry,
     notification_registry: NotificationRegistry,
     destination_registry: DestinationRegistry,
+    event_bus: EventBus,
     runner_manager: RunnerManager,
     assigned_timeout: Duration,
     running_timeout: Duration,
@@ -39,6 +41,7 @@ impl ReleaseReaper {
             release_registry: state.release_registry(),
             notification_registry: state.notification_registry(),
             destination_registry: state.destination_registry(),
+            event_bus: state.event_bus(),
             runner_manager,
             assigned_timeout: Duration::from_secs(5 * 60),
             running_timeout: Duration::from_secs(60 * 60),
@@ -48,6 +51,15 @@ impl ReleaseReaper {
     }
 
     async fn notify_failed(&self, release_id: Uuid, message: &str) {
+        mark_preview_failed(
+            &self.release_event_store,
+            &self.release_registry,
+            &self.destination_registry,
+            &self.event_bus,
+            release_id,
+            "timed_out",
+        )
+        .await;
         notify(
             &self.release_event_store,
             &self.release_registry,
@@ -194,6 +206,15 @@ impl ReleaseReaper {
 /// else announces the failure: without this, Slack and webhooks keep
 /// showing it as running.
 pub async fn notify_failed(state: &State, release_id: Uuid, message: &str) {
+    mark_preview_failed(
+        &state.release_event_store(),
+        &state.release_registry(),
+        &state.destination_registry(),
+        &state.event_bus(),
+        release_id,
+        "timed_out",
+    )
+    .await;
     notify(
         &state.release_event_store(),
         &state.release_registry(),
@@ -203,6 +224,77 @@ pub async fn notify_failed(state: &State, release_id: Uuid, message: &str) {
         message,
     )
     .await
+}
+
+pub(crate) async fn mark_preview_failed(
+    release_event_store: &ReleaseEventStore,
+    release_registry: &ReleaseRegistry,
+    destination_registry: &DestinationRegistry,
+    event_bus: &EventBus,
+    release_id: Uuid,
+    code: &'static str,
+) {
+    let Ok(release) = release_event_store.get_release_state(&release_id).await else {
+        return;
+    };
+    let terminal = match release.status.as_str() {
+        "FAILED" | "TIMED_OUT" => true,
+        "SUPERSEDED" => code == "stale",
+        _ => false,
+    };
+    if !terminal {
+        return;
+    }
+    let Ok(Some((annotation_id, metadata))) =
+        forest_persistence::repositories::pr_preview::release_preview_metadata(
+            &release_event_store.db,
+            release.release_intent_id,
+            release.artifact_id,
+            release.project_id,
+        )
+        .await
+    else {
+        return;
+    };
+    let Ok(Some(preview)) = forest_domain::pr_preview::HubspotPreview::from_metadata(&metadata)
+    else {
+        return;
+    };
+    match forest_persistence::repositories::pr_preview::fail_preview_plan_if_pending(
+        &release_event_store.db,
+        annotation_id,
+        code,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(%release_id, error = %e, "failed to record preview plan failure");
+            return;
+        }
+    }
+    let Ok((organisation, project)) = release_registry.get_project_context(&release.project_id).await
+    else {
+        return;
+    };
+    let (environment, destination) = match destination_registry.get(&release.destination_id).await {
+        Ok(Some(dest)) => (dest.environment, dest.name),
+        _ => (
+            forest_domain::pr_preview::ENVIRONMENT.to_string(),
+            forest_domain::pr_preview::DESTINATION.to_string(),
+        ),
+    };
+    event_bus
+        .emit(OrgEventPayload {
+            organisation,
+            project: project.clone(),
+            resource_type: "github_pr_observation",
+            action: "preview_plan_updated",
+            resource_id: preview.number.clone(),
+            metadata: preview.event_metadata(&project, &environment, &destination, code),
+        })
+        .await;
 }
 
 async fn notify(

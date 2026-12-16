@@ -23,6 +23,7 @@ use crate::{
     secrets::SecretStore,
     services::{
         destination_registry::{DestinationRegistry, DestinationRegistryState},
+        event_bus::{EventBus, EventBusState},
         notification_registry::{NotificationRegistry, NotificationRegistryState},
         policy::{PolicyRegistry, PolicyRegistryState, PolicyType},
         release_event_store::{
@@ -52,6 +53,7 @@ struct SchedulerInner {
     runner_manager: RunnerManager,
     release_token_registry: ReleaseTokenRegistry,
     release_event_store: ReleaseEventStore,
+    event_bus: EventBus,
     event_store: mire::EventStore,
     policy_registry: PolicyRegistry,
     tf_state: TerraformStateStore,
@@ -86,6 +88,7 @@ impl Scheduler {
                 runner_manager,
                 release_token_registry: state.release_token_registry(),
                 release_event_store: state.release_event_store(),
+                event_bus: state.event_bus(),
                 event_store: state.event_store.clone(),
                 policy_registry: state.policy_registry(),
                 tf_state: state.terraform_state_store(),
@@ -136,6 +139,7 @@ struct DispatchTarget {
     destination: forest_models::Destination,
     branch: Option<String>,
     retry: Option<i32>,
+    preview: Option<forest_domain::pr_preview::HubspotPreview>,
 }
 
 // Both readers and proposals rely on a local job lease and an operator-mounted catalog.
@@ -149,7 +153,21 @@ impl SchedulerInner {
     async fn reject_queued(&self, release_id: Uuid, reason: String) -> anyhow::Result<()> {
         self.release_event_store
             .reject_queued(release_id, reason)
-            .await
+            .await?;
+        self.fail_preview_release(release_id, "unavailable").await;
+        Ok(())
+    }
+
+    async fn fail_preview_release(&self, release_id: Uuid, code: &'static str) {
+        crate::release_reaper::mark_preview_failed(
+            &self.release_event_store,
+            &self.release_registry,
+            &self.destination_registry,
+            &self.event_bus,
+            release_id,
+            code,
+        )
+        .await;
     }
 
     // Revalidate the queued work, including retries, before either executor
@@ -195,14 +213,36 @@ impl SchedulerInner {
             ReleaseJobsMode::On => self.release_jobs.retry_attempt(release.release_id).await?,
             ReleaseJobsMode::Off => None,
         };
-        if local_only(&destination, release.project_id)
+        let preview = match forest_persistence::repositories::pr_preview::release_preview_metadata(
+            &self.release_event_store.db,
+            release.release_intent_id,
+            release.artifact_id,
+            release.project_id,
+        )
+        .await?
+        {
+            Some((_, metadata)) => {
+                forest_domain::pr_preview::HubspotPreview::from_metadata(&metadata)
+                    .map_err(anyhow::Error::msg)?
+            }
+            None => None,
+        };
+        if preview.is_some() && release.mode != "plan" {
+            self.reject_queued(
+                release.release_id,
+                "pull request previews only run a plan".into(),
+            )
+            .await?;
+            return Ok(None);
+        }
+        if (local_only(&destination, release.project_id) || preview.is_some())
             && (retry.is_some()
                 || self.release_jobs_mode != ReleaseJobsMode::On
                 || self.disable_in_process)
         {
             self.reject_queued(
                 release.release_id,
-                "native operation requires one leased local attempt".into(),
+                "local operation requires one leased local attempt".into(),
             )
             .await?;
             return Ok(None);
@@ -211,6 +251,7 @@ impl SchedulerInner {
             destination,
             branch,
             retry,
+            preview,
         }))
     }
 
@@ -275,6 +316,7 @@ impl SchedulerInner {
             destination: mut dest,
             branch,
             retry,
+            preview,
         }) = self.dispatch_target(&release_state).await?
         else {
             return Ok(());
@@ -296,10 +338,10 @@ impl SchedulerInner {
             return Ok(());
         }
 
-        match if retry.is_some() {
-            Ok(crate::services::supersede::Verdict::Proceed)
+        let collapse = if retry.is_some() || preview.is_some() {
+            Ok((crate::services::supersede::Verdict::Proceed, Vec::new()))
         } else {
-            crate::services::supersede::collapse_queue(
+            crate::services::supersede::collapse_queue_with_superseded(
                 &self.release_event_store,
                 &self.policy_registry,
                 &self.nats,
@@ -309,24 +351,32 @@ impl SchedulerInner {
                 &dest.environment,
             )
             .await
-        } {
-            Ok(crate::services::supersede::Verdict::Proceed) => {}
-            Ok(crate::services::supersede::Verdict::Superseded) => {
-                tracing::info!(
-                    %release_id,
-                    destination = %dest.name,
-                    "release superseded by a newer pending release for the same target"
-                );
-                return Ok(());
-            }
-            Ok(crate::services::supersede::Verdict::LeftQueue) => {
-                tracing::debug!(
-                    %release_id,
-                    destination = %dest.name,
-                    "release is no longer queued — another scheduler retired or \
-                     claimed it while this one was deciding"
-                );
-                return Ok(());
+        };
+        match collapse {
+            Ok((verdict, superseded)) => {
+                for id in superseded {
+                    self.fail_preview_release(id, "stale").await;
+                }
+                match verdict {
+                    crate::services::supersede::Verdict::Proceed => {}
+                    crate::services::supersede::Verdict::Superseded => {
+                        tracing::info!(
+                            %release_id,
+                            destination = %dest.name,
+                            "release superseded by a newer pending release for the same target"
+                        );
+                        return Ok(());
+                    }
+                    crate::services::supersede::Verdict::LeftQueue => {
+                        tracing::debug!(
+                            %release_id,
+                            destination = %dest.name,
+                            "release is no longer queued — another scheduler retired or \
+                             claimed it while this one was deciding"
+                        );
+                        return Ok(());
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -422,7 +472,8 @@ impl SchedulerInner {
         };
 
         // Remote assignments do not carry the local reader's admission and lease checks.
-        if !local_only(&dest, release_state.project_id)
+        if preview.is_none()
+            && !local_only(&dest, release_state.project_id)
             && let Some((runner_id, work_sender)) =
                 self.runner_manager.try_assign(&dest_index).await
         {
@@ -660,13 +711,24 @@ impl SchedulerInner {
         };
 
         let purpose = secret_refs::release_purpose(release_id, &dest.name);
-        let resolved = secret_refs::resolve_destination(
-            &self.secret_store,
-            &mut dest,
-            Some(&release_item.project),
-            &purpose,
-        )
-        .await;
+        let resolved = if let Some(preview) = &preview {
+            secret_refs::resolve_hubspot_preview(
+                &self.secret_store,
+                &mut dest,
+                &release_item.project,
+                preview,
+                &purpose,
+            )
+            .await
+        } else {
+            secret_refs::resolve_destination(
+                &self.secret_store,
+                &mut dest,
+                Some(&release_item.project),
+                &purpose,
+            )
+            .await
+        };
         let logger =
             DestinationLogger::new(release_item.clone(), self.release_log_registry.clone())
                 .with_masks(
@@ -800,6 +862,8 @@ impl SchedulerInner {
                         None,
                     )
                     .await?;
+                self.fail_preview_release(release_id, "execution_failed")
+                    .await;
 
                 if let Err(e2) = release_finalizer::send_notification(
                     &self.release_registry,
@@ -962,6 +1026,8 @@ impl SchedulerInner {
                 "release step interrupted by this replica's shutdown: {e:#}"
             );
             if let Some(AfterInterrupt::Failed { error }) = after {
+                self.fail_preview_release(release_id, "execution_failed")
+                    .await;
                 self.notify_outcome(release_item, ReleaseStatus::Failed, Some(&error))
                     .await;
             }
@@ -995,6 +1061,10 @@ impl SchedulerInner {
             ),
             Err(e) => (Outcome::Failed, Some(logger.mask(&format!("{e:#}")))),
         };
+        let failure_code = result
+            .as_ref()
+            .err()
+            .map(|_| if capped { "timed_out" } else { "execution_failed" });
         let completion = self
             .release_jobs
             .complete(job, outcome, error.clone())
@@ -1002,6 +1072,9 @@ impl SchedulerInner {
         drop(keeper);
         if completion != Completion::Released {
             return Ok(());
+        }
+        if let Some(code) = failure_code {
+            self.fail_preview_release(release_id, code).await;
         }
 
         let status = match outcome {
@@ -1061,6 +1134,8 @@ impl SchedulerInner {
                 None,
             )
             .await?;
+        self.fail_preview_release(release_item.id, "unavailable")
+            .await;
 
         if let Err(e) = release_finalizer::send_notification(
             &self.release_registry,

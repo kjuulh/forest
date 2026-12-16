@@ -192,6 +192,35 @@ impl ReleaseService for ReleaseServer {
             }
         }
 
+        let preview = if req
+            .metadata
+            .contains_key(forest_domain::pr_preview::MARKER_KEY)
+        {
+            if !matches!(actor, Actor::ServiceAccount { .. }) {
+                return Err(tonic::Status::permission_denied(
+                    "pull request preview annotations require the service account",
+                ));
+            }
+            if source.source_type.as_deref() != Some("github_pr_preview") {
+                return Err(tonic::Status::invalid_argument(
+                    "pull request preview annotations require the github_pr_preview source type",
+                ));
+            }
+            if req.annotation_only {
+                return Err(tonic::Status::invalid_argument(
+                    "pull request preview annotations cannot be annotation-only",
+                ));
+            }
+            forest_domain::pr_preview::HubspotPreview::from_metadata(&req.metadata)
+                .map_err(|error| {
+                    tonic::Status::invalid_argument(format!(
+                        "invalid pull request preview metadata: {error}"
+                    ))
+                })?
+        } else {
+            None
+        };
+
         release_author::strip_server_owned(&mut req.metadata);
 
         match release_author::DetectedAuthor::from_metadata(&req.metadata) {
@@ -247,6 +276,14 @@ impl ReleaseService for ReleaseServer {
             .map(|r| r.into())
             .context("ref is required")
             .to_internal_error()?;
+        if let Some(preview) = &preview
+            && (reference.commit_sha != preview.candidate
+                || reference.commit_branch.as_deref() != Some("main"))
+        {
+            return Err(tonic::Status::invalid_argument(
+                "preview annotation must reference the test-merge commit on main",
+            ));
+        }
 
         let deployment_files = self
             .state
@@ -356,6 +393,16 @@ impl ReleaseService for ReleaseServer {
                 "skipping trigger evaluation, the caller may not release this artifact: {}",
                 refused.message()
             );
+            if let Some(preview) = &preview {
+                fail_preview_annotation(
+                    &self.state,
+                    artifact.id,
+                    preview,
+                    &proj.organisation,
+                    &proj.project,
+                )
+                .await;
+            }
             return Ok(Response::new(AnnotateReleaseResponse {
                 artifact: Some(artifact.into()),
             }));
@@ -385,12 +432,23 @@ impl ReleaseService for ReleaseServer {
             Ok(id) => id,
             Err(e) => {
                 tracing::warn!("failed to resolve project for trigger evaluation: {e:#}");
+                if let Some(preview) = &preview {
+                    fail_preview_annotation(
+                        &self.state,
+                        artifact.id,
+                        preview,
+                        &proj.organisation,
+                        &proj.project,
+                    )
+                    .await;
+                }
                 return Ok(Response::new(AnnotateReleaseResponse {
                     artifact: Some(artifact.into()),
                 }));
             }
         };
 
+        let mut preview_release_started = false;
         match self
             .features
             .evaluate
@@ -470,6 +528,9 @@ impl ReleaseService for ReleaseServer {
                                 destinations = created.releases.len(),
                                 "trigger fired successfully"
                             );
+                            if !created.releases.is_empty() {
+                                preview_release_started = true;
+                            }
                             self.notify_release_started(&artifact_id, &created).await;
                             if trigger_match.use_pipeline {
                                 let _ = self
@@ -494,6 +555,18 @@ impl ReleaseService for ReleaseServer {
             Err(e) => {
                 tracing::warn!("failed to evaluate triggers: {e:#}");
             }
+        }
+        if let Some(preview) = &preview
+            && !preview_release_started
+        {
+            fail_preview_annotation(
+                &self.state,
+                artifact.id,
+                preview,
+                &proj.organisation,
+                &proj.project,
+            )
+            .await;
         }
 
         Ok(Response::new(AnnotateReleaseResponse {
@@ -2721,6 +2794,45 @@ mod tests {
             !states.iter().any(|row| row.release_id == release_id),
             "validation must not replace the current deployment"
         );
+    }
+}
+
+async fn fail_preview_annotation(
+    state: &State,
+    annotation_id: Uuid,
+    preview: &forest_domain::pr_preview::HubspotPreview,
+    organisation: &str,
+    project: &str,
+) {
+    match forest_persistence::repositories::pr_preview::fail_preview_plan_if_pending(
+        &state.db,
+        annotation_id,
+        "unavailable",
+    )
+    .await
+    {
+        Ok(true) => {
+            state
+                .event_bus()
+                .emit(EventPayload {
+                    organisation: organisation.to_string(),
+                    project: project.to_string(),
+                    resource_type: "github_pr_observation",
+                    action: "preview_plan_updated",
+                    resource_id: preview.number.clone(),
+                    metadata: preview.event_metadata(
+                        project,
+                        forest_domain::pr_preview::ENVIRONMENT,
+                        forest_domain::pr_preview::DESTINATION,
+                        "unavailable",
+                    ),
+                })
+                .await;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%annotation_id, error = %error, "failed to record preview route failure");
+        }
     }
 }
 

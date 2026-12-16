@@ -152,6 +152,68 @@ pub(crate) fn validate_preview_metadata(metadata: &HashMap<String, String>) -> a
     Ok(())
 }
 
+/// Replace every destination credential with only the approved read-only
+/// HubSpot plan grant. A preview never resolves or forwards the deploy secret.
+pub async fn resolve_hubspot_preview(
+    store: &SecretStore,
+    destination: &mut Destination,
+    project: &str,
+    preview: &forest_domain::pr_preview::HubspotPreview,
+    purpose: &str,
+) -> anyhow::Result<Resolved> {
+    preview
+        .validate_route(
+            &destination.organisation,
+            project,
+            &destination.name,
+            &destination.environment,
+        )
+        .map_err(anyhow::Error::msg)?;
+    let mut kept = HashMap::new();
+    for (key, value) in &destination.metadata {
+        match key.as_str() {
+            "hubspot_access_token" => {
+                if !SecretReference::parse(value).is_some_and(|reference| reference.is_ok()) {
+                    anyhow::bail!(
+                        "preview destination must reference the approved HubSpot plan grant"
+                    );
+                }
+            }
+            "terraform_lock_file" | "tf_parallelism" => {
+                kept.insert(key.clone(), value.clone());
+            }
+            _ => anyhow::bail!(
+                "destination metadata key '{key}' is not allowed for a pull request preview"
+            ),
+        }
+    }
+    destination.metadata = kept;
+    let secret = store
+        .resolve_hubspot_preview_reader(purpose)
+        .await
+        .map_err(|e| {
+            resolve_error(
+                "hubspot_access_token",
+                &SecretReference::new("understory", reader::hubspot::READER_SECRET),
+                e,
+            )
+        })?;
+    destination.metadata.insert(
+        "hubspot_access_token".to_string(),
+        secret.value.as_str().to_string(),
+    );
+    let used = vec![(
+        "hubspot_access_token".to_string(),
+        SecretReference::new("understory", reader::hubspot::READER_SECRET),
+        secret.version,
+    )];
+    Ok(Resolved {
+        masks: Masks::new([secret.value]),
+        keys: vec!["hubspot_access_token".to_string()],
+        used,
+    })
+}
+
 /// Overwrites each referenced metadata value in place with the plaintext, and
 /// audits every resolve under `purpose`. `project` is checked against the
 /// secrets' `project:` selectors; `None` matches none of them.

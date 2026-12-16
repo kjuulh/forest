@@ -16,6 +16,7 @@ pub mod native_route;
 pub mod org_presets;
 pub mod pipeline_graph;
 pub mod policies;
+pub mod pr_preview;
 pub mod pr_publication;
 pub mod preset_selection;
 pub mod projects;

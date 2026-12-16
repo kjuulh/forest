@@ -14,7 +14,7 @@ use crate::{
         terraformv1::{TerraformStateStoreState, TerraformV1Destination},
     },
     services::{
-        artifact_staging_registry::ArtifactStagingRegistryState,
+        artifact_staging_registry::ArtifactStagingRegistryState, event_bus::EventBusState,
         release_logs_registry::ReleaseLogsRegistry, release_registry::ReleaseItem,
         release_token_registry::ReleaseTokenRegistryState,
     },
@@ -103,6 +103,8 @@ impl DestinationService {
                 release_policies: crate::services::release_policy::ReleasePolicies::new(
                     state.event_store.clone(),
                 ),
+                events: state.event_bus(),
+                preview_address_seed: state.config.access_token_secret_key.clone(),
             },
             release_logs_registry,
         )

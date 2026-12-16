@@ -434,8 +434,13 @@ async fn main() -> anyhow::Result<()> {
         let db = health_db
             .clone()
             .ok_or_else(|| anyhow::anyhow!("FORAGE_GITHUB_PR_PREVIEW requires DATABASE_URL"))?;
+        let origin = forage_core::integrations::github_pr::ForestOrigin::new(&forage_host)
+            .map_err(|error| {
+                anyhow::anyhow!("FORAGE_HOST is not a valid Forest origin: {error}")
+            })?;
         let bot = Arc::new(github_pr_preview::Bot::new(
             scope,
+            origin,
             github,
             integrations,
             forest_client.clone(),

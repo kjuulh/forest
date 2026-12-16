@@ -2,6 +2,8 @@
 
 Status: approved design in `docs/decisions/pull-request-rollout-annotations.md`; implementation slices remain inactive until the complete controller is wired and explicitly enabled. This slice is the pure renderer and GitHub effect adapter only, not a notification worker or speculative-plan producer.
 
+Owner decision (Kasper, 2026-12-16): the one live pilot for `understory-io/infrastructure-hubspot` runs its plan on Forest's existing worker, accepted as SECURITY-5 in tf-restore. Forage creates the ordinary Forest annotation for the current PR head; a trigger routes it to a separate automatic plan-only pipeline, and the existing App check and sticky comment render the opaque Forest plan summary. No other repository or destination is enrolled.
+
 ## Ownership and activation
 
 Reuse Forage's GitHub App and organisation installation binding. New runtime state belongs in Forest's Mire write path; this slice adds none. No webhook registration, polling loop, automatic delivery, repository setting, plan job, secret resolution or default activation. App installation 182641193 has owner-verified consent. The accepted rollout decision names the sole external proof repository; installing the App is not consent to publish elsewhere.

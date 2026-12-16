@@ -330,6 +330,21 @@ async fn run_phase(
     status.success().then_some(()).ok_or(failure)
 }
 
+/// Stage an already validated HubSpot root in a private temporary directory
+/// with its inert backend rewritten to the local snapshot. The existing
+/// server worker uses this after replacing its own destination secret with
+/// the approved read-only plan grant.
+pub fn stage_plan_root(
+    root: &std::path::Path,
+    files: &BTreeMap<&'static str, String>,
+) -> Result<(), PlanError> {
+    super::worker::stage_moduleless_root(
+        root,
+        files.iter().map(|(name, text)| (*name, text.as_str())),
+    )
+    .map_err(|_| PlanError::InvalidSource)
+}
+
 fn reduce(
     output: &[u8],
     version: &str,

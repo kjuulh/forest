@@ -738,6 +738,33 @@ fn hubspot_preview_reader() -> ReaderPin<'static> {
     }
 }
 
+impl SecretStore {
+    /// Resolve the one approved read-only HubSpot preview grant at its exact
+    /// version and destination policy, with the release purpose in the audit.
+    pub(crate) async fn resolve_hubspot_preview_reader(
+        &self,
+        purpose: &str,
+    ) -> Result<ResolvedSecret, SecretError> {
+        self.resolve_for(
+            "understory",
+            purpose,
+            Resolution::Reader(hubspot_preview_reader()),
+        )
+        .await
+    }
+
+    pub(crate) async fn check_hubspot_preview_reader(&self) -> Result<(), SecretError> {
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| SecretError::Internal(e.into()))?;
+        hubspot_preview_reader()
+            .check(&mut conn, "understory")
+            .await
+    }
+}
+
 #[async_trait::async_trait]
 impl forest_features::sagas::hubspot_preview_job::Reader for SecretStore {
     async fn read(

@@ -10,6 +10,7 @@ pub mod native_preview_lock;
 pub mod org_presets;
 pub mod organisations;
 pub mod policy_scripts;
+pub mod pr_preview;
 pub mod projection_settings;
 pub mod projects;
 pub mod release_pipelines;

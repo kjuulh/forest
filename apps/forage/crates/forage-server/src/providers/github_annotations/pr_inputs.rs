@@ -71,6 +71,8 @@ struct PullRequest {
     head: PullRef,
     mergeable: Option<bool>,
     merge_commit_sha: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -66,6 +66,82 @@ pub async fn is_pilot_current(pool: &PgPool, pin: &Pin) -> Result<bool, sqlx::Er
     Ok(lookup(pool, pin, false, true).await?.is_some())
 }
 
+/// Read the latest exact state head for the one pilot route and return both
+/// the snapshot and the pin it was observed at. This is not a lock: callers
+/// recheck `is_pilot_current` after execution before publishing anything.
+pub struct CurrentSnapshot {
+    pub pin: Pin,
+    pub snapshot: Snapshot,
+}
+
+pub async fn read_current_pilot_snapshot(
+    pool: &PgPool,
+    project_id: Uuid,
+    destination_id: Uuid,
+) -> Result<Option<CurrentSnapshot>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, Uuid, Uuid, i64, Vec<u8>, String)> = sqlx::query_as(
+        "WITH owner AS MATERIALIZED (
+            SELECT o.id AS organisation_id, p.id AS project_id, d.id AS destination_id,
+                   e.id AS environment_id, b.state_id
+            FROM projects p
+            JOIN organisations o ON o.name = p.organisation
+            JOIN destinations d ON d.organisation = o.name AND d.id = $2
+            JOIN environments e ON e.organisation = o.name AND e.id = d.environment_id
+              AND e.name = d.environment
+            JOIN terraform_state_bindings b ON b.state_id = e.name || '.' || p.id::text
+              AND b.organisation = o.name AND b.destination = d.name
+              AND b.bound_at >= GREATEST(o.created_at, p.created, d.created, e.created_at)
+            WHERE p.id = $1
+              AND o.name = 'understory' AND p.project = 'infrastructure-hubspot'
+              AND d.name = 'hubspot' AND e.name = 'hubspot'
+              AND d.type_organisation = 'forest' AND d.type_name = 'terraform' AND d.type_version = 1
+              AND (NOT (d.metadata ? 'forest_release_project_id')
+                   OR d.metadata->>'forest_release_project_id' = p.id::text)
+              AND NOT EXISTS (
+                SELECT 1 FROM terraform_protected_scopes s
+                WHERE s.project_id = p.id AND s.destination_id = d.id
+              )
+         ), fenced AS MATERIALIZED (
+            SELECT owner.* FROM owner WHERE terraform_legacy_locator_available(owner.state_id)
+         )
+         SELECT fenced.organisation_id, fenced.project_id, fenced.destination_id,
+                fenced.environment_id, head.id,
+                sha256(convert_to(head.content, 'UTF8')), head.content
+         FROM fenced
+         CROSS JOIN LATERAL (
+            SELECT id, content FROM terraform_states WHERE state_id = fenced.state_id
+            ORDER BY id DESC LIMIT 1
+         ) head
+         WHERE octet_length(head.content) BETWEEN 1 AND 16777216",
+    )
+    .bind(project_id)
+    .bind(destination_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((organisation_id, project_id, destination_id, environment_id, version, sha, content)) =
+        row
+    else {
+        return Ok(None);
+    };
+    let sha256: [u8; 32] = sha
+        .try_into()
+        .map_err(|_| sqlx::Error::Protocol("invalid state digest length".into()))?;
+    Ok(Some(CurrentSnapshot {
+        pin: Pin {
+            organisation_id,
+            project_id,
+            destination_id,
+            environment_id,
+            version,
+            sha256,
+        },
+        snapshot: Snapshot {
+            state_id: format!("hubspot.{project_id}"),
+            content,
+        },
+    }))
+}
+
 async fn lookup(
     pool: &PgPool,
     pin: &Pin,

@@ -104,6 +104,25 @@ impl ReleasePipelineRegistry {
 
         Ok(rec)
     }
+
+    /// Pull request previews need the enabled pipeline that only plans; the
+    /// ordinary release pipeline for the same project may deploy.
+    pub async fn get_enabled_plan_only_for_project(
+        &self,
+        project_id: &Uuid,
+    ) -> anyhow::Result<Option<PipelineRecord>> {
+        Ok(self
+            .list(project_id)
+            .await?
+            .into_iter()
+            .filter(|pipeline| pipeline.enabled)
+            .find(|pipeline| {
+                serde_json::from_value::<PipelineStages>(pipeline.stages.clone())
+                    .is_ok_and(|stages| {
+                        forest_domain::pr_preview::validate_plan_only_pipeline(&stages).is_ok()
+                    })
+            }))
+    }
 }
 
 pub trait ReleasePipelineRegistryState {
