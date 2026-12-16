@@ -2585,8 +2585,15 @@ fn staged_bytes<'a>(
     content: &'a str,
     decode_zip: bool,
     require_zip_encoding: bool,
+    source_codec: bool,
 ) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
-    if decode_zip
+    if source_codec && forest_manifest::native_asset::is_encoded_binary(content) {
+        let name = path
+            .to_str()
+            .and_then(forest_manifest::native_asset::deployment_source)
+            .context("invalid binary source path")?;
+        forest_manifest::native_asset::source_bytes(name, content).map_err(anyhow::Error::msg)
+    } else if decode_zip
         && path.extension().is_some_and(|ext| ext == "zip")
         && (require_zip_encoding || forest_manifest::native_asset::is_encoded_zip(content))
     {
@@ -2803,8 +2810,22 @@ impl TerraformV1Destination {
             );
         }
 
+        use forest_manifest::native_asset::{SOURCE_CODEC_KEY, SOURCE_CODEC_V1, is_encoded_binary};
+        let source_codec = if files.iter().any(|(_, content)| is_encoded_binary(content)) {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM release_states r JOIN release_intents i ON i.id=r.release_intent_id \
+                  JOIN annotations a ON a.id=i.annotation_id WHERE r.release_id=$1 AND a.metadata->>($2::text)=$3)",
+            )
+            .bind(release.id)
+            .bind(SOURCE_CODEC_KEY)
+            .bind(SOURCE_CODEC_V1)
+            .fetch_one(&self.tf_state.db)
+            .await?
+        } else {
+            false
+        };
         for (path, content) in &files {
-            let bytes = staged_bytes(path, content, native || decode_zip, native)?;
+            let bytes = staged_bytes(path, content, native || decode_zip, native, source_codec)?;
             let path = root.join(path);
             tracing::debug!("placing files in: {}", path.display());
 
@@ -6713,21 +6734,60 @@ resource "terraform_data" "fixture" {
             forest_manifest::native_asset::encode_zip("asset.zip", raw).expect("encode asset");
         let path = std::path::Path::new("shared/^shared$/forest/terraform@1/asset.zip");
         assert_eq!(
-            staged_bytes(path, &wire, true, false).unwrap().as_ref(),
+            staged_bytes(path, &wire, true, false, false)
+                .unwrap()
+                .as_ref(),
             raw.as_slice()
         );
         assert_eq!(
-            staged_bytes(path, "raw text", true, false)
+            staged_bytes(path, "raw text", true, false, false)
                 .unwrap()
                 .as_ref(),
             b"raw text".as_slice()
         );
-        assert!(staged_bytes(path, "raw text", true, true).is_err());
+        assert!(staged_bytes(path, "raw text", true, true, false).is_err());
         assert_eq!(
-            staged_bytes(path, "raw text", false, false)
+            staged_bytes(path, "raw text", false, false, false)
                 .unwrap()
                 .as_ref(),
             b"raw text".as_slice()
+        );
+    }
+
+    #[test]
+    fn normal_and_verified_deployments_materialize_the_same_opaque_source_bytes() {
+        let path = std::path::Path::new("prod/^example$/forest/terraform@1/assets/icon.png");
+        let bytes = [0x89, b'P', b'N', b'G', 0x00, 0xff];
+        let wire = forest_manifest::native_asset::encode_source("assets/icon.png", bytes.to_vec())
+            .unwrap();
+        assert_eq!(
+            staged_bytes(path, &wire, true, true, true)
+                .unwrap()
+                .as_ref(),
+            bytes
+        );
+        assert_eq!(
+            staged_bytes(path, &wire, false, false, true)
+                .unwrap()
+                .as_ref(),
+            bytes
+        );
+        let literal = "forest-source-binary-v1:4142";
+        assert_eq!(
+            staged_bytes(path, literal, false, false, false)
+                .unwrap()
+                .as_ref(),
+            literal.as_bytes()
+        );
+        assert!(
+            staged_bytes(
+                std::path::Path::new("prod/^example$/forest/terraform@1/../bad"),
+                &wire,
+                true,
+                true,
+                true
+            )
+            .is_err()
         );
     }
 

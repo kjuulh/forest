@@ -81,6 +81,14 @@ async fn deployment_content(file: &Path, path: &str, pin: Option<&str>) -> anyho
     use tokio::io::AsyncReadExt;
 
     let Some(expected) = pin else {
+        if let Some(name) = native_asset::deployment_source(path)
+            && !name.ends_with(".zip")
+        {
+            let data = tokio::fs::read(file)
+                .await
+                .context("read deployment file")?;
+            return native_asset::encode_source(name, data).map_err(anyhow::Error::msg);
+        }
         return tokio::fs::read_to_string(file)
             .await
             .context("failed to read template file");
@@ -342,6 +350,7 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
     );
     let mut pins = zip_pins(&params.native_zip)?;
     let files = deployment_files()?;
+    let mut source_codec = false;
 
     let upload_handle = grpc
         .begin_artifact_upload()
@@ -355,6 +364,8 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
             .to_str()
             .context("non-UTF-8 deployment path")?;
         let file_content = deployment_content(&file, file_path, pins.remove(file_path)).await?;
+        source_codec |= native_asset::is_encoded_binary(&file_content)
+            && native_asset::deployment_source(file_path).is_some();
         tracing::info!("uploading file: {}", file_path);
         grpc.upload_artifact_file(
             &upload_handle,
@@ -447,6 +458,12 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
         })
         .collect::<Option<HashMap<String, String>>>()
         .ok_or(anyhow::anyhow!("meta data item did not contain a '='"))?;
+    if source_codec {
+        metadata.insert(
+            native_asset::SOURCE_CODEC_KEY.into(),
+            native_asset::SOURCE_CODEC_V1.into(),
+        );
+    }
 
     let attribution = super::detect::resolve(
         state,
@@ -552,6 +569,22 @@ mod tests {
             deployment_content(&file, path, Some(pins[path]))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_terraform_annotation_encodes_binary_assets_without_file_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("icon.png");
+        let bytes = [0x89, b'P', b'N', b'G', 0x00, 0xff];
+        tokio::fs::write(&file, bytes).await.unwrap();
+        let path = "prod/^example$/forest/terraform@1/assets/icon.png";
+        let content = deployment_content(&file, path, None).await.unwrap();
+        assert_eq!(
+            native_asset::source_bytes("assets/icon.png", &content)
+                .unwrap()
+                .as_ref(),
+            bytes
         );
     }
 

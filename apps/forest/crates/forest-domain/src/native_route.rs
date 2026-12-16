@@ -20,14 +20,23 @@ pub fn verified_bytes<'a>(
     name: &str,
     content: &'a str,
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let bytes = forest_manifest::native_asset::bytes(name, content).map_err(Refused)?;
+    expect_file_digest(approved, name, &bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn expect_file_digest(
+    approved: &BTreeMap<String, String>,
+    name: &str,
+    bytes: &[u8],
+) -> Result<()> {
     let pin = approved
         .get(name)
         .ok_or(Refused("unapproved deployment file"))?;
-    let bytes = forest_manifest::native_asset::bytes(name, content).map_err(Refused)?;
-    if pin != &format!("{:x}", Sha256::digest(&bytes)) {
+    if pin != &format!("{:x}", Sha256::digest(bytes)) {
         return Err(Refused("deployment files differ from approved build"));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]

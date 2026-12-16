@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    native_route::{TERRAFORM, verified_bytes},
+    native_route::{TERRAFORM, expect_file_digest, verified_bytes},
     pr_preview::PullRequestPreview,
     release_pipelines::{PipelineStages, StageConfig},
 };
@@ -50,6 +50,7 @@ pub struct Deployment {
     pub branch: String,
     pub proposed: bool,
     files: BTreeMap<String, String>,
+    source_codec: bool,
 }
 
 fn literal(value: &str) -> bool {
@@ -134,6 +135,8 @@ impl Revision<'_> {
             branch: config.branch,
             proposed: preview.is_some(),
             files,
+            source_codec: label(forest_manifest::native_asset::SOURCE_CODEC_KEY)
+                == Some(forest_manifest::native_asset::SOURCE_CODEC_V1),
         })
     }
 }
@@ -208,7 +211,13 @@ impl Deployment {
                 env == self.environment && target == selector && seen.insert(name),
                 "unexpected GitHub deployment file"
             );
-            verified_bytes(&self.files, name, content)?;
+            if self.source_codec {
+                let bytes = forest_manifest::native_asset::source_bytes(name, content)
+                    .map_err(anyhow::Error::msg)?;
+                expect_file_digest(&self.files, name, &bytes)?;
+            } else {
+                verified_bytes(&self.files, name, content)?;
+            }
         }
         ensure!(
             seen.len() == self.files.len(),

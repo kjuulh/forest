@@ -11,7 +11,28 @@ fn deployment(proposed: bool) -> Deployment {
         branch: "stable".into(),
         proposed,
         files: BTreeMap::new(),
+        source_codec: false,
     }
+}
+
+#[test]
+fn a_source_inventory_keeps_legacy_literals_and_checks_decoded_source_bytes() {
+    use forest_manifest::native_asset::encode_source;
+
+    let name = "image.png";
+    let uri = "production/^ice$/forest/terraform@1/image.png";
+    let literal = "forest-source-binary-v1:4142";
+    let file = |wire| (uri, "production", "^ice$", wire);
+    let mut target = deployment(false);
+    target
+        .files
+        .insert(name.into(), format!("{:x}", Sha256::digest(literal)));
+    target.verify_files([file(literal)].into_iter()).unwrap();
+
+    target.source_codec = true;
+    let encoded = encode_source(name, literal.as_bytes().into()).unwrap();
+    target.verify_files([file(&encoded)].into_iter()).unwrap();
+    assert!(target.verify_files([file(literal)].into_iter()).is_err());
 }
 
 #[test]
