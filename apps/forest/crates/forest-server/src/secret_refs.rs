@@ -18,11 +18,13 @@ mod terraform {
         aws: "forest_plan_secret",
         providers: "forest_plan_provider_env",
         roles: "forest_plan_role_arns",
+        role: "aws_plan_role_arn",
     };
     const APPLY: PhaseKeys = PhaseKeys {
         aws: "forest_apply_secret",
         providers: "forest_apply_provider_env",
         roles: "forest_apply_role_arns",
+        role: "aws_apply_role_arn",
     };
     const PROVIDER_ENV: &[&str] = &[
         "ALGOLIA_API_KEY",
@@ -42,13 +44,14 @@ mod terraform {
         aws: &'static str,
         providers: &'static str,
         roles: &'static str,
+        role: &'static str,
     }
 
     struct PhaseRefs<'a> {
         keys: &'a PhaseKeys,
         aws: Option<SecretReference>,
         providers: Vec<(&'static str, SecretReference)>,
-        roles: Option<&'a str>,
+        role: Option<(&'static str, &'a str)>,
     }
 
     impl PhaseRefs<'_> {
@@ -58,13 +61,51 @@ mod terraform {
     }
 
     pub(crate) fn phase_metadata_key(key: &str) -> bool {
-        [&PLAN, &APPLY]
-            .iter()
-            .any(|phase| key == phase.aws || key == phase.providers || key == phase.roles)
+        [&PLAN, &APPLY].iter().any(|phase| {
+            key == phase.aws || key == phase.providers || key == phase.roles || key == phase.role
+        })
     }
 
     pub(crate) fn has_phase_credentials(metadata: &HashMap<String, String>) -> bool {
-        metadata.keys().any(|key| phase_metadata_key(key))
+        [&PLAN, &APPLY].iter().any(|phase| {
+            [phase.aws, phase.providers, phase.roles]
+                .iter()
+                .any(|key| metadata.contains_key(*key))
+        })
+    }
+
+    fn account_id(value: &str) -> bool {
+        value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    fn iam_role_arn(arn: &str) -> bool {
+        let mut parts = arn.splitn(6, ':');
+        let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return false;
+        };
+        (partition == "aws"
+            || partition.strip_prefix("aws-").is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            }))
+            && account_id(account)
+            && resource.strip_prefix("role/").is_some_and(|path| {
+                let name = path.rsplit('/').next().unwrap_or_default();
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
+                    && path.bytes().all(|b| b.is_ascii_graphic())
+            })
     }
 
     fn whole_ref(organisation: &str, key: &str, value: &str) -> Result<SecretReference, String> {
@@ -124,6 +165,18 @@ mod terraform {
                 ));
             }
         }
+        let single = metadata.get(keys.role).map(String::as_str);
+        if let Some(arn) = single
+            && (aws.is_none() || roles.is_some() || !iam_role_arn(arn))
+        {
+            return Err(format!(
+                "metadata key '{}' requires an AWS secret and a literal role ARN instead of '{}'",
+                keys.role, keys.roles
+            ));
+        }
+        let role = single
+            .map(|arn| ("TF_VAR_forest_role_arn", arn))
+            .or_else(|| roles.map(|map| ("TF_VAR_forest_role_arns", map)));
         if aws.is_none() && providers.is_empty() {
             return Err(format!(
                 "configure '{}' or '{}' for each Terraform phase",
@@ -134,7 +187,7 @@ mod terraform {
             keys,
             aws,
             providers,
-            roles,
+            role,
         })
     }
 
@@ -152,11 +205,19 @@ mod terraform {
                     .into(),
             );
         }
+        let single = metadata.contains_key(PLAN.role) || metadata.contains_key(APPLY.role);
         for (key, value) in metadata {
-            if !phase_metadata_key(key)
+            if key == "aws_account_id" {
+                if !account_id(value) {
+                    return Err(
+                        "metadata key 'aws_account_id' requires a 12-digit account ID".into(),
+                    );
+                }
+            } else if !phase_metadata_key(key)
                 && (SecretReference::is_reference(value)
                     || (key.to_ascii_lowercase().starts_with("aws_") && key != "aws_region")
                     || key == "forest_role_arns"
+                    || (single && key == "forest_role_arn")
                     || forest_models::sensitive_key::looks_sensitive(key))
             {
                 return Err(format!(
@@ -168,6 +229,11 @@ mod terraform {
         let apply = parse_phase(organisation, metadata, &APPLY)?;
         if plan.aws.is_some() != apply.aws.is_some() {
             return Err("forest_plan_secret and forest_apply_secret must be set together".into());
+        }
+        let single =
+            |refs: &PhaseRefs<'_>| matches!(refs.role, Some(("TF_VAR_forest_role_arn", _)));
+        if single(&plan) != single(&apply) {
+            return Err("aws_plan_role_arn and aws_apply_role_arn must be set together".into());
         }
         if plan
             .refs()
@@ -201,7 +267,7 @@ mod terraform {
     pub(super) struct PhaseEnvironment {
         phase: TerraformPhase,
         env: Vec<(&'static str, Zeroizing<String>)>,
-        roles: Option<String>,
+        role: Option<(&'static str, String)>,
     }
 
     tokio::task_local! {
@@ -231,8 +297,8 @@ mod terraform {
     pub(crate) fn set_phase_env(command: &mut tokio::process::Command) {
         let _ = PHASE_ENV.try_with(|phase| {
             command.envs(phase.env.iter().map(|(key, value)| (*key, value.as_str())));
-            if let Some(roles) = &phase.roles {
-                command.env("TF_VAR_forest_role_arns", roles);
+            if let Some((key, value)) = &phase.role {
+                command.env(key, value);
             }
         });
     }
@@ -337,7 +403,7 @@ mod terraform {
         resolved.phase = Some(PhaseEnvironment {
             phase,
             env,
-            roles: active.roles.map(str::to_owned),
+            role: active.role.map(|(key, value)| (key, value.to_owned())),
         });
         Ok(resolved)
     }
@@ -393,6 +459,7 @@ mod terraform {
                 ("aws_credentials", "server"),
                 ("aws_access_key_id", "bogus-key"),
                 ("forest_role_arns", "{}"),
+                ("aws_account_id", "secret://example/account"),
                 ("alias", "secret://example/apply"),
                 (
                     forest_infrastructure::ports::terraform::reader::KEY,
@@ -410,6 +477,66 @@ mod terraform {
             let mut unowned = config;
             unowned.remove(crate::services::destination_selector::RELEASE_PROJECT);
             assert!(validate_phase_metadata("example", KIND, &unowned, &[]).is_err());
+        }
+
+        #[test]
+        fn single_account_roles_select_only_the_matching_phase() {
+            let metadata: HashMap<_, _> = [
+                (PLAN.aws, "secret://example/plan"),
+                (APPLY.aws, "secret://example/apply"),
+                (PLAN.role, "arn:aws:iam::111111111111:role/Plan"),
+                (APPLY.role, "arn:aws:iam::111111111111:role/Apply"),
+                ("aws_account_id", "111111111111"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+            let [plan, apply] = parse("example", KIND, &metadata).unwrap();
+            assert_eq!(
+                plan.role,
+                Some(("TF_VAR_forest_role_arn", &metadata[PLAN.role][..]))
+            );
+            assert_eq!(
+                apply.role,
+                Some(("TF_VAR_forest_role_arn", &metadata[APPLY.role][..]))
+            );
+
+            for arn in [
+                "arn:",
+                "arn:aws:iam::111111111111:user/NotARole",
+                "arn:aws:iam::111111111111:role/",
+            ] {
+                let mut invalid = metadata.clone();
+                invalid.insert(PLAN.role.into(), arn.into());
+                assert!(parse("example", KIND, &invalid).is_err());
+            }
+            let mut direct = metadata.clone();
+            direct.insert("forest_role_arn".into(), metadata[PLAN.role].clone());
+            assert!(parse("example", KIND, &direct).is_err());
+            let mut legacy = HashMap::from([(PLAN.role.to_owned(), metadata[PLAN.role].clone())]);
+            assert!(!has_phase_credentials(&legacy));
+            legacy.insert(PLAN.role.into(), "secret://other/role".into());
+            assert!(super::super::validate_metadata("example", &legacy).is_err());
+
+            let mut existing_split = metadata.clone();
+            existing_split.remove(PLAN.role);
+            existing_split.remove(APPLY.role);
+            existing_split.insert("forest_plan_role_arn".into(), "ordinary-root-input".into());
+            existing_split.insert(
+                PLAN.roles.into(),
+                r#"{"111111111111":"arn:aws:iam::111111111111:role/Plan"}"#.into(),
+            );
+            assert!(parse("example", KIND, &existing_split).is_ok());
+            assert!(!phase_metadata_key("forest_plan_role_arn"));
+
+            let mut mixed = metadata;
+            mixed.insert(
+                APPLY.roles.into(),
+                r#"{"111111111111":"arn:aws:iam::111111111111:role/Other"}"#.into(),
+            );
+            assert!(parse("example", KIND, &mixed).is_err());
+            mixed.remove(APPLY.role);
+            assert!(parse("example", KIND, &mixed).is_err());
         }
 
         #[test]
@@ -516,8 +643,9 @@ pub fn validate_metadata(
 ) -> Result<(), String> {
     let mut keys: Vec<&String> = metadata.keys().collect();
     keys.sort();
+    let split = has_phase_credentials(metadata);
     for key in keys {
-        if !phase_metadata_key(key) {
+        if !split || !phase_metadata_key(key) {
             reference_for(organisation, key, &metadata[key])?;
         }
     }

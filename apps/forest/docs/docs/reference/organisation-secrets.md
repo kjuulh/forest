@@ -69,13 +69,14 @@ destination; remote runners do not receive these credentials.
 |---|---|
 | `forest_plan_secret`, `forest_apply_secret` | A pair of different, whole `secret://<org>/<name>` references. Each secret is a JSON object with non-empty `access_key_id` and `secret_access_key` strings. They become `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for their phase. `aws_region`, if set, supplies the region. |
 | `forest_plan_role_arns`, `forest_apply_role_arns` | Optional literal JSON maps of account keys to role ARN strings. Each requires that phase's AWS secret. Only the active map becomes `TF_VAR_forest_role_arns`; the OpenTofu root declares that input `ephemeral = true` and uses it only for provider configuration. |
+| `aws_plan_role_arn`, `aws_apply_role_arn` | On a server that supports single-account phase roles, supply both literal IAM role ARNs and the AWS secret pair instead of role maps. Only the active ARN becomes `TF_VAR_forest_role_arn`; declare that input `ephemeral = true` and use it only in provider configuration. `aws_account_id`, if set, supplies the literal 12-digit root input, not a credential. |
 | `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider credential environment names to whole, same-org secret references. These may accompany the AWS pair or supply both phases on their own. Supported names: `ALGOLIA_API_KEY`, `CLOUDFLARE_API_TOKEN`, `HUBSPOT_ACCESS_TOKEN`, `MAILGUN_API_KEY`, `VERCEL_API_TOKEN`. Secret values are non-empty strings without NUL. |
 
 Every secret needs exactly one use policy selector, `destination:<destination>`
 without wildcards. The same reference cannot appear in both phases. Remove
 legacy AWS credentials, ordinary secret references and raw sensitive metadata
 when opting in. The phase keys and resolved credentials do not become
-`TF_VAR_*` inputs; only the selected role map does.
+`TF_VAR_*` inputs; only the selected role ARN or role map does.
 
 For a GitHub source, the existing reserved `forest-iac-<destination>-plan` and
 `forest-iac-<destination>-apply` grants are accepted only in the matching AWS

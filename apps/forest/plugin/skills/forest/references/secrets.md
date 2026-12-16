@@ -68,8 +68,12 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   `forest-iac-<destination>-apply` grants only for the matching AWS phase.
   Ordinary metadata and provider environment maps cannot use them.
 - Optional literal JSON maps `forest_plan_role_arns` / `forest_apply_role_arns`
-  supply `TF_VAR_forest_role_arns` for that phase only. The root needs an
-  ephemeral provider-only input. `forest_plan_provider_env` /
+  supply `TF_VAR_forest_role_arns` for that phase only. Single-account roots
+  can set both `aws_plan_role_arn` and `aws_apply_role_arn` instead, with
+  the AWS secret pair and a server that supports the singular keys. The active
+  ARN becomes `TF_VAR_forest_role_arn`; `aws_account_id` may supply a literal
+  12-digit root input. The root needs an ephemeral provider-only role input.
+  `forest_plan_provider_env` /
   `forest_apply_provider_env` map supported provider credential environment
   names to whole destination-only secret refs. Both phases can use these maps
   without an AWS pair. See the [provider name list](../../../../docs/docs/reference/organisation-secrets.md#terraform-phase-credentials).
