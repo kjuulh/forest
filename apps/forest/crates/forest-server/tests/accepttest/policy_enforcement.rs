@@ -7,51 +7,46 @@ use crate::accepttest::release_flow::ReleaseFlowData;
 struct Soak {
     fixture: Fixture,
     project_id: Uuid,
+    source_destination_id: Uuid,
     source_destination: String,
     target: String,
 }
 
-static PROJECT: tokio::sync::OnceCell<(Uuid, String, String)> = tokio::sync::OnceCell::const_new();
-
 async fn a_soak_policy(duration_seconds: i64) -> anyhow::Result<Soak> {
-    let (project_id, source_env, source_destination) = PROJECT
-        .get_or_try_init(|| async {
-            let (given, _when, _then) = testcase::<ReleaseFlowData>().await?;
-
-            let suffix = Uuid::now_v7();
-            let org = format!("test-org-{suffix}");
-            let env = format!("soak-source-{suffix}");
-            let dest = format!("soak-dest-{suffix}");
-
-            given
-                .a_registered_user()
-                .await
-                .an_organisation(&org)
-                .await
-                .an_environment(&env)
-                .await
-                .a_destination(&dest, &env)
-                .await
-                .an_uploaded_artifact()
-                .await
-                .an_annotated_release()
-                .await;
-
-            let f = fixture().await?;
-            let project_id = sqlx::query_scalar!(
-                "SELECT id FROM projects WHERE organisation = $1 AND project = 'test-project'",
-                org,
-            )
-            .fetch_one(&f.db)
-            .await?;
-
-            Ok::<_, anyhow::Error>((project_id, env, dest))
-        })
-        .await?
-        .clone();
     let f = fixture().await?;
+    let suffix = Uuid::now_v7();
+    let org = format!("soak-org-{suffix}");
+    let source_env = format!("soak-source-{suffix}");
+    let source_destination = format!("soak-dest-{suffix}");
+    let target = format!("soak-target-{suffix}");
 
-    let target = format!("soak-target-{}", Uuid::now_v7());
+    // Soak only reads release history. Seed each case independently; going
+    // through annotation introduces a global random slug and an unrelated write.
+    let (project_id, source_destination_id) = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "WITH org AS (
+             INSERT INTO organisations (id, name) VALUES ($1, $2) RETURNING name
+         ), project AS (
+             INSERT INTO projects (organisation, project)
+             SELECT name, 'test-project' FROM org RETURNING id
+         ), env AS (
+             INSERT INTO environments (organisation, name)
+             SELECT name, $3 FROM org RETURNING id, organisation, name
+         ), destination AS (
+             INSERT INTO destinations
+                 (name, environment, organisation, type_organisation, type_name,
+                  type_version, metadata, environment_id)
+             SELECT $4, name, organisation, 'forest', 'noop', 1, '{}', id FROM env
+             RETURNING id
+         )
+         SELECT project.id, destination.id FROM project CROSS JOIN destination",
+    )
+    .bind(suffix)
+    .bind(org)
+    .bind(&source_env)
+    .bind(&source_destination)
+    .fetch_one(&f.db)
+    .await?;
+
     sqlx::query!(
         r#"INSERT INTO policies (project_id, name, policy_type, config)
            VALUES ($1, $2, 'soak_time', $3)"#,
@@ -69,6 +64,7 @@ async fn a_soak_policy(duration_seconds: i64) -> anyhow::Result<Soak> {
     Ok(Soak {
         fixture: f,
         project_id,
+        source_destination_id,
         source_destination,
         target,
     })
@@ -76,14 +72,6 @@ async fn a_soak_policy(duration_seconds: i64) -> anyhow::Result<Soak> {
 
 impl Soak {
     async fn succeeded_in_source(&self, artifact: Uuid, mode: &str, hours_ago: i64) {
-        let destination_id = sqlx::query_scalar!(
-            "SELECT id FROM destinations WHERE name = $1",
-            self.source_destination
-        )
-        .fetch_one(&self.fixture.db)
-        .await
-        .expect("source destination");
-
         let intent_id = Uuid::now_v7();
         sqlx::query!(
             r#"INSERT INTO release_intents (id, artifact, annotation_id, project_id, status)
@@ -110,7 +98,7 @@ impl Soak {
             Uuid::now_v7(),
             intent_id,
             self.project_id,
-            destination_id,
+            self.source_destination_id,
             artifact,
             mode,
             hours_ago.to_string(),
