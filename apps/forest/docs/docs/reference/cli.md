@@ -355,7 +355,13 @@ specific change; otherwise watch the latest committed change at the time of the
 request. `--watch` does not follow a deploy and cannot be combined with
 `--follow`. If the server cannot confirm catch-up, the command exits nonzero.
 
-`forest release approve` and `forest release reject` require a full intent
+`forest release cancel <intent> [-r <reason>]` (after v0.3.25) cancels every
+destination of a release that is still queued, and a pull request preview's
+running plan. A real release that has started is left running; the command
+exits 1 if nothing else was cancelled. `reject` only acts on a plan awaiting
+approval.
+
+`forest release approve`, `forest release reject` and `forest release cancel` require a full intent
 UUID without a terminal. On a terminal you can choose an attempt explicitly.
 On an older server, pass `--project` if the attempt is outside the 50 newest
 attempts for the organisation.
@@ -422,8 +428,14 @@ forest project list --organisation <ORG>
 Show current release state per destination.
 
 ```bash
-forest project releases --organisation <ORG> --project <PROJECT>
+forest project releases --organisation <ORG> --project <PROJECT> [--include-previews]
 ```
+
+Pull request previews are left out unless `--include-previews` is passed (CLI
+and server after v0.3.25; an older server lists them anyway). In Forage the
+project's Releases page shows only real releases too; its **Show pull request
+previews** link opens the previews, and each pull request's check and comment
+link to its own preview.
 
 ### `forest project trigger`
 

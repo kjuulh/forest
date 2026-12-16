@@ -352,7 +352,7 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Result<Re
             .await;
 
         for (project, artifacts) in artifact_lists {
-            for artifact in artifacts {
+            for artifact in artifacts.into_iter().filter(|a| !a.proposed) {
                 let mut seen_envs = std::collections::HashSet::new();
                 let dest_envs: Vec<String> = artifact
                     .destinations
@@ -589,6 +589,18 @@ async fn fetch_notifications(state: &AppState, session: &Session) -> Vec<NotifRe
 
     releases.truncate(50);
     releases
+}
+
+#[derive(Deserialize, Default)]
+struct TimelineQuery {
+    #[serde(default)]
+    previews: Option<String>,
+}
+
+impl TimelineQuery {
+    fn previews(&self) -> bool {
+        matches!(self.previews.as_deref(), Some("1" | "true"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -901,6 +913,7 @@ async fn project_releases(
     State(state): State<AppState>,
     session: Session,
     Path((org, project)): Path<(String, String)>,
+    Query(query): Query<TimelineQuery>,
 ) -> Result<Response, Response> {
     let orgs = &session.user.orgs;
     let current_org = require_org_membership(&state, orgs, &org)?;
@@ -942,6 +955,7 @@ async fn project_releases(
         username: session.user.username.clone(),
         role: current_role,
         prefetch_js: state.templates.asset_href("js/timeline-prefetch.js"),
+        previews: query.previews(),
     };
     let html = crate::views::pages::project_releases::render(&page);
 
@@ -1561,7 +1575,7 @@ async fn build_user_profile_data(
                 Ok(a) => a,
                 Err(_) => continue,
             };
-            for artifact in &artifacts {
+            for artifact in artifacts.iter().filter(|a| !a.proposed) {
                 let is_match = artifact
                     .source
                     .as_ref()
@@ -1852,13 +1866,15 @@ pub struct ApiLane {
 }
 
 fn build_timeline_json(
-    items: Vec<ArtifactWithProject>,
+    previews: bool,
+    mut items: Vec<ArtifactWithProject>,
     environments: &[forage_core::platform::Environment],
     deployment_states: &forage_core::platform::DeploymentStates,
     release_intents: &[forage_core::platform::ReleaseIntentState],
     pipelines_by_project: &PipelinesByProject,
     approval_envs: &[String],
 ) -> ApiTimelineResponse {
+    items.retain(|item| item.artifact.proposed == previews);
     let mut states_by_artifact: std::collections::HashMap<
         &str,
         Vec<&forage_core::platform::DestinationState>,
@@ -2225,6 +2241,7 @@ fn build_timeline_json(
 async fn timeline_api(
     State(state): State<AppState>,
     session: Session,
+    Query(query): Query<TimelineQuery>,
     Path((org, project)): Path<(String, String)>,
 ) -> Result<Response, Response> {
     let orgs = &session.user.orgs;
@@ -2301,6 +2318,7 @@ async fn timeline_api(
         .collect();
 
     let data = build_timeline_json(
+        query.previews(),
         items,
         &environments,
         &dest_states,
@@ -2315,6 +2333,7 @@ async fn timeline_api(
 async fn org_timeline_api(
     State(state): State<AppState>,
     session: Session,
+    Query(query): Query<TimelineQuery>,
     Path(org): Path<String>,
 ) -> Result<Response, Response> {
     let orgs = &session.user.orgs;
@@ -2362,6 +2381,7 @@ async fn org_timeline_api(
 
     let items = fetch_org_artifacts(&state, &session.access_token, &org, &projects).await;
     let data = build_timeline_json(
+        query.previews(),
         items,
         &environments,
         &dest_states,

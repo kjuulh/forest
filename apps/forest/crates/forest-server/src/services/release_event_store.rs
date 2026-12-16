@@ -720,41 +720,57 @@ impl ReleaseEventStore {
     }
 
     pub async fn pick_queued_releases(&self, limit: i64) -> anyhow::Result<Vec<QueuedRelease>> {
-        let rows = sqlx::query_as!(
-            QueuedRelease,
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, Uuid)>(
             "SELECT
                 rs.release_id, rs.release_intent_id, rs.project_id,
                 rs.destination_id, rs.artifact_id
              FROM release_states rs
              WHERE rs.status = 'QUEUED'
-               AND NOT EXISTS (
-                   SELECT 1 FROM release_states active
-                   WHERE active.project_id = rs.project_id
-                     AND active.destination_id = rs.destination_id
-                     AND active.status IN ('ASSIGNED', 'RUNNING')
-               )
-               AND (EXISTS (
-                   SELECT 1 FROM release_jobs own
-                   WHERE own.release_state_id = rs.release_id
-                     AND own.state = 'offered' AND own.attempt > 1
-               ) OR NOT EXISTS (
-                   SELECT 1 FROM release_states retry
-                   JOIN release_jobs j ON j.release_state_id = retry.release_id
-                   WHERE retry.project_id = rs.project_id
-                     AND retry.destination_id = rs.destination_id
-                     AND retry.release_id <> rs.release_id
-                     AND retry.status = 'QUEUED'
-                     AND j.state = 'offered' AND j.attempt > 1
+               AND (rs.preview OR (
+                   NOT EXISTS (
+                       SELECT 1 FROM release_states active
+                       WHERE active.project_id = rs.project_id
+                         AND active.destination_id = rs.destination_id
+                         AND active.status IN ('ASSIGNED', 'RUNNING')
+                         AND NOT active.preview
+                   )
+                   AND (EXISTS (
+                       SELECT 1 FROM release_jobs own
+                       WHERE own.release_state_id = rs.release_id
+                         AND own.state = 'offered' AND own.attempt > 1
+                   ) OR NOT EXISTS (
+                       SELECT 1 FROM release_states retry
+                       JOIN release_jobs j ON j.release_state_id = retry.release_id
+                       WHERE retry.project_id = rs.project_id
+                         AND retry.destination_id = rs.destination_id
+                         AND retry.release_id <> rs.release_id
+                         AND retry.status = 'QUEUED'
+                         AND NOT retry.preview
+                         AND j.state = 'offered' AND j.attempt > 1
+                   ))
                ))
              ORDER BY rs.updated_at, rs.queued_at, rs.release_id
              LIMIT $1
-             FOR UPDATE SKIP LOCKED",
-            limit,
+             FOR UPDATE OF rs SKIP LOCKED",
         )
+        .bind(limit)
         .fetch_all(&self.db)
         .await?;
 
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .map(
+                |(release_id, release_intent_id, project_id, destination_id, artifact_id)| {
+                    QueuedRelease {
+                        release_id,
+                        release_intent_id,
+                        project_id,
+                        destination_id,
+                        artifact_id,
+                    }
+                },
+            )
+            .collect())
     }
 
     /// Each release's requeues, oldest first, as the reason each attempt was

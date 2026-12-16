@@ -1775,6 +1775,25 @@ impl ReleaseService for ReleaseServer {
             .await
             .context("get release intent states")
             .to_internal_error()?;
+        let results = if req.exclude_previews && !results.is_empty() {
+            let ids: Vec<Uuid> = results.iter().map(|(i, _)| i.release_intent_id).collect();
+            let previews: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT ri.id FROM release_intents ri
+                 JOIN annotations a ON a.id = ri.annotation_id
+                 WHERE ri.id = ANY($1) AND a.metadata ? 'forest_pr_preview'",
+            )
+            .bind(&ids)
+            .fetch_all(&self.state.db)
+            .await
+            .context("find previews")
+            .to_internal_error()?;
+            results
+                .into_iter()
+                .filter(|(i, _)| !previews.contains(&i.release_intent_id))
+                .collect()
+        } else {
+            results
+        };
 
         let release_ids: Vec<Uuid> = results
             .iter()
@@ -2170,6 +2189,103 @@ impl ReleaseService for ReleaseServer {
         Ok(Response::new(RejectPlanStageResponse {
             projection_receipt,
         }))
+    }
+
+    async fn cancel_release(
+        &self,
+        request: tonic::Request<CancelReleaseRequest>,
+    ) -> Result<Response<CancelReleaseResponse>, tonic::Status> {
+        use crate::services::release_jobs::ReleaseJobsState as _;
+
+        let actor = authorize::extract_actor(&request)?;
+        let req = request.into_inner();
+        let intent_id: Uuid = req
+            .release_intent_id
+            .parse()
+            .map_err(|_| tonic::Status::invalid_argument("invalid release_intent_id"))?;
+
+        let intent_org = sqlx::query_scalar!(
+            "SELECT p.organisation FROM release_intents ri
+             JOIN projects p ON p.id = ri.project_id
+             WHERE ri.id = $1",
+            intent_id,
+        )
+        .fetch_optional(&self.state.db)
+        .await
+        .context("resolve intent organisation")
+        .to_internal_error()?
+        .ok_or_else(|| tonic::Status::not_found("release intent not found"))?;
+
+        authorize::require_org_access(
+            &self.state.db,
+            &actor,
+            &intent_org,
+            authorize::OrgRole::Member,
+        )
+        .await?;
+
+        let mut conn = self
+            .state
+            .db
+            .acquire()
+            .await
+            .context("acquire a connection")
+            .to_internal_error()?;
+        let preview = forest_persistence::repositories::pr_preview::proposed(&mut conn, intent_id)
+            .await
+            .map_err(|_| tonic::Status::internal("could not check release proposal"))?;
+        drop(conn);
+
+        let open: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT rs.release_id, d.name, rs.status
+             FROM release_states rs JOIN destinations d ON d.id = rs.destination_id
+             WHERE rs.release_intent_id = $1
+               AND rs.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')
+             ORDER BY d.name",
+        )
+        .bind(intent_id)
+        .fetch_all(&self.state.db)
+        .await
+        .context("load the release's open work")
+        .to_internal_error()?;
+
+        let by = crate::grpc::secrets::actor_label(&self.state.db, &actor).await;
+        let reason = match req.reason.as_deref().map(str::trim) {
+            Some(reason) if !reason.is_empty() => format!("cancelled by {by}: {reason}"),
+            _ => format!("cancelled by {by}"),
+        };
+        let jobs = self.state.release_jobs();
+        let mut cancelled = Vec::new();
+        let mut running = Vec::new();
+        for (release_id, destination, _status) in open {
+            if jobs
+                .cancel(release_id, &reason, preview)
+                .await
+                .context("cancel the release")
+                .to_internal_error()?
+            {
+                crate::release_reaper::mark_preview_failed(
+                    &self.state.release_event_store(),
+                    &self.state.release_registry(),
+                    &self.state.destination_registry(),
+                    &self.state.event_bus(),
+                    release_id,
+                    "unavailable",
+                )
+                .await;
+                cancelled.push(destination);
+            } else if !preview {
+                running.push(destination);
+            }
+        }
+
+        let _ = self
+            .state
+            .nats
+            .publish("forest.intent.evaluate", intent_id.to_string().into())
+            .await;
+
+        Ok(Response::new(CancelReleaseResponse { cancelled, running }))
     }
 
     async fn check_drift(

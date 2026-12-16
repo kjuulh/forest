@@ -20,6 +20,7 @@
   export let username = "";
   export let role = "";
   export let limit = "";
+  export let previews = "";
 
   let timeline = [];
   let lanes = [];
@@ -211,7 +212,7 @@
   async function loadData() {
     try {
       error = null;
-      const data = await fetchTimeline(org, project);
+      const data = await fetchTimeline(org, project, previews === "true");
       applyTimelineData(data.timeline, data.lanes);
       initialLoading = false;
       scheduleComputeLaneBars();
@@ -223,7 +224,7 @@
 
   async function refreshData() {
     try {
-      const data = await fetchTimeline(org, project);
+      const data = await fetchTimeline(org, project, previews === "true");
       applyTimelineData(data.timeline, data.lanes);
       scheduleComputeLaneBars();
     } catch (e) {

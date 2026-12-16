@@ -898,6 +898,87 @@ impl ReleaseJobs {
         retry_holds_target_in(&mut conn, release_id).await
     }
 
+    /// With `running`, also stops a started release: its claimed job ends, so
+    /// the holder's lease renewal fails. `false` when nothing was cancelled.
+    pub async fn cancel(
+        &self,
+        release_id: Uuid,
+        reason: &str,
+        running: bool,
+    ) -> anyhow::Result<bool> {
+        let mut scope = self.events.begin_transaction().await?;
+        let claimed_job = "SELECT id, fence FROM release_jobs
+             WHERE release_state_id = $1 AND state = 'claimed' AND fence IS NOT NULL
+             ORDER BY attempt DESC LIMIT 1
+             FOR UPDATE";
+        let mut claimed: Option<(String, i64)> = sqlx::query_as(claimed_job)
+            .bind(release_id)
+            .fetch_optional(&mut **scope.tx())
+            .await
+            .context("lock the release's claimed job")?;
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM release_states WHERE release_id = $1 FOR UPDATE",
+        )
+        .bind(release_id)
+        .fetch_optional(&mut **scope.tx())
+        .await
+        .context("lock the release")?;
+        let cancellable = match status.as_deref() {
+            Some("QUEUED") => true,
+            Some("ASSIGNED" | "RUNNING") => running,
+            _ => false,
+        };
+        if !cancellable {
+            scope.rollback().await?;
+            return Ok(false);
+        }
+        if claimed.is_none() && status.as_deref() != Some("QUEUED") {
+            claimed = sqlx::query_as(claimed_job)
+                .bind(release_id)
+                .fetch_optional(&mut **scope.tx())
+                .await
+                .context("lock the release's claimed job")?;
+        }
+        if let Some((job_id, fence)) = claimed {
+            let job = JobScope { job_id, fence };
+            let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+                .fetch_one(&mut **scope.tx())
+                .await?;
+            let mut root = load(&mut scope, &job.job_id).await?;
+            let base = root.version;
+            root.execute(ReleaseJobCommand::Complete {
+                fence: job.fence,
+                outcome: Outcome::Failed,
+                error: Some(reason.to_string()),
+                at: now,
+            })?;
+            let events = pending(&mut root);
+            scope.save(&mut root).await?;
+            project_all(&job.job_id, base, &events, &mut *scope.tx()).await?;
+            release_locks_in(&mut *scope.tx(), &job).await?;
+        }
+        let post = self
+            .transition_in(
+                &mut scope,
+                release_id,
+                ReleaseEventType::Cancelled,
+                EventPayload {
+                    error_message: Some(reason.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let Some(post) = post else {
+            scope.rollback().await?;
+            return Ok(false);
+        };
+        discard_plan_in(&mut *scope.tx(), release_id).await?;
+        capture_transition(&mut scope, Some(&post)).await?;
+        scope.commit().await?;
+        self.releases.publish(post).await;
+        Ok(true)
+    }
+
     async fn transition_in(
         &self,
         scope: &mut mire::TransactionScope<'_>,
@@ -963,22 +1044,23 @@ async fn open_retry_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Res
 }
 
 async fn retry_holds_target_in(conn: &mut PgConnection, release_id: Uuid) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (
-               SELECT 1 FROM release_states rs
-               JOIN release_states retry
-                 ON retry.project_id = rs.project_id
-                AND retry.destination_id = rs.destination_id
-                AND retry.release_id <> rs.release_id
-                AND retry.status = 'QUEUED'
-               JOIN release_jobs j ON j.release_state_id = retry.release_id
-               WHERE rs.release_id = $1 AND j.state = 'offered' AND j.attempt > 1
-           ) AS "held!""#,
-        release_id,
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM release_states rs
+             JOIN release_states retry
+               ON retry.project_id = rs.project_id
+              AND retry.destination_id = rs.destination_id
+              AND retry.release_id <> rs.release_id
+              AND retry.status = 'QUEUED'
+             JOIN release_jobs j ON j.release_state_id = retry.release_id
+             WHERE rs.release_id = $1 AND j.state = 'offered' AND j.attempt > 1
+               AND NOT rs.preview AND NOT retry.preview
+         )",
     )
+    .bind(release_id)
     .fetch_one(&mut *conn)
     .await
-    .context("look for a retry holding the release's target")?)
+    .context("look for a retry holding the release's target")
 }
 
 async fn load(

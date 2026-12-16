@@ -214,6 +214,50 @@ impl SchedulerInner {
         }))
     }
 
+    /// `false` when a newer preview of the same pull request cancelled this one.
+    async fn newest_preview_of_its_pull_request(&self, release_id: Uuid) -> anyhow::Result<bool> {
+        let open: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT rs.release_id, COALESCE(a.slug, rs.release_intent_id::text)
+             FROM release_states me
+             JOIN release_intents mi ON mi.id = me.release_intent_id
+             JOIN annotations ma ON ma.id = mi.annotation_id
+             JOIN release_states rs
+               ON rs.project_id = me.project_id AND rs.destination_id = me.destination_id
+             JOIN release_intents i ON i.id = rs.release_intent_id
+             JOIN annotations a ON a.id = i.annotation_id
+             WHERE me.release_id = $1
+               AND ma.metadata ? 'forest_pr_preview'
+               AND a.metadata ? 'forest_pr_preview'
+               AND a.metadata->>'forest_pr_number' = ma.metadata->>'forest_pr_number'
+               AND (rs.release_id = me.release_id
+                    OR rs.status IN ('QUEUED', 'ASSIGNED', 'RUNNING'))
+             ORDER BY rs.queued_at DESC, rs.release_id DESC",
+        )
+        .bind(release_id)
+        .fetch_all(&self.release_event_store.db)
+        .await
+        .context("find other previews of the pull request")?;
+        let Some((newest, newest_slug)) = open.first().cloned() else {
+            return Ok(true);
+        };
+        for (older, _) in open.iter().skip(1) {
+            let reason = format!(
+                "superseded by release {newest_slug}, a newer preview of this pull request"
+            );
+            match self.release_jobs.cancel(*older, &reason, true).await {
+                Ok(true) => {
+                    tracing::info!(release_id = %older, newer = %newest, "cancelled an older preview of the pull request");
+                    self.fail_preview_release(*older, "stale").await;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(release_id = %older, "could not cancel an older preview: {e:#}")
+                }
+            }
+        }
+        Ok(newest == release_id)
+    }
+
     async fn assign_without_job(&self, release_id: Uuid, runner: String) -> anyhow::Result<bool> {
         match self
             .release_event_store
@@ -294,6 +338,10 @@ impl SchedulerInner {
                 %release_id,
                 "leaving release queued: an interrupted release for the same target retries first"
             );
+            return Ok(());
+        }
+
+        if preview && !self.newest_preview_of_its_pull_request(release_id).await? {
             return Ok(());
         }
 

@@ -566,6 +566,7 @@ async fn user_cannot_get_release_intent_states_for_other_org() {
                 organisation: org_a,
                 project: None,
                 include_completed: false,
+                exclude_previews: false,
             },
         ))
         .await;

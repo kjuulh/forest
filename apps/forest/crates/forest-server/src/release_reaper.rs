@@ -238,7 +238,7 @@ pub(crate) async fn mark_preview_failed(
         return;
     };
     let terminal = match release.status.as_str() {
-        "FAILED" | "TIMED_OUT" => true,
+        "FAILED" | "TIMED_OUT" | "CANCELLED" => true,
         "SUPERSEDED" => code == "stale",
         _ => false,
     };

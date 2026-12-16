@@ -202,6 +202,8 @@ message GetReleaseIntentStatesRequest {
   string organisation = 1;
   optional string project = 2;
   bool include_completed = 3;
+  // Leave out pull request previews, for a timeline of real releases.
+  bool exclude_previews = 4;
 }
 
 message GetReleaseIntentStatesResponse {
@@ -340,6 +342,17 @@ message RejectPlanStageResponse {
   optional string projection_receipt = 1;
 }
 
+message CancelReleaseRequest {
+  string release_intent_id = 1;
+  optional string reason = 2;
+}
+message CancelReleaseResponse {
+  // Destination names whose release was cancelled.
+  repeated string cancelled = 1;
+  // Destination names whose real release has started and was left running.
+  repeated string running = 2;
+}
+
 message GetPlanOutputRequest {
   string release_intent_id = 1;
   string stage_id = 2;
@@ -413,6 +426,9 @@ service ReleaseService {
 
   rpc ApprovePlanStage(ApprovePlanStageRequest) returns (ApprovePlanStageResponse);
   rpc RejectPlanStage(RejectPlanStageRequest) returns (RejectPlanStageResponse);
+  // Cancels a release's queued work, and a pull request preview's running
+  // plan. A real release that has started is not cancelled.
+  rpc CancelRelease(CancelReleaseRequest) returns (CancelReleaseResponse);
   rpc GetPlanOutput(GetPlanOutputRequest) returns (GetPlanOutputResponse);
 
   rpc CheckDrift(CheckDriftRequest) returns (CheckDriftResponse);

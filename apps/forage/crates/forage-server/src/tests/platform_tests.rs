@@ -2444,8 +2444,7 @@ fn superseded_release_fixture() -> MockPlatformBehavior {
     }
 }
 
-#[tokio::test]
-async fn an_older_plan_only_proposal_is_not_folded_into_hidden_commits() {
+fn superseded_release_fixture_with_a_preview() -> MockPlatformBehavior {
     let mut behavior = superseded_release_fixture();
     let artifacts = behavior
         .list_artifacts_result
@@ -2479,16 +2478,33 @@ async fn an_older_plan_only_proposal_is_not_folded_into_hidden_commits() {
         steps: vec![],
     });
 
-    let json = timeline_json(behavior).await;
+    behavior
+}
+
+#[tokio::test]
+async fn a_preview_is_left_off_the_releases_timeline_and_shown_with_previews() {
+    let releases = timeline_json(superseded_release_fixture_with_a_preview()).await;
+    let releases = releases.to_string();
+    assert!(!releases.contains("my-api-preview"), "{releases}");
+
+    let json = timeline_json_at(
+        superseded_release_fixture_with_a_preview(),
+        "/api/orgs/testorg/projects/my-api/timeline?previews=1",
+    )
+    .await;
     let items = json["timeline"].as_array().unwrap();
-    assert_eq!(items[0]["release"]["proposed"], false);
-    assert_eq!(items[2]["kind"], "release");
-    assert_eq!(items[2]["release"]["slug"], "my-api-preview");
-    assert_eq!(items[2]["release"]["proposed"], true);
-    assert_eq!(items[2]["release"]["pipeline_stages"][0]["id"], "plan-prod");
+    assert_eq!(items.len(), 1, "{json}");
+    assert_eq!(items[0]["kind"], "release");
+    assert_eq!(items[0]["release"]["slug"], "my-api-preview");
+    assert_eq!(items[0]["release"]["proposed"], true);
+    assert_eq!(items[0]["release"]["pipeline_stages"][0]["id"], "plan-prod");
 }
 
 async fn timeline_json(behavior: MockPlatformBehavior) -> serde_json::Value {
+    timeline_json_at(behavior, "/api/orgs/testorg/projects/my-api/timeline").await
+}
+
+async fn timeline_json_at(behavior: MockPlatformBehavior, uri: &str) -> serde_json::Value {
     let platform = MockPlatformClient::with_behavior(behavior);
     let (state, sessions) = test_state_with(MockForestClient::new(), platform);
     let cookie = create_test_session(&sessions).await;
@@ -2497,7 +2513,7 @@ async fn timeline_json(behavior: MockPlatformBehavior) -> serde_json::Value {
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/api/orgs/testorg/projects/my-api/timeline")
+                .uri(uri)
                 .header("cookie", &cookie)
                 .body(Body::empty())
                 .unwrap(),

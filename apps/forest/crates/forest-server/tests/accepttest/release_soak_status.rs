@@ -173,6 +173,7 @@ impl SoakStatus {
                     organisation: self.organisation.clone(),
                     project: Some("test-project".into()),
                     include_completed: true,
+                    exclude_previews: false,
                 },
             ))
             .await?

@@ -15,6 +15,11 @@ pub struct ReleasesCommand {
     /// Include recently completed releases (not just active ones).
     #[arg(long)]
     all: bool,
+
+    /// Also list pull request previews. They are left out by default: they
+    /// belong to their pull request, not to the project's release history.
+    #[arg(long)]
+    include_previews: bool,
 }
 
 impl ReleasesCommand {
@@ -31,7 +36,12 @@ impl ReleasesCommand {
 
         let resp = state
             .grpc_client()
-            .get_release_intent_states(&organisation, Some(&project), self.all)
+            .get_release_intent_states_filtered(
+                &organisation,
+                Some(&project),
+                self.all,
+                !self.include_previews,
+            )
             .await
             .context("get release intent states")?;
 

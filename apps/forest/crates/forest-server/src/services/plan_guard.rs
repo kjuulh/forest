@@ -324,6 +324,19 @@ pub async fn load_candidates(
     .await
     .context("load intents holding plans")?;
 
+    let ids: Vec<Uuid> = intents.iter().map(|i| i.id).collect();
+    let previews: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT ri.id FROM release_intents ri JOIN annotations a ON a.id = ri.annotation_id
+         WHERE ri.id = ANY($1) AND a.metadata ? 'forest_pr_preview'",
+    )
+    .bind(&ids)
+    .fetch_all(db)
+    .await
+    .context("find previews among intents holding plans")?;
+    let intents: Vec<_> = intents
+        .into_iter()
+        .filter(|i| !previews.contains(&i.id))
+        .collect();
     if intents.is_empty() {
         return Ok(Vec::new());
     }
@@ -469,6 +482,14 @@ async fn guarded(
     if !saves_plans(&dest.type_organisation, &dest.type_name) {
         return Ok(None);
     }
+    let mut conn = db.acquire().await.context("acquire a connection")?;
+    if forest_persistence::repositories::pr_preview::proposed(&mut conn, release.release_intent_id)
+        .await
+        .context("check whether the release is a preview")?
+    {
+        return Ok(None);
+    }
+    drop(conn);
 
     let own = sqlx::query!(
         r#"SELECT a.slug as "slug?", a.ref->>'commit_branch' as "branch?"

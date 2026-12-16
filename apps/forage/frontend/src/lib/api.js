@@ -1,5 +1,5 @@
-export async function fetchTimeline(org, project) {
-  const url = timelineUrl(org, project);
+export async function fetchTimeline(org, project, previews = false) {
+  const url = timelineUrl(org, project, previews);
 
   const primed = globalThis.__forestTimeline?.[url];
   if (primed) {
@@ -15,10 +15,11 @@ export async function fetchTimeline(org, project) {
   return res.json();
 }
 
-export function timelineUrl(org, project) {
-  return project
+export function timelineUrl(org, project, previews = false) {
+  const base = project
     ? `/api/orgs/${org}/projects/${project}/timeline`
     : `/api/orgs/${org}/timeline`;
+  return previews ? `${base}?previews=1` : base;
 }
 
 export function connectSSE(org, project, onEvent) {

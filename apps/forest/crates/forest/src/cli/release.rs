@@ -1,8 +1,8 @@
 use crate::{
     cli::release::{
-        annotate::AnnotateCommand, approve::ApproveCommand, commit::CommitCommand,
-        create::CreateCommand, drift::DriftCommand, fail::FailCommand, prepare::PrepareCommand,
-        reject::RejectCommand, show::ShowCommand,
+        annotate::AnnotateCommand, approve::ApproveCommand, cancel::CancelCommand,
+        commit::CommitCommand, create::CreateCommand, drift::DriftCommand, fail::FailCommand,
+        prepare::PrepareCommand, reject::RejectCommand, show::ShowCommand,
     },
     state::State,
 };
@@ -10,6 +10,7 @@ use crate::{
 pub(crate) mod annotate;
 pub(crate) mod approve;
 mod attempts;
+mod cancel;
 pub(crate) mod commit;
 mod create;
 pub(crate) mod detect;
@@ -48,6 +49,8 @@ pub enum Commands {
     Approve(ApproveCommand),
     /// Reject a plan stage, cancelling it and everything downstream.
     Reject(RejectCommand),
+    /// Cancel a release's queued work, or a pull request preview's running plan.
+    Cancel(CancelCommand),
     /// Check whether what was last deployed is still what is running. Exits 2 on drift.
     Drift(DriftCommand),
 }
@@ -71,6 +74,7 @@ impl ReleaseCommand {
             Some(Commands::Fail(cmd)) => cmd.execute(state).await?,
             Some(Commands::Approve(cmd)) => cmd.execute(state).await?,
             Some(Commands::Reject(cmd)) => cmd.execute(state).await?,
+            Some(Commands::Cancel(cmd)) => cmd.execute(state).await?,
             Some(Commands::Drift(cmd)) => cmd.execute(state).await?,
             None => {
                 let cmd = self.release.as_ref().cloned().unwrap_or_default();

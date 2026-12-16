@@ -2968,6 +2968,9 @@ pub struct GetReleaseIntentStatesRequest {
     pub project: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(bool, tag="3")]
     pub include_completed: bool,
+    /// Leave out pull request previews, for a timeline of real releases.
+    #[prost(bool, tag="4")]
+    pub exclude_previews: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetReleaseIntentStatesResponse {
@@ -3159,6 +3162,22 @@ pub struct RejectPlanStageRequest {
 pub struct RejectPlanStageResponse {
     #[prost(string, optional, tag="1")]
     pub projection_receipt: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CancelReleaseRequest {
+    #[prost(string, tag="1")]
+    pub release_intent_id: ::prost::alloc::string::String,
+    #[prost(string, optional, tag="2")]
+    pub reason: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CancelReleaseResponse {
+    /// Destination names whose release was cancelled.
+    #[prost(string, repeated, tag="1")]
+    pub cancelled: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Destination names whose real release has started and was left running.
+    #[prost(string, repeated, tag="2")]
+    pub running: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetPlanOutputRequest {

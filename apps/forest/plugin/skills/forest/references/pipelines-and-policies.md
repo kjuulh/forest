@@ -25,6 +25,14 @@ is plan-only. A successful proposed plan has no approval decision. Neither a
 pipeline edit nor a second annotation of its upload can promote it. Use a fresh
 release of the merge commit, never `release approve` on the preview.
 
+After v0.3.25 (server-side), proposed releases do not queue behind other
+releases for their destination. Each plans read-only on a copy of the latest
+state version (no state lock), so several previews and the destination's real
+release run at once, bounded only by the worker's Terraform slots. Only real
+releases keep per-destination order and the state lock. A newer preview of the
+same pull request on the same destination cancels the older one, queued or
+running, with `superseded by release <slug>, a newer preview of this pull request`.
+
 A failed proposed plan (server after v0.3.25) reports OpenTofu's own errors.
 The stage error reads `proposed Terraform plan failed; OpenTofu's errors are in
 the destination log` (or `init failed; …`), and `forest release show <slug>`
@@ -82,7 +90,16 @@ forest release show <slug> -o <org> -p <project>        # list attempts; copy it
 forest release show <intent-uuid> -o <org> -p <project> # read this attempt's plan
 forest release approve <intent-uuid> -o <org> -p <project> [--stage plan-prod]
 forest release reject <intent-uuid> -o <org> -p <project> -r "<what to change>"
+forest release cancel <intent-uuid> -o <org> -p <project> -r "<why>"   # after v0.3.25
 ```
+
+`reject` acts only on a plan parked awaiting approval. `release cancel` (CLI
+and server after v0.3.25; detect it in `forest release --help`) cancels every
+destination of the release that is still `QUEUED`, and a pull request
+preview's running plan. A real release that has started is left running and
+listed as `already running, left alone: <destination>`; the command exits 1
+when that is all there was. Cancelling ends the queued stage as failed, so its
+downstream stages are skipped.
 
 After v0.3.21 (detect `--page-token` in `release show --help`), approve and reject take a full intent UUID without a terminal; a slug or prefix needs an interactive selection. Older CLIs can silently choose one attempt for a slug. Use the full UUID across versions.
 

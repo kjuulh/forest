@@ -2413,6 +2413,25 @@ impl GrpcClient {
         Ok(response.into_inner().projection_receipt)
     }
 
+    /// Destinations cancelled, then destinations left running.
+    pub async fn cancel_release(
+        &self,
+        release_intent_id: Uuid,
+        reason: Option<&str>,
+    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let mut client = self.release_client().await?;
+        let response = client
+            .cancel_release(forest_grpc_interface::CancelReleaseRequest {
+                release_intent_id: release_intent_id.to_string(),
+                reason: reason.map(|r| r.to_string()),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("cancel release (grpc)")?
+            .into_inner();
+        Ok((response.cancelled, response.running))
+    }
+
     pub async fn watch_release<F>(
         &self,
         release_intent_id: Uuid,
@@ -2493,12 +2512,25 @@ impl GrpcClient {
         project: Option<&str>,
         include_completed: bool,
     ) -> anyhow::Result<forest_grpc_interface::GetReleaseIntentStatesResponse> {
+        self.get_release_intent_states_filtered(organisation, project, include_completed, false)
+            .await
+    }
+
+    /// An older server ignores `exclude_previews` and returns previews too.
+    pub async fn get_release_intent_states_filtered(
+        &self,
+        organisation: &str,
+        project: Option<&str>,
+        include_completed: bool,
+        exclude_previews: bool,
+    ) -> anyhow::Result<forest_grpc_interface::GetReleaseIntentStatesResponse> {
         let mut client = self.release_client().await?;
         let resp = client
             .get_release_intent_states(forest_grpc_interface::GetReleaseIntentStatesRequest {
                 organisation: organisation.to_string(),
                 project: project.map(|p| p.to_string()),
                 include_completed,
+                exclude_previews,
             })
             .await
             .map_err(grpc_err)

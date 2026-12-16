@@ -85,6 +85,7 @@ async fn project_scoped_intents_return_the_whole_history() {
                 organisation: org.clone(),
                 project: Some(project),
                 include_completed: true,
+                exclude_previews: false,
             },
         ))
         .await
@@ -114,6 +115,7 @@ async fn org_wide_intents_stay_capped() {
                 organisation: org,
                 project: None,
                 include_completed: true,
+                exclude_previews: false,
             },
         ))
         .await
@@ -197,6 +199,7 @@ async fn long_project_history_preserves_each_steps_retry_history() -> anyhow::Re
                     organisation: org.clone(),
                     project: Some(project.clone()),
                     include_completed: true,
+                    exclude_previews: false,
                 },
             ))
             .await?
