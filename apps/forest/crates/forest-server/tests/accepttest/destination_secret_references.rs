@@ -115,7 +115,7 @@ variable "out_path" {
 
 resource "terraform_data" "use" {
   provisioner "local-exec" {
-    command     = "printf '%s' \"$TOKEN\" > \"$OUT\"; echo \"token is $TOKEN\""
+    command     = "printf '%s' \"$TOKEN\" > \"$OUT\""
     environment = {
       TOKEN = var.forest_token
       OUT   = var.out_path
@@ -361,6 +361,10 @@ impl Org {
     }
 
     async fn terraform_release(&self, destination: &str) -> uuid::Uuid {
+        self.terraform_release_with_root(destination, ROOT).await
+    }
+
+    async fn terraform_release_with_root(&self, destination: &str, root: &str) -> uuid::Uuid {
         let artifact = self
             .upload(vec![(
                 destination.to_string(),
@@ -368,7 +372,7 @@ impl Org {
                     "{}/{destination}/forest/terraform@1/main.tf",
                     self.environment
                 ),
-                ROOT.to_string(),
+                root.to_string(),
             )])
             .await;
         self.release(&artifact, destination).await
@@ -399,7 +403,7 @@ async fn a_terraform_run_gets_the_secret_without_it_reaching_state_or_logs() {
 
     let intent = org.terraform_release("tf-refs").await;
     let (status, error) = org.wait_terminal(intent).await;
-    let logs = org.logs_containing(intent, "token is ***").await;
+    let logs = org.logs_containing(intent, "Apply complete!").await;
     assert_eq!(status, "SUCCEEDED", "{error:?}\n{logs}");
 
     assert_eq!(
@@ -433,6 +437,38 @@ async fn a_terraform_run_gets_the_secret_without_it_reaching_state_or_logs() {
         "{purpose}"
     );
     assert_eq!(resolves[0]["name"], "forest-runs-token");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_in_a_terraform_error_is_masked_in_release_logs() {
+    require_terraform();
+    let org = an_org().await;
+    org.set_secret("forest-runs-token", VALUE).await;
+    let out = tempfile::tempdir().unwrap();
+    let out_file = out.path().join("token.txt");
+    org.terraform_destination("tf-error", &out_file).await;
+    let root = r#"
+terraform {
+  backend "http" {}
+}
+variable "out_path" {
+  type = string
+}
+variable "forest_token" {
+  type = string
+  validation {
+    condition     = length(var.forest_token) == 0
+    error_message = "token is ${var.forest_token}"
+  }
+}
+"#;
+    let intent = org.terraform_release_with_root("tf-error", root).await;
+    let (status, error) = org.wait_terminal(intent).await;
+    assert_eq!(status, "FAILED", "{error:?}");
+    let logs = org.logs_containing(intent, "token is ***").await;
+    assert!(!logs.contains(VALUE), "release logs leak the value");
+    assert!(!out_file.exists());
+    assert!(org.states().await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -809,7 +845,7 @@ async fn a_legacy_name_with_a_matching_policy_can_supply_a_terraform_input() {
     let (status, error) = org.wait_terminal(intent).await;
     assert_eq!(status, "SUCCEEDED", "{error:?}");
     assert_eq!(std::fs::read_to_string(out_file).unwrap(), "sample");
-    let logs = org.logs_containing(intent, "token is ***").await;
+    let logs = org.logs_containing(intent, "Apply complete!").await;
     assert!(!logs.contains("sample"));
 }
 
@@ -909,7 +945,7 @@ async fn a_key_selector_hands_terraform_one_field_of_a_json_secret_and_masks_it(
 
     let intent = org.terraform_release("tf-key").await;
     let (status, error) = org.wait_terminal(intent).await;
-    let logs = org.logs_containing(intent, "token is ***").await;
+    let logs = org.logs_containing(intent, "Apply complete!").await;
     assert_eq!(status, "SUCCEEDED", "{error:?}\n{logs}");
 
     assert_eq!(std::fs::read_to_string(&out_file).unwrap(), selected);

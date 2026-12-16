@@ -194,6 +194,12 @@ Forage shows OpenTofu's own plan text for proposed and saved Terraform plans,
 with a summary above it. Long plans fold or link to the full Forest log. The
 old `forest_pr_plan_excerpt` setting no longer controls visibility.
 
+After v0.3.25, Forest uses OpenTofu's `-concise` for plan and apply on OpenTofu
+1.7 and newer. OpenTofu 1.10 and newer omit per-resource refresh, read, and
+apply progress from PR excerpts and release logs, while still showing the
+plan diff, warnings, errors, and summaries. OpenTofu also omits provisioner
+output in concise mode. HashiCorp Terraform output is unchanged.
+
 Forest masks exact matches for injected secrets, including private inputs
 and provider credentials, plus common base64, JSON-escaped and URL-encoded
 forms, before it stores or streams the text. OpenTofu still hides values

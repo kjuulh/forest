@@ -2058,6 +2058,7 @@ pub fn report_stale_lock_check(
 struct RunEnv {
     backend: Vec<(&'static str, String)>,
     engine: Option<OpenTofu>,
+    concise: tokio::sync::OnceCell<bool>,
     scratch: Option<std::path::PathBuf>,
     modules: Option<String>,
 }
@@ -3575,29 +3576,79 @@ async fn logged_command(
     tokio::process::Command,
     Option<crate::secret_refs::PrivateInputFile>,
 )> {
+    let (&operation, flags) = args
+        .split_first()
+        .expect("Terraform command requires a verb");
     let mut cmd = command(destination, path, tf_envs).await;
     let inputs =
-        crate::secret_refs::stage_phase_inputs(destination, path, args.first().copied(), proposed)
+        crate::secret_refs::stage_phase_inputs(destination, path, Some(operation), proposed)
             .await?;
-    if args.first() == Some(&"init") {
+    if operation == "init" {
         if let Some(engine) = &tf_envs.engine {
             logger.log_stdout(&format!("forest: verified engine {}", engine.identity()));
         }
         crate::secret_refs::set_module_fetch_env(&mut cmd);
     }
-    if let Some(inputs) = &inputs {
-        let (operation, flags) = args
-            .split_first()
-            .expect("private inputs require plan or apply");
-        cmd.arg(operation)
-            .arg("-var-file")
-            .arg(inputs.path())
-            .args(flags);
-    } else {
-        cmd.args(args);
+
+    cmd.arg(operation);
+    if matches!(operation, "plan" | "apply") && use_concise(&cmd, tf_envs).await {
+        cmd.arg("-concise");
     }
-    cmd.arg("-no-color");
+    if let Some(inputs) = &inputs {
+        cmd.arg("-var-file").arg(inputs.path());
+    }
+    cmd.args(flags).arg("-no-color");
     Ok((cmd, inputs))
+}
+
+async fn use_concise(cmd: &tokio::process::Command, env: &RunEnv) -> bool {
+    let cmd = cmd.as_std();
+    let program = std::path::Path::new(cmd.get_program());
+    let path = cmd
+        .get_envs()
+        .find_map(|(key, value)| (key == "PATH").then_some(value).flatten());
+    let probe = || supports_concise(cmd.get_program(), cmd.get_current_dir(), path);
+
+    // Relative program paths or PATH entries can select a different engine per root.
+    if program.is_absolute()
+        || (program.components().count() == 1
+            && path.is_none_or(|path| std::env::split_paths(path).all(|p| p.is_absolute())))
+    {
+        *env.concise.get_or_init(probe).await
+    } else {
+        probe().await
+    }
+}
+
+async fn supports_concise(
+    program: &std::ffi::OsStr,
+    dir: Option<&std::path::Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> bool {
+    // Terraform rejects this flag. Match the real command's executable lookup
+    // without passing backend or provider credentials to the version check.
+    let mut command = tokio::process::Command::new(program);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    command
+        .env_clear()
+        .envs(path.map(|path| ("PATH", path)))
+        .env("CHECKPOINT_DISABLE", "1")
+        .arg("version")
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await
+    else {
+        return false;
+    };
+    output.status.success()
+        && std::str::from_utf8(&output.stdout)
+            .ok()
+            .and_then(|report| report.lines().next()?.strip_prefix("OpenTofu v"))
+            .and_then(|version| semver::Version::parse(version).ok())
+            .is_some_and(|version| version >= semver::Version::new(1, 7, 0))
 }
 
 fn http_backend_protocol(cmd: &mut tokio::process::Command) {
@@ -5015,10 +5066,8 @@ output "ok" { value = 1 }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[tokio::test]
-    async fn a_mirrored_engine_plans_applies_and_checks_drift_with_the_approved_lock() {
+    async fn mirrored_tofu() -> (tempfile::TempDir, Destination, RunEnv, String) {
         use sha2::{Digest, Sha256};
-        let _exe = TERRAFORM_EXE_LOCK.lock().await;
         let mirror = tempfile::tempdir().unwrap();
         let tofu = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("tofu"))
@@ -5052,6 +5101,14 @@ output "ok" { value = 1 }
             engine,
             ..Default::default()
         };
+        (mirror, dest, env, version.to_owned())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn a_mirrored_engine_plans_applies_and_checks_drift_with_the_approved_lock() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        let (_mirror, dest, env, version) = mirrored_tofu().await;
         let logger = DestinationLogger::detached();
         let state = tempfile::tempdir().unwrap();
         let (root, dirs) = lay_out(state.path(), "approved");
@@ -5685,6 +5742,64 @@ output "o" {{
         let state = std::fs::read_to_string(state_dir.join("terraform.tfstate")).ok()?;
         let state: serde_json::Value = serde_json::from_str(&state).ok()?;
         state["outputs"]["o"]["value"].as_str().map(str::to_string)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_engine_paths_do_not_reuse_another_roots_capabilities() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = RunEnv::default();
+        for (banner, concise) in [("OpenTofu v1.13.11", true), ("Terraform v1.14.0", false)] {
+            let root = tempfile::tempdir()?;
+            let engine = root.path().join("engine");
+            std::fs::write(&engine, format!("#!/bin/sh\nprintf '%s\\n' '{banner}'\n"))?;
+            std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700))?;
+            let mut command = tokio::process::Command::new("./engine");
+            command.current_dir(root.path());
+            assert_eq!(use_concise(&command, &env).await, concise);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn opentofu_keeps_results_without_resource_progress() -> anyhow::Result<()> {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        let (_mirror, dest, env, _) = mirrored_tofu().await;
+        let logger = DestinationLogger::detached();
+        let state = tempfile::tempdir()?;
+        let (_root, dirs) = lay_out(state.path(), "approved");
+        let dir = &dirs[0];
+
+        std::fs::write(dir.join(LOCK_FILE), "# no providers\n")?;
+        init(&logger, &dest, dir, &env).await?;
+        let plan = ["plan", "-target=terraform_data.x", "-out", PLAN_FILE];
+        let (code, output) =
+            run_logged(&logger, &dest, dir, &env, &plan, Capture::Both, false).await?;
+        assert_eq!(code, 0);
+        assert!(output.contains("terraform_data.x will be created"));
+        assert!(output.contains("Plan: 1 to add, 0 to change, 0 to destroy."));
+        assert!(output.contains("Warning:"));
+
+        let apply = ["apply", PLAN_FILE];
+        let (code, output) =
+            run_logged(&logger, &dest, dir, &env, &apply, Capture::Both, false).await?;
+        assert_eq!(code, 0);
+        assert!(output.contains("Apply complete! Resources: 1 added, 0 changed, 0 destroyed."));
+        assert!(!output.contains("Creating..."));
+
+        let (code, output) =
+            run_command_status(&logger, &dest, dir, &env, &["plan", "-input=false"]).await?;
+        assert_eq!(code, 0);
+        assert!(output.contains("No changes."));
+        assert!(!output.contains("Refreshing state"));
+
+        let (code, output) =
+            run_logged(&logger, &dest, dir, &env, &apply, Capture::Both, false).await?;
+        assert_ne!(code, 0);
+        assert!(output.contains("Error: Saved plan is stale"));
+        Ok(())
     }
 
     #[tokio::test]

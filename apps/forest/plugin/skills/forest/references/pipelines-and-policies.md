@@ -33,6 +33,11 @@ releases keep per-destination order and the state lock. A newer preview of the
 same pull request on the same destination cancels the older one, queued or
 running, with `superseded by release <slug>, a newer preview of this pull request`.
 
+After v0.3.25, Forest passes `-concise` to OpenTofu plans and applies (OpenTofu
+1.7 and newer). OpenTofu 1.10 and newer omit per-resource progress from PR
+excerpts and release logs. Diffs, warnings, errors and summaries remain in
+Forest; preview errors are not posted to the PR.
+
 A failed proposed plan (server after v0.3.25) reports OpenTofu's own errors.
 The stage error reads `proposed Terraform plan failed; OpenTofu's errors are in
 the destination log` (or `init failed; …`), and `forest release show <slug>`
