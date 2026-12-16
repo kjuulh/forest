@@ -692,10 +692,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
 
-    # The 512 MiB object store needs room for tar headers and padding.
-    env:
-      FOREST_COMPILER_ARCHIVE_MIB: 528
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -716,65 +712,13 @@ jobs:
           git config --global url."ssh://git@github.com".insteadOf https://github.com && \
           mkdir -p -m 0600 ~/.ssh && ssh-keyscan github.com >> ~/.ssh/known_hosts
 
+      # Blacksmith keeps this builder's layers and cache mounts, including
+      # Forest's compiler cache, on a disk shared by every build of the same
+      # Dockerfile, pull requests included.
       - name: Set up Docker Buildx
-        id: buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Choose Forest compiler cache generation
-        id: forest_cache
-        if: matrix.app == 'forest' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
-        run: |
-          prefix=forest-sccache-debian13-rust1.100-amd64-v2-
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Forest compiler objects
-        id: forest_cache_restore
-        if: steps.forest_cache.outputs.key != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/cache/restore@v5
+        uses: useblacksmith/setup-docker-builder@v2
         with:
-          path: ${{ runner.temp }}/forest-compiler-cache/sccache.tar
-          key: ${{ steps.forest_cache.outputs.key }}
-          restore-keys: |
-            ${{ steps.forest_cache.outputs.prefix }}
-            forest-sccache-debian13-rust1.100-amd64-v1-
-
-      - name: Restore Forest release workspace objects
-        id: workspace_cache
-        if: matrix.app == 'forest'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: ./apps/forest/ci/workspace-cache
-        with:
-          profile: release
-
-      # Seed the ephemeral builder in a separate solve so archive changes
-      # cannot invalidate the normal BuildKit dependency layer.
-      - name: Seed the Forest builder's local compiler cache
-        if: >-
-          steps.forest_cache_restore.outputs.cache-matched-key != '' ||
-          (steps.forest_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          steps.workspace_cache.outputs.key != '' || steps.workspace_cache.outputs.restored == 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          BUILDER: ${{ steps.buildx.outputs.name }}
-          SCCACHE_PRIME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.forest_cache_restore.outputs.cache-hit != 'true' && '1' || '0' }}
-          WORKSPACE_DIR: ${{ steps.workspace_cache.outputs.directory }}
-          WORKSPACE_PRIME: ${{ steps.workspace_cache.outputs.key != '' && '1' || '0' }}
-        run: |
-          archive_dir="$RUNNER_TEMP/forest-compiler-cache"
-          workspace_dir="${WORKSPACE_DIR:-$RUNNER_TEMP/forest-release-objects}"
-          mkdir -p "$archive_dir" "$workspace_dir"
-          docker buildx build --builder "$BUILDER" --target sccache-import \
-            --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --build-arg "SCCACHE_PRIME=$SCCACHE_PRIME" \
-            --build-arg "SCCACHE_WORKSPACE_PRIME=$WORKSPACE_PRIME" \
-            --build-context forest-sccache-archive="$archive_dir" \
-            --build-context forest-workspace-sccache-archive="$workspace_dir" \
-            --output type=cacheonly apps/forest
+          cache-key: ${{ matrix.context }}/Dockerfile
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
@@ -802,9 +746,8 @@ jobs:
 
       - name: Build and push Docker image
         id: image
-        uses: docker/build-push-action@v7
+        uses: useblacksmith/build-push-action@v2
         with:
-          builder: ${{ steps.buildx.outputs.name }}
           context: ${{ matrix.context }}
           file: ${{ matrix.context }}/Dockerfile
           # App-local Dockerfiles consume only their declared sibling sources.
@@ -818,11 +761,9 @@ jobs:
           build-args: |
             GIT_SHA=${{ env.SHORT_SHA }}
             BUILD_TIME=${{ env.BUILD_TIME }}
-            ${{ steps.forest_cache.outputs.key != '' && 'FOREST_SCCACHE=1' || '' }}
+            ${{ matrix.app == 'forest' && 'FOREST_SCCACHE=1' || '' }}
           ssh: |
             default=${{ env.SSH_AUTH_SOCK }}
-          cache-from: type=gha,scope=${{ matrix.app }}
-          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope={0},mode=max', matrix.app) || '' }}
 
       # A tag can move between push and promotion. Persist the producing step's
       # digest in this run so downstream failed-job retries can still read it.
@@ -846,70 +787,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
-
-      - name: Check Forest compiler archive budget
-        id: forest_cache_budget
-        if: steps.forest_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.forest_cache_restore.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if ! gh api "repos/$GITHUB_REPOSITORY" | jq -e '.private and .allow_forking == false' >/dev/null; then
-            echo "::notice::Compiler archives require a private repository with forking disabled"
-            exit 0
-          fi
-          # Blacksmith runners keep actions/cache entries in Blacksmith's own
-          # store, which GitHub's cache API cannot count. The weekly key and
-          # the export step's size cap bound what this job writes there.
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-
-      - name: Export bounded Forest compiler archives
-        id: forest_cache_export
-        if: steps.forest_cache_budget.outputs.ready == 'true' || steps.workspace_cache.outputs.key != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          BUILDER: ${{ steps.buildx.outputs.name }}
-          DEPS_READY: ${{ steps.forest_cache_budget.outputs.ready }}
-          WORKSPACE_DIR: ${{ steps.workspace_cache.outputs.directory }}
-          WORKSPACE_KEY: ${{ steps.workspace_cache.outputs.key }}
-        run: |
-          set -euo pipefail
-          export_dir=$(mktemp -d "$RUNNER_TEMP/forest-sccache-export.XXXXXX")
-          trap 'rm -rf "$export_dir"' EXIT
-          docker buildx build --builder "$BUILDER" --target sccache-export \
-            --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --output "type=local,dest=$export_dir" apps/forest
-          archive="$export_dir/sccache.tar"
-          if [[ "$DEPS_READY" == true && -f "$archive" && "$(stat -c %s "$archive")" -le "$((FOREST_COMPILER_ARCHIVE_MIB * 1024 * 1024))" ]]; then
-            mkdir -p "$RUNNER_TEMP/forest-compiler-cache"
-            mv "$archive" "$RUNNER_TEMP/forest-compiler-cache/sccache.tar"
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ -n "$WORKSPACE_KEY" && -f "$export_dir/workspace.tar" ]]; then
-            mv "$export_dir/workspace.tar" "$WORKSPACE_DIR/sccache.tar"
-            echo "workspace_ready=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Save main's Forest compiler archive
-        if: steps.forest_cache_export.outputs.ready == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/forest-compiler-cache/sccache.tar
-          key: ${{ steps.forest_cache.outputs.key }}
-
-      - name: Publish Forest release workspace objects
-        if: steps.forest_cache_export.outputs.workspace_ready == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: ./apps/forest/ci/workspace-cache
-        with:
-          profile: release
-          save-key: ${{ steps.workspace_cache.outputs.key }}
 
   build-ok:
     name: build ok
