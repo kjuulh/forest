@@ -170,8 +170,20 @@ jobs:
           SUPERSESSION: ${{ steps.supersession.outcome }}
           FOREST_SUPERSEDED: ${{ steps.supersession.outputs.forest }}
           FORAGE_SUPERSEDED: ${{ steps.supersession.outputs.forage }}
+          RELEASE_PR: >-
+            ${{ startsWith(github.head_ref, 'release-please--')
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && github.event.pull_request.user.login == 'bark-understory-github-integration[bot]' }}
         run: |
           set -euo pipefail
+
+          # The release PR only bumps versions; main tests the code it releases.
+          if [ "${RELEASE_PR:-}" = true ]; then
+            printf '%s\n' forest=false forage=false terraform_provider=false any=false \
+              'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            echo "building: nothing (release PR)"
+            exit 0
+          fi
 
           if [ "$FILTER" != "success" ]; then
             echo "::notice::path filter reached no verdict (outcome=$FILTER) — building every app"

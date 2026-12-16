@@ -15,9 +15,26 @@ on:
   release:
     types: [published]
   pull_request:
+    # Crates the CLI does not depend on (cargo tree -p forest); a new crate
+    # builds the CLI until it is listed here.
     paths:
       - ".github/workflows/release.yml"
       - "apps/forest/**"
+      - "!apps/forest/crates/forest-build-core/**"
+      - "!apps/forest/crates/forest-domain/**"
+      - "!apps/forest/crates/forest-ecs-task/**"
+      - "!apps/forest/crates/forest-features/**"
+      - "!apps/forest/crates/forest-grpc-mapping/**"
+      - "!apps/forest/crates/forest-infrastructure/**"
+      - "!apps/forest/crates/forest-lifecycle/**"
+      - "!apps/forest/crates/forest-persistence/**"
+      - "!apps/forest/crates/forest-pipeline/**"
+      - "!apps/forest/crates/forest-plan-summary/**"
+      - "!apps/forest/crates/forest-runner/**"
+      - "!apps/forest/crates/forest-server/**"
+      - "!apps/forest/examples/**"
+      # Every workspace member's manifest is loaded by a CLI build.
+      - "apps/forest/**/Cargo.toml"
   workflow_dispatch:
 
 permissions:

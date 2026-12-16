@@ -15,6 +15,28 @@
           "path": "apps/forest/crates/forest/Cargo.toml",
           "jsonpath": "$.package.version"
         }
+      ],
+      "exclude-paths": [
+        ".github",
+        "apps/forage",
+        "apps/terraform-provider-forest",
+        "apps/forest/examples",
+        "deployment",
+        "design",
+        "docs",
+        "scripts",
+        "apps/forest/crates/forest-build-core",
+        "apps/forest/crates/forest-domain",
+        "apps/forest/crates/forest-ecs-task",
+        "apps/forest/crates/forest-features",
+        "apps/forest/crates/forest-grpc-mapping",
+        "apps/forest/crates/forest-infrastructure",
+        "apps/forest/crates/forest-lifecycle",
+        "apps/forest/crates/forest-persistence",
+        "apps/forest/crates/forest-pipeline",
+        "apps/forest/crates/forest-plan-summary",
+        "apps/forest/crates/forest-runner",
+        "apps/forest/crates/forest-server"
       ]
     }
   }
