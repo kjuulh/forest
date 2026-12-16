@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.3.25](https://github.com/understory-io/forest/compare/v0.3.24...v0.3.25) (2026-12-16)
+
+
+### Features
+
+* **deploy:** reserve bootstrap and native routes on one worker ([#532](https://github.com/understory-io/forest/issues/532)) ([f7ed43e](https://github.com/understory-io/forest/commit/f7ed43ef236f41a256fb3cd8fa042030b44f81e0))
+* execute a verified HubSpot PR plan against a disposable snapshot ([#527](https://github.com/understory-io/forest/issues/527)) ([b560884](https://github.com/understory-io/forest/commit/b560884b4684355f8c235fa57a09a83036ca6240))
+* fence HubSpot PR preview snapshots and worker summaries ([#523](https://github.com/understory-io/forest/issues/523)) ([901e4b0](https://github.com/understory-io/forest/commit/901e4b0ad803a7a6bc0ee696f6d060c8b59b1c7b))
+* **forage:** follow the merged HubSpot release on the original PR check and comment ([#540](https://github.com/understory-io/forest/issues/540)) ([c46ac6d](https://github.com/understory-io/forest/commit/c46ac6db2d5ffe5b9d673175bdd9b1a880f717a7))
+* **forage:** lead PR previews with counts and fold OpenTofu changes and debug data ([#550](https://github.com/understory-io/forest/issues/550)) ([86fe9a4](https://github.com/understory-io/forest/commit/86fe9a4d0dd596d5c832212b12925be0cfbf4034))
+* **forage:** normalize signed GitHub PR observation hints ([#506](https://github.com/understory-io/forest/issues/506)) ([8f423ca](https://github.com/understory-io/forest/commit/8f423ca74bcb9aee7af1a28e964644dfced24124))
+* **forage:** preserve the PR head when resolving a confirmed GitHub merge ([#539](https://github.com/understory-io/forest/issues/539)) ([9f1183d](https://github.com/understory-io/forest/commit/9f1183de6c23a70762bafb4e3f753d7ed1998f0a))
+* **forage:** read pinned base and candidate PR manifests ([#494](https://github.com/understory-io/forest/issues/494)) ([9f5a31d](https://github.com/understory-io/forest/commit/9f5a31d761e9ff3f4bc4d13106201640914f1049))
+* **forest:** bind both bootstrap roots to separate manually approved saved plans ([#514](https://github.com/understory-io/forest/issues/514)) ([7f69e4f](https://github.com/understory-io/forest/commit/7f69e4ff168d4dae605068e8d2d6d3aeb1af1a3f))
+* **forest:** commit exact release artifact inputs to a digest ([#504](https://github.com/understory-io/forest/issues/504)) ([524bfd9](https://github.com/understory-io/forest/commit/524bfd9cee4c0844a0f4bfe91b1a36095d30fcae))
+* **forest:** fence AWS and IAM Core comparisons to fourteen reviewed plan roles ([#510](https://github.com/understory-io/forest/issues/510)) ([50b71f4](https://github.com/understory-io/forest/commit/50b71f458dd1e3979dc20750006d941bda946113))
+* **forest:** mount verified native mirrors before the production worker starts ([#508](https://github.com/understory-io/forest/issues/508)) ([87cddc3](https://github.com/understory-io/forest/commit/87cddc3fe15d495e57cbfb9aeff1383a75497d63))
+* **forest:** prepare five owner-fenced native parity routes ([#509](https://github.com/understory-io/forest/issues/509)) ([5943b4f](https://github.com/understory-io/forest/commit/5943b4f02535ffe8fcfc1cfcd3efdaff3f086c1d))
+* **forest:** record GitHub PR observations on the durable event feed ([#507](https://github.com/understory-io/forest/issues/507)) ([eeb7f4b](https://github.com/understory-io/forest/commit/eeb7f4b321a5d7703cad66516491634d2821536a))
+* **forest:** refresh GitHub Actions issuer keys off the request path ([#503](https://github.com/understory-io/forest/issues/503)) ([e89ef15](https://github.com/understory-io/forest/commit/e89ef159345ea0a303ae55fa4dcedbe9215ee5dd))
+* **forest:** retain redacted OpenTofu resource changes for PR previews ([#542](https://github.com/understory-io/forest/issues/542)) ([2f38159](https://github.com/understory-io/forest/commit/2f38159403123bf2c6c5fa178c2b756ccdc117d8))
+* **forest:** verify protected-push GitHub provenance identity ([#501](https://github.com/understory-io/forest/issues/501)) ([8fdf67f](https://github.com/understory-io/forest/commit/8fdf67fa3dadf87e172329e3caa370200a980214))
+* pin the HubSpot PR plan source to the reviewed merge candidate ([#521](https://github.com/understory-io/forest/issues/521)) ([c01c68a](https://github.com/understory-io/forest/commit/c01c68a8d8dd430cbe77887003ab85ba5c1e1909))
+* **preview:** admit one pinned HubSpot PR job ([#531](https://github.com/understory-io/forest/issues/531)) ([7f60105](https://github.com/understory-io/forest/commit/7f6010512d704151796c245988aa8d06e9b7f804))
+* **preview:** run HubSpot PR plans on a plan-only pipeline ([d7f3c8d](https://github.com/understory-io/forest/commit/d7f3c8de82930661831b99a25f72106af1970b8d))
+* publish validation-only PR previews from Forest events ([#511](https://github.com/understory-io/forest/issues/511)) ([4d95221](https://github.com/understory-io/forest/commit/4d95221007a7fe3ddcca41c88a18c6100ccda674))
+* **terraform:** keep the exact bytes of pinned native ZIP inputs ([#512](https://github.com/understory-io/forest/issues/512)) ([9f4cd5f](https://github.com/understory-io/forest/commit/9f4cd5fc9a6c141ee64c2642f616a661473593f5))
+* **terraform:** keep the six unmanaged Core dev objects out of parity ([#498](https://github.com/understory-io/forest/issues/498)) ([4d137d5](https://github.com/understory-io/forest/commit/4d137d52f5af633d235e68bfc4052ce26dd55d29))
+* **terraform:** reserve terminal Stripe previews on the combined worker ([#538](https://github.com/understory-io/forest/issues/538)) ([7be50b3](https://github.com/understory-io/forest/commit/7be50b3f9d4f6bcba7e55905b9b1296f8152c239))
+* **terraform:** validate prepared roots through a dedicated worker RPC ([#529](https://github.com/understory-io/forest/issues/529)) ([4c417a1](https://github.com/understory-io/forest/commit/4c417a13ca4a9d45166c241f7906606382225789))
+
+
+### Bug Fixes
+
+* **forest:** honor an empty backend override of a legacy workspace ([#517](https://github.com/understory-io/forest/issues/517)) ([fd5b876](https://github.com/understory-io/forest/commit/fd5b876eee4ea7b4d40db9e2cc0775a2ed3ebb8f))
+* **native:** validate targeted bootstrap checks as reported by OpenTofu ([#536](https://github.com/understory-io/forest/issues/536)) ([e753c5c](https://github.com/understory-io/forest/commit/e753c5cebd26f189054fefb3deecdcceb7387c10))
+* **policy:** evaluate releases with their recorded branch ([#543](https://github.com/understory-io/forest/issues/543)) ([973caa8](https://github.com/understory-io/forest/commit/973caa81a111462b0e848dfc9485182787f4be03))
+* **preview:** treat a started pipeline trigger as started ([#535](https://github.com/understory-io/forest/issues/535)) ([53b0e7f](https://github.com/understory-io/forest/commit/53b0e7f27630231319272561574709d41dea8158))
+* **releases:** commit project fields and preset resources together ([#497](https://github.com/understory-io/forest/issues/497)) ([74f9da3](https://github.com/understory-io/forest/commit/74f9da34dce2b9e03866758ef2a0a501cabdb802))
+* **releases:** exclude another project’s destinations before matching selectors ([#492](https://github.com/understory-io/forest/issues/492)) ([10dc3f0](https://github.com/understory-io/forest/commit/10dc3f0f0c65a348d7813d57b23d12821b06de16))
+* **secrets:** retain redacted store diagnostics in acceptance logs ([#526](https://github.com/understory-io/forest/issues/526)) ([d3814e1](https://github.com/understory-io/forest/commit/d3814e18a591edf4e70e887b779bf53da58b580c))
+* **terraform:** accept and read back state documents up to 16 MiB ([#513](https://github.com/understory-io/forest/issues/513)) ([f81d9b5](https://github.com/understory-io/forest/commit/f81d9b5c42f4958a3a99bfbf9f18d459f3f40b59))
+* **terraform:** bind reviewed operator seeds under the native preview lock ([#518](https://github.com/understory-io/forest/issues/518)) ([8dbb892](https://github.com/understory-io/forest/commit/8dbb8927ec557c890e57e65a9d81d0ae0f8d6bf0))
+* **terraform:** read seed ownership from the locked release destination ([#525](https://github.com/understory-io/forest/issues/525)) ([08897d4](https://github.com/understory-io/forest/commit/08897d4bb23d89608783a61bce1aa9ca95a4b4af))
+* **terraform:** recover only the exact terminal native preview lock ([#528](https://github.com/understory-io/forest/issues/528)) ([74b86cc](https://github.com/understory-io/forest/commit/74b86cc5c058be49ba396c8f3d92248e7b8d2d5f))
+* **terraform:** run approved plaintext parity checks on normal Linux workers ([#493](https://github.com/understory-io/forest/issues/493)) ([9c53c00](https://github.com/understory-io/forest/commit/9c53c0007d423cde491f8cbd7053a564c1b0022b))
+
 ## [0.3.24](https://github.com/understory-io/forest/compare/v0.3.23...v0.3.24) (2026-12-15)
 
 
