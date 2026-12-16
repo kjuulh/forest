@@ -262,3 +262,128 @@ async fn a_stale_plan_cannot_be_approved_but_can_be_rejected() -> anyhow::Result
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_replay_stage_by_stage_in_the_order_they_were_written() -> anyhow::Result<()> {
+    let (given, token, intent_id) = a_release_parked_on_plan_approval().await?;
+    let db = &given.fixture().db;
+    let (project_id, artifact_id, destination_id): (uuid::Uuid, uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as(
+            "SELECT ri.project_id, ri.artifact, d.id
+             FROM release_intents ri
+             JOIN projects p ON p.id = ri.project_id
+             JOIN destinations d ON d.organisation = p.organisation
+             WHERE ri.id = $1",
+        )
+        .bind(intent_id)
+        .fetch_one(db)
+        .await?;
+
+    let plan = uuid::Uuid::now_v7();
+    let deploy = uuid::Uuid::now_v7();
+    for (attempt, stage, minutes_ago) in [(plan, "plan-prod", 20), (deploy, "deploy-prod", 10)] {
+        sqlx::query(
+            "INSERT INTO release_states (
+                 release_id, release_intent_id, project_id, destination_id, artifact_id,
+                 status, stage_id, queued_at
+             ) VALUES ($1, $2, $3, $4, $5, 'SUCCEEDED', $6, now() - make_interval(mins => $7))",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(intent_id)
+        .bind(project_id)
+        .bind(destination_id)
+        .bind(artifact_id)
+        .bind(stage)
+        .bind(minutes_ago)
+        .execute(db)
+        .await?;
+        let blocks: [&[&str]; 2] = if stage == "plan-prod" {
+            [&["marker plan 0"], &["marker plan 1"]]
+        } else {
+            [
+                &[
+                    "marker apply 0",
+                    "Outputs:",
+                    "",
+                    "marker_key = \"marker-secret\"",
+                ],
+                &["marker_more = {", "  \"nested\" = \"marker-secret\"", "}"],
+            ]
+        };
+        for (sequence, lines) in blocks.into_iter().enumerate() {
+            let lines: Vec<_> = lines
+                .iter()
+                .map(|line| serde_json::json!({"channel": "stdout", "line": line, "timestamp": 1}))
+                .collect();
+            sqlx::query(
+                "INSERT INTO release_logs (
+                     release_attempt, release_intent_id, destination_id, log_lines, sequence, created
+                 ) VALUES ($1, $2, $3, $4, $5,
+                     now() - make_interval(mins => $6) + make_interval(secs => $5))",
+            )
+            .bind(attempt)
+            .bind(intent_id)
+            .bind(destination_id)
+            .bind(serde_json::Value::Array(lines))
+            .bind(sequence as i64)
+            .bind(minutes_ago - 1)
+            .execute(db)
+            .await?;
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO release_logs (
+             release_attempt, release_intent_id, destination_id, log_lines, sequence, created
+         ) VALUES ($1, $2, $3, $4, 2, now() - make_interval(mins => 5))",
+    )
+    .bind(plan)
+    .bind(intent_id)
+    .bind(destination_id)
+    .bind(serde_json::json!([{"channel": "stdout", "line": "marker plan flushed late", "timestamp": 1}]))
+    .execute(db)
+    .await?;
+
+    let mut stream = given
+        .fixture()
+        .releases()
+        .wait_release(authed_request(
+            &token,
+            WaitReleaseRequest {
+                release_intent_id: intent_id.to_string(),
+            },
+        ))
+        .await?
+        .into_inner();
+    let mut lines = Vec::new();
+    loop {
+        let event = next_event(&mut stream, std::time::Duration::from_secs(10))
+            .await
+            .expect("the replay marker within 10s")
+            .expect("the stream stays open for a parked release");
+        match event.event {
+            Some(Event::LogLine(line)) if line.line.contains("marker") => {
+                lines.push((line.stage_id.unwrap_or_default(), line.line))
+            }
+            Some(Event::ReplayComplete(_)) => break,
+            _ => {}
+        }
+    }
+
+    let expected = [
+        ("plan-prod", "marker plan 0"),
+        ("plan-prod", "marker plan 1"),
+        ("deploy-prod", "marker apply 0"),
+        ("deploy-prod", "marker_key = (value hidden)"),
+        ("deploy-prod", "marker_more = (value hidden)"),
+        ("plan-prod", "marker plan flushed late"),
+    ];
+    assert_eq!(
+        lines
+            .iter()
+            .map(|(stage, line)| (stage.as_str(), line.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    Ok(())
+}

@@ -34,11 +34,13 @@ fn stage_rows() {
             stage: &awaiting,
             actions: Some(&actions),
             proposed: false,
+            logs: None,
         }),
         html(StageRow {
             stage: &stage(StageKind::Deploy, RunStatus::Pending),
             actions: None,
             proposed: false,
+            logs: None,
         }),
         html(StageRow {
             stage: &Stage {
@@ -48,8 +50,33 @@ fn stage_rows() {
             },
             actions: None,
             proposed: false,
+            logs: None,
         }),
     ];
+    let applied = Stage {
+        id: "deploy-iam-core".into(),
+        anchor: "deploy-iam-core".into(),
+        started_at: Some("2026-12-16T12:18:06Z".into()),
+        completed_at: Some("2026-12-16T12:18:39Z".into()),
+        ..stage(StageKind::Deploy, RunStatus::Succeeded)
+    };
+    let with_log = html(StageRow {
+        stage: &applied,
+        actions: None,
+        proposed: false,
+        logs: Some("/api/logs"),
+    });
+    assert!(with_log.contains(
+        r#"<span data-stage-elapsed class="text-xs text-gray-500 tabular-nums">33s</span>"#
+    ));
+    assert!(with_log.contains(
+        r#"<release-logs id="stage-log-deploy-iam-core" url="/api/logs" stage="deploy-iam-core" open="false" result="true"></release-logs>"#
+    ));
+    assert!(
+        !out[1].contains("<release-logs"),
+        "a pending deploy has no log"
+    );
+    assert!(!out[0].contains("<release-logs"), "a plan shows its plan");
     assert!(out[0].contains(r#"<details data-plan-output class="px-4 pb-3" open>"#));
     assert!(
         out[0].contains("+ table &lt;new&gt;"),

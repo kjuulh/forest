@@ -1,93 +1,69 @@
 <svelte:options customElement="release-logs" />
 
 <script>
-  let { url = "" } = $props();
+  import { subscribe } from "./lib/log-stream.js";
+  import { createLog, groupsOf, hasOutput, label, result as resultOf } from "./lib/release-logs.js";
 
-  let destinations = $state({});
-  let activeTab = $state(null);
+  let { url = "", stage = "", open = false, result = true } = $props();
+
+  let log = createLog();
+  let revision = $state(0);
+  let activeKey = $state(null);
   let connected = $state(false);
   let done = $state(false);
   let autoScroll = $state(true);
   let showTimestamps = $state(true);
   let expanded = $state(false);
+  let shown = $state(false);
+  let pending = false;
 
   let logContainer = $state(null);
 
-  let destNames = $derived(Object.keys(destinations).sort());
-  let activeLines = $derived(activeTab && destinations[activeTab] ? destinations[activeTab] : []);
+  let groups = $derived.by(() => {
+    revision;
+    return [...groupsOf(log, stage)];
+  });
+  let active = $derived(groups.find((g) => g.key === activeKey) ?? groups[0] ?? null);
+  let activeLines = $derived.by(() => {
+    revision;
+    return active && (!stage || shown) ? [...active.lines] : [];
+  });
+  let summary = $derived.by(() => {
+    revision;
+    return stage && result !== false && result !== "false" ? resultOf(groups) : null;
+  });
+  let visible = $derived(!stage || shown);
 
-  function connect() {
-    if (!url) return;
-    const es = new EventSource(url);
-    connected = true;
-
-    es.addEventListener("log", (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        const dest = data.destination || "unknown";
-        if (!destinations[dest]) {
-          destinations[dest] = [];
-          if (!activeTab) activeTab = dest;
-        }
-        destinations[dest] = [
-          ...destinations[dest],
-          {
-            line: data.line,
-            timestamp: data.timestamp,
-            channel: data.channel || "stdout",
-          },
-        ];
-        if (autoScroll) {
-          requestAnimationFrame(() => {
-            if (logContainer) {
-              logContainer.scrollTop = logContainer.scrollHeight;
-            }
-          });
-        }
-      } catch (err) {
-        console.warn("[release-logs] bad log event:", err);
+  function refresh() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      revision += 1;
+      if (autoScroll && logContainer) {
+        requestAnimationFrame(() => {
+          if (logContainer) logContainer.scrollTop = logContainer.scrollHeight;
+        });
       }
     });
-
-    es.addEventListener("status", (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        const dest = data.destination || "unknown";
-        if (!destinations[dest]) {
-          destinations[dest] = [];
-          if (!activeTab) activeTab = dest;
-        }
-        destinations[dest] = [
-          ...destinations[dest],
-          {
-            line: `── ${data.status} ──`,
-            timestamp: "",
-            channel: "status",
-          },
-        ];
-      } catch {}
-    });
-
-    es.addEventListener("done", () => {
-      done = true;
-    });
-
-    es.addEventListener("error", () => {
-      connected = false;
-      es.close();
-    });
-
-    return () => {
-      es.close();
-      connected = false;
-    };
   }
 
   $effect(() => {
-    if (url) {
-      const cleanup = connect();
-      return cleanup;
-    }
+    shown = open !== false && open !== "false";
+  });
+
+  $effect(() => {
+    if (!url) return;
+    const { stream, close } = subscribe(url, () => {
+      connected = stream.connected;
+      done = stream.done;
+      refresh();
+    });
+    log = stream.log;
+    connected = stream.connected;
+    done = stream.done;
+    refresh();
+    return close;
   });
 
   function handleScroll() {
@@ -124,20 +100,10 @@
     return `${m}m${String(s).padStart(2, "0")}s`;
   }
 
-  let baseTimes = $derived.by(() => {
-    const bt = {};
-    for (const [dest, lines] of Object.entries(destinations)) {
-      for (const line of lines) {
-        if (line.timestamp) {
-          bt[dest] = parseTs(line.timestamp);
-          break;
-        }
-      }
-    }
-    return bt;
+  let activeBaseTime = $derived.by(() => {
+    const first = activeLines.find((entry) => entry.timestamp);
+    return first ? parseTs(first.timestamp) : null;
   });
-
-  let activeBaseTime = $derived(activeTab ? baseTimes[activeTab] ?? null : null);
 
   function formatWallClock(ts) {
     const ms = parseTs(ts);
@@ -151,8 +117,23 @@
   }
 </script>
 
+{#if stage}
+  {#if hasOutput(groups)}
+    <div class="stage-bar">
+      {#if summary}
+        <span class="stage-result">{summary}</span>
+      {:else if connected && !done}
+        <span class="logs-live"><span class="logs-dot"></span> Live</span>
+      {/if}
+      <button class="stage-toggle" aria-expanded={shown} onclick={() => (shown = !shown)}>
+        {shown ? "Hide log" : "Show log"}
+      </button>
+    </div>
+  {/if}
+{/if}
+{#if visible && !(stage && !hasOutput(groups))}
 <div class="logs-root" class:expanded>
-  {#if destNames.length === 0 && !done}
+  {#if groups.length === 0 && !done}
     <div class="logs-empty">
       {#if connected}
         <span class="logs-dot"></span> Waiting for logs…
@@ -160,19 +141,19 @@
         No logs available
       {/if}
     </div>
-  {:else if destNames.length === 0 && done}
+  {:else if groups.length === 0 && done}
     <div class="logs-empty">No logs recorded for this release.</div>
   {:else}
     <div class="logs-header">
       <div class="logs-tabs">
-        {#each destNames as dest}
+        {#each groups as g (g.key)}
           <button
             class="logs-tab"
-            class:active={activeTab === dest}
-            onclick={() => (activeTab = dest)}
+            class:active={active && active.key === g.key}
+            onclick={() => (activeKey = g.key)}
           >
-            {dest}
-            <span class="logs-count">{destinations[dest]?.length || 0}</span>
+            {label(g, groups)}
+            <span class="logs-count">{g.lines.length}</span>
           </button>
         {/each}
       </div>
@@ -226,8 +207,42 @@
     {/if}
   {/if}
 </div>
+{/if}
 
 <style>
+  .stage-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 0.75rem;
+    color: var(--color-gray-600, #4b5563);
+  }
+
+  .stage-result {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    color: var(--color-gray-800, #1f2937);
+    overflow-wrap: anywhere;
+  }
+
+  .stage-toggle {
+    margin-left: auto;
+    flex-shrink: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .stage-toggle:hover {
+    color: var(--color-gray-900, #111827);
+  }
+
+  .stage-bar + .logs-root {
+    margin-top: 0.5rem;
+  }
+
   .logs-root {
     position: relative;
     border: 1px solid var(--color-gray-200, #e5e7eb);

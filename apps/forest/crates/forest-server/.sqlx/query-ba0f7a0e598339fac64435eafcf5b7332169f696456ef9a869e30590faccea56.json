@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                SELECT\n                    id,\n                    release_attempt,\n                    release_intent_id,\n                    destination_id,\n                    log_lines,\n                    sequence,\n                    created\n                FROM release_logs\n                WHERE release_intent_id = $1\n                  AND destination_id = $2\n                  AND sequence > $3\n                ORDER BY sequence ASC\n            ",
+  "query": "\n                SELECT\n                    id,\n                    release_attempt,\n                    release_intent_id,\n                    destination_id,\n                    log_lines,\n                    sequence,\n                    created\n                FROM release_logs\n                WHERE release_intent_id = $1\n                  AND destination_id = $2\n                  AND NOT EXISTS (\n                      SELECT 1\n                      FROM unnest($3::uuid[], $4::bigint[]) AS seen(attempt, sequence)\n                      WHERE seen.attempt = release_logs.release_attempt\n                        AND release_logs.sequence <= seen.sequence\n                  )\n                ORDER BY created ASC, sequence ASC\n            ",
   "describe": {
     "columns": [
       {
@@ -85,7 +85,8 @@
       "Left": [
         "Uuid",
         "Uuid",
-        "Int8"
+        "UuidArray",
+        "Int8Array"
       ]
     },
     "nullable": [
@@ -98,5 +99,5 @@
       false
     ]
   },
-  "hash": "d5467660b353009705898acd88038c6ba7183f03eb226c51d0ac8de7e784ee14"
+  "hash": "ba0f7a0e598339fac64435eafcf5b7332169f696456ef9a869e30590faccea56"
 }

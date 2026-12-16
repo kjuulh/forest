@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                SELECT\n                    rs.release_id as release_id,\n                    rs.release_intent_id,\n                    rs.destination_id,\n                    rs.status,\n                    d.name as destination\n                FROM release_states rs\n                JOIN destinations d ON rs.destination_id = d.id\n                WHERE rs.release_intent_id = $1\n            ",
+  "query": "\n                SELECT\n                    rs.release_id as release_id,\n                    rs.release_intent_id,\n                    rs.destination_id,\n                    rs.status,\n                    rs.stage_id,\n                    rs.queued_at,\n                    d.name as destination\n                FROM release_states rs\n                JOIN destinations d ON rs.destination_id = d.id\n                WHERE rs.release_intent_id = $1\n            ",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,28 @@
       },
       {
         "ordinal": 4,
+        "name": "stage_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "release_states",
+            "name": "stage_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "queued_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "release_states",
+            "name": "queued_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "destination",
         "type_info": "Text",
         "origin": {
@@ -69,8 +91,10 @@
       false,
       false,
       false,
+      true,
+      false,
       false
     ]
   },
-  "hash": "66227c06501d9e1905de0c5ea52bc50531b3046abcc2edf0028f78dbcb8693dd"
+  "hash": "37f68f9abd02fc5de8bda4ebcebc92d9ed8e04a30ea58e1d44acd845ff122c5c"
 }

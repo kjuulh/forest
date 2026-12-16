@@ -90,6 +90,7 @@ pub struct Stage {
     pub status: RunStatus,
     pub duration_seconds: Option<i64>,
     pub started_at: Option<String>,
+    pub completed_at: Option<String>,
     pub error_message: Option<String>,
     pub plan_output: Option<String>,
 }
@@ -130,6 +131,47 @@ impl Stage {
             Some(_) => None,
             None => self.error_message.as_deref(),
         }
+    }
+
+    pub fn ran(&self) -> bool {
+        self.kind == StageKind::Deploy
+            && match self.status {
+                RunStatus::Running
+                | RunStatus::Succeeded
+                | RunStatus::Failed
+                | RunStatus::TimedOut => true,
+                RunStatus::Cancelled => self.started_at.is_some(),
+                _ => false,
+            }
+    }
+
+    pub fn log_result(&self) -> &'static str {
+        match self.status {
+            RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled => "false",
+            _ => "true",
+        }
+    }
+
+    pub fn log_open(&self) -> &'static str {
+        match self.status {
+            RunStatus::Running | RunStatus::Failed | RunStatus::TimedOut => "true",
+            _ => "false",
+        }
+    }
+
+    pub fn elapsed(&self) -> Option<String> {
+        if self.kind != StageKind::Deploy {
+            return None;
+        }
+        let at =
+            |value: &Option<String>| chrono::DateTime::parse_from_rfc3339(value.as_deref()?).ok();
+        let seconds = (at(&self.completed_at)? - at(&self.started_at)?).num_seconds();
+        Some(match seconds {
+            i64::MIN..0 => return None,
+            0..60 => format!("{seconds}s"),
+            60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+            _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+        })
     }
 
     pub fn shows_environment(&self) -> bool {
@@ -311,7 +353,53 @@ mod tests {
             ..stage(StageKind::Wait, RunStatus::Pending)
         };
         assert_eq!(zero.label(false).as_deref(), Some("Wait"));
-        assert_eq!(stage(StageKind::Other, RunStatus::Running).label(false), None);
+        assert_eq!(
+            stage(StageKind::Other, RunStatus::Running).label(false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_deploy_that_ran_shows_how_long_it_took_and_its_log() {
+        let deploy = |status, started: &str, completed: &str| Stage {
+            started_at: Some(started.into()),
+            completed_at: Some(completed.into()).filter(|c: &String| !c.is_empty()),
+            ..stage(StageKind::Deploy, status)
+        };
+        let applied = deploy(
+            RunStatus::Succeeded,
+            "2026-12-16T12:18:06.271165640+00:00",
+            "2026-12-16T12:18:39.476994027+00:00",
+        );
+        assert_eq!(applied.elapsed().as_deref(), Some("33s"));
+        assert!(applied.ran());
+        assert_eq!(applied.log_open(), "false");
+        let long = deploy(
+            RunStatus::Failed,
+            "2026-12-16T12:00:00Z",
+            "2026-12-16T13:02:05Z",
+        );
+        assert_eq!(long.elapsed().as_deref(), Some("1h 02m"));
+        assert_eq!(long.log_open(), "true");
+        let minutes = deploy(
+            RunStatus::Succeeded,
+            "2026-12-16T12:00:00Z",
+            "2026-12-16T12:02:05Z",
+        );
+        assert_eq!(minutes.elapsed().as_deref(), Some("2m 05s"));
+        let running = deploy(RunStatus::Running, "2026-12-16T12:00:00Z", "");
+        assert_eq!(running.elapsed(), None);
+        assert!(running.ran());
+        assert!(!stage(StageKind::Deploy, RunStatus::Pending).ran());
+        assert!(!stage(StageKind::Deploy, RunStatus::Cancelled).ran());
+        assert_eq!(long.log_result(), "false");
+        assert_eq!(applied.log_result(), "true");
+        let plan = Stage {
+            kind: StageKind::Plan,
+            ..applied
+        };
+        assert_eq!(plan.elapsed(), None);
+        assert!(!plan.ran());
     }
 
     #[test]

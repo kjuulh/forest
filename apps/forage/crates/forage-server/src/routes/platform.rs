@@ -1079,6 +1079,7 @@ async fn artifact_detail(
                 status,
                 duration_seconds: rs.duration_seconds,
                 started_at: rs.started_at.clone().filter(|v| !v.is_empty()),
+                completed_at: rs.completed_at.clone().filter(|v| !v.is_empty()),
                 error_message: rs.error_message.clone().filter(|v| !v.trim().is_empty()),
                 plan_output,
             });

@@ -68,11 +68,13 @@ Longer body">feat: ledger…</h1>
 <span class="text-sm text-gray-700">Deployed to</span>
 <span class="inline-flex px-2 py-0.5 text-xs font-medium rounded-full bg-yellow-100 text-yellow-800">staging</span>
 
+<span data-stage-elapsed class="text-xs text-gray-500 tabular-nums">30s</span>
 <span class="text-xs text-gray-400 tabular-nums"><time datetime="2026-03-07T12:00:30Z" class="">AGO</time></span>
 </div>
 
 
 
+<div class="px-4 pb-3"><release-logs id="stage-log-deploy-staging" url="/api/orgs/testorg/projects/my-api/releases/my-api-rel/logs" stage="deploy-staging" open="false" result="true"></release-logs></div>
 </div><div id="stage-soak" class="scroll-mt-4 target:bg-yellow-50">
 <div class="px-4 py-3 flex items-center gap-3 text-sm">
 <svg class="w-4 h-4 text-green-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
@@ -80,7 +82,9 @@ Longer body">feat: ledger…</h1>
 
 
 
+
 </div>
+
 
 
 
@@ -103,6 +107,7 @@ Longer body">feat: ledger…</h1>
 <button type="submit" class="text-xs px-3 py-1.5 rounded-md border border-red-300 text-red-600 hover:bg-red-50 transition-colors">Reject</button>
 </form>
 </div>
+
 
 </div>
 
@@ -137,6 +142,7 @@ Plan: 1 to add, 0 to change, 1 to destroy.
 </pre>
 </div>
 </details>
+
 </div>
 </div>
 <p class="text-xs text-gray-400 mt-2">2/3 stages complete</p>

@@ -23,6 +23,7 @@ pub mod preset_selection;
 pub mod projects;
 pub mod protected_terraform_state;
 pub mod provider_env;
+pub mod release_logs;
 pub mod release_pipelines;
 pub mod release_signals;
 pub mod releases;

@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::{collections::HashMap, fmt::Display};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -131,12 +131,18 @@ impl ReleaseLogsRegistry {
             .collect()
     }
 
-    pub async fn get_logs_after_sequence(
+    /// Each writer numbers its own blocks from zero, so `seen` holds the last sequence read per
+    /// attempt. Blocks come back in the order they were written.
+    pub async fn get_unseen_logs(
         &self,
         release_intent_id: Uuid,
         destination_id: Uuid,
-        after_sequence: i64,
+        seen: &HashMap<Uuid, i64>,
     ) -> anyhow::Result<Vec<LogBlock>> {
+        let (attempts, sequences): (Vec<Uuid>, Vec<i64>) = seen
+            .iter()
+            .map(|(attempt, sequence)| (*attempt, *sequence))
+            .unzip();
         let records = sqlx::query!(
             r#"
                 SELECT
@@ -150,16 +156,22 @@ impl ReleaseLogsRegistry {
                 FROM release_logs
                 WHERE release_intent_id = $1
                   AND destination_id = $2
-                  AND sequence > $3
-                ORDER BY sequence ASC
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM unnest($3::uuid[], $4::bigint[]) AS seen(attempt, sequence)
+                      WHERE seen.attempt = release_logs.release_attempt
+                        AND release_logs.sequence <= seen.sequence
+                  )
+                ORDER BY created ASC, sequence ASC
             "#,
             release_intent_id,
             destination_id,
-            after_sequence
+            &attempts,
+            &sequences
         )
         .fetch_all(&self.db)
         .await
-        .context("get logs after sequence")?;
+        .context("get unseen logs")?;
 
         records
             .into_iter()

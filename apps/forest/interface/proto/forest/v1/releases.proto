@@ -94,6 +94,8 @@ message PipelineStageUpdate {
 message ReleaseStatusUpdate {
   string destination = 1;
   string status = 2;
+  // The pipeline stage this run of the destination belongs to. Unset for a release without stages.
+  optional string stage_id = 3;
 }
 
 message ReleaseLogLine {
@@ -101,6 +103,8 @@ message ReleaseLogLine {
   string line = 2;
   string timestamp = 3;
   LogChannel channel = 4;
+  // The pipeline stage whose run wrote the line. Unset for a release without stages.
+  optional string stage_id = 5;
 }
 
 enum LogChannel {

@@ -28,6 +28,22 @@ The legacy `GetReleaseIntentStates` RPC, its organisation-wide 50-attempt
 limit and its project-wide history semantics have not changed. Neither method
 runs or approves a release.
 
+## Release logs by stage
+
+After v0.3.25, each `WaitRelease` log line and destination status carries the
+`stage_id` of the pipeline stage whose run produced it. It is unset for a
+release without stages. Lines replay in the order they were written, one stage
+run after another; earlier servers interleaved the plan and apply of one
+destination and could skip apply lines while following a running release.
+The stage is derived when reading, so it is also set for releases recorded
+before the change.
+
+Forage's release page shows a deploy stage that has run with its duration, the
+result line OpenTofu printed (`Apply complete! Resources: …`) and its own log.
+The **Logs** section has one tab per stage, and per destination where a stage
+deploys to several. `forest release show` ignores the field and prints the
+same lines, now in written order.
+
 ## Proposed releases in Forage
 
 After v0.3.24, Forage displays a **Proposed** badge in the release graph and

@@ -181,6 +181,7 @@ mod tests {
             event: Some(Event::StatusUpdate(ReleaseStatusUpdate {
                 destination: name.into(),
                 status: status.into(),
+                ..Default::default()
             })),
         }
     }

@@ -9,6 +9,7 @@ expression: masked
 <span class="inline-flex px-2 py-0.5 text-xs font-medium rounded-full bg-pink-100 text-pink-800">prod</span>
 <form></form>
 
+
 </div>
 
 <div class="px-4 pb-3"><p class="text-xs text-red-600 break-words ">short reason</p></div>
@@ -42,6 +43,7 @@ Plan: 1 to add, 0 to change, 1 to destroy.
 </pre>
 </div>
 </details>
+
 </div>
 <div id="stage-plan-prod" class="scroll-mt-4 target:bg-yellow-50">
 <div class="px-4 py-3 flex items-center gap-3 text-sm opacity-50">
@@ -50,7 +52,9 @@ Plan: 1 to add, 0 to change, 1 to destroy.
 <span class="inline-flex px-2 py-0.5 text-xs font-medium rounded-full bg-pink-100 text-pink-800">prod</span>
 
 
+
 </div>
+
 
 
 
@@ -61,8 +65,10 @@ Plan: 1 to add, 0 to change, 1 to destroy.
 <span class="text-sm text-yellow-700">Waiting 30s</span>
 
 
+
 <span class="text-xs text-gray-400 tabular-nums"><time datetime="2026-03-07T12:00:00Z" class="">AGO</time></span>
 </div>
+
 
 
 

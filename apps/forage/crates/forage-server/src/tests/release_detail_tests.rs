@@ -91,6 +91,7 @@ fn decision(username: &str, decision: &str, comment: Option<&str>) -> ApprovalDe
 fn behaviour() -> MockPlatformBehavior {
     let deploy = PipelineRunStageState {
         started_at: Some("2026-03-07T12:00:30Z".into()),
+        completed_at: Some("2026-03-07T12:01:00Z".into()),
         ..stage("deploy-staging", "deploy", "SUCCEEDED", Some("staging"))
     };
     let wait = PipelineRunStageState {

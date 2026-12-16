@@ -17,6 +17,7 @@ use tonic::Response;
 use uuid::Uuid;
 
 use forest_domain::{
+    release_logs,
     release_pipelines::{ApprovalStatus, PipelineStages, StageConfig, StageStates},
     terraform_output_values,
     triggers::AnnotationMatchData,
@@ -1263,7 +1264,11 @@ impl ReleaseService for ReleaseServer {
                 uuid::Uuid,
                 forest_models::ReleaseStatus,
             > = std::collections::HashMap::new();
-            let mut log_cursors: std::collections::HashMap<uuid::Uuid, i64> =
+            let mut log_cursors: std::collections::HashMap<
+                uuid::Uuid,
+                std::collections::HashMap<uuid::Uuid, i64>,
+            > = std::collections::HashMap::new();
+            let mut writer_stages: std::collections::HashMap<uuid::Uuid, Option<String>> =
                 std::collections::HashMap::new();
             let mut shown_logs: std::collections::HashMap<
                 uuid::Uuid,
@@ -1364,19 +1369,20 @@ impl ReleaseService for ReleaseServer {
                             let mut all_finalized = true;
                             for status_info in &status_infos {
                                 let status_changed = last_statuses
-                                    .get(&status_info.destination_id)
+                                    .get(&status_info.release_id)
                                     .map(|prev| *prev != status_info.status)
                                     .unwrap_or(true);
 
                                 if status_changed {
                                     last_statuses
-                                        .insert(status_info.destination_id, status_info.status);
+                                        .insert(status_info.release_id, status_info.status);
 
                                     let event = WaitReleaseEvent {
                                         event: Some(wait_release_event::Event::StatusUpdate(
                                             ReleaseStatusUpdate {
                                                 destination: status_info.destination.clone(),
                                                 status: status_info.status.to_string(),
+                                                stage_id: status_info.stage_id.clone(),
                                             },
                                         )),
                                     };
@@ -1386,25 +1392,45 @@ impl ReleaseService for ReleaseServer {
                                     }
                                 }
 
-                                let log_cursor =
-                                    *log_cursors.get(&status_info.destination_id).unwrap_or(&-1);
+                                if !status_info.status.is_finalized() {
+                                    all_finalized = false;
+                                }
+                            }
+
+                            let mut destinations = std::collections::HashSet::new();
+                            for status_info in &status_infos {
+                                if !destinations.insert(status_info.destination_id) {
+                                    continue;
+                                }
+                                let runs: Vec<release_logs::StageRun<'_>> = status_infos
+                                    .iter()
+                                    .filter(|run| run.destination_id == status_info.destination_id)
+                                    .map(|run| release_logs::StageRun {
+                                        stage_id: run.stage_id.as_deref(),
+                                        queued_at: run.queued_at,
+                                    })
+                                    .collect();
+                                let seen =
+                                    log_cursors.entry(status_info.destination_id).or_default();
 
                                 match logs_registry
-                                    .get_logs_after_sequence(
+                                    .get_unseen_logs(
                                         release_intent_id,
                                         status_info.destination_id,
-                                        log_cursor,
+                                        seen,
                                     )
                                     .await
                                 {
                                     Ok(log_blocks) => {
                                         for block in log_blocks {
-                                            if block.sequence > log_cursor {
-                                                log_cursors.insert(
-                                                    status_info.destination_id,
-                                                    block.sequence,
-                                                );
-                                            }
+                                            seen.insert(block.release_attempt, block.sequence);
+                                            let stage_id = writer_stages
+                                                .entry(block.release_attempt)
+                                                .or_insert_with(|| {
+                                                    release_logs::stage_of(&runs, block.created)
+                                                        .map(str::to_string)
+                                                })
+                                                .as_deref();
 
                                             let shown = shown_logs
                                                 .entry(block.release_attempt)
@@ -1442,6 +1468,7 @@ impl ReleaseService for ReleaseServer {
                                                                         .into()
                                                                 }
                                                             },
+                                                            stage_id: stage_id.map(str::to_string),
                                                         },
                                                     )),
                                                 };
@@ -1458,10 +1485,6 @@ impl ReleaseService for ReleaseServer {
                                             "error polling logs: {e:#}"
                                         );
                                     }
-                                }
-
-                                if !status_info.status.is_finalized() {
-                                    all_finalized = false;
                                 }
                             }
 

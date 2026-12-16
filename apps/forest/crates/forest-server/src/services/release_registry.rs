@@ -1275,6 +1275,8 @@ impl ReleaseRegistry {
                     rs.release_intent_id,
                     rs.destination_id,
                     rs.status,
+                    rs.stage_id,
+                    rs.queued_at,
                     d.name as destination
                 FROM release_states rs
                 JOIN destinations d ON rs.destination_id = d.id
@@ -1300,6 +1302,8 @@ impl ReleaseRegistry {
                     destination_id: record.destination_id,
                     destination: record.destination,
                     status,
+                    stage_id: record.stage_id,
+                    queued_at: record.queued_at,
                 })
             })
             .collect()
@@ -1845,6 +1849,8 @@ pub struct ReleaseStatusInfo {
     pub destination_id: Uuid,
     pub destination: String,
     pub status: ReleaseStatus,
+    pub stage_id: Option<String>,
+    pub queued_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct CreatedReleaseIntent {

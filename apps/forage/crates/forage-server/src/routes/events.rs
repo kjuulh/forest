@@ -256,6 +256,7 @@ async fn stream_release_logs(
                             "line": log.line,
                             "timestamp": log.timestamp,
                             "channel": channel,
+                            "stage_id": log.stage_id,
                         });
                         Some(Event::default().event("log").data(data.to_string()))
                     }
@@ -263,6 +264,7 @@ async fn stream_release_logs(
                         let data = serde_json::json!({
                             "destination": su.destination,
                             "status": su.status,
+                            "stage_id": su.stage_id,
                         });
                         Some(Event::default().event("status").data(data.to_string()))
                     }

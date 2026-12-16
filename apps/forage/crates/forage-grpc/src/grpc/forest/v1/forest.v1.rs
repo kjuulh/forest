@@ -2823,7 +2823,9 @@ pub struct ReleaseStatusUpdate {
     #[prost(string, tag="1")]
     pub destination: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
-    pub status: ::prost::alloc::string::String,
+    pub status: ::prost::alloc::string::String,    /// The pipeline stage this run of the destination belongs to. Unset for a release without stages.
+    #[prost(string, optional, tag="3")]
+    pub stage_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReleaseLogLine {
@@ -2835,6 +2837,9 @@ pub struct ReleaseLogLine {
     pub timestamp: ::prost::alloc::string::String,
     #[prost(enumeration="LogChannel", tag="4")]
     pub channel: i32,
+    /// The pipeline stage whose run wrote the line. Unset for a release without stages.
+    #[prost(string, optional, tag="5")]
+    pub stage_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetOrganisationsRequest {

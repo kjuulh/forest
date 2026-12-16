@@ -71,7 +71,7 @@ component PlanOutput(anchor: &str, output: &str, open: bool) {
   </div>
 </details>
 }
-component StageRow(stage: &Stage, proposed: bool, actions: Option<Html>) {
+component StageRow(stage: &Stage, proposed: bool, logs: Option<&str>, actions: Option<Html>) {
 <div id="stage-{stage.anchor}" class="scroll-mt-4 target:bg-yellow-50">
   <div class="px-4 py-3 flex items-center gap-3 text-sm{if stage.status == RunStatus::Pending { " opacity-50" } else { "" }}">
     <RunStatusIcon status={stage.status} />
@@ -80,6 +80,9 @@ component StageRow(stage: &Stage, proposed: bool, actions: Option<Html>) {
     }}
     {if stage.shows_environment() { <EnvBadge env={stage.environment} /> }}
     {if let Some(actions) = actions { {actions} }}
+    {if let Some(elapsed) = stage.elapsed() {
+      <span data-stage-elapsed class="text-xs text-gray-500 tabular-nums">{elapsed}</span>
+    }}
     {if let Some(at) = &stage.started_at {
       <span class="text-xs text-gray-400 tabular-nums"><Timeago value={at} /></span>
     }}
@@ -92,6 +95,9 @@ component StageRow(stage: &Stage, proposed: bool, actions: Option<Html>) {
   }}
   {if let Some(output) = &stage.plan_output {
     <PlanOutput anchor={stage.anchor} output={output} open={stage.awaiting_approval()} />
+  }}
+  {if let Some(url) = logs.filter(|_| stage.ran()) {
+    <div class="px-4 pb-3"><release-logs id="stage-log-{stage.anchor}" url={url} stage={stage.id} open={stage.log_open()} result={stage.log_result()}></release-logs></div>
   }}
 </div>
 }
