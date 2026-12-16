@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n                ri.id as release_intent_id,\n                ri.artifact as artifact_id,\n                p.project as project,\n                ri.created as created_at,\n                ri.stages,\n                ri.stage_states\n            FROM release_intents ri\n            JOIN projects p ON ri.project_id = p.id\n            WHERE p.organisation = $1\n              AND ($2::uuid IS NULL OR ri.project_id = $2)\n              AND (\n                  $3::bool\n                  OR EXISTS (\n                      SELECT 1 FROM release_states rs\n                      WHERE rs.release_intent_id = ri.id\n                        AND rs.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')\n                  )\n                  OR (\n                      ri.stage_states IS NOT NULL\n                      AND EXISTS (\n                          SELECT 1\n                          FROM jsonb_each(ri.stage_states) AS s(key, val)\n                          WHERE val->>'status' IN ('PENDING', 'ACTIVE')\n                      )\n                  )\n              )\n            ORDER BY ri.created DESC\n            LIMIT $4::bigint",
+  "query": "SELECT\n                ri.id as release_intent_id,\n                ri.artifact as artifact_id,\n                p.project as project,\n                ri.created as created_at,\n                ri.stages,\n                ri.stage_states\n            FROM release_intents ri\n            JOIN projects p ON ri.project_id = p.id\n            WHERE p.organisation = $1\n              AND ($2::uuid IS NULL OR ri.project_id = $2)\n              AND NOT EXISTS (\n                  SELECT 1 FROM release_states rs\n                  WHERE rs.release_intent_id = ri.id AND rs.mode = 'validate'\n              )\n              AND (\n                  $3::bool\n                  OR EXISTS (\n                      SELECT 1 FROM release_states rs\n                      WHERE rs.release_intent_id = ri.id\n                        AND rs.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')\n                  )\n                  OR (\n                      ri.stage_states IS NOT NULL\n                      AND EXISTS (\n                          SELECT 1\n                          FROM jsonb_each(ri.stage_states) AS s(key, val)\n                          WHERE val->>'status' IN ('PENDING', 'ACTIVE')\n                      )\n                  )\n              )\n            ORDER BY ri.created DESC\n            LIMIT $4::bigint",
   "describe": {
     "columns": [
       {
@@ -87,5 +87,5 @@
       true
     ]
   },
-  "hash": "bfc5cd2828f49c2ebe8d0a3ff7f35a5608d4e7bafeb1c3a368f198301480e447"
+  "hash": "8e5cfdb2469bbc1fb39ad1d5661068bce169e74935440ce95e6bb574694e1a3a"
 }

@@ -53,10 +53,10 @@ impl ReleaseEventType {
             Self::Requested => &[],
             Self::Assigned => &["QUEUED"],
             Self::Started => &["ASSIGNED"],
-            Self::Succeeded => &["RUNNING"],
-            Self::Failed => &["QUEUED", "ASSIGNED", "RUNNING"],
-            Self::Cancelled => &["QUEUED", "ASSIGNED", "RUNNING"],
-            Self::TimedOut => &["ASSIGNED", "RUNNING"],
+            Self::Succeeded => &["RUNNING", "VALIDATING"],
+            Self::Failed => &["QUEUED", "ASSIGNED", "RUNNING", "VALIDATING"],
+            Self::Cancelled => &["QUEUED", "ASSIGNED", "RUNNING", "VALIDATING"],
+            Self::TimedOut => &["ASSIGNED", "RUNNING", "VALIDATING"],
             Self::Superseded => &["QUEUED"],
             Self::Requeued => &["ASSIGNED", "RUNNING"],
         }
@@ -104,6 +104,7 @@ pub struct CreateReleaseParams {
     pub actor: Actor,
     pub force: bool,
     pub stage_id: Option<String>,
+    pub validation_only: bool,
 }
 
 #[derive(Clone)]
@@ -182,6 +183,19 @@ impl ReleaseEventStore {
         .await
         .context("insert release_states")?;
 
+        if params.validation_only {
+            sqlx::query(
+                "UPDATE release_states
+                 SET mode = 'validate', status = 'VALIDATING', runner_id = 'validation',
+                     last_heartbeat_at = now(), updated_at = now()
+                 WHERE release_id = $1",
+            )
+            .bind(release_id)
+            .execute(&mut **tx)
+            .await
+            .context("mark validation-only release")?;
+        }
+
         sqlx::query!(
             "INSERT INTO release_events (
                 release_id, event_type, payload, actor_id, actor_type
@@ -209,10 +223,11 @@ impl ReleaseEventStore {
             let _ = self.nats.publish(subject, payload.to_string().into()).await;
         }
 
-        if let Err(e) = self
-            .nats
-            .publish("forest.release.queued", release_id.to_string().into())
-            .await
+        if !params.validation_only
+            && let Err(e) = self
+                .nats
+                .publish("forest.release.queued", release_id.to_string().into())
+                .await
         {
             tracing::warn!("failed to publish release.queued to NATS: {e}");
         }
@@ -870,6 +885,7 @@ impl ReleaseEventStore {
                 JOIN destinations d ON d.id = rs.destination_id
                 WHERE d.organisation = $1
                   AND ($2::uuid IS NULL OR rs.project_id = $2)
+                  AND rs.mode = 'deploy'
                   AND rs.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')
             ),
             current_release AS (
@@ -879,6 +895,7 @@ impl ReleaseEventStore {
                 JOIN destinations d ON d.id = rs.destination_id
                 WHERE d.organisation = $1
                   AND ($2::uuid IS NULL OR rs.project_id = $2)
+                  AND rs.mode = 'deploy'
                   AND rs.status IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT')
                 ORDER BY rs.destination_id, rs.completed_at DESC NULLS LAST
             )
@@ -991,6 +1008,10 @@ impl ReleaseEventStore {
             JOIN projects p ON ri.project_id = p.id
             WHERE p.organisation = $1
               AND ($2::uuid IS NULL OR ri.project_id = $2)
+              AND NOT EXISTS (
+                  SELECT 1 FROM release_states rs
+                  WHERE rs.release_intent_id = ri.id AND rs.mode = 'validate'
+              )
               AND (
                   $3::bool
                   OR EXISTS (
@@ -1070,6 +1091,63 @@ impl ReleaseEventStore {
         Ok(results)
     }
 
+    pub async fn find_stuck_validations(
+        &self,
+        timeout_secs: i64,
+    ) -> anyhow::Result<Vec<StuckRelease>> {
+        let rows = sqlx::query_as::<_, StuckRelease>(
+            "SELECT release_id, release_intent_id, status, runner_id
+             FROM release_states
+             WHERE mode = 'validate' AND status = 'VALIDATING'
+               AND COALESCE(last_heartbeat_at, queued_at)
+                   < now() - make_interval(secs => $1::double precision)
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(timeout_secs as f64)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn timeout_validation_if_stale(
+        &self,
+        release_id: Uuid,
+        timeout_secs: i64,
+    ) -> anyhow::Result<bool> {
+        let mut scope = self.events.begin_transaction().await?;
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT release_id FROM release_states
+             WHERE release_id = $1 AND mode = 'validate' AND status = 'VALIDATING'
+               AND COALESCE(last_heartbeat_at, queued_at)
+                   < now() - make_interval(secs => $2::double precision)
+             FOR UPDATE",
+        )
+        .bind(release_id)
+        .bind(timeout_secs as f64)
+        .fetch_optional(&mut **scope.tx())
+        .await?;
+        if locked.is_none() {
+            scope.rollback().await?;
+            return Ok(false);
+        }
+        let post = self
+            .emit_event_in(
+                scope.tx(),
+                release_id,
+                ReleaseEventType::TimedOut,
+                EventPayload {
+                    error_message: Some("release timed out (was VALIDATING for too long)".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        capture(&mut scope, &[post.release_intent_id]).await?;
+        scope.commit().await?;
+        self.publish(post).await;
+        Ok(true)
+    }
+
     pub async fn find_stuck_releases(
         &self,
         assigned_timeout_secs: i64,
@@ -1095,6 +1173,17 @@ impl ReleaseEventStore {
         .await?;
 
         Ok(rows)
+    }
+
+    pub async fn heartbeat_validation(&self, release_id: &Uuid) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE release_states SET last_heartbeat_at = now(), updated_at = now()
+             WHERE release_id = $1 AND status = 'VALIDATING'",
+        )
+        .bind(release_id)
+        .execute(&self.db)
+        .await?;
+        Ok(())
     }
 
     pub async fn heartbeat_release(&self, release_id: &Uuid) -> anyhow::Result<()> {
@@ -1216,6 +1305,7 @@ pub struct PipelineRunRow {
     pub stage_states: Option<serde_json::Value>,
 }
 
+#[derive(sqlx::FromRow)]
 pub struct StuckRelease {
     pub release_id: Uuid,
     pub release_intent_id: Uuid,

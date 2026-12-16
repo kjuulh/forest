@@ -125,6 +125,7 @@ impl ServeCommand {
         state: &State,
         meter: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     ) -> anyhow::Result<()> {
+        state.set_in_process_disabled(self.disable_in_process);
         anyhow::ensure!(
             (1..=MAX_RUN_CAP_MINUTES).contains(&self.release_job_run_cap_minutes),
             "FOREST_RELEASE_JOB_RUN_CAP_MINUTES must be between 1 and {MAX_RUN_CAP_MINUTES}, \
@@ -170,6 +171,7 @@ impl ServeCommand {
             HANDOVER_GRACE,
             lifecycle,
         );
+        state.set_release_drain(drain.clone());
 
         tracing::info!(
             release_jobs = ?self.release_jobs,

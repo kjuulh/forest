@@ -116,6 +116,11 @@ pub struct ClaimGuard {
     inner: Arc<Inner>,
 }
 
+pub struct TrackedClaim {
+    _claim: ClaimGuard,
+    _token: tokio_util::task::task_tracker::TaskTrackerToken,
+}
+
 impl Drop for ClaimGuard {
     fn drop(&mut self) {
         self.inner.claims.send_modify(|held| *held -= 1);
@@ -304,6 +309,19 @@ impl ReleaseDrain {
         }
         self.accepting_work().map_err(Refusal::Closed)?;
         Ok(guard)
+    }
+
+    /// Admits and tracks work that runs outside the scheduler's spawn loop.
+    /// The tracker token keeps graceful drain waiting until the work finishes
+    /// or is cancelled; the claim keeps the worker busy for the platform.
+    pub async fn begin_tracked_claim(&self) -> Result<TrackedClaim, Refusal> {
+        let claim = self.begin_claim().await?;
+        let token = self.inner.tracker.token();
+        self.accepting_work().map_err(Refusal::Closed)?;
+        Ok(TrackedClaim {
+            _claim: claim,
+            _token: token,
+        })
     }
 
     /// Signals idle once nothing is held. Safe to call repeatedly: it retries

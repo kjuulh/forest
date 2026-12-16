@@ -18,7 +18,7 @@ use crate::{
     domains::release_intent_display::{CATEGORY, IntentKey, stream_id},
     observability::projection_freshness::{Mode, ProjectionRegistry},
     persistence::{
-        projections::release_intent_lookup::{compare, contains, list, read_detail},
+        projections::release_intent_lookup::{compare, contains, list, read_detail, refresh},
         repositories::release_intent_display_capture::capture,
     },
     queries::get_release_intent::Scope,
@@ -815,4 +815,94 @@ async fn a_sample_gone_stale_before_the_lock_leaves_the_active_pointer_where_it_
             .unwrap()
     );
     assert_eq!(generations(&pool).await, [(1, false), (2, true)]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_live_validation_projects_without_breaking_the_display_read_model(pool: PgPool) {
+    EventStore::new(pool.clone()).migrate().await.unwrap();
+    sqlx::query("INSERT INTO forest_release_projection_generation (generation, subscription_id) VALUES (1, 'validation-test')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let org_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO organisations (id, name) VALUES ($1, 'validation-projection')")
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let project_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (organisation, project) VALUES ('validation-projection', 'p') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let artifact_id = Uuid::new_v4();
+    let annotation_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO annotations (slug, artifact_id, metadata, source, context, project_id, ref)
+         VALUES ('validation-projection', $1, '{}', '{}', '{}', $2, '{}') RETURNING id",
+    )
+    .bind(artifact_id)
+    .bind(project_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let destination_id: Uuid = sqlx::query_scalar(
+        "WITH env AS (
+             INSERT INTO environments (organisation, name) VALUES ('validation-projection', 'prod') RETURNING id
+         )
+         INSERT INTO destinations (name, environment, organisation, type_organisation,
+             type_name, type_version, metadata, environment_id)
+         SELECT 'p', 'prod', 'validation-projection', 'forest', 'terraform', 1, '{}', id FROM env RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let intent_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO release_intents (artifact, annotation_id, project_id) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(artifact_id)
+    .bind(annotation_id)
+    .bind(project_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let release_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO release_states
+             (release_intent_id, project_id, destination_id, artifact_id, status, mode, runner_id, last_heartbeat_at)
+         VALUES ($1, $2, $3, $4, 'VALIDATING', 'validate', 'validation', now())
+         RETURNING release_id",
+    )
+    .bind(intent_id)
+    .bind(project_id)
+    .bind(destination_id)
+    .bind(artifact_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let key = IntentKey {
+        intent_id,
+        org_id,
+        project_id,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    refresh(1, &pool, &mut conn, [key]).await.unwrap();
+    drop(conn);
+    let projected_status: String = sqlx::query_scalar(
+        "SELECT status FROM forest_release_step WHERE generation = 1 AND intent_id = $1 AND release_id = $2",
+    )
+    .bind(intent_id)
+    .bind(release_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(projected_status, "RUNNING");
+    let active: bool = sqlx::query_scalar(
+        "SELECT active FROM forest_release_intent_summary WHERE generation = 1 AND intent_id = $1",
+    )
+    .bind(intent_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(active);
+    assert_eq!(compare(&pool, 1, key).await.unwrap(), Some(true));
 }

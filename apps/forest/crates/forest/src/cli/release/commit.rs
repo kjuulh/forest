@@ -43,6 +43,10 @@ pub struct CommitCommand {
     /// Use the project's release pipeline instead of deploying directly
     #[arg(long)]
     pub(crate) pipeline: bool,
+
+    /// Validate the artifact on the normal Terraform worker without state, plan or apply
+    #[arg(long = "validate-only", conflicts_with_all = ["force", "pipeline", "no_wait", "no_health"])]
+    pub(crate) validate_only: bool,
 }
 
 impl CommitCommand {
@@ -154,6 +158,32 @@ impl CommitCommand {
                 prompt_environment_select(state, &organisation).await?
             }
         };
+
+        if self.validate_only {
+            let environments = if environment.is_empty() {
+                Vec::new()
+            } else {
+                vec![environment]
+            };
+            let result = grpc
+                .validate_release(artifact_id, &destination, &environments)
+                .await
+                .context("validate release")?;
+            if !result.valid {
+                anyhow::bail!(
+                    "{}",
+                    result
+                        .error_message
+                        .unwrap_or_else(|| "terraform validation failed".into())
+                );
+            }
+            eprintln!(
+                "Validation passed: {} errors, {} warnings",
+                result.error_count, result.warning_count
+            );
+            eprintln!("release intent: {}", result.release_intent_id);
+            return Ok(());
+        }
 
         tracing::info!(artifact =% artifact_id, environment =% environment, "releasing");
 

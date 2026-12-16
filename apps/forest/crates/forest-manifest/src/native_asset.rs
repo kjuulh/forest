@@ -90,6 +90,11 @@ pub fn encode_zip(name: &str, bytes: &[u8]) -> Result<String, &'static str> {
     Ok(String::from_utf8(wire).expect("ASCII envelope"))
 }
 
+/// Whether a `.zip` input uses the opaque native envelope instead of plain text.
+pub fn is_encoded_zip(wire: &str) -> bool {
+    wire.starts_with(PREFIX)
+}
+
 /// The caller checks the returned bytes against the independent, raw SHA-256 pin.
 pub fn bytes<'a>(name: &str, wire: &'a str) -> Result<Cow<'a, [u8]>, &'static str> {
     if !name.ends_with(".zip") {

@@ -1938,6 +1938,38 @@ impl GrpcClient {
         })
     }
 
+    pub async fn validate_release(
+        &self,
+        artifact_id: Uuid,
+        destination: &[String],
+        environments: &[String],
+    ) -> anyhow::Result<ValidateReleaseResult> {
+        let mut client = self.release_client().await?;
+
+        let response = client
+            .validate_release(ValidateReleaseRequest {
+                artifact_id: artifact_id.to_string(),
+                destinations: destination.into(),
+                environments: environments.into(),
+            })
+            .await
+            .map_err(grpc_err)
+            .context("validate release (grpc)")?;
+
+        let response = response.into_inner();
+        Ok(ValidateReleaseResult {
+            release_intent_id: response
+                .release_intent_id
+                .parse()
+                .context("validation release_intent_id")?,
+            release_id: response.release_id,
+            valid: response.valid,
+            error_count: response.error_count,
+            warning_count: response.warning_count,
+            error_message: response.error_message,
+        })
+    }
+
     pub async fn wait_release(&self, release_intent_id: Uuid) -> anyhow::Result<WatchOutcome> {
         let outcome = self
             .watch_release(
@@ -3247,6 +3279,15 @@ impl GrpcClient {
 
 pub enum GetProjectsQuery {
     Organisation(OrganisationName),
+}
+
+pub struct ValidateReleaseResult {
+    pub release_intent_id: Uuid,
+    pub release_id: String,
+    pub valid: bool,
+    pub error_count: u32,
+    pub warning_count: u32,
+    pub error_message: Option<String>,
 }
 
 pub struct ReleaseResult {

@@ -295,6 +295,56 @@ impl ReleaseRegistry {
         routing: Routing,
         pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
     ) -> anyhow::Result<CreatedReleaseIntent> {
+        self.release_inner(
+            artifact_id,
+            destinations,
+            environments,
+            actor,
+            event_store,
+            force,
+            routing,
+            pipeline_registry,
+            false,
+        )
+        .await
+    }
+
+    pub async fn release_validation(
+        &self,
+        artifact_id: &ArtifactID,
+        destinations: Vec<String>,
+        environments: Vec<String>,
+        actor: &Actor,
+        event_store: &crate::services::release_event_store::ReleaseEventStore,
+        pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
+    ) -> anyhow::Result<CreatedReleaseIntent> {
+        self.release_inner(
+            artifact_id,
+            destinations,
+            environments,
+            actor,
+            event_store,
+            false,
+            Routing::Explicit(false),
+            pipeline_registry,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn release_inner(
+        &self,
+        artifact_id: &ArtifactID,
+        destinations: Vec<String>,
+        environments: Vec<String>,
+        actor: &Actor,
+        event_store: &crate::services::release_event_store::ReleaseEventStore,
+        force: bool,
+        routing: Routing,
+        pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
+        validation_only: bool,
+    ) -> anyhow::Result<CreatedReleaseIntent> {
         let (annotation_id, project_id) =
             native_route::releasable_annotation(&self.db, *artifact_id)
                 .await?
@@ -303,8 +353,19 @@ impl ReleaseRegistry {
                 ))?;
 
         let (organisation, project) = self.get_project_context(&project_id).await?;
+        if validation_only && (!matches!(routing, Routing::Explicit(false)) || force) {
+            return Err(
+                Refused("validation-only releases must be direct and cannot use force").into(),
+            );
+        }
 
         if self.routes.enrolled(project_id, &organisation, &project) {
+            if validation_only {
+                return Err(Refused(
+                    "validation-only releases are not supported for protected native routes",
+                )
+                .into());
+            }
             let route = self.routes.select(
                 project_id,
                 &environments,
@@ -370,6 +431,14 @@ impl ReleaseRegistry {
             .await?;
         self.reject_reserved(&organisation, &destination_recs)
             .await?;
+        if validation_only {
+            if destination_recs.len() != 1 {
+                return Err(Refused("validation requires exactly one destination").into());
+            }
+            if destination_recs[0].destination_type != forest_domain::native_route::TERRAFORM {
+                return Err(Refused("validation requires a forest/terraform@1 destination").into());
+            }
+        }
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
@@ -402,6 +471,45 @@ impl ReleaseRegistry {
         .fetch_one(&mut **scope.tx())
         .await
         .context("create release_intent")?;
+        let mut created_releases = Vec::new();
+        if validation_only {
+            let dest = destination_recs
+                .first()
+                .context("validation requires exactly one destination")?;
+            let release_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO release_states (
+                     release_id, release_intent_id, project_id, destination_id,
+                     artifact_id, status, mode, runner_id, last_heartbeat_at
+                 ) VALUES ($1, $2, $3, $4, $5, 'VALIDATING', 'validate', 'validation', now())",
+            )
+            .bind(release_id)
+            .bind(release_intent.id)
+            .bind(project_id)
+            .bind(dest.id)
+            .bind(*artifact_id)
+            .execute(&mut **scope.tx())
+            .await
+            .context("insert validation release_states")?;
+            sqlx::query(
+                "INSERT INTO release_events (
+                     release_id, event_type, payload, actor_id, actor_type
+                 ) VALUES ($1, 'release.requested', '{}', $2, $3)",
+            )
+            .bind(release_id)
+            .bind(actor_id)
+            .bind(actor_type)
+            .execute(&mut **scope.tx())
+            .await
+            .context("insert release.requested event")?;
+            created_releases.push(CreatedRelease {
+                release_id,
+                destination: dest.name.clone(),
+                environment: dest.environment.clone(),
+                destination_id: dest.id,
+            });
+        }
+
         crate::persistence::repositories::release_intent_display_capture::capture(
             &mut scope,
             &[release_intent.id],
@@ -409,32 +517,35 @@ impl ReleaseRegistry {
         .await?;
         scope.commit().await?;
 
-        let mut created_releases = Vec::new();
+        if !validation_only {
+            for dest in &destination_recs {
+                use crate::services::release_event_store::CreateReleaseParams;
 
-        for dest in &destination_recs {
-            use crate::services::release_event_store::CreateReleaseParams;
+                let release_id = event_store
+                    .create_release(CreateReleaseParams {
+                        release_intent_id: release_intent.id,
+                        project_id,
+                        destination_id: dest.id,
+                        artifact_id: *artifact_id,
+                        actor: actor.clone(),
+                        force,
+                        stage_id: None,
+                        validation_only: false,
+                    })
+                    .await
+                    .context(anyhow::anyhow!(
+                        "create release: {} to {}",
+                        artifact_id,
+                        dest.id
+                    ))?;
 
-            event_store
-                .create_release(CreateReleaseParams {
-                    release_intent_id: release_intent.id,
-                    project_id,
+                created_releases.push(CreatedRelease {
+                    release_id,
+                    destination: dest.name.clone(),
+                    environment: dest.environment.clone(),
                     destination_id: dest.id,
-                    artifact_id: *artifact_id,
-                    actor: actor.clone(),
-                    force,
-                    stage_id: None,
-                })
-                .await
-                .context(anyhow::anyhow!(
-                    "create release: {} to {}",
-                    artifact_id,
-                    dest.id
-                ))?;
-
-            created_releases.push(CreatedRelease {
-                destination: dest.name.clone(),
-                environment: dest.environment.clone(),
-            });
+                });
+            }
         }
 
         Ok(CreatedReleaseIntent {
@@ -687,15 +798,19 @@ impl ReleaseRegistry {
             },
             destination_selector::log_selection,
         )
-        .map_err(|error| match error {
-            DirectRouteError::MissingNamed(missing) => anyhow::anyhow!(
-                "no destination named {} in organisation {organisation}",
-                missing.join(", ")
-            ),
-            DirectRouteError::NoCandidates => anyhow::anyhow!(
-                "found no destinations in organisation {organisation} for requested environment"
-            ),
-            DirectRouteError::NoDeclaredMatch(message) => anyhow::anyhow!(message),
+        .map_err(|error| -> anyhow::Error {
+            match error {
+                DirectRouteError::MissingNamed(missing) => NotFound(format!(
+                    "no destination named {} in organisation {organisation}",
+                    missing.join(", ")
+                ))
+                .into(),
+                DirectRouteError::NoCandidates => NotFound(format!(
+                    "found no destinations in organisation {organisation} for requested environment"
+                ))
+                .into(),
+                DirectRouteError::NoDeclaredMatch(message) => NotFound(message).into(),
+            }
         })
     }
 
@@ -780,7 +895,7 @@ impl ReleaseRegistry {
         for dest in &destination_recs {
             use crate::services::release_event_store::CreateReleaseParams;
 
-            event_store
+            let release_id = event_store
                 .create_failed_release(
                     CreateReleaseParams {
                         release_intent_id: release_intent.id,
@@ -790,6 +905,7 @@ impl ReleaseRegistry {
                         actor: actor.clone(),
                         force: false,
                         stage_id: None,
+                        validation_only: false,
                     },
                     error_message,
                 )
@@ -801,8 +917,10 @@ impl ReleaseRegistry {
                 ))?;
 
             created_releases.push(CreatedRelease {
+                release_id,
                 destination: dest.name.clone(),
                 environment: dest.environment.clone(),
+                destination_id: dest.id,
             });
         }
 
@@ -1511,8 +1629,10 @@ pub struct ActivatedStage {
 }
 
 pub struct CreatedRelease {
+    pub release_id: Uuid,
     pub destination: String,
     pub environment: String,
+    pub destination_id: Uuid,
 }
 
 pub struct ReleaseIntentSummary {

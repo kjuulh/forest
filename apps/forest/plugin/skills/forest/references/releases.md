@@ -24,6 +24,8 @@ Review `import_files` in the manifest: ordinary root files can contain historica
 
 For an independently authorized, staged operator artifact only, `annotate --annotation-only` takes one `--native-zip PATH=SHA256` per ZIP. Use the exact path relative to `.forest/deployment/`, including `ENV/^DESTINATION$/forest/terraform@1/`, and the lowercase raw digest. `GetArtifactFiles` returns `forest-native-zip-v1:` plus lowercase hex at that same path. Decode before checking the size and SHA-256 against the independently reproduced inventory. Never use the encoded digest as the approved pin.
 
+When `forest release --help` lists `--validate-only`, use `forest release <slug> --validate-only -d <destination>` for one `forest/terraform@1` destination. It validates synchronously in the handling server worker with the destination's pinned engine and normal provider/network settings, without destination credentials, a state backend, plan, apply or health wait. Older servers reject the new request before creating a release. The worker decodes a native ZIP envelope for staging but has no independent raw pin; verify the manifest and raw hashes before annotate.
+
 ## The model
 
 - **Environment**: a logical stage (`dev`, `prod`), organisation-wide. Inspect with `forest environment list -o <org>`.

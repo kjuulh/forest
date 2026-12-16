@@ -173,6 +173,17 @@ impl DestinationService {
         self.inner.intake(release, destination).await
     }
 
+    pub(crate) async fn validate(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<ValidationReport> {
+        tracing::debug!(id =% release.id, destination =% self.name(), "validating release");
+
+        self.inner.validate(logger, release, destination).await
+    }
+
     pub fn supports_plan(&self) -> bool {
         self.inner.supports_plan()
     }
@@ -249,6 +260,16 @@ pub trait DestinationEdge {
         Ok(None)
     }
 
+    #[allow(unused_variables)]
+    async fn validate(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<ValidationReport> {
+        anyhow::bail!("this destination cannot run validation")
+    }
+
     async fn intake(
         &self,
         _release: &ReleaseItem,
@@ -284,6 +305,13 @@ pub trait DestinationEdge {
     ) -> anyhow::Result<Option<usize>> {
         Ok(None)
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub error_count: u32,
+    pub warning_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

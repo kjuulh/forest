@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use anyhow::Context;
 use forest_grpc_interface::{PipelineStageUpdate, release_service_server::ReleaseService, *};
 
@@ -23,6 +25,8 @@ use forest_grpc_mapping::projects as projects_wire;
 
 use crate::{
     actor::Actor,
+    destination_services::DestinationServicesState,
+    destinations::logger::DestinationLogger,
     grpc::{artifacts::GrpcErrorExt, authorize},
     persistence::projections::release_intent_lookup::last_notice,
     queries::get_release_intent::committed_receipt,
@@ -32,16 +36,21 @@ use crate::{
     },
     services::{
         artifact_staging_registry::ArtifactStagingRegistryState,
+        destination_registry::DestinationRegistryState,
         event_bus::{EventBusState, EventPayload},
         notification_registry::{NotificationRegistryState, ReleaseContext as NotifReleaseContext},
         org_rules::OrgRuleSetRegistryState,
         policy::{PolicyRegistryState, PolicyType},
         release_author,
-        release_event_store::ReleaseEventStoreState,
+        release_event_store::{
+            EventPayload as ReleaseEventPayload, ReleaseEventStoreState, ReleaseEventType,
+        },
         release_logs_registry::{LogChannel, ReleaseLogsRegistryState},
         release_owner,
         release_pipeline::ReleasePipelineRegistryState,
-        release_registry::{self, ReleaseAnnotation, ReleaseDestination, ReleaseRegistryState},
+        release_registry::{
+            self, ReleaseAnnotation, ReleaseDestination, ReleaseItem, ReleaseRegistryState,
+        },
         users::UserServiceState,
     },
     state::State,
@@ -58,6 +67,49 @@ pub struct ReleaseFeatures {
 }
 
 impl ReleaseServer {
+    async fn check_release_branch_policy(
+        &self,
+        artifact_id: Uuid,
+        project_id: &Uuid,
+        destinations: &[String],
+        environments: &[String],
+        branch: Option<&str>,
+    ) -> Result<(), tonic::Status> {
+        let mut target_envs = environments.to_vec();
+        let destination_envs = self
+            .state
+            .policy_registry()
+            .environments_of_destinations(project_id, destinations)
+            .await
+            .context("resolve the environments of the requested destinations")
+            .to_internal_error()?;
+        for env in destination_envs {
+            if !target_envs.contains(&env) {
+                target_envs.push(env);
+            }
+        }
+
+        for env in &target_envs {
+            let evaluations = self
+                .state
+                .policy_registry()
+                .evaluate_for_environment(project_id, env, branch, None, Some(&artifact_id))
+                .await
+                .context("evaluate release policies")
+                .to_internal_error()?;
+
+            for eval in &evaluations {
+                if !eval.passed && eval.policy_type == PolicyType::BranchRestriction {
+                    return Err(tonic::Status::failed_precondition(format!(
+                        "blocked by policy '{}': {}",
+                        eval.policy_name, eval.reason
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn projection_receipt(&self, intent_id: Uuid, event: &mire::RecordedEvent) -> Option<String> {
         use crate::domains::release_intent_display::{DisplayNotice, stream_id};
         if event.stream_id != stream_id(intent_id) {
@@ -681,46 +733,14 @@ impl ReleaseService for ReleaseServer {
             .await
             .context("load the artifact project for release policies")
             .to_internal_error()?;
-        {
-            let mut target_envs = req.environments.clone();
-            let destination_envs = self
-                .state
-                .policy_registry()
-                .environments_of_destinations(&project_id, &req.destinations)
-                .await
-                .context("resolve the environments of the requested destinations")
-                .to_internal_error()?;
-            for env in destination_envs {
-                if !target_envs.contains(&env) {
-                    target_envs.push(env);
-                }
-            }
-
-            for env in &target_envs {
-                let evaluations = self
-                    .state
-                    .policy_registry()
-                    .evaluate_for_environment(
-                        &project_id,
-                        env,
-                        branch_for_policy.as_deref(),
-                        None,
-                        Some(&artifact_id),
-                    )
-                    .await
-                    .context("evaluate release policies")
-                    .to_internal_error()?;
-
-                for eval in &evaluations {
-                    if !eval.passed && eval.policy_type == PolicyType::BranchRestriction {
-                        return Err(tonic::Status::failed_precondition(format!(
-                            "blocked by policy '{}': {}",
-                            eval.policy_name, eval.reason
-                        )));
-                    }
-                }
-            }
-        }
+        self.check_release_branch_policy(
+            artifact_id,
+            &project_id,
+            &req.destinations,
+            &req.environments,
+            branch_for_policy.as_deref(),
+        )
+        .await?;
 
         let created = self
             .state
@@ -795,6 +815,229 @@ impl ReleaseService for ReleaseServer {
             intents,
             projection_receipt,
         }))
+    }
+
+    async fn validate_release(
+        &self,
+        request: tonic::Request<ValidateReleaseRequest>,
+    ) -> std::result::Result<tonic::Response<ValidateReleaseResponse>, tonic::Status> {
+        tracing::debug!("validate release");
+        let actor = authorize::extract_actor(&request)?;
+        let req = request.into_inner();
+        let artifact_id: Uuid = req
+            .artifact_id
+            .parse()
+            .map_err(|_| tonic::Status::invalid_argument("invalid artifact id"))?;
+        authorize::require_artifact_release(&self.state.db, &actor, artifact_id).await?;
+
+        let annotation = self
+            .state
+            .release_registry()
+            .get_annotation_context(&artifact_id)
+            .await
+            .context("load the artifact annotation for validation policies")
+            .to_internal_error()?;
+        let project_id = self
+            .state
+            .release_registry()
+            .get_project_id_from_artifact(&artifact_id)
+            .await
+            .context("load the artifact project for validation policies")
+            .to_internal_error()?;
+        self.check_release_branch_policy(
+            artifact_id,
+            &project_id,
+            &req.destinations,
+            &req.environments,
+            annotation.reference.commit_branch.as_deref(),
+        )
+        .await?;
+        if self.state.in_process_disabled() {
+            return Err(tonic::Status::failed_precondition(
+                "validation requires in-process Terraform execution; --disable-in-process is set",
+            ));
+        }
+        let drain = self
+            .state
+            .release_drain()
+            .context("validation requires the serving release drain")
+            .to_internal_error()?;
+        let _validation_slot = self.state.try_acquire_validation_slot().ok_or_else(|| {
+            tonic::Status::resource_exhausted("validation capacity is exhausted; retry later")
+        })?;
+        let _tracked = drain
+            .begin_tracked_claim()
+            .await
+            .map_err(|refusal| tonic::Status::failed_precondition(refusal.to_string()))?;
+
+        let created = self
+            .state
+            .release_registry()
+            .release_validation(
+                &artifact_id,
+                req.destinations,
+                req.environments,
+                &actor,
+                &self.state.release_event_store(),
+                &self.state.release_pipeline_registry(),
+            )
+            .await
+            .context("prepare validation release")
+            .to_internal_error()?;
+        let release_intent_id = created.release_intent_id;
+        let project = created.project.clone();
+        let release = created
+            .releases
+            .into_iter()
+            .next()
+            .context("validation release was not created")
+            .to_internal_error()?;
+
+        let event_store = self.state.release_event_store();
+        let destination = match self
+            .state
+            .destination_registry()
+            .get(&release.destination_id)
+            .await
+        {
+            Ok(Some(destination)) => destination,
+            Ok(None) => {
+                return Err(tonic::Status::not_found(
+                    "validation destination disappeared",
+                ));
+            }
+            Err(error) => {
+                tracing::error!(
+                    release_id = %release.release_id,
+                    error = %error,
+                    "failed to load validation destination"
+                );
+                return Err(tonic::Status::internal("load validation destination"));
+            }
+        };
+        let services = self.state.destination_services();
+        let service = services.get_destination(
+            &destination.destination_type.organisation,
+            &destination.destination_type.name,
+            destination.destination_type.version,
+        );
+        let Some(service) = service else {
+            let message = "validation destination type is unavailable".to_string();
+            let _ = event_store
+                .emit_event(
+                    release.release_id,
+                    ReleaseEventType::Failed,
+                    ReleaseEventPayload {
+                        error_message: Some(message.clone()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await;
+            return Ok(Response::new(ValidateReleaseResponse {
+                release_intent_id: release_intent_id.to_string(),
+                release_id: release.release_id.to_string(),
+                valid: false,
+                error_count: 0,
+                warning_count: 0,
+                error_message: Some(message),
+            }));
+        };
+
+        let release_item = ReleaseItem {
+            id: release.release_id,
+            release_intent_id,
+            artifact: artifact_id,
+            project_id,
+            destination_id: release.destination_id,
+            status: "VALIDATING".into(),
+            project,
+        };
+        let logger =
+            DestinationLogger::new(release_item.clone(), self.state.release_logs_registry());
+        let result = drain
+            .run_release(run_validation_with_heartbeat(
+                service.validate(&logger, &release_item, &destination),
+                &event_store,
+                release.release_id,
+                std::time::Duration::from_secs(30),
+            ))
+            .await;
+
+        let response = match result {
+            Ok(report) if report.valid => {
+                event_store
+                    .emit_event(
+                        release.release_id,
+                        ReleaseEventType::Succeeded,
+                        ReleaseEventPayload::default(),
+                        None,
+                    )
+                    .await
+                    .context("complete validation release")
+                    .to_internal_error()?;
+                ValidateReleaseResponse {
+                    release_intent_id: release_intent_id.to_string(),
+                    release_id: release.release_id.to_string(),
+                    valid: true,
+                    error_count: report.error_count,
+                    warning_count: report.warning_count,
+                    error_message: None,
+                }
+            }
+            Ok(report) => {
+                let message = format!(
+                    "terraform validation failed: {} errors, {} warnings",
+                    report.error_count, report.warning_count
+                );
+                event_store
+                    .emit_event(
+                        release.release_id,
+                        ReleaseEventType::Failed,
+                        ReleaseEventPayload {
+                            error_message: Some(message.clone()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .context("fail validation release")
+                    .to_internal_error()?;
+                ValidateReleaseResponse {
+                    release_intent_id: release_intent_id.to_string(),
+                    release_id: release.release_id.to_string(),
+                    valid: false,
+                    error_count: report.error_count,
+                    warning_count: report.warning_count,
+                    error_message: Some(message),
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                event_store
+                    .emit_event(
+                        release.release_id,
+                        ReleaseEventType::Failed,
+                        ReleaseEventPayload {
+                            error_message: Some(message.clone()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .context("fail validation release")
+                    .to_internal_error()?;
+                ValidateReleaseResponse {
+                    release_intent_id: release_intent_id.to_string(),
+                    release_id: release.release_id.to_string(),
+                    valid: false,
+                    error_count: 0,
+                    warning_count: 0,
+                    error_message: Some(message),
+                }
+            }
+        };
+        Ok(Response::new(response))
     }
 
     type WaitReleaseStream = ReceiverStream<Result<WaitReleaseEvent, tonic::Status>>;
@@ -2274,6 +2517,28 @@ impl From<release_registry::Source> for grpc::Source {
     }
 }
 
+async fn run_validation_with_heartbeat<F>(
+    validation: F,
+    event_store: &crate::services::release_event_store::ReleaseEventStore,
+    release_id: Uuid,
+    every: std::time::Duration,
+) -> F::Output
+where
+    F: Future,
+{
+    tokio::pin!(validation);
+    let mut heartbeat = tokio::time::interval(every);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            result = &mut validation => return result,
+            _ = heartbeat.tick() => {
+                let _ = event_store.heartbeat_validation(&release_id).await;
+            }
+        }
+    }
+}
+
 impl From<release_registry::ArtifactContext> for grpc::ArtifactContext {
     fn from(value: release_registry::ArtifactContext) -> Self {
         Self {
@@ -2282,6 +2547,180 @@ impl From<release_registry::ArtifactContext> for grpc::ArtifactContext {
             web: value.web,
             pr: value.pr,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::PgPool;
+    use std::time::Duration;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn aborting_a_validation_stops_heartbeats_and_allows_reaping(pool: PgPool) {
+        let events = mire::EventStore::new(pool.clone());
+        events.migrate().await.unwrap();
+        sqlx::query("INSERT INTO organisations (id, name) VALUES ($1, 'validation-heartbeat')")
+            .bind(Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let project_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO projects (organisation, project) VALUES ('validation-heartbeat', 'p') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let artifact_id = Uuid::new_v4();
+        let annotation_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO annotations (slug, artifact_id, metadata, source, context, project_id, ref)
+             VALUES ('validation-heartbeat', $1, '{}', '{}', '{}', $2, '{}') RETURNING id",
+        )
+        .bind(artifact_id)
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let destination_id: Uuid = sqlx::query_scalar(
+            "WITH env AS (
+                 INSERT INTO environments (organisation, name) VALUES ('validation-heartbeat', 'prod') RETURNING id
+             )
+             INSERT INTO destinations (name, environment, organisation, type_organisation,
+                 type_name, type_version, metadata, environment_id)
+             SELECT 'p', 'prod', 'validation-heartbeat', 'forest', 'terraform', 1, '{}', id FROM env RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let intent_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO release_intents (artifact, annotation_id, project_id) VALUES ($1, $2, $3) RETURNING id",
+        )
+        .bind(artifact_id)
+        .bind(annotation_id)
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let release_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO release_states
+                 (release_intent_id, project_id, destination_id, artifact_id, status, mode, runner_id, last_heartbeat_at)
+             VALUES ($1, $2, $3, $4, 'VALIDATING', 'validate', 'validation',
+                     now() - interval '10 minutes')
+             RETURNING release_id",
+        )
+        .bind(intent_id)
+        .bind(project_id)
+        .bind(destination_id)
+        .bind(artifact_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+        let nats = async_nats::connect(nats_url).await.unwrap();
+        let store = crate::services::release_event_store::ReleaseEventStore {
+            db: pool.clone(),
+            nats,
+            events,
+        };
+
+        let task_store = store.clone();
+        let task = tokio::spawn(async move {
+            run_validation_with_heartbeat(
+                std::future::pending::<()>(),
+                &task_store,
+                release_id,
+                Duration::from_millis(10),
+            )
+            .await
+        });
+        let mut refreshed = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            refreshed = sqlx::query_scalar(
+                "SELECT last_heartbeat_at > now() - interval '1 minute'
+                 FROM release_states WHERE release_id = $1",
+            )
+            .bind(release_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if refreshed {
+                break;
+            }
+        }
+        assert!(refreshed, "heartbeat should refresh the validation row");
+        task.abort();
+        let _ = task.await;
+
+        sqlx::query(
+            "UPDATE release_states SET last_heartbeat_at = now() - interval '10 minutes'
+             WHERE release_id = $1",
+        )
+        .bind(release_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stuck = store.find_stuck_validations(60).await.unwrap();
+        assert!(
+            stuck.iter().any(|row| row.release_id == release_id),
+            "cancelled validation must stop heartbeating so it can be reaped"
+        );
+        assert!(
+            store
+                .timeout_validation_if_stale(release_id, 60)
+                .await
+                .unwrap()
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM release_states WHERE release_id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "TIMED_OUT");
+
+        let intents = store
+            .get_release_intent_states("validation-heartbeat", Some(&project_id), true)
+            .await
+            .unwrap();
+        assert!(
+            !intents
+                .iter()
+                .any(|(intent, _)| intent.release_intent_id == intent_id),
+            "validation-only intents must not enter the release timeline"
+        );
+        sqlx::query(
+            "UPDATE release_states
+             SET status = 'SUCCEEDED', completed_at = now() + interval '1 minute'
+             WHERE release_id = $1",
+        )
+        .bind(release_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let deploy_release: Uuid = sqlx::query_scalar(
+            "INSERT INTO release_states
+                 (release_intent_id, project_id, destination_id, artifact_id, status, mode, completed_at)
+             VALUES ($1, $2, $3, $4, 'SUCCEEDED', 'deploy', now())
+             RETURNING release_id",
+        )
+        .bind(intent_id)
+        .bind(project_id)
+        .bind(destination_id)
+        .bind(artifact_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let states = store
+            .get_destination_states("validation-heartbeat", None)
+            .await
+            .unwrap();
+        assert!(states.iter().any(|row| row.release_id == deploy_release));
+        assert!(
+            !states.iter().any(|row| row.release_id == release_id),
+            "validation must not replace the current deployment"
+        );
     }
 }
 

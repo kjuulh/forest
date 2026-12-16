@@ -2723,6 +2723,30 @@ pub struct ReleaseResponse {
     pub projection_receipt: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ValidateReleaseRequest {
+    #[prost(string, tag="1")]
+    pub artifact_id: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag="2")]
+    pub destinations: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag="3")]
+    pub environments: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ValidateReleaseResponse {
+    #[prost(string, tag="1")]
+    pub release_intent_id: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub release_id: ::prost::alloc::string::String,
+    #[prost(bool, tag="3")]
+    pub valid: bool,
+    #[prost(uint32, tag="4")]
+    pub error_count: u32,
+    #[prost(uint32, tag="5")]
+    pub warning_count: u32,
+    #[prost(string, optional, tag="6")]
+    pub error_message: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReleaseIntent {
     #[prost(string, tag="1")]
     pub release_intent_id: ::prost::alloc::string::String,

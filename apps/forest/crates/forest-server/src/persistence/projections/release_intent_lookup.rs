@@ -279,7 +279,7 @@ async fn read_source(
                 CASE WHEN octet_length(i.stage_states::text) <= $4 THEN i.stage_states END AS stage_states,
                 coalesce(octet_length(i.stages::text),0) + coalesce(octet_length(i.stage_states::text),0) > $4 AS detail_clipped,
                 EXISTS (SELECT FROM release_states rs WHERE rs.release_intent_id = i.id
-                    AND rs.status IN ('QUEUED','ASSIGNED','RUNNING')) OR
+                    AND rs.status IN ('QUEUED','ASSIGNED','RUNNING','VALIDATING')) OR
                 coalesce(jsonb_path_exists(i.stage_states, '$.* ? (@.status == \"PENDING\" || @.status == \"ACTIVE\")'), false) AS active
          FROM release_intents i
          JOIN projects p ON p.id = i.project_id AND p.id = $2
@@ -427,7 +427,7 @@ async fn version_already_seen(
 }
 
 async fn read_steps(conn: &mut PgConnection, key: IntentKey) -> sqlx::Result<Vec<StepFact>> {
-    sqlx::query_as(
+    let mut steps: Vec<StepFact> = sqlx::query_as(
         "SELECT r.release_id, r.stage_id, r.destination_id, r.status, r.queued_at,
                 r.assigned_at, r.started_at, r.completed_at, retry.count AS retry_count
          FROM (SELECT * FROM release_states WHERE release_intent_id = $1 AND project_id = $2 LIMIT $3) r
@@ -438,7 +438,14 @@ async fn read_steps(conn: &mut PgConnection, key: IntentKey) -> sqlx::Result<Vec
          ) retry",
     )
     .bind(key.intent_id).bind(key.project_id).bind(MAX_STEPS + 1)
-    .fetch_all(conn).await
+    .fetch_all(conn).await?;
+    // The projection's CHECK constraint uses the plan/deploy status set.
+    for step in &mut steps {
+        if step.status == "VALIDATING" {
+            step.status = "RUNNING".to_string();
+        }
+    }
+    Ok(steps)
 }
 
 fn stage_facts(source: &SourceIntent) -> anyhow::Result<Vec<StageFact>> {

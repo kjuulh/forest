@@ -105,7 +105,14 @@ impl ReleaseReaper {
                 self.assigned_timeout.as_secs() as i64,
                 self.running_timeout.as_secs() as i64,
             )
-            .await?;
+            .await?
+            .into_iter()
+            .chain(
+                self.release_event_store
+                    .find_stuck_validations(self.assigned_timeout.as_secs() as i64)
+                    .await?,
+            )
+            .collect::<Vec<_>>();
 
         for release in stuck {
             let msg = format!("release timed out (was {} for too long)", release.status);
@@ -115,24 +122,50 @@ impl ReleaseReaper {
                 "reaping stuck release"
             );
 
-            match self
-                .release_event_store
-                .emit_event(
-                    release.release_id,
-                    ReleaseEventType::TimedOut,
-                    EventPayload {
-                        error_message: Some(msg.clone()),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-            {
-                Ok(_) => self.notify_failed(release.release_id, &msg).await,
-                Err(e) => tracing::debug!(
-                    release_id = %release.release_id,
-                    "failed to reap release (likely already transitioned): {e}"
-                ),
+            let reaped = if release.status == "VALIDATING" {
+                match self
+                    .release_event_store
+                    .timeout_validation_if_stale(
+                        release.release_id,
+                        self.assigned_timeout.as_secs() as i64,
+                    )
+                    .await
+                {
+                    Ok(reaped) => reaped,
+                    Err(e) => {
+                        tracing::debug!(
+                            release_id = %release.release_id,
+                            "failed to reap validation (likely already transitioned): {e}"
+                        );
+                        false
+                    }
+                }
+            } else {
+                match self
+                    .release_event_store
+                    .emit_event(
+                        release.release_id,
+                        ReleaseEventType::TimedOut,
+                        EventPayload {
+                            error_message: Some(msg.clone()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::debug!(
+                            release_id = %release.release_id,
+                            "failed to reap release (likely already transitioned): {e}"
+                        );
+                        false
+                    }
+                }
+            };
+            if reaped && release.status != "VALIDATING" {
+                self.notify_failed(release.release_id, &msg).await;
             }
         }
 

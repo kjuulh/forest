@@ -51,6 +51,8 @@ async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
     Ok(async_nats::connect(url).await?)
 }
 
+const MAX_CONCURRENT_VALIDATIONS: usize = 2;
+
 #[derive(Clone)]
 pub struct State {
     pub db: PgPool,
@@ -65,6 +67,9 @@ pub struct State {
         Option<std::sync::Arc<forest_features::commands::write_terraform_state::ProtectedState>>,
     protected_state_gc:
         Option<std::sync::Arc<forest_features::commands::write_terraform_state::StateGc>>,
+    in_process_disabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release_drain: std::sync::Arc<std::sync::OnceLock<crate::release_drain::ReleaseDrain>>,
+    validation_slots: std::sync::Arc<tokio::sync::Semaphore>,
 
     pub config: Config,
 }
@@ -256,6 +261,28 @@ impl State {
             .cloned()
     }
 
+    pub(crate) fn set_in_process_disabled(&self, disabled: bool) {
+        self.in_process_disabled
+            .store(disabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn in_process_disabled(&self) -> bool {
+        self.in_process_disabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_release_drain(&self, drain: crate::release_drain::ReleaseDrain) {
+        let _ = self.release_drain.set(drain);
+    }
+
+    pub(crate) fn release_drain(&self) -> Option<crate::release_drain::ReleaseDrain> {
+        self.release_drain.get().cloned()
+    }
+
+    pub(crate) fn try_acquire_validation_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.validation_slots.clone().try_acquire_owned().ok()
+    }
+
     pub fn event_sinks(&self) -> crate::event_sinks::EventSinkStore {
         crate::event_sinks::EventSinkStore::new(
             self.db.clone(),
@@ -299,6 +326,11 @@ impl State {
             projections: Default::default(),
             protected_state: None,
             protected_state_gc: None,
+            in_process_disabled: Default::default(),
+            release_drain: Default::default(),
+            validation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_VALIDATIONS,
+            )),
             config,
         })
     }
@@ -344,6 +376,11 @@ impl State {
             projections: Default::default(),
             protected_state: None,
             protected_state_gc: None,
+            in_process_disabled: Default::default(),
+            release_drain: Default::default(),
+            validation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_VALIDATIONS,
+            )),
             config,
         })
     }

@@ -42,6 +42,21 @@ message ReleaseResponse {
   optional string projection_receipt = 2;
 }
 
+message ValidateReleaseRequest {
+  string artifact_id = 1;
+  repeated string destinations = 2;
+  repeated string environments = 3;
+}
+
+message ValidateReleaseResponse {
+  string release_intent_id = 1;
+  string release_id = 2;
+  bool valid = 3;
+  uint32 error_count = 4;
+  uint32 warning_count = 5;
+  optional string error_message = 6;
+}
+
 message ReleaseIntent {
   string release_intent_id = 1;
   string destination = 2;
@@ -375,6 +390,7 @@ message PlanDestinationOutput {
 service ReleaseService {
   rpc AnnotateRelease(AnnotateReleaseRequest) returns (AnnotateReleaseResponse);
   rpc Release(ReleaseRequest) returns (ReleaseResponse);
+  rpc ValidateRelease(ValidateReleaseRequest) returns (ValidateReleaseResponse);
   rpc ReportReleaseFailed(ReportReleaseFailedRequest) returns (ReportReleaseFailedResponse);
   rpc WaitRelease(WaitReleaseRequest) returns (stream WaitReleaseEvent);
 

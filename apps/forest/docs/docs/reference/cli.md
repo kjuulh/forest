@@ -250,6 +250,7 @@ artifact identity. This also applies to the `forest release` shorthand.
 | `--force` | Cancel queued releases, jump to front |
 | `--pipeline` | Use the project's release pipeline |
 | `--no-wait` | Don't stream progress |
+| `--validate-only` | Validate one `forest/terraform@1` destination synchronously in the handling server worker: backendless `tofu init` and `tofu validate` with the pinned engine and normal provider/network settings, no destination credentials, state, plan, apply or health wait. Refuses `--force`, `--pipeline`, `--no-wait` and `--no-health`; older servers reject the request before creating a release. |
 
 The existing `release release --pipeline` path still selects or prompts for an
 environment before dispatch. Pass `-e <env>` for noninteractive use; the pipeline

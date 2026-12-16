@@ -9411,7 +9411,30 @@ pub mod release_service_client {
                 .insert(GrpcMethod::new("forest.v1.ReleaseService", "Release"));
             self.inner.unary(req, path, codec).await
         }
-        ///
+        pub async fn validate_release(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ValidateReleaseRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ValidateReleaseResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/forest.v1.ReleaseService/ValidateRelease",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("forest.v1.ReleaseService", "ValidateRelease"));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn report_release_failed(
             &mut self,
             request: impl tonic::IntoRequest<super::ReportReleaseFailedRequest>,
@@ -9438,7 +9461,6 @@ pub mod release_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        ///
         pub async fn wait_release(
             &mut self,
             request: impl tonic::IntoRequest<super::WaitReleaseRequest>,
@@ -9837,7 +9859,13 @@ pub mod release_service_server {
             &self,
             request: tonic::Request<super::ReleaseRequest>,
         ) -> std::result::Result<tonic::Response<super::ReleaseResponse>, tonic::Status>;
-        ///
+        async fn validate_release(
+            &self,
+            request: tonic::Request<super::ValidateReleaseRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ValidateReleaseResponse>,
+            tonic::Status,
+        >;
         async fn report_release_failed(
             &self,
             request: tonic::Request<super::ReportReleaseFailedRequest>,
@@ -9851,7 +9879,6 @@ pub mod release_service_server {
             >
             + std::marker::Send
             + 'static;
-        ///
         async fn wait_release(
             &self,
             request: tonic::Request<super::WaitReleaseRequest>,
@@ -10111,6 +10138,52 @@ pub mod release_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ReleaseSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/forest.v1.ReleaseService/ValidateRelease" => {
+                    #[allow(non_camel_case_types)]
+                    struct ValidateReleaseSvc<T: ReleaseService>(pub Arc<T>);
+                    impl<
+                        T: ReleaseService,
+                    > tonic::server::UnaryService<super::ValidateReleaseRequest>
+                    for ValidateReleaseSvc<T> {
+                        type Response = super::ValidateReleaseResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ValidateReleaseRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ReleaseService>::validate_release(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ValidateReleaseSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

@@ -1,8 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::actor::Actor;
 use crate::domains::release_job::MAX_ATTEMPTS;
 use crate::release_drain::INTERRUPT_GRACE;
+use crate::services::release_event_store::CreateReleaseParams;
 
 #[test]
 fn the_default_run_cap_ends_before_the_state_credential() {
@@ -116,6 +118,161 @@ async fn stale_scheduler_refusal_cannot_fail_another_replicas_running_job() {
         .await
         .unwrap();
     assert_eq!(status(&jobs, release).await, "RUNNING");
+}
+
+async fn validation_release(jobs: &ReleaseJobs) -> (Uuid, Uuid) {
+    let db = &jobs.db;
+    let suffix = Uuid::now_v7().simple().to_string();
+    let org = format!("validation-{suffix}");
+    sqlx::query("INSERT INTO organisations (id, name) VALUES ($1, $2)")
+        .bind(Uuid::now_v7())
+        .bind(&org)
+        .execute(db)
+        .await
+        .unwrap();
+    let project: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (organisation, project) VALUES ($1, 'p') RETURNING id",
+    )
+    .bind(&org)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let artifact = Uuid::now_v7();
+    let annotation: Uuid = sqlx::query_scalar(
+        "INSERT INTO annotations (slug, artifact_id, metadata, source, context, project_id, ref)
+         VALUES ($1, $2, '{}', '{}', '{}', $3, '{}') RETURNING id",
+    )
+    .bind(&suffix)
+    .bind(artifact)
+    .bind(project)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let intent: Uuid = sqlx::query_scalar(
+        "INSERT INTO release_intents (artifact, annotation_id, project_id) VALUES ($1, $2, $3)
+         RETURNING id",
+    )
+    .bind(artifact)
+    .bind(annotation)
+    .bind(project)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let destination: Uuid = sqlx::query_scalar(
+        "WITH e AS (
+             INSERT INTO environments(organisation,name) VALUES($1,'dev') RETURNING id
+         )
+         INSERT INTO destinations(name,environment,organisation,type_organisation,type_name,type_version,metadata,environment_id)
+         SELECT $2,'dev',$1,'forest','terraform',1,'{}',id FROM e RETURNING id",
+    )
+    .bind(&org)
+    .bind(format!("validation-{suffix}"))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let release = jobs
+        .releases
+        .create_release(CreateReleaseParams {
+            release_intent_id: intent,
+            project_id: project,
+            destination_id: destination,
+            artifact_id: artifact,
+            actor: Actor::ServiceAccount {
+                service_account_id: Uuid::now_v7(),
+            },
+            force: false,
+            stage_id: None,
+            validation_only: true,
+        })
+        .await
+        .unwrap();
+    (release, intent)
+}
+
+#[tokio::test]
+async fn validation_releases_never_enter_the_plan_or_deploy_queue() {
+    let jobs = jobs().await;
+    let (validation, intent) = validation_release(&jobs).await;
+    let queued = queued_release(&jobs).await;
+
+    let state = jobs.releases.get_release_state(&validation).await.unwrap();
+    assert_eq!(state.status, "VALIDATING");
+    assert_eq!(state.mode, "validate");
+
+    let queued_rows = jobs.releases.pick_queued_releases(1000).await.unwrap();
+    assert!(queued_rows.iter().any(|row| row.release_id == queued));
+    assert!(
+        !queued_rows.iter().any(|row| row.release_id == validation),
+        "validation must never enter the plan/deploy queue"
+    );
+    assert!(
+        jobs.offer_and_claim(validation, JobKind::Plan, "embedded:test", "in-process")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    jobs.releases
+        .emit_event(
+            validation,
+            ReleaseEventType::Succeeded,
+            EventPayload::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&jobs, validation).await, "SUCCEEDED");
+    let intent_status: String =
+        sqlx::query_scalar("SELECT status FROM release_intents WHERE id = $1")
+            .bind(intent)
+            .fetch_one(&jobs.db)
+            .await
+            .unwrap();
+    assert_eq!(intent_status, "SUCCEEDED");
+}
+
+#[tokio::test]
+async fn a_validation_stops_reaping_while_heartbeating_and_reaps_when_stale() {
+    let jobs = jobs().await;
+    let (validation, _) = validation_release(&jobs).await;
+    sqlx::query(
+        "UPDATE release_states SET last_heartbeat_at = now() - interval '10 minutes'
+         WHERE release_id = $1",
+    )
+    .bind(validation)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+    jobs.releases
+        .heartbeat_validation(&validation)
+        .await
+        .unwrap();
+    let stuck = jobs.releases.find_stuck_validations(60).await.unwrap();
+    assert!(!stuck.iter().any(|row| row.release_id == validation));
+
+    sqlx::query(
+        "UPDATE release_states SET last_heartbeat_at = now() - interval '10 minutes'
+         WHERE release_id = $1",
+    )
+    .bind(validation)
+    .execute(&jobs.db)
+    .await
+    .unwrap();
+    let stuck = jobs.releases.find_stuck_validations(60).await.unwrap();
+    assert!(stuck.iter().any(|row| row.release_id == validation));
+    jobs.releases
+        .emit_event(
+            validation,
+            ReleaseEventType::TimedOut,
+            EventPayload {
+                error_message: Some("validation heartbeat stale".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&jobs, validation).await, "TIMED_OUT");
 }
 
 async fn status(jobs: &ReleaseJobs, release: Uuid) -> String {

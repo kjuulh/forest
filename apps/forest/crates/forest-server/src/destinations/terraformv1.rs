@@ -19,7 +19,7 @@ use notmad::{Component, ComponentInfo, MadError};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
 use tokio_util::sync::CancellationToken;
@@ -29,7 +29,7 @@ use tracing::Span;
 use crate::{
     State,
     destinations::{
-        DestinationEdge, DestinationIndex, DriftReport,
+        DestinationEdge, DestinationIndex, DriftReport, ValidationReport,
         logger::DestinationLogger,
         terraform_credentials::{self, CredentialKey, Rejection, Verified},
         terraform_locks::{
@@ -1812,6 +1812,26 @@ struct Staged {
     dirs: Vec<std::path::PathBuf>,
 }
 
+fn staged_bytes<'a>(
+    path: &std::path::Path,
+    content: &'a str,
+    decode_zip: bool,
+    require_zip_encoding: bool,
+) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
+    if decode_zip
+        && path.extension().is_some_and(|ext| ext == "zip")
+        && (require_zip_encoding || forest_manifest::native_asset::is_encoded_zip(content))
+    {
+        let name = path
+            .to_str()
+            .and_then(forest_manifest::native_asset::deployment_zip)
+            .context("invalid native ZIP path")?;
+        forest_manifest::native_asset::bytes(name, content).map_err(anyhow::Error::msg)
+    } else {
+        Ok(std::borrow::Cow::Borrowed(content.as_bytes()))
+    }
+}
+
 fn root_key(root: &std::path::Path, dir: &std::path::Path) -> String {
     dir.strip_prefix(root)
         .unwrap_or(dir)
@@ -1860,6 +1880,56 @@ const PLAN_FILE: &str = "forest.tfplan";
 const LOCK_FILE: &str = ".terraform.lock.hcl";
 
 impl TerraformV1Destination {
+    async fn validation_env(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<RunEnv> {
+        let engine = OpenTofu::select(
+            std::path::Path::new(CATALOG),
+            destination.metadata.get(PROFILE_KEY).map(String::as_str),
+            release.project_id,
+            &destination.environment,
+        )
+        .await?;
+        Ok(RunEnv {
+            engine,
+            ..Default::default()
+        })
+    }
+
+    async fn validate_roots(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<ValidationReport> {
+        let env = self.validation_env(release, destination).await?;
+        let staged = self.stage_for_validation(release, destination).await?;
+        let mut total = ValidationReport {
+            valid: true,
+            ..Default::default()
+        };
+        for dir in &staged.dirs {
+            let report = validate_root(destination, dir, &env)
+                .await
+                .with_context(|| {
+                    format!(
+                        "terraform validation failed for {}",
+                        root_key(&staged.root, dir)
+                    )
+                })?;
+            total.valid &= report.valid;
+            total.error_count += report.error_count;
+            total.warning_count += report.warning_count;
+        }
+        logger.log_stdout(&format!(
+            "forest: terraform validation completed: valid={}, {} errors, {} warnings",
+            total.valid, total.error_count, total.warning_count
+        ));
+        Ok(total)
+    }
+
     async fn backend_env(
         &self,
         release: &ReleaseItem,
@@ -1926,6 +1996,24 @@ impl TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Staged> {
+        self.stage_with_native_zip(release, destination, false)
+            .await
+    }
+
+    async fn stage_for_validation(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Staged> {
+        self.stage_with_native_zip(release, destination, true).await
+    }
+
+    async fn stage_with_native_zip(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+        decode_zip: bool,
+    ) -> anyhow::Result<Staged> {
         let temp = self.temp.create_emphemeral_temp().await?;
         let root: std::path::PathBuf = (*temp).clone();
         let (files, native) = self
@@ -1935,15 +2023,7 @@ impl TerraformV1Destination {
             .context("get files for release")?;
 
         for (path, content) in &files {
-            let bytes = if native && path.extension().is_some_and(|ext| ext == "zip") {
-                let name = path
-                    .to_str()
-                    .and_then(forest_manifest::native_asset::deployment_zip)
-                    .context("invalid native ZIP path")?;
-                forest_manifest::native_asset::bytes(name, content).map_err(anyhow::Error::msg)?
-            } else {
-                std::borrow::Cow::Borrowed(content.as_bytes())
-            };
+            let bytes = staged_bytes(path, content, native || decode_zip, native)?;
             let path = root.join(path);
             tracing::debug!("placing files in: {}", path.display());
 
@@ -3050,6 +3130,180 @@ async fn init(
     }
 }
 
+async fn validate_root(
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &RunEnv,
+) -> anyhow::Result<ValidationReport> {
+    let policy = if env.engine.is_some() {
+        LockFilePolicy::Require
+    } else {
+        lock_file_policy(destination)?
+    };
+    let committed = tokio::fs::try_exists(dir.join(LOCK_FILE))
+        .await
+        .unwrap_or(false);
+    if !committed && policy == LockFilePolicy::Require {
+        anyhow::bail!(
+            "this terraform root has no {LOCK_FILE}, and destination '{}' requires one \
+             ({LOCK_FILE_POLICY_KEY} = \"require\"): {LOCK_FILE_HOW_TO}",
+            destination.name
+        );
+    }
+    let init_args: &[&str] = if committed {
+        &[
+            "init",
+            "-backend=false",
+            "-input=false",
+            "-lockfile=readonly",
+        ]
+    } else {
+        &["init", "-backend=false", "-input=false"]
+    };
+    std::fs::create_dir_all(dir.join(".forest-validation-home"))
+        .context("create isolated validation home")?;
+    let (code, _) = run_validation_command(dir, env, init_args, false)
+        .await
+        .context("terraform init")?;
+    if code != 0 {
+        anyhow::bail!("terraform init failed (exit {code})");
+    }
+    let (code, output) = run_validation_command(dir, env, &["validate", "-json"], true)
+        .await
+        .context("terraform validate")?;
+    let report: serde_json::Value = serde_json::from_slice(&output)
+        .with_context(|| format!("terraform validate returned no JSON report (exit {code})"))?;
+    let valid = report
+        .get("valid")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let errors = report
+        .get("error_count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| u32::try_from(count).ok())
+        .unwrap_or(0);
+    let warnings = report
+        .get("warning_count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| u32::try_from(count).ok())
+        .unwrap_or(0);
+    Ok(ValidationReport {
+        valid: code == 0 && valid,
+        error_count: errors,
+        warning_count: warnings,
+    })
+}
+
+async fn validation_command(path: &std::path::Path, tf_envs: &RunEnv) -> tokio::process::Command {
+    let mut cmd = if let Some(profile) = &tf_envs.engine {
+        tokio::process::Command::new(profile.executable())
+    } else {
+        tokio::process::Command::new(resolve_terraform_exe())
+    };
+    cmd.env_clear().envs(inherited_env(std::env::vars()));
+    let home = path.join(".forest-validation-home");
+    cmd.current_dir(path)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("NO_COLOR", "1")
+        .env("TF_IN_AUTOMATION", "true")
+        .env("TF_INPUT", "false")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_CONFIG_FILE", "/dev/null")
+        .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("CHECKPOINT_DISABLE", "1")
+        .env("CI", "true");
+    configure_provider_installation(&mut cmd, path).await;
+    cmd
+}
+
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        kill_process_group(self.pgid);
+    }
+}
+
+fn kill_process_group(pgid: Option<i32>) {
+    if let Some(pgid) = pgid {
+        // The child leads its own process group; provider and module-fetch
+        // descendants stay in that group and must not outlive the validation.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+async fn run_validation_command(
+    path: &std::path::Path,
+    tf_envs: &RunEnv,
+    args: &[&str],
+    capture_stdout: bool,
+) -> anyhow::Result<(i32, Vec<u8>)> {
+    crate::release_drain::ensure_not_interrupted()?;
+    let mut cmd = validation_command(path, tf_envs).await;
+    cmd.args(args)
+        .arg("-no-color")
+        .stdin(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0);
+    let mut child = cmd.spawn().context("start terraform validation")?;
+    let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+    let _group = ProcessGroupGuard { pgid };
+    let work = async {
+        if capture_stdout {
+            let stdout = child
+                .stdout
+                .take()
+                .context("missing validation output pipe")?;
+            let (status, output) = tokio::try_join!(
+                async {
+                    Ok::<_, anyhow::Error>(
+                        crate::release_drain::wait_interruptible(&mut child).await?,
+                    )
+                },
+                read_bounded_output(stdout)
+            )?;
+            Ok::<_, anyhow::Error>((status.code().unwrap_or(-1), output))
+        } else {
+            let status = crate::release_drain::wait_interruptible(&mut child).await?;
+            Ok((status.code().unwrap_or(-1), Vec::new()))
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(300), work).await {
+        Ok(result) => result,
+        Err(_) => {
+            kill_process_group(pgid);
+            let _ = child.wait().await;
+            anyhow::bail!("terraform validation timed out");
+        }
+    }
+}
+
+async fn read_bounded_output(mut reader: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut output = Vec::new();
+    let mut limited = (&mut reader).take(LIMIT as u64 + 1);
+    limited.read_to_end(&mut output).await?;
+    anyhow::ensure!(
+        output.len() <= LIMIT,
+        "terraform validation output exceeded limit"
+    );
+    Ok(output)
+}
+
 async fn run_command(
     logger: &DestinationLogger,
     destination: &Destination,
@@ -3143,19 +3397,7 @@ async fn command(
         cmd.env(k, v);
     }
 
-    if let Some(cache) = plugin_cache_dir().await {
-        cmd.env("TF_PLUGIN_CACHE_DIR", cache);
-    }
-
-    let bundled = std::env::var_os("FOREST_TERRAFORM_BUNDLED_PROVIDERS")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_dir());
-    let mirror_url = std::env::var("FOREST_TERRAFORM_PROVIDER_MIRROR_URL").ok();
-    if let Some(config) = provider_installation(bundled.as_deref(), mirror_url.as_deref()) {
-        let cli_config = path.join(".terraformrc");
-        tokio::fs::write(&cli_config, config).await.ok();
-        cmd.env("TF_CLI_CONFIG_FILE", &cli_config);
-    }
+    configure_provider_installation(&mut cmd, path).await;
 
     cmd.envs(destination_aws_env(destination, std::env::vars()));
     if let Some(aws_config) = write_aws_profile(path, destination).await {
@@ -3176,6 +3418,25 @@ async fn command(
     }
 
     cmd
+}
+
+async fn configure_provider_installation(
+    cmd: &mut tokio::process::Command,
+    path: &std::path::Path,
+) {
+    if let Some(cache) = plugin_cache_dir().await {
+        cmd.env("TF_PLUGIN_CACHE_DIR", cache);
+    }
+
+    let bundled = std::env::var_os("FOREST_TERRAFORM_BUNDLED_PROVIDERS")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_dir());
+    let mirror_url = std::env::var("FOREST_TERRAFORM_PROVIDER_MIRROR_URL").ok();
+    if let Some(config) = provider_installation(bundled.as_deref(), mirror_url.as_deref()) {
+        let cli_config = path.join(".terraformrc");
+        tokio::fs::write(&cli_config, config).await.ok();
+        cmd.env("TF_CLI_CONFIG_FILE", &cli_config);
+    }
 }
 
 /// Providers shipped in the forest-server image. Forest's own provider is one,
@@ -3494,6 +3755,16 @@ impl DestinationEdge for TerraformV1Destination {
             tracing::warn!("could not discard the interrupted apply's plans: {e:#}");
         }
         Ok(Some(remaining))
+    }
+
+    async fn validate(
+        &self,
+        logger: &DestinationLogger,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<ValidationReport> {
+        refuse_preview_execution(destination)?;
+        self.validate_roots(logger, release, destination).await
     }
 
     async fn plan(
@@ -4188,6 +4459,69 @@ mod tests {
                 fields: vec![],
             },
         }
+    }
+
+    #[test]
+    fn validation_stage_decodes_pinned_zip_envelopes() {
+        let raw = b"PKopaque";
+        let wire =
+            forest_manifest::native_asset::encode_zip("asset.zip", raw).expect("encode asset");
+        let path = std::path::Path::new("shared/^shared$/forest/terraform@1/asset.zip");
+        assert_eq!(
+            staged_bytes(path, &wire, true, false).unwrap().as_ref(),
+            raw.as_slice()
+        );
+        assert_eq!(
+            staged_bytes(path, "raw text", true, false)
+                .unwrap()
+                .as_ref(),
+            b"raw text".as_slice()
+        );
+        assert!(staged_bytes(path, "raw text", true, true).is_err());
+        assert_eq!(
+            staged_bytes(path, "raw text", false, false)
+                .unwrap()
+                .as_ref(),
+            b"raw text".as_slice()
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn validation_only_runner_uses_the_normal_worker_without_state() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.tf");
+        std::fs::write(
+            &main,
+            r#"terraform { required_version = ">= 1.0" }
+output "ok" { value = 1 }
+"#,
+        )
+        .unwrap();
+        let destination = destination_with(&[("terraform_lock_file", "require")]);
+        let env = RunEnv::default();
+
+        let error = validate_root(&destination, dir.path(), &env)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("has no .terraform.lock.hcl"));
+
+        std::fs::write(dir.path().join(LOCK_FILE), "# no providers").unwrap();
+        let report = validate_root(&destination, dir.path(), &env).await.unwrap();
+        assert!(report.valid);
+        assert_eq!(report.error_count, 0);
+        assert!(!dir.path().join("terraform.tfstate").exists());
+
+        std::fs::write(
+            &main,
+            r#"output "bad" { value = missing.value }
+"#,
+        )
+        .unwrap();
+        let report = validate_root(&destination, dir.path(), &env).await.unwrap();
+        assert!(!report.valid);
+        assert!(report.error_count > 0);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
