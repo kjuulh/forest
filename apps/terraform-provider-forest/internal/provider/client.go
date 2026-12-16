@@ -34,6 +34,7 @@ type Client struct {
 	Users         forestv1.UsersServiceClient
 	Secrets       forestv1.SecretServiceClient
 	EventSinks    forestv1.EventSinkServiceClient
+	releases      forestv1.ReleaseServiceClient
 }
 
 // dialTarget turns a server URL into a gRPC target and transport: https
@@ -84,6 +85,7 @@ func NewClient(server, token, organisation string) (*Client, error) {
 		Users:         forestv1.NewUsersServiceClient(conn),
 		Secrets:       forestv1.NewSecretServiceClient(conn),
 		EventSinks:    forestv1.NewEventSinkServiceClient(conn),
+		releases:      forestv1.NewReleaseServiceClient(conn),
 	}, nil
 }
 

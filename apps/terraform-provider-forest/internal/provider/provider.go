@@ -93,7 +93,7 @@ func (p *forestProvider) Resources(_ context.Context) []func() resource.Resource
 }
 
 func (p *forestProvider) DataSources(_ context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{newOrganisationDataSource}
+	return []func() datasource.DataSource{newOrganisationDataSource, newProjectDataSource}
 }
 
 func valueOrEnv(v types.String, env string) string {
