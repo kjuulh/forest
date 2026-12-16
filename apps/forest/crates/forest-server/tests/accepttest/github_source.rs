@@ -28,6 +28,17 @@ fn signed<T>(body: T) -> tonic::Request<T> {
 async fn github_source_deliveries_select_exactly_one_pipeline_and_cannot_replay(
     db: sqlx::PgPool,
 ) -> anyhow::Result<()> {
+    verify_github_source_delivery(db, false).await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn github_push_and_preview_accept_private_input_only_destinations(
+    db: sqlx::PgPool,
+) -> anyhow::Result<()> {
+    verify_github_source_delivery(db, true).await
+}
+
+async fn verify_github_source_delivery(db: sqlx::PgPool, private_only: bool) -> anyhow::Result<()> {
     let fixture = isolated_fixture(db.clone(), Some(Default::default())).await?;
     let project = Uuid::now_v7();
     let source = json!({"project":"infrastructure-aws","repository":"tools/cloud","repository_id":792,"installation_id":35,"branch":"main"}).to_string();
@@ -41,9 +52,19 @@ async fn github_source_deliveries_select_exactly_one_pipeline_and_cannot_replay(
         .bind(env)
         .execute(&db)
         .await?;
-    let inputs = json!({"forest_release_project_id":project,"terraform_lock_file":"require","forest_github_source":source,
-        "forest_opentofu_versions":json!([{"project_id":project,"environment":"aws","version":"1.13.11"}]).to_string(),
-        "forest_plan_secret":"secret://understory/plan", "forest_apply_secret":"secret://understory/apply"});
+    let mut inputs = json!({"forest_release_project_id":project,"terraform_lock_file":"require","forest_github_source":source,
+        "forest_opentofu_versions":json!([{"project_id":project,"environment":"aws","version":"1.13.11"}]).to_string()});
+    if private_only {
+        inputs["forest_plan_private_inputs_secret"] =
+            json!("secret://understory/forest-aws-inputs-plan");
+        inputs["forest_apply_private_inputs_secret"] =
+            json!("secret://understory/forest-aws-inputs-apply");
+        inputs["forest_preview_private_inputs_secret"] =
+            json!("secret://understory/forest-aws-inputs-preview");
+    } else {
+        inputs["forest_plan_secret"] = json!("secret://understory/plan");
+        inputs["forest_apply_secret"] = json!("secret://understory/apply");
+    }
     sqlx::query("INSERT INTO destinations(id,name,organisation,environment,environment_id,type_organisation,type_name,type_version,metadata) VALUES($3,'aws','understory','aws',$1,'forest','terraform',1,$2)")
         .bind(env).bind(&inputs).bind(pinned).execute(&db).await?;
     sqlx::query("INSERT INTO policies(project_id,name,policy_type,config) VALUES($1,'native-aws-branch','branch_restriction',$2),($1,'deny','branch_restriction',$3)")
@@ -200,6 +221,22 @@ async fn github_source_deliveries_select_exactly_one_pipeline_and_cannot_replay(
             other.r#ref.as_mut().unwrap().branch = Some("feature/main".into());
             let denied = client.annotate_release(signed(other)).await.unwrap_err();
             assert_eq!(denied.code(), tonic::Code::FailedPrecondition);
+        }
+        if private_only && protected_lock {
+            sqlx::query("UPDATE destinations SET metadata=metadata-'forest_apply_private_inputs_secret' WHERE id=$1")
+                .bind(pinned)
+                .execute(&db)
+                .await?;
+            let denied = client
+                .annotate_release(signed(req.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(denied.code(), tonic::Code::FailedPrecondition);
+            sqlx::query("UPDATE destinations SET metadata=$2 WHERE id=$1")
+                .bind(pinned)
+                .bind(&inputs)
+                .execute(&db)
+                .await?;
         }
         let first = client
             .annotate_release(signed(req.clone()))

@@ -102,7 +102,9 @@ pub async fn load(
            AND d.metadata->>'forest_release_project_id'=p.id::text
            AND d.metadata->>'terraform_lock_file'='require' AND d.metadata ? 'forest_opentofu_versions'
            AND ((d.metadata ? 'forest_plan_secret' AND d.metadata ? 'forest_apply_secret') OR
-                (d.metadata ? 'forest_plan_provider_env' AND d.metadata ? 'forest_apply_provider_env'))
+                (d.metadata ? 'forest_plan_provider_env' AND d.metadata ? 'forest_apply_provider_env') OR
+                (d.metadata ? 'forest_plan_private_inputs_secret' AND
+                 d.metadata ? 'forest_apply_private_inputs_secret'))
            AND NOT EXISTS (SELECT FROM annotations other WHERE other.artifact_id=$2 AND other.id<>a.id)
          FOR SHARE OF p,a,d,e,rp,ar,upload"#,
         project, artifact, annotation, Uuid::nil()
