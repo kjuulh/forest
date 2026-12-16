@@ -28,7 +28,10 @@ pub fn looks_sensitive(key: &str) -> bool {
     if LAST.contains(&last.as_str()) {
         return true;
     }
-    !ABOUT_IT.contains(&last.as_str()) && words.iter().any(|w| ANYWHERE.contains(&w.as_str()))
+    // A list of URLs, paths, files or refs can carry credentials itself.
+    const ABOUT_THEM: &[&str] = &["names", "ids", "arns", "types", "versions", "lengths"];
+    let about_it = ABOUT_IT.contains(&last.as_str()) || ABOUT_THEM.contains(&last.as_str());
+    !about_it && words.iter().any(|w| ANYWHERE.contains(&w.as_str()))
 }
 
 fn words(key: &str) -> Vec<String> {
@@ -74,6 +77,9 @@ mod tests {
             "ssh.private.key",
             "credentials",
             "secret_value",
+            "secret_values",
+            "database_credential_urls",
+            "secret_paths",
             "github_pat",
         ] {
             assert!(looks_sensitive(key), "{key} should look sensitive");
@@ -86,6 +92,8 @@ mod tests {
             "aws_access_key_id",
             "git_ssh_key_path",
             "secret_name",
+            "secret_payload_versions",
+            "secret_names",
             "password_file",
             "region",
             "monkey",
