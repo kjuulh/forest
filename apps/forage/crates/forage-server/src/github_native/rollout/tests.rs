@@ -260,6 +260,9 @@ fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
     let body = ready.comment_body();
     assert!(body.contains("0 add · 1 change · 0 destroy"));
     assert!(body.contains("![Forest pipeline](https://forest.example/github/rollout/v1/"));
+    assert!(!body.contains("details unavailable"));
+    assert!(body.contains("Pipeline: <code>ledger</code>"));
+    assert!(!body.contains("No trigger matches"));
     assert!(!body.contains("example.one"));
     assert!(body.len() < 4096);
 

@@ -79,7 +79,7 @@ fn row(
                 if diff.warnings() != 0 {
                     write!(out, " · **Warnings: {}**", diff.warnings())?;
                 }
-                if diff.incomplete() {
+                if diff.incomplete() && !diff.text().is_empty() {
                     out.write_str(" · **Some resource details unavailable**")?;
                 }
             }

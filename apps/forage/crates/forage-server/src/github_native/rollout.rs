@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forage_core::integrations::github_pr::{
-    AnnotationView, CommitSha, ForestId, ForestOrigin, Label, MergeState, PrTarget, PreviewPlan,
-    ProjectRef, Provenance, ReleaseStage, RenderError, RenderedAnnotation, RepositoryTarget,
-    ResolvedRoute, Rollout, RouteComparison, RouteDisposition, RouteSnapshot, RouteStage, Scope,
-    StageStatus, render,
+    AnnotationView, ApprovalPolicy, CommitSha, ForestId, ForestOrigin, Label, MergeState, PrTarget,
+    PreviewPlan, ProjectRef, Provenance, ReleaseStage, RenderError, RenderedAnnotation,
+    RepositoryTarget, ResolvedRoute, Rollout, RouteComparison, RouteDisposition, RouteSnapshot,
+    RouteStage, Scope, StageGate, StageStatus, render,
 };
 use forage_core::integrations::{IntegrationConfig, IntegrationStore, IntegrationType};
 use forage_core::platform::ReleaseIntentState;
@@ -259,7 +259,6 @@ fn render_released<'t>(
 struct Names {
     plan_stage: String,
     deploy_stage: String,
-    preview_pipeline: String,
 }
 
 impl Names {
@@ -267,7 +266,6 @@ impl Names {
         Self {
             plan_stage: format!("plan-{}", route.destination),
             deploy_stage: format!("deploy-{}", route.destination),
-            preview_pipeline: format!("{}-preview", route.destination),
         }
     }
 
@@ -313,15 +311,25 @@ fn render_proposal<'t>(
         destination: Label::new(route.destination)?,
         root: Some(Label::new(".")?),
     };
-    let stages = [RouteStage {
-        name: Label::new(&names.plan_stage)?,
-        depends_on: &[],
-        gates: &[],
-    }];
+    let plan_stage = Label::new(&names.plan_stage)?;
+    let after_plan = [plan_stage];
+    let approval = [StageGate::Approval(ApprovalPolicy::Human)];
+    let stages = [
+        RouteStage {
+            name: plan_stage,
+            depends_on: &[],
+            gates: &approval,
+        },
+        RouteStage {
+            name: Label::new(&names.deploy_stage)?,
+            depends_on: &after_plan,
+            gates: &[],
+        },
+    ];
     let routes = [ResolvedRoute {
-        trigger: Label::new(PREVIEW)?,
+        trigger: Label::new(PUSH)?,
         provenance: Provenance::Project,
-        pipeline: Some(Label::new(&names.preview_pipeline)?),
+        pipeline: Some(Label::new(route.destination)?),
         disposition: RouteDisposition::Enabled(scope),
         stages: &stages,
     }];
@@ -343,7 +351,7 @@ fn render_proposal<'t>(
                 target_branch: Label::new(route.branch())?,
                 base_sha,
                 resolved_at,
-                before: RouteSnapshot::NoMatch,
+                before: RouteSnapshot::Resolved(&routes),
                 candidate: RouteSnapshot::Resolved(&routes),
                 registered: None,
             }),
