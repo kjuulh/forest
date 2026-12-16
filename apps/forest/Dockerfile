@@ -26,12 +26,30 @@ COPY . .
 RUN --mount=type=ssh cargo chef prepare --recipe-path recipe.json
 
 FROM scratch AS forest-sccache-archive
+FROM scratch AS forest-workspace-sccache-archive
 FROM rust:1.100-trixie AS sccache-import
 # Re-run the transfer without --no-cache, which can discard the shared mount.
 ARG SCCACHE_TRANSFER_NONCE
 ARG SCCACHE_PRIME=0
+ARG SCCACHE_WORKSPACE_PRIME=0
 RUN --mount=type=bind,from=forest-sccache-archive,target=/seed \
+    --mount=type=bind,from=forest-workspace-sccache-archive,target=/workspace-seed \
     --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
+    set -e; \
+    workspace=/compiler-cache/workspace; \
+    rm -rf "$workspace"; \
+    mkdir -p "$workspace/objects"; \
+    if [ -f /workspace-seed/sccache.tar ]; then \
+      if tar -xf /workspace-seed/sccache.tar -C "$workspace/objects"; then \
+        touch "$workspace/.enabled"; \
+      else \
+        rm -rf "$workspace/objects"; \
+        mkdir "$workspace/objects"; \
+      fi; \
+    fi; \
+    if [ "$SCCACHE_WORKSPACE_PRIME" = 1 ]; then \
+      touch "$workspace/.enabled" "$workspace/.prime"; \
+    fi; \
     rm -f /compiler-cache/.enabled /compiler-cache/.prime /compiler-cache/.compiled && \
     mkdir -p /compiler-cache/objects && \
     if [ -f /seed/sccache.tar ]; then \
@@ -53,7 +71,10 @@ ARG SCCACHE_TRANSFER_NONCE
 RUN --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
     mkdir /snapshot && \
     if [ -f /compiler-cache/.compiled ]; then \
-      tar -cf /snapshot/sccache.tar -C /compiler-cache/objects .; \
+      tar -cf /snapshot/sccache.tar -C /compiler-cache/objects . || exit; \
+    fi && \
+    if [ -f /compiler-cache/workspace/.compiled ]; then \
+      tar -cf /snapshot/workspace.tar -C /compiler-cache/workspace/objects .; \
     fi
 
 FROM scratch AS sccache-export
@@ -63,19 +84,11 @@ FROM chef AS builder
 
 ARG FOREST_SCCACHE=0
 ARG TARGETARCH
-RUN if [ "$FOREST_SCCACHE" = 1 ] && [ "$TARGETARCH" = amd64 ]; then \
-      archive=$(mktemp) && \
-      if curl -fsSL --max-time 25 \
-          https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-unknown-linux-musl.tar.gz \
-          -o "$archive" && \
-        echo "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80  $archive" | sha256sum --check && \
-        tar -xzf "$archive" -C /usr/local/bin --strip-components=1 --wildcards '*/sccache'; then \
-        sccache --version; \
-      else \
-        rm -f /usr/local/bin/sccache; \
-        echo "sccache unavailable; continuing without compiler caching"; \
-      fi; \
-      rm -f "$archive"; \
+RUN --mount=type=bind,source=ci-install-sccache.sh,target=/tmp/ci-install-sccache.sh \
+    if [ "$FOREST_SCCACHE" = 1 ] && [ "$TARGETARCH" = amd64 ] && \
+      ! sh /tmp/ci-install-sccache.sh /usr/local/bin; then \
+      rm -f /usr/local/bin/sccache; \
+      echo "sccache unavailable; continuing without compiler caching"; \
     fi
 
 COPY ci-sccache.sh /usr/local/lib/forest-ci-sccache.sh
@@ -88,9 +101,16 @@ RUN --mount=type=ssh \
 
 COPY . .
 
+# Keep workspace objects out of the dependency LRU, including on cold cooks.
 RUN --mount=type=ssh \
     --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
-    sh /usr/local/lib/forest-ci-sccache.sh build cargo build --release --bin forest-server --bin forest-event-migration
+    if [ -f /compiler-cache/workspace/.enabled ]; then \
+      export SCCACHE_DIR=/compiler-cache/workspace/objects; \
+      export SCCACHE_LOCAL_RW_MODE=READ_ONLY; \
+      if [ -f /compiler-cache/workspace/.prime ]; then export SCCACHE_LOCAL_RW_MODE=READ_WRITE; fi; \
+      exec sh ./ci-workspace-sccache.sh cargo build --release --bin forest-server --bin forest-event-migration; \
+    fi; \
+    exec sh /usr/local/lib/forest-ci-sccache.sh build cargo build --release --bin forest-server --bin forest-event-migration
 
 # Forest's own Terraform provider, so a forest/terraform@1 destination can
 # manage an organisation. Its source is the `terraform-provider-src` build

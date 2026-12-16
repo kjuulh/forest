@@ -443,14 +443,48 @@ jobs:
           tofu_version: 1.12.6
           tofu_wrapper: false
 
+      - name: Restore Forest test workspace objects
+        id: workspace_cache
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: ./apps/forest/ci/workspace-cache
+        with:
+          profile: test
+
       # A separate -p forest-server build resolves a different feature graph.
       # Run the fault cases from the same binary as the workspace suite.
       - name: Compile workspace tests and locate the Forest acceptance binary
         id: test-build
+        env:
+          CARGO_INCREMENTAL: 0
+          CACHE_DIR: ${{ steps.workspace_cache.outputs.directory }}
+          CACHE_KEY: ${{ steps.workspace_cache.outputs.key }}
+          CACHE_RESTORED: ${{ steps.workspace_cache.outputs.restored }}
         run: |
           set -euo pipefail
+          if [[ -n "$CACHE_KEY" || "$CACHE_RESTORED" == true ]]; then
+            local_cache=$(mktemp -d "$RUNNER_TEMP/forest-test-sccache.XXXXXX")
+            trap 'rm -rf "$local_cache"' EXIT
+            mkdir "$local_cache/bin" "$local_cache/objects"
+            if sh ./ci-install-sccache.sh "$local_cache/bin"; then
+              export PATH="$local_cache/bin:$PATH"
+              export SCCACHE_DIR="$local_cache/objects" SCCACHE_LOCAL_RW_MODE=READ_ONLY
+              if [[ -f "$CACHE_DIR/sccache.tar" ]]; then
+                if tar -xf "$CACHE_DIR/sccache.tar" -C "$SCCACHE_DIR"; then
+                  touch "$local_cache/.enabled"
+                else
+                  rm -rf "$SCCACHE_DIR"
+                  mkdir "$SCCACHE_DIR"
+                fi
+              fi
+              if [[ -n "$CACHE_KEY" ]]; then
+                export SCCACHE_LOCAL_RW_MODE=READ_WRITE
+                touch "$local_cache/.enabled"
+              fi
+            fi
+          fi
           manifest="$PWD/crates/forest-server/Cargo.toml"
-          binary=$(cargo test --workspace --no-run --message-format=json-render-diagnostics |
+          binary=$(sh ./ci-workspace-sccache.sh cargo test --workspace --no-run --message-format=json-render-diagnostics |
             jq -ser --arg manifest "$manifest" '
               map(select(.reason == "compiler-artifact" and .manifest_path == $manifest
                 and .target.name == "tests" and (.target.kind | index("test"))
@@ -458,6 +492,12 @@ jobs:
               | if length == 1 then .[0] else error("expected one Forest acceptance test binary") end
             ')
           printf 'binary=%s\n' "$binary" >> "$GITHUB_OUTPUT"
+          if [[ -n "$CACHE_KEY" && -f "${local_cache:-}/.compiled" ]]; then
+            if ! (mkdir -p "$CACHE_DIR" && tar -cf "$CACHE_DIR/sccache.tar" -C "$SCCACHE_DIR" .); then
+              rm -f "$CACHE_DIR/sccache.tar"
+              echo "::notice::Could not stage Forest test workspace objects"
+            fi
+          fi
 
       - name: Test protected Terraform state faults
         working-directory: apps/forest/crates/forest-server
@@ -475,7 +515,18 @@ jobs:
           "$ACCEPT_BINARY" terraform_state_protected --ignored
 
       - name: Test
+        env:
+          CARGO_INCREMENTAL: 0
         run: cargo test --workspace
+
+      - name: Publish Forest test workspace objects
+        if: steps.workspace_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: ./apps/forest/ci/workspace-cache
+        with:
+          profile: test
+          save-key: ${{ steps.workspace_cache.outputs.key }}
 
   forest-sqlx:
     name: forest sqlx metadata
@@ -611,22 +662,39 @@ jobs:
             ${{ steps.forest_cache.outputs.prefix }}
             forest-sccache-debian13-rust1.100-amd64-v1-
 
+      - name: Restore Forest release workspace objects
+        id: workspace_cache
+        if: matrix.app == 'forest'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: ./apps/forest/ci/workspace-cache
+        with:
+          profile: release
+
       # Seed the ephemeral builder in a separate solve so archive changes
       # cannot invalidate the normal BuildKit dependency layer.
       - name: Seed the Forest builder's local compiler cache
-        if: steps.forest_cache_restore.outputs.cache-matched-key != '' || (steps.forest_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: >-
+          steps.forest_cache_restore.outputs.cache-matched-key != '' ||
+          (steps.forest_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          steps.workspace_cache.outputs.key != '' || steps.workspace_cache.outputs.restored == 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
           BUILDER: ${{ steps.buildx.outputs.name }}
           SCCACHE_PRIME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.forest_cache_restore.outputs.cache-hit != 'true' && '1' || '0' }}
+          WORKSPACE_DIR: ${{ steps.workspace_cache.outputs.directory }}
+          WORKSPACE_PRIME: ${{ steps.workspace_cache.outputs.key != '' && '1' || '0' }}
         run: |
           archive_dir="$RUNNER_TEMP/forest-compiler-cache"
-          mkdir -p "$archive_dir"
+          workspace_dir="${WORKSPACE_DIR:-$RUNNER_TEMP/forest-release-objects}"
+          mkdir -p "$archive_dir" "$workspace_dir"
           docker buildx build --builder "$BUILDER" --target sccache-import \
             --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --build-arg "SCCACHE_PRIME=$SCCACHE_PRIME" \
+            --build-arg "SCCACHE_WORKSPACE_PRIME=$WORKSPACE_PRIME" \
             --build-context forest-sccache-archive="$archive_dir" \
+            --build-context forest-workspace-sccache-archive="$workspace_dir" \
             --output type=cacheonly apps/forest
 
       - name: Login to GitHub Container Registry
@@ -719,13 +787,16 @@ jobs:
                 (map(select(.ref == "refs/heads/main" and (.key | startswith("forest-sccache-")))) | length) < 2)"' \
             >> "$GITHUB_OUTPUT"
 
-      - name: Export a bounded Forest compiler archive
+      - name: Export bounded Forest compiler archives
         id: forest_cache_export
-        if: steps.forest_cache_budget.outputs.ready == 'true'
+        if: steps.forest_cache_budget.outputs.ready == 'true' || steps.workspace_cache.outputs.key != ''
         continue-on-error: true
         timeout-minutes: 2
         env:
           BUILDER: ${{ steps.buildx.outputs.name }}
+          DEPS_READY: ${{ steps.forest_cache_budget.outputs.ready }}
+          WORKSPACE_DIR: ${{ steps.workspace_cache.outputs.directory }}
+          WORKSPACE_KEY: ${{ steps.workspace_cache.outputs.key }}
         run: |
           set -euo pipefail
           export_dir=$(mktemp -d "$RUNNER_TEMP/forest-sccache-export.XXXXXX")
@@ -734,10 +805,14 @@ jobs:
             --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --output "type=local,dest=$export_dir" apps/forest
           archive="$export_dir/sccache.tar"
-          if [ -f "$archive" ] && [ "$(stat -c %s "$archive")" -le "$((FOREST_COMPILER_ARCHIVE_MIB * 1024 * 1024))" ]; then
+          if [[ "$DEPS_READY" == true && -f "$archive" && "$(stat -c %s "$archive")" -le "$((FOREST_COMPILER_ARCHIVE_MIB * 1024 * 1024))" ]]; then
             mkdir -p "$RUNNER_TEMP/forest-compiler-cache"
             mv "$archive" "$RUNNER_TEMP/forest-compiler-cache/sccache.tar"
             echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "$WORKSPACE_KEY" && -f "$export_dir/workspace.tar" ]]; then
+            mv "$export_dir/workspace.tar" "$WORKSPACE_DIR/sccache.tar"
+            echo "workspace_ready=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Save main's Forest compiler archive
@@ -748,6 +823,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/forest-compiler-cache/sccache.tar
           key: ${{ steps.forest_cache.outputs.key }}
+
+      - name: Publish Forest release workspace objects
+        if: steps.forest_cache_export.outputs.workspace_ready == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: ./apps/forest/ci/workspace-cache
+        with:
+          profile: release
+          save-key: ${{ steps.workspace_cache.outputs.key }}
 
   build-ok:
     name: build ok
