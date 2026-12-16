@@ -1712,16 +1712,15 @@ impl Staged {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Self> {
-        let mirrored = match destination
+        match destination
             .metadata
             .get(NORMAL_MODULE_MIRROR_KEY)
             .map(String::as_str)
         {
-            None if !proposed::enabled(destination) => return Ok(self),
-            None => false,
-            Some("required") => true,
+            None => return Ok(self),
+            Some("required") => {}
             Some(_) => anyhow::bail!("{NORMAL_MODULE_MIRROR_KEY} must be required or unset"),
-        };
+        }
         let environment = destination.environment.clone();
         let (destination_id, project_id) = (release.destination_id, release.project_id);
         // Keep the staging guard alive even if cancellation drops the async caller.
@@ -1730,10 +1729,6 @@ impl Staged {
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700))?;
-            }
-            if !mirrored {
-                forest_infrastructure::ports::terraform::require_local_modules(&self.dirs[0])?;
-                return Ok(self);
             }
             self.modules = Some(stage_normal_modules(
                 std::path::Path::new(NORMAL_MODULE_CATALOG),
@@ -3352,10 +3347,11 @@ async fn logged_command(
     let inputs =
         crate::secret_refs::stage_phase_inputs(destination, path, args.first().copied(), proposed)
             .await?;
-    if args.first() == Some(&"init")
-        && let Some(engine) = &tf_envs.engine
-    {
-        logger.log_stdout(&format!("forest: verified engine {}", engine.identity()));
+    if args.first() == Some(&"init") {
+        if let Some(engine) = &tf_envs.engine {
+            logger.log_stdout(&format!("forest: verified engine {}", engine.identity()));
+        }
+        crate::secret_refs::set_module_fetch_env(&mut cmd);
     }
     if let Some(inputs) = &inputs {
         let (operation, flags) = args
@@ -3459,6 +3455,7 @@ async fn command(
         if k != PROFILE_KEY
             && k != PLAN_EXCERPT_KEY
             && k != NORMAL_MODULE_MIRROR_KEY
+            && k != crate::secret_refs::GITHUB_MODULES
             && (!split
                 || (!crate::secret_refs::phase_metadata_key(k)
                     && k != forest_domain::pr_preview::GITHUB_SOURCE))

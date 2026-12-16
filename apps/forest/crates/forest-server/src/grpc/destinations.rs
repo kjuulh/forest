@@ -273,6 +273,7 @@ impl DestinationService for DestinationServer {
             if had_phase_credentials
                 || crate::secret_refs::has_phase_credentials(&effective)
                 || effective.contains_key(forest_domain::pr_preview::GITHUB_SOURCE)
+                || effective.contains_key(crate::secret_refs::GITHUB_MODULES)
             {
                 authorize::require_org_access(
                     &self.state.db,

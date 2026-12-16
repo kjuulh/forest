@@ -10,6 +10,7 @@ anyhow.workspace = true
 async-nats.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
+base64 = "0.22"
 chrono = "0.4"
 connectrpc.workspace = true
 forest-domain.workspace = true
@@ -19,6 +20,8 @@ libc = "0.2"
 mire.workspace = true
 rustix = { version = "1", features = ["fs", "process"] }
 semver.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"

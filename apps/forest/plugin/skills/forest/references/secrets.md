@@ -99,6 +99,12 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   Neither can reference an apply secret. Use only credentials and inputs safe
   for the proposed code.
   Upgrade all executors before setting these keys or using `#field` in a provider map.
+- Private GitHub modules (after v0.3.25): set `forest_github_modules_secret` to a
+  whole same-org ref whose value is `{"app_id": N, "installation_id": N,
+  "private_key": "<PEM>"}` and whose use policy lists the destinations. Each
+  phase mints a `contents: read` installation token for `tofu init` only (a Git
+  auth header for github.com via `GIT_CONFIG_*`; SSH spellings rewritten to
+  HTTPS). Requires phase credentials; not combinable with `terraform_module_mirror`.
 - Configure as an org admin. Remove legacy AWS credentials, ordinary secret
   refs and sensitive metadata. Plan, drift and interrupted-apply reconciliation
   use only plan grants. Deploy runs in-process, uses only apply grants and

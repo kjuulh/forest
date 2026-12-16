@@ -172,8 +172,9 @@ root; larger inputs fail the preview rather than truncating it.
 
 Use this only for private repositories whose same-repository authors you trust
 with plan execution. Forks are not eligible. Review changes to the provider
-lock before merging them. Use only trusted providers and modules;
-module calls must be local HCL or supplied by the approved module mirror.
+lock before merging them. Use only trusted providers and modules.
+`tofu init` fetches registry modules at their pinned versions and Git modules
+as usual; private GitHub modules need `forest_github_modules_secret`.
 The embedded worker is not a sandbox: a process runs with the worker's OS
 identity and network access. The phase split controls the credentials Forest
 passes to it, not host isolation.

@@ -204,7 +204,7 @@ impl ModuleMirror {
     }
 }
 
-/// Check that a root without a mirror only references modules in its package.
-pub(super) fn stage_local_modules(root: &Path) -> anyhow::Result<()> {
+#[cfg(test)]
+fn stage_local_modules(root: &Path) -> anyhow::Result<()> {
     installer::stage(root, &[])
 }

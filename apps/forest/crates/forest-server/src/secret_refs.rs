@@ -15,7 +15,10 @@ mod terraform {
         path::Path,
     };
 
-    use forest_infrastructure::ports::terraform::{private_input_names, require_ephemeral_inputs};
+    use anyhow::Context;
+    use forest_infrastructure::ports::terraform::{
+        github_modules, private_input_names, require_ephemeral_inputs,
+    };
 
     use super::{
         Arc, HashMap, Masks, Resolved, SecretReference, SecretStore, Zeroizing, resolve_error,
@@ -38,6 +41,7 @@ mod terraform {
 
     const PREVIEW_INPUTS: &str = "forest_preview_private_inputs_secret";
     const PREVIEW_PROVIDERS: &str = "forest_preview_provider_env";
+    pub(crate) const GITHUB_MODULES: &str = "forest_github_modules_secret";
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum TerraformPhase {
@@ -86,7 +90,7 @@ mod terraform {
     }
 
     pub(crate) fn phase_metadata_key(key: &str) -> bool {
-        matches!(key, PREVIEW_INPUTS | PREVIEW_PROVIDERS)
+        matches!(key, PREVIEW_INPUTS | PREVIEW_PROVIDERS | GITHUB_MODULES)
             || [&PLAN, &APPLY].iter().any(|phase| {
                 key == phase.aws
                     || key == phase.providers
@@ -369,6 +373,22 @@ mod terraform {
         metadata: &HashMap<String, String>,
         sensitive_keys: &[String],
     ) -> Result<(), String> {
+        if let Some(value) = metadata.get(GITHUB_MODULES) {
+            if !has_phase_credentials(metadata) {
+                return Err(format!(
+                    "{GITHUB_MODULES} requires Terraform phase credentials"
+                ));
+            }
+            if metadata
+                .contains_key(forest_infrastructure::ports::terraform::NORMAL_MODULE_MIRROR_KEY)
+            {
+                return Err(format!(
+                    "{GITHUB_MODULES} cannot be combined with {}",
+                    forest_infrastructure::ports::terraform::NORMAL_MODULE_MIRROR_KEY
+                ));
+            }
+            phase_ref(organisation, GITHUB_MODULES, value, false)?;
+        }
         if has_phase_credentials(metadata)
             || metadata.contains_key(forest_domain::pr_preview::GITHUB_SOURCE)
         {
@@ -388,6 +408,7 @@ mod terraform {
         env: Vec<(String, Zeroizing<String>)>,
         role: Option<(&'static str, String)>,
         inputs: Option<Arc<PrivateInputs>>,
+        module_token: Option<Zeroizing<String>>,
     }
 
     struct PrivateInputs {
@@ -431,6 +452,14 @@ mod terraform {
             command.envs(phase.env.iter().map(|(key, value)| (key, value.as_str())));
             if let Some((key, value)) = &phase.role {
                 command.env(key, value);
+            }
+        });
+    }
+
+    pub(crate) fn set_module_fetch_env(command: &mut tokio::process::Command) {
+        let _ = PHASE_ENV.try_with(|phase| {
+            if let Some(token) = &phase.module_token {
+                command.envs(github_modules::git_env(token));
             }
         });
     }
@@ -652,7 +681,40 @@ mod terraform {
         } else {
             None
         };
-        resolved.masks = Masks::new(env.iter().map(|(_, value)| value.clone()));
+        let module_token = match destination.metadata.get(GITHUB_MODULES) {
+            Some(value) => {
+                let reference = phase_ref(&destination.organisation, GITHUB_MODULES, value, false)
+                    .map_err(anyhow::Error::msg)?;
+                let used_by = forest_models::secret_policy::SecretUse {
+                    destination: Some(destination.name.clone()),
+                    environment: Some(destination.environment.clone()),
+                    project: project.map(str::to_string),
+                    integration: None,
+                };
+                let secret = store
+                    .resolve(
+                        &destination.organisation,
+                        &reference.name,
+                        purpose,
+                        &used_by,
+                    )
+                    .await
+                    .map_err(|error| resolve_error(GITHUB_MODULES, &reference, error))?;
+                let token = github_modules::installation_token(&secret.value)
+                    .await
+                    .with_context(|| format!("metadata key '{GITHUB_MODULES}'"))?;
+                resolved
+                    .used
+                    .push((GITHUB_MODULES.to_owned(), reference, secret.version));
+                Some(Zeroizing::new(token))
+            }
+            None => None,
+        };
+        resolved.masks = Masks::new(
+            env.iter()
+                .map(|(_, value)| value.clone())
+                .chain(module_token.clone()),
+        );
         env.extend(
             active
                 .settings
@@ -664,6 +726,7 @@ mod terraform {
             env,
             role: active.role.map(|(key, value)| (key, value.to_owned())),
             inputs,
+            module_token,
         });
         Ok(resolved)
     }
@@ -673,6 +736,60 @@ mod terraform {
         use super::*;
 
         const KIND: (&str, &str, usize) = ("forest", "terraform", 1);
+
+        #[test]
+        fn the_github_modules_secret_needs_phase_credentials_and_a_whole_reference() {
+            let config = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect()
+            };
+            let phased = [
+                (
+                    "forest_release_project_id",
+                    "23a6f987-0851-4d1f-be43-d2343a28754c",
+                ),
+                (PLAN.aws, "secret://example/plan"),
+                (APPLY.aws, "secret://example/apply"),
+            ];
+            let with = |value| {
+                let mut pairs = phased.to_vec();
+                pairs.push((GITHUB_MODULES, value));
+                config(&pairs)
+            };
+            assert!(
+                validate_phase_metadata("example", KIND, &with("secret://example/app"), &[])
+                    .is_ok()
+            );
+            assert!(
+                validate_phase_metadata(
+                    "example",
+                    KIND,
+                    &with("secret://example/app#private_key"),
+                    &[]
+                )
+                .is_err()
+            );
+            assert!(
+                validate_phase_metadata("example", KIND, &with("secret://other/app"), &[]).is_err()
+            );
+            assert!(
+                validate_phase_metadata(
+                    "example",
+                    KIND,
+                    &config(&[(GITHUB_MODULES, "secret://example/app")]),
+                    &[]
+                )
+                .is_err()
+            );
+            let mut mirrored = with("secret://example/app");
+            mirrored.insert(
+                forest_infrastructure::ports::terraform::NORMAL_MODULE_MIRROR_KEY.into(),
+                "required".into(),
+            );
+            assert!(validate_phase_metadata("example", KIND, &mirrored, &[]).is_err());
+        }
 
         #[test]
         fn ambiguous_or_unscoped_terraform_credentials_are_rejected() {
@@ -944,9 +1061,9 @@ mod terraform {
 }
 
 pub(crate) use terraform::{
-    PrivateInputFile, TerraformPhase, has_phase_credentials, phase_metadata_key,
-    private_inputs_active, require_phase, resolve_for_phase, set_phase_env, stage_phase_inputs,
-    validate_phase_metadata,
+    GITHUB_MODULES, PrivateInputFile, TerraformPhase, has_phase_credentials, phase_metadata_key,
+    private_inputs_active, require_phase, resolve_for_phase, set_module_fetch_env, set_phase_env,
+    stage_phase_inputs, validate_phase_metadata,
 };
 
 const MASK: &str = "***";
@@ -1090,6 +1207,10 @@ pub async fn resolve_destination(
     anyhow::ensure!(
         !has_phase_credentials(&destination.metadata),
         "Terraform phase credential resolution requires an explicit execution phase"
+    );
+    anyhow::ensure!(
+        !destination.metadata.contains_key(GITHUB_MODULES),
+        "{GITHUB_MODULES} requires Terraform phase credentials"
     );
     let used_by = SecretUse {
         destination: Some(destination.name.clone()),

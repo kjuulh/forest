@@ -149,8 +149,11 @@ A green release says the destination provider reported success. That is good evi
 ## Terraform destinations
 
 Only enable GitHub sources for trusted same-repository authors. This is not a
-sandbox. Review changes to the provider lock. Modules must
-be local HCL or come from the approved mirror. Inspect the proposed resource
+sandbox. Review changes to the provider lock. After v0.3.25, `tofu init`
+fetches modules normally on the normal and proposed paths: registry modules at
+their pinned version, private GitHub modules with `forest_github_modules_secret`
+(see `references/secrets.md`). Older servers refuse remote modules without the
+module mirror. Inspect the proposed resource
 totals in **View plan**; the merge gets a separate plan.
 
 - Module-only mirror (embedded forest-server after v0.3.24; check the running server revision, not CLI help): set `terraform_module_mirror = "required"` only after the operator has mounted `/usr/local/share/forest/terraform-modules` read-only on every eligible worker. The operator supplies `<destination-uuid>/bindings.json` and approved bare Git repositories; destination metadata cannot supply pins. All remote modules, including nested and public ones, need exact pins. Normal and proposed plans stage them without GitHub credentials, and changing or revoking pins invalidates saved plans. Providers use their existing lock and installation path. Use only in a single worker trust domain; the mount is not a sandbox. See `docs/docs/guides/mirror-terraform-modules.md` under `apps/forest`.
