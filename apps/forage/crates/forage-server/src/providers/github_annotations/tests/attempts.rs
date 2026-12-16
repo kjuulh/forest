@@ -35,6 +35,7 @@ fn projection<'a>(target: &'a PrTarget, merged: Option<MergeState>) -> RenderedA
             plans: &preview,
         },
         Some(state) => Rollout::Merged {
+            step: forage_core::integrations::github_pr::PipelineStep::Deploy,
             plans: &[],
             preview: Some(preview[0]),
             merge_sha: CommitSha::parse(&"b".repeat(40)).unwrap(),

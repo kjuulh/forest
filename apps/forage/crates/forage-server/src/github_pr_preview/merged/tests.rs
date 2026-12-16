@@ -240,7 +240,10 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
     )
     .unwrap();
     let merge = CommitSha::parse(&"b".repeat(40)).unwrap();
-    let origin = ForestOrigin::new("https://forest.example").unwrap();
+    let origin = ForestOrigin::new("https://forest.example")
+        .unwrap()
+        .with_pipeline_images(b"test key", DESTINATION);
+    let mut versions = std::collections::HashSet::new();
     let mut a = artifact();
     let mut preview = artifact();
     preview.slug = "speculative".into();
@@ -280,6 +283,12 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
         ("APPROVED", "RUNNING", "Deploying", InProgress),
         ("APPROVED", "SUCCEEDED", "Deployed", Completed(Success)),
         ("APPROVED", "FAILED", "Rollout failed", Completed(Failure)),
+        (
+            "AWAITING_APPROVAL",
+            "FAILED",
+            "Rollout failed",
+            Completed(Failure),
+        ),
         ("REJECTED", "CANCELLED", "Plan rejected", Completed(Failure)),
         (
             "APPROVED",
@@ -307,6 +316,42 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
             )
         );
         assert!(view.comment_body().starts_with(&target.comment_marker()));
+        let image = view
+            .comment_body()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("![Forest pipeline](https://forest.example/github/rollout/v1/")
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap();
+        assert!(versions.insert(image.to_owned()));
+        let svg = origin.pipeline_svg(image).unwrap();
+        assert!(svg.contains("+0  ~1  −0") && svg.contains(">hubspot</text>"));
+        assert!(svg.contains("Plan: complete"));
+        if approval == "AWAITING_APPROVAL" && deploy == "FAILED" {
+            assert!(svg.contains("Approval: pending"));
+        }
+        assert!(svg.contains(match title {
+            "Waiting for approval" => "Approval: waiting",
+            "Approved" => "Deploy: pending",
+            "Deploying" => "Deploy: running",
+            "Deployed" => "Deploy: complete",
+            "Rollout failed" => "Deploy: failed",
+            "Plan rejected" => "Approval: failed",
+            "Rollout superseded" => "Deploy: stopped",
+            _ => unreachable!(),
+        }));
+        for private in [
+            "exact-intent",
+            "actual",
+            "proposed",
+            "before",
+            "after",
+            "real-release",
+        ] {
+            assert!(!svg.contains(private));
+        }
         let sealed = render_merge(&target, &origin, "org", merge, Some(&release), None).unwrap();
         assert_eq!(view.check_summary(), sealed.check_summary());
         assert!(!sealed.comment_body().contains("proposed"));
@@ -326,7 +371,11 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
             assert!(current.contains("1 change") && current.contains("\"actual\""));
             assert!(current.contains("\"before\" -&gt; \"after\""));
             assert!(!current.contains("proposed") && !current.contains("exact-intent"));
-            assert_eq!(current.matches("](https://").count(), 1);
+            assert_eq!(
+                current.matches("[View in Forest](").count()
+                    + current.matches("[Review in Forest](").count(),
+                1
+            );
             for noise in ["none listed", "Pending.", "## Result"] {
                 assert!(!output.contains(noise));
             }

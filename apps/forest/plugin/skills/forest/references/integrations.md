@@ -11,6 +11,7 @@ forest-server since v0.3.20 (detect: the `classified as` log line); in Forage, a
 - **Delivery.** At least once, retried for 24 h, visible per delivery on the integration's page. It never affects a deploy.
 - **GitHub PR rollout (Forage after v0.3.24, private HubSpot pilot only).** The enrolled PR's check and sticky comment follow the exact recorded merge commit. Waiting for the merge release means no unique matching pipeline yet. Read **Release plan** for the saved counts and expand **OpenTofu plan** for changed attributes. **Last PR preview** is only for comparison. **Review in Forest** opens the approval stage; the App neither releases nor approves. This works even for infrastructure-only changes without an integration event.
   New single-root HubSpot releases after v0.3.24 retain their own redacted counts and excerpt. Look for `forest_pr_plan_state` starting with `release:` on the release annotation. Never use a preview to infer the saved plan.
+  The comment's small stage image uses a different signed URL for each state. GitHub may cache it. Anyone with the URL can see the destination, stage states and plan counts. The image contains no IDs or attributes; use the text plan if images are blocked.
 
 ## Doing things
 

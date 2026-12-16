@@ -1,6 +1,6 @@
 use forage_core::integrations::github_pr::{
-    AppliedState, Approval, ApprovalState, MergeState, RenderedAnnotation, StageActivity,
-    StageProgress,
+    AppliedState, Approval, ApprovalState, MergeState, PipelineStep, RenderedAnnotation,
+    StageActivity, StageProgress,
 };
 use forage_core::platform::{PipelineRunStageState, ReleaseIntentState};
 use forage_grpc::Artifact;
@@ -186,6 +186,7 @@ struct Release<'a> {
     plan: Option<&'a Artifact>,
     intent: String,
     state: MergeState,
+    step: PipelineStep,
     approved: bool,
 }
 
@@ -229,6 +230,18 @@ fn attempt<'a>(annotation: &'a Artifact, intent: &ReleaseIntentState) -> Option<
     }
     let approved = plan.approval_status.as_deref() == Some("APPROVED");
     let state = phase(plan, deploy, deploy_step, approved)?;
+    let step = if plan_step != Some("SUCCEEDED") {
+        PipelineStep::Plan
+    } else if approved
+        || matches!(
+            deploy.status.as_str(),
+            "FAILED" | "CANCELLED" | "SUPERSEDED"
+        ) && !matches!(plan.status.as_str(), "FAILED" | "CANCELLED" | "SUPERSEDED")
+    {
+        PipelineStep::Deploy
+    } else {
+        PipelineStep::Approval
+    };
     Some(Release {
         slug: &annotation.slug,
         plan: (plan_step == Some("SUCCEEDED")
@@ -240,6 +253,7 @@ fn attempt<'a>(annotation: &'a Artifact, intent: &ReleaseIntentState) -> Option<
         .then_some(annotation),
         intent: intent.release_intent_id.clone(),
         state,
+        step,
         approved,
     })
 }
@@ -432,6 +446,7 @@ fn render_merge<'a>(
             rollout: Rollout::Merged {
                 merge_sha,
                 state,
+                step: release.map_or(PipelineStep::Plan, |r| r.step),
                 stages: &stages,
                 plans: plan.as_slice(),
                 preview: previous.as_ref().map(|(p, slug)| p.view(scope, *slug)),

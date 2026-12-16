@@ -3,6 +3,7 @@
 
 mod markdown;
 pub mod observation;
+mod pipeline;
 #[cfg(test)]
 mod tests;
 
@@ -256,7 +257,10 @@ fn valid_segment(value: &str, max_bytes: usize) -> bool {
 
 /// Trust the configured host, not a plan or PR-supplied URL. Only a bare HTTPS
 /// DNS/IPv4 origin (optionally with a port and trailing slash) is accepted.
-pub struct ForestOrigin(String);
+pub struct ForestOrigin {
+    url: String,
+    images: Option<pipeline::Images>,
+}
 
 impl ForestOrigin {
     pub fn new(value: &str) -> Result<Self, RenderError> {
@@ -272,7 +276,10 @@ impl ForestOrigin {
         if !valid_origin_dns_name(host) || !canonical_origin_address(host) {
             return Err(RenderError::InvalidForestOrigin);
         }
-        Ok(Self(value.into()))
+        Ok(Self {
+            url: value.into(),
+            images: None,
+        })
     }
 }
 
@@ -463,6 +470,15 @@ pub enum ApprovalPolicy {
     Automatic,
 }
 
+/// The stage a terminal failure or cancellation belongs to. A deployment
+/// can stop before approval without invalidating the completed plan.
+#[derive(Clone, Copy)]
+pub enum PipelineStep {
+    Plan,
+    Approval,
+    Deploy,
+}
+
 pub enum Rollout<'a> {
     Open {
         state: PreviewState,
@@ -471,6 +487,7 @@ pub enum Rollout<'a> {
     Merged {
         merge_sha: CommitSha,
         state: MergeState,
+        step: PipelineStep,
         stages: &'a [StageProgress<'a>],
         /// Saved release plans are independent of the current stage activity.
         plans: &'a [PreviewPlan<'a>],

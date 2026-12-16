@@ -22,6 +22,7 @@ pub(super) fn render<'target>(
     let mut phase = CheckPhase::Other;
     let mut details_url = None;
     let mut previous = None;
+    let mut image = None;
     let (check_title, check_state, check_summary) = match view {
         AnnotationView::ValidationOnly(status) => {
             check_name_override = Some(VALIDATION_TITLE);
@@ -73,6 +74,7 @@ pub(super) fn render<'target>(
             rollout,
         } => {
             let (title, state) = check_outcome(rollout);
+            image = origin.pipeline_image(target, rollout, title);
             (phase, details_url) = check_link(origin, rollout);
             let mut out = Markdown {
                 text: format!("**{title}**"),
@@ -101,10 +103,18 @@ pub(super) fn render<'target>(
             (title, state, out.text)
         }
     };
+    // Keep the 32 KiB check projection byte-stable across image upgrades.
+    // Even a full preview plus its bounded image stays below GitHub's 64 KiB.
     let mut comment_body = marker;
-    comment_body
-        .reserve(1 + check_summary.len() + validation_notice.map_or(0, |notice| notice.len() + 2));
+    comment_body.reserve(
+        1 + check_summary.len()
+            + image.as_ref().map_or(0, String::len)
+            + validation_notice.map_or(0, |notice| notice.len() + 2),
+    );
     comment_body.push('\n');
+    if let Some(image) = image {
+        comment_body.push_str(&image);
+    }
     if let Some((at, origin, plan)) = previous {
         let (answer, debug) = check_summary.split_at(at);
         comment_body.push_str(answer);
@@ -195,7 +205,7 @@ fn project_url<'a>(origin: &'a ForestOrigin, project: ProjectRef<'a>) -> Link<'a
     } = project;
     // Capture only the underlying strings; writing the link consumes no extra buffer.
     Link {
-        origin: &origin.0,
+        origin: &origin.url,
         org,
         project,
         release: None,

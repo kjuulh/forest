@@ -492,6 +492,7 @@ async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
                 route: None,
                 rollout: Rollout::Merged {
                     merge_sha: CommitSha::parse(&"b".repeat(40)).unwrap(),
+                    step: forage_core::integrations::github_pr::PipelineStep::Deploy,
                     plans: &[],
                     preview,
                     state,

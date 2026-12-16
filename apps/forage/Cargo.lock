@@ -1564,6 +1564,7 @@ name = "forage-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "chrono",
  "forest-plan-summary",
  "hmac 0.12.1",

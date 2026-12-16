@@ -28,6 +28,30 @@ use crate::views::catalogue::{
     CoverageRow, CoverageState, GithubConnectionPage, GithubHealth, IntegrationCoveragePage,
 };
 
+// GitHub's image proxy has no Forest session. The signed path authorizes
+// exactly one immutable, value-free rendering, never a release lookup.
+async fn pipeline_image(State(state): State<AppState>, Path(image): Path<String>) -> Response {
+    let Some(svg) = state
+        .github_pr_preview
+        .as_ref()
+        .and_then(|bot| bot.pipeline_svg(&image))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            ("content-type", "image/svg+xml"),
+            ("cache-control", "public, max-age=31536000, immutable"),
+            (
+                "content-security-policy",
+                "default-src 'none'; frame-ancestors 'none'; sandbox",
+            ),
+        ],
+        svg,
+    )
+        .into_response()
+}
+
 /// Coverage previews stop here: each member may cost a Slack lookup.
 const MAX_COVERAGE_MEMBERS: usize = 100;
 const GITHUB_INSTALL_STATE: &str = "github_install";
@@ -35,6 +59,7 @@ const GITHUB_VERIFY_STATE: &str = "github_install_verify";
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/github/rollout/v1/{image}", get(pipeline_image))
         .route(
             "/orgs/{org}/settings/integrations/{id}/baseline",
             post(update_baseline),

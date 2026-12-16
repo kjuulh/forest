@@ -410,6 +410,7 @@ fn service_completion_links_the_exact_release_without_terraform_counts_or_receip
             plans: &[],
             preview: None,
             state: MergeState::Succeeded,
+            step: PipelineStep::Deploy,
             stages: &[stage],
         },
     );
@@ -463,6 +464,7 @@ fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_
             plans: &[],
             preview: None,
             state: MergeState::WaitingForApproval,
+            step: PipelineStep::Approval,
             stages: &[plan],
         },
     );
@@ -518,6 +520,7 @@ fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_
             plans: &[],
             preview: None,
             state: MergeState::Succeeded,
+            step: PipelineStep::Deploy,
             stages: &[verified, second],
         },
     );
@@ -567,6 +570,7 @@ fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_
             plans: &[],
             preview: None,
             state: MergeState::Failed,
+            step: PipelineStep::Deploy,
             stages: &[interrupted],
         },
     );
@@ -618,6 +622,7 @@ fn preview_errors_finish_and_unavailable_or_stale_previews_are_neutral() {
             plans: &[],
             preview: None,
             state: MergeState::NoRollout,
+            step: PipelineStep::Plan,
             stages: &[],
         },
     );
@@ -644,6 +649,7 @@ fn a_merged_rollout_without_a_preview_route_keeps_both_revisions_in_debug() {
                 plans: &[],
                 preview: None,
                 state: MergeState::AwaitingRelease,
+                step: PipelineStep::Plan,
                 stages: &[],
             },
         },
@@ -745,6 +751,58 @@ fn worst_case_metadata_preserves_size_safe_boundaries_and_detail_link() {
 }
 
 #[test]
+fn preview_image_is_plan_only_and_cannot_be_retargeted_or_edited() {
+    let target = target();
+    let origin = |key| {
+        ForestOrigin::new("https://forest.example")
+            .unwrap()
+            .with_pipeline_images(key, "cluster")
+    };
+    let signer = origin(b"test key");
+    let plan = PreviewPlan {
+        scope: scope(),
+        release: id("private-run"),
+        plan: PlanView::Pending,
+        diff: None,
+    };
+    let view = render(
+        &target,
+        &AnnotationView::Trusted {
+            origin: &signer,
+            project: project(),
+            route: None,
+            rollout: Rollout::Open {
+                state: PreviewState::Pending,
+                plans: &[plan],
+            },
+        },
+    )
+    .unwrap();
+    let image = view
+        .comment_body()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .strip_prefix("![Forest pipeline](https://forest.example/github/rollout/v1/")
+        .unwrap()
+        .strip_suffix(')')
+        .unwrap();
+    let svg = signer.pipeline_svg(image).unwrap();
+    assert!(svg.contains("Preview: running"));
+    for absent in ["Approval", "Deploy", "private-run", "root-a", "+0", SHA] {
+        assert!(!svg.contains(absent));
+    }
+    assert!(origin(b"a different key").pipeline_svg(image).is_none());
+    assert!(origin(b"").pipeline_svg(image).is_none());
+    assert!(signer.pipeline_svg(&format!("x{image}")).is_none());
+    assert!(signer.pipeline_svg(&"a".repeat(1025)).is_none());
+    let other = ForestOrigin::new("https://forest.example")
+        .unwrap()
+        .with_pipeline_images(b"test key", "other");
+    assert!(other.pipeline_svg(image).is_none());
+}
+
+#[test]
 fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces() {
     let json = json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
         {"address":"example.gone", "type":"example", "name":"gone", "change":{"actions":["delete"]}}
@@ -776,10 +834,36 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
             plans: &[plan, other],
         },
     );
+    let target = target();
+    let large = |origin: &ForestOrigin| {
+        render(
+            &target,
+            &AnnotationView::Trusted {
+                origin,
+                project: project(),
+                route: None,
+                rollout: Rollout::Merged {
+                    merge_sha: CommitSha::parse(SHA).unwrap(),
+                    state: MergeState::Succeeded,
+                    step: PipelineStep::Deploy,
+                    stages: &[],
+                    plans: &[plan],
+                    preview: Some(other),
+                },
+            },
+        )
+        .unwrap()
+    };
+    let origin = ForestOrigin::new("https://forest.example").unwrap();
+    let sealed = large(&origin);
+    let visual = large(&origin.with_pipeline_images(b"test key", "cluster"));
+    assert!(visual.comment_body().contains("![Forest pipeline]"));
+    assert_eq!(visual.check_summary(), sealed.check_summary());
+    assert!(visual.comment_body().len() <= 32 * 1024);
     let body = rendered.check_summary();
     assert_eq!(
         rendered.comment_body(),
-        format!("{}\n{body}", target().comment_marker())
+        format!("{}\n{body}", target.comment_marker())
     );
     let (answer, rest) = body.split_once("<details>").unwrap();
     assert!(answer.starts_with("**Preview ready**"));
@@ -798,6 +882,7 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
         Rollout::Merged {
             merge_sha: CommitSha::parse(SHA).unwrap(),
             state: MergeState::Succeeded,
+            step: PipelineStep::Deploy,
             stages: &[],
             plans: &[plan; 25],
             preview: Some(other),

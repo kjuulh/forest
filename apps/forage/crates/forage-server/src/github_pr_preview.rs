@@ -161,7 +161,7 @@ impl Bot {
         );
         Ok(Self {
             scope,
-            origin,
+            origin: origin.with_pipeline_images(github.webhook_secret.as_bytes(), DESTINATION),
             github,
             integrations,
             forest,
@@ -169,6 +169,10 @@ impl Bot {
             app_id,
             provider_not_before: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn pipeline_svg(&self, image: &str) -> Option<String> {
+        self.origin.pipeline_svg(image)
     }
 
     pub(crate) async fn ingest(
