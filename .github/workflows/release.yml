@@ -45,10 +45,11 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
+          # Linux stays on 22.04 so released binaries keep their glibc floor.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: blacksmith-16vcpu-ubuntu-2204
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
+            os: blacksmith-16vcpu-ubuntu-2204-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6

@@ -310,10 +310,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.forage == 'true'
 
-    runs-on:
-      group: rust
-      labels:
-        - linux-8x-amd64-001
+    runs-on: blacksmith-16vcpu-ubuntu-2404
 
     defaults:
       run:
@@ -371,10 +368,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.forest == 'true'
 
-    runs-on:
-      group: rust
-      labels:
-        - linux-8x-amd64-001
+    runs-on: blacksmith-16vcpu-ubuntu-2404
 
     defaults:
       run:
@@ -531,10 +525,7 @@ jobs:
     name: forest acceptance and faults
     needs: changes
     if: needs.changes.outputs.forest == 'true'
-    runs-on:
-      group: rust
-      labels:
-        - linux-8x-amd64-001
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: read
@@ -613,10 +604,7 @@ jobs:
     name: forest sqlx metadata
     needs: changes
     if: needs.changes.outputs.forest == 'true'
-    runs-on:
-      group: rust
-      labels:
-        - linux-8x-amd64-001
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: apps/forest
@@ -680,10 +668,7 @@ jobs:
         github.event_name != 'pull_request'
         || github.event.pull_request.head.repo.full_name == github.repository
       )
-    runs-on:
-      group: rust
-      labels:
-        - linux-8x-amd64-001
+    runs-on: blacksmith-16vcpu-ubuntu-2404
 
     concurrency:
       # The workflow owns PR cancellation; branch dispatches still share a moving image tag.
@@ -861,12 +846,10 @@ jobs:
             echo "::notice::Compiler archives require a private repository with forking disabled"
             exit 0
           fi
-          # Refuse a third archive or a write that would crowd out other CI caches.
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" |
-            jq -r --argjson mib "$FOREST_COMPILER_ARCHIVE_MIB" '[.[].actions_caches[]] |
-              "ready=\((map(.size_in_bytes) | add // 0) + ($mib * 1024 * 1024) <= 10000000000 and
-                (map(select(.ref == "refs/heads/main" and (.key | startswith("forest-sccache-")))) | length) < 2)"' \
-            >> "$GITHUB_OUTPUT"
+          # Blacksmith runners keep actions/cache entries in Blacksmith's own
+          # store, which GitHub's cache API cannot count. The weekly key and
+          # the export step's size cap bound what this job writes there.
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Export bounded Forest compiler archives
         id: forest_cache_export
