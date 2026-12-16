@@ -7,6 +7,11 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use super::*;
 
+mod metadata;
+
+pub(super) use metadata::lenient;
+pub(crate) use metadata::{Account, CommitDetails, PrDetails};
+
 const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILES: usize = 512;
 const LOCK: &str = ".terraform.lock.hcl";
@@ -19,7 +24,7 @@ pub(crate) struct NativeRevision {
 }
 
 pub(crate) enum PrRevision {
-    Current(NativeRevision),
+    Current(NativeRevision, Box<PrDetails>),
     Pending,
     Ineligible,
 }
@@ -104,12 +109,16 @@ impl GitHubApp {
         if pr.base.git_ref != branch {
             return Ok(PrRevision::Ineligible);
         }
+        let details = pr.details();
         Ok(match pr.select(target)? {
-            Ok(selection) if selection.base == base_tip => PrRevision::Current(NativeRevision {
-                base: selection.base,
-                head: selection.head,
-                candidate: selection.candidate,
-            }),
+            Ok(selection) if selection.base == base_tip => PrRevision::Current(
+                NativeRevision {
+                    base: selection.base,
+                    head: selection.head,
+                    candidate: selection.candidate,
+                },
+                Box::new(details),
+            ),
             Ok(_) | Err(ManifestUnavailable::MergePending) => PrRevision::Pending,
             Err(_) => PrRevision::Ineligible,
         })

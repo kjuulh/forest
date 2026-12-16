@@ -138,12 +138,12 @@ impl Producer {
         let Some(tip) = contents.protected_tip(route.branch()).await? else {
             return Ok(());
         };
-        let (sha, preview) = match &observed.intent {
+        let (sha, preview, pull_request) = match &observed.intent {
             Intent::Push { sha } => {
                 let Some(sha) = current_push_revision(CommitSha::parse(sha)?, tip) else {
                     return Ok(());
                 };
-                (sha, None)
+                (sha, None, None)
             }
             Intent::Preview { number, head } => {
                 let target =
@@ -153,7 +153,11 @@ impl Producer {
                     .native_pr_revision(&target, route.branch(), tip)
                     .await?
                 {
-                    PrRevision::Current(revision) => (revision.candidate, Some((target, revision))),
+                    PrRevision::Current(revision, pull_request) => (
+                        revision.candidate,
+                        Some((target, revision)),
+                        Some(*pull_request),
+                    ),
                     PrRevision::Pending => anyhow::bail!("GitHub test merge is pending"),
                     PrRevision::Ineligible => return Ok(()),
                 }
@@ -168,6 +172,20 @@ impl Producer {
             .await?
         else {
             anyhow::bail!("GitHub test merge parents are stale");
+        };
+        let described = preview.as_ref().map_or(sha, |(_, revision)| revision.head);
+        let details = wire::Details {
+            commit: contents.commit_details(described).await?,
+            pull_request: match pull_request {
+                Some(pull_request) => Some(pull_request),
+                None => {
+                    self.github
+                        .native_merged_pull_request(&route.repository, route.branch(), sha)
+                        .await?
+                }
+            },
+            actor: observed.actor.as_ref().map(|actor| actor.login.clone()),
+            before: observed.before.clone(),
         };
         let (files, pins) = wire::encode_package(&route, package.files)?;
         let artifact_id = self
@@ -191,9 +209,9 @@ impl Producer {
                 .native_pr_revision(target, route.branch(), tip)
                 .await?
             {
-                PrRevision::Current(now) if now == *revision => {}
+                PrRevision::Current(now, _) if now == *revision => {}
                 PrRevision::Ineligible => return Ok(()),
-                PrRevision::Current(_) | PrRevision::Pending => {
+                PrRevision::Current(..) | PrRevision::Pending => {
                     anyhow::bail!("GitHub test merge changed after upload")
                 }
             }
@@ -214,7 +232,8 @@ impl Producer {
         {
             return Ok(());
         }
-        let mut annotation = wire::annotation(&route, artifact_id, pins, sha, preview.as_ref());
+        let mut annotation =
+            wire::annotation(&route, artifact_id, pins, sha, preview.as_ref(), &details);
         if preview.is_some() {
             annotation.metadata.insert(
                 "forest_github_protected_lock".into(),

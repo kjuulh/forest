@@ -38,6 +38,7 @@ fn artifact() -> Artifact {
         }),
         destinations: vec![],
         created_at: "2026-03-07T12:00:00Z".into(),
+        metadata: Default::default(),
     }
 }
 
@@ -665,6 +666,160 @@ async fn links_with_a_script_scheme_are_not_followed() {
         !html.contains("javascript:alert"),
         "unsafe scheme reached the page"
     );
+}
+
+fn github_release(preview: bool, metadata: &[(&str, &str)]) -> MockPlatformBehavior {
+    let repo = "https://github.com/acme/billing";
+    let mut art = Artifact {
+        proposed: preview,
+        context: ArtifactContext {
+            title: "feat: ledger (#7)".into(),
+            description: None,
+            web: Some(format!("{repo}/commit/0123456789abcdef")),
+            pr: Some(format!("{repo}/pull/7")),
+        },
+        source: Some(ArtifactSource {
+            user: Some("octo-author".into()),
+            email: Some("author@example.com".into()),
+            source_type: Some(
+                if preview {
+                    "github_pr_preview"
+                } else {
+                    "github_native_push"
+                }
+                .into(),
+            ),
+            run_url: None,
+        }),
+        metadata: metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+        ..artifact()
+    };
+    if let Some(git) = &mut art.git_ref {
+        git.version = (!preview).then(|| "main-0123456".into());
+    }
+    MockPlatformBehavior {
+        get_artifact_by_slug_result: Some(Ok(art)),
+        ..Default::default()
+    }
+}
+
+fn details_section(html: &str) -> String {
+    let main = main_element(html);
+    let start = main.find("Details</h2>").expect("a Details section");
+    let end = main[start..].find("Links</h2>").unwrap() + start;
+    main[start..end].to_string()
+}
+
+const PUSHED: &[(&str, &str)] = &[
+    ("forest.commit.author_name", "Octo Author"),
+    ("forest.commit.author_email", "author@example.com"),
+    ("forest.commit.author_login", "octo-author"),
+    ("forest.commit.committer_name", "GitHub"),
+    ("forest.commit.committer_email", "noreply@github.com"),
+    ("forest.commit.committer_login", "web-flow"),
+    (
+        "forest.commit.compare_url",
+        "https://github.com/acme/billing/compare/aaaa...0123",
+    ),
+    ("forest.pr.number", "7"),
+    ("forest.pr.title", "Move <billing> to the ledger"),
+    ("forest.pr.author", "octo-author"),
+    ("forest.pr.url", "https://github.com/acme/billing/pull/7"),
+    ("forest.pr.branch", "feature/ledger"),
+    ("forest.actor.login", "octo-merger"),
+];
+
+#[tokio::test]
+async fn a_github_push_release_shows_its_author_committer_pull_request_and_trigger() {
+    let html = page(github_release(false, PUSHED)).await;
+    let details = details_section(&html);
+    insta::assert_snapshot!(details);
+    assert!(details.contains("Octo Author &lt;author@example.com&gt;"));
+    assert!(details.contains("@octo-author"));
+    assert!(details.contains("GitHub &lt;noreply@github.com&gt;") && details.contains("@web-flow"));
+    assert!(details.contains(
+        r#"<a href="https://github.com/acme/billing/pull/7" class="text-blue-600 hover:underline" target="_blank" rel="noopener">#7 Move &lt;billing&gt; to the ledger</a>"#
+    ));
+    assert!(details.contains("feature/ledger"));
+    assert!(details.contains(
+        r#"<a href="https://github.com/acme/billing/compare/aaaa...0123" class="text-blue-600 hover:underline" target="_blank" rel="noopener">View changes</a>"#
+    ));
+    assert!(details.contains("@octo-merger"));
+}
+
+#[tokio::test]
+async fn a_github_preview_shows_its_pull_request_and_hides_a_committer_who_is_the_author() {
+    let html = page(github_release(
+        true,
+        &[
+            ("forest.commit.author_name", "Octo Author"),
+            ("forest.commit.author_login", "octo-author"),
+            ("forest.commit.committer_name", "Octo A."),
+            ("forest.commit.committer_login", "octo-author"),
+            (
+                "forest.commit.compare_url",
+                "https://github.com/acme/billing/pull/7/files",
+            ),
+            ("forest.pr.number", "7"),
+            ("forest.pr.author", "octo-author"),
+            ("forest.pr.url", "https://github.com/acme/billing/pull/7"),
+            ("forest.pr.branch", "feature/ledger"),
+            ("forest.actor.login", "octo-author"),
+        ],
+    ))
+    .await;
+    let details = details_section(&html);
+    insta::assert_snapshot!(details);
+    assert!(details.contains(">Author</span>") && !details.contains("Committer"));
+    assert!(details.contains(">#7</a>"));
+    assert!(details.contains(r#"href="https://github.com/acme/billing/pull/7/files""#));
+}
+
+#[tokio::test]
+async fn metadata_that_is_not_an_https_url_never_becomes_a_link() {
+    for url in [
+        "javascript:alert(1)",
+        "http://github.com/acme/billing/compare/a...b",
+        "https://",
+        "https://github.com/acme/billing/compare/a...b\" onclick=\"x",
+        " https://github.com/acme/billing/compare/a...b",
+    ] {
+        let html = page(github_release(
+            false,
+            &[
+                ("forest.commit.compare_url", url),
+                ("forest.pr.number", "7"),
+                ("forest.pr.url", url),
+            ],
+        ))
+        .await;
+        let details = details_section(&html);
+        assert!(!details.contains("View changes"), "{url}");
+        assert_eq!(
+            details.matches("<a ").count(),
+            1,
+            "only the repository links: {details}"
+        );
+        assert!(details.contains(">#7</span>"), "{url}: {details}");
+    }
+}
+
+#[tokio::test]
+async fn only_display_metadata_alone_is_enough_to_show_the_details_section() {
+    let mut behavior = github_release(false, &[("forest.actor.login", "octo-merger")]);
+    let art = behavior
+        .get_artifact_by_slug_result
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap();
+    art.git_ref = None;
+    art.source = None;
+    let html = page(behavior).await;
+    assert!(details_section(&html).contains("Triggered by"));
 }
 
 async fn decide_plan(action: &str, redirect_to: Option<&str>) -> axum::response::Response {

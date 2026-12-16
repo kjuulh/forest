@@ -251,6 +251,38 @@ existing lower-case environment and destination naming constraint. Forage
 stops retrying a delivery after ten minutes; a push that is no longer the
 protected tip is not backfilled.
 
+#### What a GitHub-produced release records
+
+After v0.3.25, on a Forage build with release metadata, the release also carries
+the values below. They describe the release and never decide what is planned or
+deployed. Each comes from GitHub's API, read with the App installation, or from
+the signature-verified webhook body. A value GitHub does not supply is omitted.
+
+| Recorded as | Protected-branch push | Pull request preview | Source |
+|---|---|---|---|
+| Title | First line of the commit message, else `Push to <branch>` | `<PR title> (#<n>)`, else `PR #<n>` | GitHub API |
+| `ref.commit_message` | Message of the pushed commit | Message of the pull request head commit | GitHub API |
+| `ref.version` | `<branch>-<first 7 of the SHA>` | Not set | Signed webhook SHA, verified as the protected tip |
+| `context.web` | Commit URL | Pull request URL | Configured repository |
+| `context.pr` | URL of the pull request merged as this commit, when there is exactly one | Pull request URL | GitHub API for the number; configured repository for the URL |
+| Release author (`source.user`, `source.email`) | Account GitHub linked to the commit, with the commit author's name; without a linked account, the name only | Pull request author; the name only when GitHub links the head commit to the same account | GitHub API, resolved to a Forest user by the linked GitHub account, never by a commit email |
+| `forest.commit.author_name`, `_email`, `_login` | Commit author | Head commit author | GitHub API |
+| `forest.commit.committer_name`, `_email`, `_login` | Committer | Head commit committer | GitHub API |
+| `forest.commit.compare_url` | `<before>...<sha>` from the push, else from the commit's first parent | The pull request's changed files | Signed webhook `before`, else GitHub API |
+| `forest.pr.number`, `.title`, `.author`, `.url`, `.branch` | The merged pull request and its source branch | The pull request and its source branch | GitHub API |
+| `forest.actor.login` | Account that pushed | Account that triggered the event | Signed webhook `sender` |
+
+The `forest.*` rows are artifact metadata keys. Titles are limited to 200
+characters, commit messages to 8 KiB and names, emails, logins and branches to
+256 characters; control characters are removed. A commit's name and email are
+whatever its author configured in git: only the linked account is GitHub's own
+statement. The commit and pull request lookups are optional: a release is
+still produced, with less metadata, when GitHub refuses one.
+
+A pipeline trigger that matches these releases with `--title`, `--author` or
+`--commit-message` sees the values above, not the earlier fixed
+`Push to <branch>` and `PR #<n>` titles.
+
 ### Embedded Terraform runner
 
 After v0.3.21, `forest/terraform@1` destination metadata accepts

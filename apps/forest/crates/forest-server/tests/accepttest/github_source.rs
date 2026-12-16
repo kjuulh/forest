@@ -244,8 +244,14 @@ async fn verify_github_source_delivery(db: sqlx::PgPool, private_only: bool) -> 
             .into_inner()
             .artifact
             .unwrap();
+        let mut described = req;
+        described
+            .metadata
+            .insert("forest.pr.title".into(), "Renamed since".into());
+        described.context.as_mut().unwrap().title = "Renamed since".into();
+        described.r#ref.as_mut().unwrap().commit_message = Some("looked up on retry".into());
         let retry = client
-            .annotate_release(signed(req))
+            .annotate_release(signed(described))
             .await?
             .into_inner()
             .artifact

@@ -1,5 +1,5 @@
 use forage_ui::Tone;
-use forage_ui::components::{CsrfField, DestinationRow, DetailRow, ExternalLinkButton, Icon, OutlineChip, PendingDestinationRow, PolicyTypeBadge, ReleaseStatusDot, SectionHeading, StageRow, Timeago};
+use forage_ui::components::{CsrfField, DestinationRow, DetailRow, ExternalLinkButton, Icon, OutlineChip, PendingDestinationRow, PersonLine, PolicyTypeBadge, ReleaseStatusDot, SectionHeading, StageRow, Timeago};
 use forage_ui::layouts::Shell;
 use forage_ui::release::{source_icon, source_label, StageKind};
 use crate::views::models::project_href;
@@ -275,6 +275,32 @@ props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_
           }}
           {if let Some(email) = &release.source_email {
             <DetailRow icon="mail"><span class="text-gray-500">{email}</span></DetailRow>
+          }}
+          {if let Some(author) = &release.author {
+            <DetailRow icon="user"><PersonLine label="Author" identity={author.identity().as_deref()} login={author.login.as_deref()} /></DetailRow>
+          }}
+          {if let Some(committer) = &release.committer {
+            <DetailRow icon="user"><PersonLine label="Committer" identity={committer.identity().as_deref()} login={committer.login.as_deref()} /></DetailRow>
+          }}
+          {if let Some(pull) = &release.pull_request {
+            <DetailRow icon="branch">
+              <span class="min-w-0 break-words">
+                <span class="text-gray-500">Pull request</span>
+                {if let Some(href) = &pull.href {
+                  <a href={href} class="text-blue-600 hover:underline" target="_blank" rel="noopener">{pull.label}</a>
+                } else {
+                  <span class="text-gray-700">{pull.label}</span>
+                }}
+                {if let Some(author) = &pull.author { <span class="text-gray-500">by @{author}</span> }}
+                {if let Some(branch) = &pull.branch { <span class="text-gray-500">from <span class="font-mono text-gray-700">{branch}</span></span> }}
+              </span>
+            </DetailRow>
+          }}
+          {if let Some(url) = &release.compare_url {
+            <DetailRow icon="code"><a href={url} class="text-blue-600 hover:underline" target="_blank" rel="noopener">View changes</a></DetailRow>
+          }}
+          {if let Some(actor) = &release.actor {
+            <DetailRow icon="play-circle"><span class="text-gray-500">Triggered by <span class="text-gray-700">@{actor}</span></span></DetailRow>
           }}
           {if let Some(url) = &release.run_url {
             <DetailRow icon="play-circle"><a href={url} class="text-blue-600 hover:underline" target="_blank" rel="noopener">View CI run</a></DetailRow>

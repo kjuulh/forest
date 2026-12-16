@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use forage_core::platform::{ApprovalState, Artifact};
 use forage_ui::chrome::Chrome;
@@ -77,6 +77,12 @@ pub struct ReleaseDetails {
     pub run_url: Option<String>,
     pub web: Option<String>,
     pub pr: Option<String>,
+    pub author: Option<Person>,
+    /// Set only when it is somebody other than the author.
+    pub committer: Option<Person>,
+    pub pull_request: Option<PullRequest>,
+    pub compare_url: Option<String>,
+    pub actor: Option<String>,
 }
 
 impl ReleaseDetails {
@@ -85,7 +91,83 @@ impl ReleaseDetails {
             || self.repo_url.is_some()
             || self.source_email.is_some()
             || self.run_url.is_some()
+            || self.author.is_some()
+            || self.committer.is_some()
+            || self.pull_request.is_some()
+            || self.compare_url.is_some()
+            || self.actor.is_some()
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Person {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub login: Option<String>,
+}
+
+impl Person {
+    fn from_metadata(metadata: &BTreeMap<String, String>, role: &str) -> Option<Self> {
+        let value = |field: &str| present(metadata.get(&format!("forest.commit.{role}_{field}")));
+        let person = Self {
+            name: value("name"),
+            email: value("email"),
+            login: value("login"),
+        };
+        (person.name.is_some() || person.email.is_some() || person.login.is_some())
+            .then_some(person)
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        match (&self.login, &other.login) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name == other.name && self.email == other.email,
+        }
+    }
+
+    pub fn identity(&self) -> Option<String> {
+        match (&self.name, &self.email) {
+            (Some(name), Some(email)) => Some(format!("{name} <{email}>")),
+            (name, email) => name.clone().or_else(|| email.clone()),
+        }
+    }
+}
+
+pub struct PullRequest {
+    pub label: String,
+    pub href: Option<String>,
+    pub author: Option<String>,
+    pub branch: Option<String>,
+}
+
+impl PullRequest {
+    fn from_metadata(metadata: &BTreeMap<String, String>) -> Option<Self> {
+        let number: u64 = metadata.get("forest.pr.number")?.parse().ok()?;
+        Some(Self {
+            label: match present(metadata.get("forest.pr.title")) {
+                Some(title) => format!("#{number} {title}"),
+                None => format!("#{number}"),
+            },
+            href: https(metadata.get("forest.pr.url")),
+            author: present(metadata.get("forest.pr.author")),
+            branch: present(metadata.get("forest.pr.branch")),
+        })
+    }
+}
+
+/// Metadata is stored text, not a vetted link: only a plain `https://` URL becomes an `href`.
+fn https(value: Option<&String>) -> Option<String> {
+    value
+        .filter(|url| {
+            url.strip_prefix("https://").is_some_and(|rest| {
+                !rest.is_empty()
+                    && !rest.starts_with('/')
+                    && !rest.chars().any(|c| {
+                        c.is_control() || c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\\')
+                    })
+            })
+        })
+        .cloned()
 }
 
 pub struct Excerpt {
@@ -129,9 +211,14 @@ pub fn details(artifact: &Artifact, description_meta: &HashMap<String, String>) 
     let git = artifact.git_ref.as_ref();
     let source = artifact.source.as_ref();
     let commit_message = present(git.and_then(|r| r.commit_message.as_ref()));
+    let metadata = &artifact.metadata;
+    let author = Person::from_metadata(metadata, "author");
+    let committer = Person::from_metadata(metadata, "committer")
+        .filter(|committer| author.as_ref().is_none_or(|author| !committer.is(author)));
 
     let full_title = commit_message
         .clone()
+        .filter(|_| !artifact.proposed)
         .unwrap_or_else(|| artifact.context.title.clone());
     let first_line = full_title.split('\n').next().unwrap_or_default();
     let (mut heading, cut) = truncate(first_line, TITLE_LIMIT);
@@ -187,6 +274,11 @@ pub fn details(artifact: &Artifact, description_meta: &HashMap<String, String>) 
         run_url: present(source.and_then(|s| s.run_url.as_ref())),
         web: present(artifact.context.web.as_ref()),
         pr: present(artifact.context.pr.as_ref()),
+        author,
+        committer,
+        pull_request: PullRequest::from_metadata(metadata),
+        compare_url: https(metadata.get("forest.commit.compare_url")),
+        actor: present(metadata.get("forest.actor.login")),
     }
 }
 

@@ -32,6 +32,10 @@ creates a separate release only while the signed commit is the protected
 branch's tip. A merge never promotes the proposed plan into a deploy. The
 protected-branch release makes its own plan and waits for approval.
 
+These releases describe themselves with the commit message, author, pull request
+and compare link that GitHub reports, as listed in
+[what a GitHub-produced release records](../reference/configuration-files.md#what-a-github-produced-release-records).
+
 ## Pattern matching
 
 Every pattern is a **regular expression, tested unanchored**: `--branch main` matches `feature/maintenance`. Anchor it as `^main$`. All patterns given must match. A pattern whose field is missing from the annotation does not match, and an invalid regex never matches.

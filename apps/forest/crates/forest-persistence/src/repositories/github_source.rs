@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use forest_domain::{
-    github_source::{CONFIG, DESTINATION_ID, Deployment, Revision},
+    github_source::{CONFIG, DESTINATION_ID, Deployment, Revision, same_revision},
     native_route::Refused,
     release_pipelines::PipelineStages,
 };
@@ -22,18 +22,27 @@ pub async fn previous(
     reference: &Value,
 ) -> anyhow::Result<Option<String>> {
     let previous = sqlx::query!(
-        r#"SELECT slug, (metadata - 'forest_pr_plan_state' - 'forest_pr_plan_summary' - 'forest_pr_plan_diff' - 'forest_pr_plan_failure' = $2::jsonb
-                    AND ref = $4::jsonb) AS "identical!"
+        r#"SELECT slug, metadata, ref AS reference
          FROM annotations WHERE project_id=$1 AND actor_type='service_account' AND actor_id=$5
            AND source->>'source_type'=$3::jsonb->>'source_type'
-           AND metadata->>'forest_native_destination'=$2->>'forest_native_destination'
-           AND metadata->>'forest_pr_number' IS NOT DISTINCT FROM $2->>'forest_pr_number'
-           AND ref->>'commit_sha'=$4->>'commit_sha'"#,
-        project, metadata, source, reference, Uuid::nil()
-    ).fetch_optional(conn).await?;
+           AND metadata->>'forest_native_destination'=$2::jsonb->>'forest_native_destination'
+           AND metadata->>'forest_pr_number' IS NOT DISTINCT FROM $2::jsonb->>'forest_pr_number'
+           AND ref->>'commit_sha'=$4::jsonb->>'commit_sha'"#,
+        project,
+        metadata,
+        source,
+        reference,
+        Uuid::nil()
+    )
+    .fetch_optional(conn)
+    .await?;
     match previous {
         None => Ok(None),
-        Some(record) if record.identical => Ok(Some(record.slug)),
+        Some(record)
+            if same_revision((&record.metadata, &record.reference), (metadata, reference)) =>
+        {
+            Ok(Some(record.slug))
+        }
         _ => Err(Refused("conflicting GitHub revision").into()),
     }
 }

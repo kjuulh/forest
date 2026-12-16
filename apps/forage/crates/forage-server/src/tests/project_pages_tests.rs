@@ -76,6 +76,7 @@ fn artifact(slug: &str, title: &str, created_at: &str, envs: &[&str]) -> Artifac
             })
             .collect(),
         created_at: created_at.into(),
+        metadata: Default::default(),
     }
 }
 

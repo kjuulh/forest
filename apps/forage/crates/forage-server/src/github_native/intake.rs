@@ -13,6 +13,13 @@ pub(super) enum Intent {
     Preview { number: NonZeroU64, head: String },
 }
 
+/// The signed body's `sender`: who caused the delivery, not who wrote the commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Actor {
+    pub login: String,
+    pub id: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Observation {
     pub installation: i64,
@@ -21,6 +28,11 @@ pub(super) struct Observation {
     pub name: String,
     pub branch: String,
     pub intent: Intent,
+    // Absent from receipts stored before these fields existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, mire::EventData)]
@@ -89,6 +101,9 @@ pub(super) fn verified(
         return Ok(None);
     }
     let pr = &body["pull_request"];
+    let before = (event == "push")
+        .then(|| sha(&body["before"]).ok())
+        .flatten();
     let (branch, intent) = match event {
         "push"
             if body["deleted"].as_bool() == Some(false)
@@ -148,6 +163,8 @@ pub(super) fn verified(
             name: name.into(),
             branch: branch.into(),
             intent,
+            actor: actor(&body["sender"]),
+            before,
         },
     )))
 }
@@ -172,6 +189,25 @@ pub(super) fn valid_branch(branch: &str) -> bool {
         && !branch.contains("..")
         && !branch.contains("@{")
         && !branch.contains(['~', '^', ':', '?', '*', '[', '\\'])
+}
+
+fn actor(sender: &serde_json::Value) -> Option<Actor> {
+    let login = sender["login"]
+        .as_str()
+        .filter(|login| valid_login(login))?;
+    let id = sender["id"].as_u64().filter(|id| *id > 0)?;
+    Some(Actor {
+        login: login.into(),
+        id,
+    })
+}
+
+/// Bot logins end in `[bot]`.
+pub(super) fn valid_login(login: &str) -> bool {
+    (1..=39).contains(&login.len())
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'[' | b']'))
 }
 
 fn sha(value: &serde_json::Value) -> Result<String, ()> {

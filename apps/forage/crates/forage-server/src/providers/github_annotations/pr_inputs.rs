@@ -75,6 +75,8 @@ struct PullRequest {
     merge_commit_sha: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default, deserialize_with = "native::lenient")]
+    user: Option<native::Account>,
 }
 
 #[derive(Deserialize)]

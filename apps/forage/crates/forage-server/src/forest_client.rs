@@ -1440,6 +1440,14 @@ fn convert_project_metadata(
     }
 }
 
+/// The rest of an artifact's metadata is internal authority data a page must not hold.
+const DISPLAY_METADATA: [&str; 4] = [
+    "forest.commit.",
+    "forest.pr.",
+    "forest.actor.",
+    "forest.author.",
+];
+
 fn convert_artifact(a: forage_grpc::Artifact) -> Artifact {
     let ctx = a.context.unwrap_or_default();
     let source = a.source.map(|s| ArtifactSource {
@@ -1487,6 +1495,16 @@ fn convert_artifact(a: forage_grpc::Artifact) -> Artifact {
         artifact_id: a.artifact_id,
         slug: a.slug,
         proposed: a.metadata.contains_key("forest_pr_preview"),
+        metadata: a
+            .metadata
+            .iter()
+            .filter(|(key, _)| {
+                DISPLAY_METADATA
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
         context: ArtifactContext {
             title: ctx.title,
             description: if ctx.description.as_deref() == Some("") {
@@ -5230,6 +5248,35 @@ mod tests {
         assert_eq!(result.slug, "my-api");
         assert_eq!(result.context.title, "My API");
         assert_eq!(result.context.description.as_deref(), Some("A cool API"));
+    }
+
+    #[test]
+    fn convert_artifact_keeps_display_metadata_and_drops_authority_values() {
+        let mut a = make_artifact("my-api", None);
+        a.metadata = [
+            ("forest.commit.author_login", "octo-author"),
+            ("forest.pr.number", "7"),
+            ("forest.actor.login", "octo-merger"),
+            ("forest.author.user_id", "u-1"),
+            ("forest_native_files", "{}"),
+            ("forest_pr_preview", "native"),
+            ("forestXcommit.author_login", "spoof"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+
+        let result = convert_artifact(a);
+        assert!(result.proposed);
+        assert_eq!(
+            result.metadata.keys().collect::<Vec<_>>(),
+            [
+                "forest.actor.login",
+                "forest.author.user_id",
+                "forest.commit.author_login",
+                "forest.pr.number"
+            ]
+        );
     }
 
     #[test]

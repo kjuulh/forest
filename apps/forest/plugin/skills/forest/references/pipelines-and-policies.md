@@ -110,6 +110,12 @@ the organisation. No separate per-repository producer setting is required.
   this destination's environment as its only target, no destination overrides,
   `use_pipeline: true` and no force. Stage environments match that destination.
   The existing enrolled PR preview is unchanged.
+- After v0.3.25 (detect: the release has `forest.commit.*` metadata, or its title
+  is no longer `Push to <branch>` / `PR #<n>`): GitHub-produced releases carry the
+  commit message, author, committer, merged or previewed pull request, compare
+  link and pushing account, read from GitHub's API and the signed webhook. The
+  title is the commit subject (push) or `<PR title> (#<n>)` (preview), so a
+  trigger's `--title`, `--author` or `--commit-message` regex sees those values.
 
 A merge gets a separate normal release and its own plan; never approve or apply
 the preview. Keep source paths and the lock file committed. Forage uses the

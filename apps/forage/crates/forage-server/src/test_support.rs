@@ -548,6 +548,7 @@ impl ForestPlatform for MockPlatformClient {
             git_ref: None,
             destinations: vec![],
             created_at: "2026-03-07T12:00:00Z".into(),
+            metadata: Default::default(),
         }]))
     }
 
@@ -640,6 +641,7 @@ impl ForestPlatform for MockPlatformClient {
                 git_ref: None,
                 destinations: vec![],
                 created_at: "2026-03-07T12:00:00Z".into(),
+                metadata: Default::default(),
             }))
     }
 

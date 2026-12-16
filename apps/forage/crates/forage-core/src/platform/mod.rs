@@ -166,6 +166,10 @@ pub struct Artifact {
     #[serde(default)]
     pub destinations: Vec<ArtifactDestination>,
     pub created_at: String,
+    /// Display metadata only: the `forest.commit.`, `forest.pr.`,
+    /// `forest.actor.` and `forest.author.` keys.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

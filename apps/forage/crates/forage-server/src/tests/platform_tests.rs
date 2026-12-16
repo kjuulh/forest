@@ -74,6 +74,7 @@ async fn dashboard_recent_activity_orders_across_projects_not_per_project() {
             git_ref: None,
             destinations: vec![],
             created_at: created_at.into(),
+            metadata: Default::default(),
         }
     }
 
@@ -751,6 +752,7 @@ async fn project_releases_shows_enriched_artifact_data() {
                 status: None,
             }],
             created_at: "2026-03-07T12:00:00Z".into(),
+            metadata: Default::default(),
         }])),
         ..Default::default()
     });
@@ -915,6 +917,7 @@ async fn artifact_detail_shows_enriched_data() {
                 },
             ],
             created_at: "2026-03-07T12:00:00Z".into(),
+            metadata: Default::default(),
         })),
         ..Default::default()
     });
@@ -964,6 +967,7 @@ fn awaiting_plan_fixture(plan: &str) -> MockPlatformBehavior {
             git_ref: None,
             destinations: vec![],
             created_at: "2026-03-07T12:00:00Z".into(),
+            metadata: Default::default(),
         })),
         get_release_intent_states_result: Some(Ok(vec![ReleaseIntentState {
             release_intent_id: "intent-plan".into(),
@@ -2364,6 +2368,7 @@ fn superseded_release_fixture() -> MockPlatformBehavior {
         git_ref: None,
         destinations: vec![],
         created_at: created.into(),
+        metadata: Default::default(),
     };
 
     let step = |release: &str, status: &str, completed: &str| ReleaseStepState {

@@ -81,6 +81,7 @@ impl ReleaseDetailSource for FakeDetails {
                 status: deployed.then(|| "SUCCEEDED".into()),
             }],
             created_at: created.into(),
+            metadata: Default::default(),
         };
         if *self.only_one_change.lock().unwrap() {
             return Some(vec![

@@ -559,6 +559,7 @@ fn my_artifact() -> Artifact {
         }),
         destinations: vec![],
         created_at: "2026-03-07T12:00:00Z".into(),
+        metadata: Default::default(),
     }
 }
 

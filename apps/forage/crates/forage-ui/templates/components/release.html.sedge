@@ -136,6 +136,13 @@ component DetailRow(icon: &str, top: bool = false, children: Html) {
   {children}
 </div>
 }
+component PersonLine(label: &str, identity: Option<&str>, login: Option<&str>) {
+<span class="min-w-0 break-words">
+  <span class="text-gray-500">{label}</span>
+  {if let Some(identity) = identity { <span class="text-gray-700">{identity}</span> }}
+  {if let Some(login) = login { <span class="text-gray-500">@{login}</span> }}
+</span>
+}
 component ExternalLinkButton(href: &str, children: Html) {
 <a href={href} class="inline-flex items-center px-3 py-1.5 border border-gray-200 rounded-md text-sm text-gray-700 hover:bg-gray-50" target="_blank" rel="noopener">
   <Icon name="external-link" class="w-4 h-4 mr-1.5 text-gray-400" />

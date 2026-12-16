@@ -15,6 +15,7 @@ use super::*;
 
 mod attempts;
 mod manifest_reads;
+mod native_metadata;
 mod validation_reads;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";

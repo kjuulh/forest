@@ -141,6 +141,30 @@ impl Revision<'_> {
     }
 }
 
+/// Whether a delivery repeats an already annotated revision. Dotted `forest.` keys, the title,
+/// message and version describe the revision and may differ between deliveries; plan results
+/// are added after annotation.
+pub fn same_revision(previous: (&Value, &Value), delivered: (&Value, &Value)) -> bool {
+    let authority = |metadata: &Value| -> Option<BTreeMap<String, Value>> {
+        Some(
+            metadata
+                .as_object()?
+                .iter()
+                .filter(|(key, _)| {
+                    !key.starts_with("forest.") && !key.starts_with("forest_pr_plan_")
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    };
+    let revision = |reference: &Value| {
+        ["commit_sha", "commit_branch", "repo_url"].map(|key| reference[key].clone())
+    };
+    authority(previous.0).is_some()
+        && authority(previous.0) == authority(delivered.0)
+        && revision(previous.1) == revision(delivered.1)
+}
+
 impl Deployment {
     pub fn branch_pattern(&self) -> String {
         format!("^{}$", regex::escape(&self.branch).replace(r"\-", "-"))

@@ -29,6 +29,7 @@ fn failed_pipeline_fixture() -> MockPlatformBehavior {
             git_ref: None,
             destinations: vec![],
             created_at: "2026-03-07T12:00:00Z".into(),
+            metadata: Default::default(),
         })),
         get_destination_states_result: Some(Ok(DeploymentStates {
             destinations: vec![

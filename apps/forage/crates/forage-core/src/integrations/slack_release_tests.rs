@@ -369,6 +369,7 @@ fn artifact(id: &str, created: &str, title: &str, deployed: bool) -> Artifact {
             status: Some(if deployed { "SUCCEEDED" } else { "QUEUED" }.into()),
         }],
         created_at: created.into(),
+        metadata: Default::default(),
     }
 }
 

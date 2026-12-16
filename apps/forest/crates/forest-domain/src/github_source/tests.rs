@@ -158,3 +158,35 @@ fn repository_installation_branch_candidate_and_actual_bytes_must_all_match() {
             .is_err()
     );
 }
+
+#[test]
+fn a_repeated_delivery_is_the_same_revision_whatever_it_says_about_the_commit() {
+    use serde_json::json;
+    let stored = (
+        json!({"forest_native_destination": "aws", "forest_native_files": "{}",
+            "forest_pr_plan_state": "ready", "forest.author.user_id": "u-1"}),
+        json!({"commit_sha": "a", "commit_branch": "main", "repo_url": "r", "commit_message": "one"}),
+    );
+    let again = (
+        json!({"forest_native_destination": "aws", "forest_native_files": "{}",
+            "forest.pr.title": "Renamed"}),
+        json!({"commit_sha": "a", "commit_branch": "main", "repo_url": "r", "version": "main-a"}),
+    );
+    assert!(same_revision((&stored.0, &stored.1), (&again.0, &again.1)));
+    for (pointer, value) in [
+        ("/0/forest_native_files", json!("{\"main.tf\":\"x\"}")),
+        ("/0/forest_pr_number", json!("7")),
+        ("/1/commit_branch", json!("other")),
+        ("/1/repo_url", json!("elsewhere")),
+    ] {
+        let mut other = json!([again.0, again.1]);
+        match other.pointer_mut(pointer) {
+            Some(slot) => *slot = value,
+            None => other[0]["forest_pr_number"] = value,
+        }
+        assert!(
+            !same_revision((&stored.0, &stored.1), (&other[0], &other[1])),
+            "{pointer}"
+        );
+    }
+}
