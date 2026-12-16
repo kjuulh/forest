@@ -194,7 +194,7 @@ mod proposed {
                     )
                 })?;
                 drop(state);
-                let plan = plan_on_snapshot(logger, destination, dir, &env)
+                let (plan, display) = plan_on_snapshot(logger, destination, dir, &env)
                     .await
                     .map_err(|error| {
                         if crate::release_drain::interruption(&error).is_some() {
@@ -203,9 +203,12 @@ mod proposed {
                             failure("execution_failed", "proposed Terraform plan failed")
                         }
                     })?;
-                // Only the pilot has an approved display excerpt. Never publish
+                // Without the owner's opt-in the display is empty: never publish
                 // arbitrary provider output from a proposed root.
-                let summary = self.preview_report(destination, &plan, "")?;
+                let summary = self.preview_report(destination, &plan, &display)?;
+                for line in summary.resources.lines() {
+                    logger.log_stdout(line);
+                }
                 Ok((version, summary))
             }
             .await;
@@ -285,7 +288,7 @@ mod proposed {
         destination: &Destination,
         dir: &Path,
         env: &RunEnv,
-    ) -> anyhow::Result<serde_json::Value> {
+    ) -> anyhow::Result<(serde_json::Value, String)> {
         anyhow::ensure!(
             tokio::fs::try_exists(dir.join(LOCK_FILE)).await?,
             "missing provider lock"
@@ -327,7 +330,21 @@ mod proposed {
         )
         .await?;
         anyhow::ensure!(code == 0, "proposed Terraform show failed");
-        serde_json::from_slice(&output).context("invalid proposed plan document")
+        let plan = serde_json::from_slice(&output).context("invalid proposed plan document")?;
+        if !super::publishes_plan_excerpt(destination) {
+            return Ok((plan, String::new()));
+        }
+        let (code, display) = proposed_command(
+            logger,
+            destination,
+            dir,
+            env,
+            &["show", "-no-color", PLAN_FILE],
+            true,
+        )
+        .await?;
+        anyhow::ensure!(code == 0, "proposed Terraform show failed");
+        Ok((plan, logger.mask(&String::from_utf8_lossy(&display))))
     }
 
     async fn proposed_command(
@@ -422,13 +439,22 @@ mod proposed {
             private_scratch(dir, &mut env).await?;
             use_disposable_backend(dir).await?;
             write_snapshot(dir, before).await?;
-            let plan = plan_on_snapshot(
+            let (plan, display) = plan_on_snapshot(
                 &DestinationLogger::detached(),
                 &destination_with(&[]),
                 dir,
                 &env,
             )
             .await?;
+            assert!(display.is_empty());
+            let (_, display) = plan_on_snapshot(
+                &DestinationLogger::detached(),
+                &destination_with(&[("forest_pr_plan_excerpt", "true")]),
+                dir,
+                &env,
+            )
+            .await?;
+            assert!(display.contains("changed"));
             assert_eq!(plan["output_changes"]["changed"]["before"], "before");
             assert_eq!(plan["output_changes"]["changed"]["after"], "after");
             assert_eq!(tokio::fs::read(dir.join(STATE_FILE)).await?, before);
@@ -3452,7 +3478,9 @@ impl TerraformV1Destination {
             && release.project == pilot::PROJECT
             && destination.environment == pilot::ENVIRONMENT
             && destination.name == pilot::DESTINATION;
-        let shown = if pilot && let [dir] = staged.dirs.as_slice() {
+        let excerpt = pilot || publishes_plan_excerpt(destination);
+        let counted = excerpt || proposed::enabled(destination);
+        let shown = if counted && let [dir] = staged.dirs.as_slice() {
             tokio::time::timeout(POLICY_SHOW_TIMEOUT, show_plan(destination, dir, &env))
                 .await
                 .ok()
@@ -3460,11 +3488,12 @@ impl TerraformV1Destination {
         } else {
             None
         };
-        let display = pilot.then(
+        let display = counted.then(
             || forest_persistence::repositories::pr_preview::ReleasePlan {
                 step: release.id,
                 excerpt: shown.as_ref().and_then(|plan| {
-                    let report = self.preview_report(destination, plan, &outputs[0].1).ok()?;
+                    let text = if excerpt { outputs[0].1.as_str() } else { "" };
+                    let report = self.preview_report(destination, plan, text).ok()?;
                     Some((report.summary_json, report.diff_json))
                 }),
             },
@@ -4275,6 +4304,16 @@ enum LockFilePolicy {
 }
 
 const LOCK_FILE_POLICY_KEY: &str = "terraform_lock_file";
+const PLAN_EXCERPT_KEY: &str = "forest_pr_plan_excerpt";
+
+/// The destination owner's consent to show changed resource attributes, as
+/// OpenTofu renders them with sensitive values hidden, on pull requests.
+fn publishes_plan_excerpt(destination: &Destination) -> bool {
+    destination
+        .metadata
+        .get(PLAN_EXCERPT_KEY)
+        .is_some_and(|value| value.trim() == "true")
+}
 
 fn lock_file_policy(destination: &Destination) -> anyhow::Result<LockFilePolicy> {
     match destination
@@ -4781,6 +4820,7 @@ async fn command(
 
     for (k, v) in &destination.metadata {
         if k != PROFILE_KEY
+            && k != PLAN_EXCERPT_KEY
             && k != NORMAL_MODULE_MIRROR_KEY
             && (!split
                 || (!crate::secret_refs::phase_metadata_key(k)
@@ -5020,6 +5060,19 @@ impl DestinationEdge for TerraformV1Destination {
                 required: false,
                 field_type: "text".into(),
                 default_value: "warn".into(),
+                sensitive: false,
+            },
+            forest_models::MetadataFieldSchema {
+                name: PLAN_EXCERPT_KEY.into(),
+                label: "Plan excerpt on pull requests".into(),
+                description: "\"true\": pull request comments show the changed resources as \
+                              OpenTofu renders them, with sensitive attributes hidden. Unset, \
+                              they show counts only. Values in attributes not marked \
+                              sensitive become visible to everyone who can read the repository."
+                    .into(),
+                required: false,
+                field_type: "text".into(),
+                default_value: String::new(),
                 sensitive: false,
             },
             forest_models::MetadataFieldSchema {
@@ -6587,7 +6640,8 @@ resource "terraform_data" "fixture" {
                         .contains("plan-secret-fixture")
                 );
                 tokio::fs::write(root.join(LOCK_FILE), "# fixture lock\n").await?;
-                let report = proposed::plan_on_snapshot(&logger, &destination, root, &env).await?;
+                let (report, _) =
+                    proposed::plan_on_snapshot(&logger, &destination, root, &env).await?;
                 assert!(report.pointer("/variables/payload").is_none());
                 tokio::fs::remove_file(root.join(PLAN_FILE)).await?;
                 Ok::<_, anyhow::Error>(())
@@ -6633,7 +6687,8 @@ resource "terraform_data" "fixture" {
                     run_command_status(&logger, &destination, root, &env, &["plan"]).await;
             assert!(matches!(mismatch, Err(error) if error.to_string().contains("matching credential scope")));
             tokio::fs::write(root.join(LOCK_FILE), "# fixture lock\n").await?;
-            let report = proposed::plan_on_snapshot(&logger, &destination, root, &env).await?;
+            let (report, _) =
+                proposed::plan_on_snapshot(&logger, &destination, root, &env).await?;
             assert!(report.pointer("/variables/payload").is_none());
             Ok::<_, anyhow::Error>(())
         }).await?;
