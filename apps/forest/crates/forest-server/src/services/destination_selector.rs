@@ -16,7 +16,13 @@ pub(crate) fn scope_for_execution(
         .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
         && matches!(
             dest.name.as_str(),
-            "finance" | "platform-dev" | "platform-prod" | "core-dev" | "core-prod"
+            "finance"
+                | "platform-dev"
+                | "platform-prod"
+                | "core-dev"
+                | "core-prod"
+                | "stripe-dev"
+                | "stripe-prod"
         )
         && !dest.metadata.contains_key(RELEASE_PROJECT)
     {

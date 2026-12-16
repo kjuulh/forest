@@ -105,7 +105,27 @@ impl Evidence {
                 && self.versions == approval.versions,
             "reader evidence does not cover this build and these grants"
         );
-        // check_policy requires exactly one AWS pair. Every other grant must
+        if let Some(mode) = super::stripe::Mode::for_destination(&approval.destination) {
+            ensure!(
+                self.bootstrap_assume_only.is_empty()
+                    && self.bootstrap_assume_only_by_account.is_none()
+                    && self.role_permissions == "not-applicable"
+                    && forest_domain::native_route::bootstrap::recovered(
+                        approval.state_version,
+                        &approval.state_sha256,
+                        self.recovered_state_version,
+                        self.recovered_state_sha256.as_deref(),
+                    )
+                    && self.vendor_permissions.len() == self.versions.len()
+                    && self.vendor_permissions.iter().all(|(name, permissions)| {
+                        self.versions.contains_key(name)
+                            && permissions == mode.reviewed_permissions()
+                    }),
+                "Stripe preview requires independent grant and snapshot recovery evidence"
+            );
+            return Ok(());
+        }
+        // Other native routes require one AWS pair. Every non-AWS grant must
         // have its own assessment, including any application input.
         ensure!(
             self.covers_target(approval)

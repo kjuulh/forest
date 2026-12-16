@@ -71,6 +71,36 @@ fn core_prod_plaintext_intake_requires_the_exact_prod_binding() {
 }
 
 #[test]
+fn stripe_intake_keeps_the_branch_and_forest_environment_distinct() {
+    for (branch, environment, wrong) in [
+        ("dev", "stripe-dev", "refs/heads/prod"),
+        ("prod", "stripe-prod", "refs/heads/dev"),
+    ] {
+        let mut row = bindings()[3].clone();
+        row["project"] = json!("infrastructure-stripe");
+        row["repository"] = json!("https://github.com/understory-io/infrastructure-stripe");
+        row["destination"] = json!(environment);
+        row["environment"] = json!(environment);
+        row["git_ref"] = json!(format!("refs/heads/{branch}"));
+        row["approved"]["intake_sha256"] = json!("d".repeat(64));
+        assert!(catalog(&json!([row.clone()])).is_ok());
+
+        let mut ordinary = row.clone();
+        ordinary["approved"]
+            .as_object_mut()
+            .unwrap()
+            .remove("intake_sha256");
+        assert!(catalog(&json!([ordinary])).is_err());
+
+        let mut wrong_environment = row.clone();
+        wrong_environment["environment"] = json!(branch);
+        assert!(catalog(&json!([wrong_environment])).is_err());
+        row["git_ref"] = json!(wrong);
+        assert!(catalog(&json!([row])).is_err());
+    }
+}
+
+#[test]
 fn intake_pins_the_approval_and_never_admits_a_writer_or_an_approval() {
     let mut rows = bindings();
     rows[0]["approved"]["intake_sha256"] = json!("d".repeat(64));

@@ -34,6 +34,10 @@ ROUTE_COMMITS = {
     "core-dev": "9a122349c05329660435822e623885a37fabc9bd",
     "core-prod": "82998d1e1a1e3427b77a06cd9105a972660a785a",
 }
+STRIPE_COMMITS = {
+    "stripe-dev": "1de974ff59685a370cf1f4d294de2bdc7f94082f",
+    "stripe-prod": "a375c729775446649248f8f548267ff3b8f36cdc",
+}
 
 
 def state(revision, deployment, rollout="COMPLETED"):
@@ -429,7 +433,7 @@ class NativeReaderTests(unittest.TestCase):
                     entry.type = tarfile.DIRTYPE
                     entry.mode = 0o555
                     bundle.addfile(entry)
-                for destination in ROUTE_COMMITS:
+                for destination in (*ROUTE_COMMITS, *STRIPE_COMMITS):
                     files = (route_files or {}).get(destination, file_map(destination))
                     payload = document(files).encode()
                     entry = tarfile.TarInfo(f"route-files/{destination}.json")
@@ -477,7 +481,7 @@ class NativeReaderTests(unittest.TestCase):
             }
             if result.returncode == 0 and mode == "combined-routes":
                 maps = root / "routes/route-files"
-                self.assertEqual({p.stem for p in maps.iterdir()}, set(ROUTE_COMMITS))
+                self.assertEqual({p.stem for p in maps.iterdir()}, {*ROUTE_COMMITS, *STRIPE_COMMITS})
                 self.assertTrue(all(not p.stat().st_mode & 0o222 for p in maps.iterdir()))
                 self.assertTrue((root / "providers/registry.opentofu.org/hashicorp/tls/4.4.2/linux_amd64").is_dir())
             elif result.returncode == 0 or wrong_pin:
@@ -598,8 +602,10 @@ class NativeReaderTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(any("approved" in row for row in catalog.values()))
 
-    def test_combined_reserves_all_routes_and_can_activate_four_alongside_bootstrap(self):
-        expected = {r["destination"]: r for r in (deploy.DATA_DEV, deploy.AWS, deploy.IAM_CORE, *deploy.NATIVE_ROUTES)}
+    def test_combined_reserves_all_routes_and_can_activate_stripe_alongside_bootstrap(self):
+        expected = {r["destination"]: r for r in (
+            deploy.DATA_DEV, deploy.AWS, deploy.IAM_CORE, *deploy.NATIVE_ROUTES, *deploy.STRIPE_ROUTES
+        )}
         result, catalog, files = self.install_catalog("combined-routes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertCountEqual(result.stdout.splitlines(), ("combined", "bootstrap-tls"))
@@ -613,11 +619,12 @@ class NativeReaderTests(unittest.TestCase):
         end_iam = int(time.time()) + 600
         iam["proposal"]["expires_at"] = datetime.fromtimestamp(end_iam, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         controls = {"AWS_CLEARANCE": envelope(intake, end_aws), "IAM_CORE_PROPOSAL": envelope(iam, end_iam)}
-        for route in deploy.NATIVE_ROUTES:
+        commits = ROUTE_COMMITS | STRIPE_COMMITS
+        for route in (*deploy.NATIVE_ROUTES, *deploy.STRIPE_ROUTES):
             name = route["destination"]
             if name == "core-prod":
                 continue
-            docs, cutoff = receipt(route, ROUTE_COMMITS[name])
+            docs, cutoff = receipt(route, commits[name])
             controls[name.upper().replace("-", "_") + "_CLEARANCE"] = envelope(without_files(docs), cutoff)
 
         for expired in (False, True):
@@ -630,9 +637,19 @@ class NativeReaderTests(unittest.TestCase):
                 self.assertEqual({name for name, row in catalog.items() if "approved" not in row}, held)
                 self.assertEqual(catalog["iam-core"]["approved"]["proposal"], iam["proposal"])
                 self.assertEqual(catalog["aws"]["approved"]["commit"], AWS_COMMIT)
-                for name in set(ROUTE_COMMITS) - held:
-                    self.assertEqual(catalog[name]["approved"]["commit"], ROUTE_COMMITS[name])
+                for name in commits.keys() - held:
+                    self.assertEqual(catalog[name]["approved"]["commit"], commits[name])
                 self.assertEqual(len(files), 3 * (len(expected) - len(held) - 1))
+
+    def test_stripe_prod_never_accepts_the_dev_clearance(self):
+        dev = deploy.STRIPE_ROUTES[0]
+        docs, cutoff = receipt(dev, STRIPE_COMMITS["stripe-dev"])
+        control = envelope(without_files(docs), cutoff)
+        result, catalog, _ = self.install_catalog("combined-routes", STRIPE_PROD_CLEARANCE=control)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(all("approved" not in row for row in catalog.values()))
+        with self.assertRaisesRegex(deploy.DeployError, "held"):
+            deploy.install_reader(self.task, "native-routes", "", {"STRIPE_DEV_CLEARANCE": control})
 
     def test_combined_refuses_held_clearance_and_colliding_routes_or_packages(self):
         for changed in (

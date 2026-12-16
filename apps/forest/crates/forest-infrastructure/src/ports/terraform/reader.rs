@@ -165,6 +165,11 @@ impl Grant {
                 self.private_inputs(command, &self.destination, value.as_bytes())?;
             }
             Input::Stripe(variable) => {
+                ensure!(
+                    stripe::Mode::for_destination(&self.destination)
+                        .is_none_or(|mode| mode.accepts_key(value)),
+                    "Stripe preview credential has the wrong mode or key type"
+                );
                 self.private_inputs(
                     command,
                     variable,
@@ -242,6 +247,9 @@ impl Approval {
     }
 
     fn input(&self, name: &str) -> Option<Input> {
+        if let Some(mode) = stripe::Mode::for_destination(&self.destination) {
+            return mode.input(name);
+        }
         if self.destination == core_dev::DESTINATION {
             return core_dev::input(name);
         }
@@ -351,18 +359,24 @@ impl Approval {
             ) && public_input(k, v)),
             "unapproved native preview input"
         );
-        ensure!(
-            self.managed > 0 && bootstrap::valid_target(self),
-            "native preview account or inventory mismatch"
-        );
+        if let Some(mode) = stripe::Mode::for_destination(&self.destination) {
+            mode.check(self)?;
+        } else {
+            ensure!(
+                self.managed > 0 && bootstrap::valid_target(self),
+                "native preview account or inventory mismatch"
+            );
+            ensure!(
+                self.versions
+                    .contains_key(&format!("forest-iac-{}-plan", self.destination)),
+                "missing AWS reader grant"
+            );
+        }
         ensure!(
             self.versions
-                .contains_key(&format!("forest-iac-{}-plan", self.destination))
-                && self
-                    .versions
-                    .iter()
-                    .all(|(name, version)| *version > 0 && self.input(name).is_some()),
-            "missing or invalid reader grant"
+                .iter()
+                .all(|(name, version)| *version > 0 && self.input(name).is_some()),
+            "invalid reader grant"
         );
         Ok(())
     }
@@ -377,7 +391,7 @@ impl Approval {
         }
         if let Some(roles) = &self.plan_role_arns {
             command.env("TF_VAR_forest_role_arns", roles.json());
-        } else {
+        } else if stripe::Mode::for_destination(&self.destination).is_none() {
             command.env("TF_VAR_forest_role_arn", self.role_arn());
         }
     }
@@ -402,6 +416,7 @@ mod core_dev;
 mod expansion;
 pub mod hubspot;
 mod inventory;
+mod stripe;
 mod worker;
 
 fn core_destination(destination: &str) -> bool {

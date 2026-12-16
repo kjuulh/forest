@@ -6,7 +6,7 @@ export LC_ALL=C
 
 TLS_PROVIDER=providers/registry.opentofu.org/hashicorp/tls/4.4.2/linux_amd64
 BOOTSTRAP_PIN=d82ed3b5b7caad820c8f619c65d5dcf41a68eb3db83c7961665ffa072004d460
-ROUTES_PIN=46f1d7654d3356859117c7b19853a7827f0c4eebbfbacbd23df29418a429bc08
+ROUTES_PIN=6acd25db562cbb1344f3880a643a06446bb5a42f3610564a9a9e457bc4c1de71
 
 fetch_archive() {
     # Reviewed objects only. No endpoint, path or credentials from the project,
@@ -361,15 +361,19 @@ install_native_clearance() {
 
 install_native_routes() {
     local profile=$1 mirror=data-dev now=$EPOCHSECONDS binding destination commit name envelope cutoff
-    local -a active=()
+    local -a active=() stripe=()
     write_reservations
     # Legacy native-routes needs the large archive only with live evidence.
-    # Combined reservations retain the five maps even with no active lanes.
+    # Combined reservations retain the maps even with no active lanes.
     if [[ $profile == combined-routes ]]; then
         [[ -z ${CORE_PROD_CLEARANCE:-} ]] || {
             echo "Core prod is reserved without clearance in combined-routes" >&2
             return 1
         }
+        stripe=(
+            'stripe-dev 1de974ff59685a370cf1f4d294de2bdc7f94082f STRIPE_DEV_CLEARANCE'
+            'stripe-prod a375c729775446649248f8f548267ff3b8f36cdc STRIPE_PROD_CLEARANCE'
+        )
         mirror=combined-routes
     fi
     for binding in \
@@ -377,7 +381,8 @@ install_native_routes() {
         'platform-dev 428662d57d13757d04f7cad51338595d930b1d4a PLATFORM_DEV_CLEARANCE' \
         'platform-prod 32873796ca0676cb53f4d811b4d4f6b7872833f0 PLATFORM_PROD_CLEARANCE' \
         'core-dev 9a122349c05329660435822e623885a37fabc9bd CORE_DEV_CLEARANCE' \
-        'core-prod 82998d1e1a1e3427b77a06cd9105a972660a785a CORE_PROD_CLEARANCE'; do
+        'core-prod 82998d1e1a1e3427b77a06cd9105a972660a785a CORE_PROD_CLEARANCE' \
+        "${stripe[@]}"; do
         read -r destination commit name <<< "$binding"
         envelope=${!name:-}
         [[ -n $envelope ]] || continue

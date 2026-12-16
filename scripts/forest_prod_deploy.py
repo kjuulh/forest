@@ -180,6 +180,7 @@ FINANCE = ("infrastructure-finance", "d79467b6-d74b-405b-8a2f-ff1e8610b132")
 DEV = ("dev", "4b2f8ef0-a9ae-4d71-9b72-10ac2befe857")
 PROD = ("prod", "95ad1687-0a7b-47e0-9301-d78df5d637f2")
 FINANCE_ENV = ("finance", "58a01cc5-556b-4196-8629-49d718a67286")
+STRIPE = ("infrastructure-stripe", "8c30e306-a76b-49ef-9508-70ca97db2a9b")
 
 
 def native_route(project, environment, destination, destination_id, pipeline_id, *, branch=None):
@@ -206,12 +207,19 @@ NATIVE_ROUTES = (
     native_route(CORE, PROD, "core-prod", "01a27b1c-9023-7532-b4f8-7691637baca1",
                  "aba88196-21b4-4940-82d0-9004c728bced"),
 )
+STRIPE_ROUTES = (
+    native_route(STRIPE, ("stripe-dev", "ddb4166b-08db-4b7e-bb7e-7398abef378e"), "stripe-dev",
+                 "01a27b35-4e63-76b3-9f59-0c2c8a7186a5", "fcc05875-3420-4b4b-af4c-788f73afae67", branch="dev"),
+    native_route(STRIPE, ("stripe-prod", "e3fe195a-5c51-450e-950a-3142fd685df5"), "stripe-prod",
+                 "01a27b35-4e61-7240-ad0c-6ba0156594d2", "b53d14c0-503c-4319-82fa-6a763f792dc0", branch="prod"),
+)
 READER = "forest-native-init"
 INSTALL = ["/usr/bin/timeout", "--kill-after=3", "100", "/usr/local/bin/install-native-reader"]
 INSTALL_COMBINED = [*INSTALL[:2], "115", INSTALL[-1]]
 ROOT = "/usr/local/share/forest"
 MOUNTS = ("providers", "git-modules", "routes", "previews", "reader-reviews", "clearances")
 NEW_CLEARANCES = tuple(f"{r['destination'].upper().replace('-', '_')}_CLEARANCE" for r in NATIVE_ROUTES)
+STRIPE_CLEARANCES = ("STRIPE_DEV_CLEARANCE", "STRIPE_PROD_CLEARANCE")
 BOOTSTRAP_MODES = ("bootstrap", "combined-routes")
 NATIVE_MODES = ("native-routes", "combined-routes")
 
@@ -241,6 +249,9 @@ def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearan
         routes.extend(NATIVE_ROUTES)
         allowed = tuple(name for name in NEW_CLEARANCES
                         if mode == "native-routes" or name != "CORE_PROD_CLEARANCE")
+        if mode == "combined-routes":
+            routes.extend(STRIPE_ROUTES)
+            allowed += STRIPE_CLEARANCES
         native_clearances = native_clearances or {}
         if any(name not in allowed for name in native_clearances):
             raise DeployError("Unknown or held native reader evidence binding")
@@ -480,7 +491,10 @@ def main():
             options.update(aws_clearance=os.environ.get("AWS_CLEARANCE", ""),
                            iam_core_clearance=os.environ.get("IAM_CORE_CLEARANCE", ""))
         if mode in NATIVE_MODES:
-            options["native_clearances"] = {name: os.environ[name] for name in NEW_CLEARANCES if os.environ.get(name)}
+            options["native_clearances"] = {
+                name: os.environ[name] for name in (*NEW_CLEARANCES, *STRIPE_CLEARANCES)
+                if os.environ.get(name)
+            }
         install_reader(task, mode, os.environ.get("DATA_DEV_CLEARANCE", ""), **options)
         definition = json.dumps(task, separators=(",", ":"))
         if len(definition) > 65536:

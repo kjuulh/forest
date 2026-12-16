@@ -253,6 +253,11 @@ impl Route {
         }
         if let Some(build) = &self.approved {
             build.validate()?;
+            if matches!(self.destination.as_str(), "stripe-dev" | "stripe-prod")
+                && (build.intake_sha256.is_none() || build.proposal.is_some())
+            {
+                return Err(Refused("Stripe routes are terminal intake only"));
+            }
             if let Some(proposal) = &build.proposal {
                 self.check_plaintext_pilot()?;
                 proposal.check_route(self, build.intake_sha256.is_some())?;
@@ -282,6 +287,8 @@ impl Route {
             "platform-dev" => ("infrastructure-platform", "dev", "dev"),
             "platform-prod" => ("infrastructure-platform", "prod", "prod"),
             "finance" => ("infrastructure-finance", "finance", "main"),
+            "stripe-dev" => ("infrastructure-stripe", "stripe-dev", "dev"),
+            "stripe-prod" => ("infrastructure-stripe", "stripe-prod", "prod"),
             "aws" => ("infrastructure-aws", "aws", "main"),
             "iam-core" => ("infrastructure-iam-core", "iam-core", "main"),
             _ => return Err(Refused("not a plaintext pilot destination")),
