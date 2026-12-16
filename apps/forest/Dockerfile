@@ -29,11 +29,22 @@ FROM scratch AS forest-sccache-archive
 FROM rust:1.100-trixie AS sccache-import
 # Re-run the transfer without --no-cache, which can discard the shared mount.
 ARG SCCACHE_TRANSFER_NONCE
+ARG SCCACHE_PRIME=0
 RUN --mount=type=bind,from=forest-sccache-archive,target=/seed \
     --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
+    rm -f /compiler-cache/.enabled /compiler-cache/.prime /compiler-cache/.compiled && \
     mkdir -p /compiler-cache/objects && \
     if [ -f /seed/sccache.tar ]; then \
-      tar -xf /seed/sccache.tar -C /compiler-cache/objects || exit; \
+      if ! tar -xf /seed/sccache.tar -C /compiler-cache/objects; then \
+        rm -rf /compiler-cache/objects && mkdir /compiler-cache/objects || exit 1; \
+        if [ "$SCCACHE_PRIME" != 1 ]; then exit 1; fi; \
+        echo "Compiler archive unreadable; priming from an empty cache"; \
+      fi; \
+    elif [ "$SCCACHE_PRIME" != 1 ]; then \
+      exit 0; \
+    fi && \
+    if [ "$SCCACHE_PRIME" = 1 ]; then \
+      touch /compiler-cache/.prime; \
     fi && \
     touch /compiler-cache/.enabled
 
@@ -72,14 +83,14 @@ COPY --from=planner /app/recipe.json recipe.json
 
 RUN --mount=type=ssh \
     --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
-    sh /usr/local/lib/forest-ci-sccache.sh cargo chef cook --release \
+    sh /usr/local/lib/forest-ci-sccache.sh cook cargo chef cook --release \
     --bin forest-server --bin forest-event-migration --recipe-path recipe.json
 
 COPY . .
 
 RUN --mount=type=ssh \
     --mount=type=cache,id=forest-rust-release-v1,target=/compiler-cache,sharing=locked \
-    sh /usr/local/lib/forest-ci-sccache.sh cargo build --release --bin forest-server --bin forest-event-migration
+    sh /usr/local/lib/forest-ci-sccache.sh build cargo build --release --bin forest-server --bin forest-event-migration
 
 # Forest's own Terraform provider, so a forest/terraform@1 destination can
 # manage an organisation. Its source is the `terraform-provider-src` build

@@ -562,6 +562,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
 
+    # The 512 MiB object store needs room for tar headers and padding.
+    env:
+      FOREST_COMPILER_ARCHIVE_MIB: 528
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -590,7 +594,7 @@ jobs:
         id: forest_cache
         if: matrix.app == 'forest' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         run: |
-          prefix=forest-sccache-debian13-rust1.100-amd64-v1-
+          prefix=forest-sccache-debian13-rust1.100-amd64-v2-
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
           echo "key=$prefix$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
 
@@ -603,7 +607,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/forest-compiler-cache/sccache.tar
           key: ${{ steps.forest_cache.outputs.key }}
-          restore-keys: ${{ steps.forest_cache.outputs.prefix }}
+          restore-keys: |
+            ${{ steps.forest_cache.outputs.prefix }}
+            forest-sccache-debian13-rust1.100-amd64-v1-
 
       # Seed the ephemeral builder in a separate solve so archive changes
       # cannot invalidate the normal BuildKit dependency layer.
@@ -613,11 +619,13 @@ jobs:
         timeout-minutes: 2
         env:
           BUILDER: ${{ steps.buildx.outputs.name }}
+          SCCACHE_PRIME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.forest_cache_restore.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           archive_dir="$RUNNER_TEMP/forest-compiler-cache"
           mkdir -p "$archive_dir"
           docker buildx build --builder "$BUILDER" --target sccache-import \
             --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --build-arg "SCCACHE_PRIME=$SCCACHE_PRIME" \
             --build-context forest-sccache-archive="$archive_dir" \
             --output type=cacheonly apps/forest
 
@@ -706,8 +714,8 @@ jobs:
           fi
           # Refuse a third archive or a write that would crowd out other CI caches.
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" |
-            jq -r '[.[].actions_caches[]] |
-              "ready=\((map(.size_in_bytes) | add // 0) + (400 * 1024 * 1024) <= 10000000000 and
+            jq -r --argjson mib "$FOREST_COMPILER_ARCHIVE_MIB" '[.[].actions_caches[]] |
+              "ready=\((map(.size_in_bytes) | add // 0) + ($mib * 1024 * 1024) <= 10000000000 and
                 (map(select(.ref == "refs/heads/main" and (.key | startswith("forest-sccache-")))) | length) < 2)"' \
             >> "$GITHUB_OUTPUT"
 
@@ -726,7 +734,7 @@ jobs:
             --build-arg "SCCACHE_TRANSFER_NONCE=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --output "type=local,dest=$export_dir" apps/forest
           archive="$export_dir/sccache.tar"
-          if [ -f "$archive" ] && [ "$(stat -c %s "$archive")" -le $((400 * 1024 * 1024)) ]; then
+          if [ -f "$archive" ] && [ "$(stat -c %s "$archive")" -le "$((FOREST_COMPILER_ARCHIVE_MIB * 1024 * 1024))" ]; then
             mkdir -p "$RUNNER_TEMP/forest-compiler-cache"
             mv "$archive" "$RUNNER_TEMP/forest-compiler-cache/sccache.tar"
             echo "ready=true" >> "$GITHUB_OUTPUT"
