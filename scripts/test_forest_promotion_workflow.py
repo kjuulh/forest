@@ -37,9 +37,9 @@ def enabled(expression, **names):
     })
 
 
-def bash(script, env):
+def bash(script, env, cwd=None):
     return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=env,
-                          capture_output=True, text=True, timeout=10)
+                          cwd=cwd, capture_output=True, text=True, timeout=10)
 
 
 class ForestWorkflowTests(unittest.TestCase):
@@ -47,6 +47,149 @@ class ForestWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ci = workflow("ci.yaml")
         cls.deploy = workflow("deploy-ecs.yml")["deploy"]
+
+    def test_only_newer_main_changes_to_guard_paths_remove_app_builds(self):
+        changes = self.ci["changes"]
+        check = step(changes, "Check whether newer main work replaces this push")["run"]
+        matrix = step(changes, "Build the matrix")["run"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream = root / "upstream"
+            runner = root / "runner"
+            outputs = root / "outputs"
+            runs = root / "runs.json"
+            gh = root / "gh"
+            gh.write_text("""#!/bin/bash
+set -euo pipefail
+case "$2" in
+  */workflows/*) jq -r "$4" "$FIXTURE_RUNS" ;;
+  */check-suites/*) jq -r --arg suite "${2##*/}" ".suites[\\$suite] | $4" "$FIXTURE_RUNS" ;;
+  */actions/runs/*) path=${2#*/actions/runs/}; jq -c --arg run "${path%%/*}" '.jobs[$run]' "$FIXTURE_RUNS" ;;
+  *) exit 1 ;;
+esac
+""")
+            gh.chmod(0o755)
+            responses = {"workflow_runs": [], "suites": {}, "jobs": {}}
+
+            def push(before, after, *, status="queued", conclusion=None, jobs=()):
+                suite = str(len(responses["suites"]) + 1)
+                responses["workflow_runs"].insert(0, {
+                    "head_sha": after, "check_suite_id": suite, "id": suite, "run_attempt": 1,
+                    "status": status, "conclusion": conclusion,
+                })
+                responses["suites"][suite] = {"before": before, "after": after}
+                responses["jobs"][suite] = [
+                    {"name": name, "status": job_status, "conclusion": result}
+                    for name, job_status, result in jobs
+                ]
+
+            def git(*args, cwd=upstream):
+                return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+            upstream.mkdir()
+            git("init", "--quiet", "-b", "main")
+            git("config", "user.name", "CI fixture")
+            git("config", "user.email", "fixture@example.test")
+
+            def commit(path, contents):
+                target = upstream / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(contents)
+                git("add", path)
+                git("commit", "--quiet", "-m", path)
+                return git("rev-parse", "HEAD")
+
+            commit("apps/forage/input", "old")
+            oldest = commit("apps/forest/input", "old")
+            git("clone", "--quiet", "--depth=1", upstream.as_uri(), str(runner), cwd=root)
+
+            def assert_builds(sha, expected, *, lookup_ok=True, filter_outcome="success"):
+                runs.write_text(json.dumps(responses))
+                env = {
+                    **os.environ, "GITHUB_SHA": sha, "GITHUB_OUTPUT": str(outputs),
+                    "GITHUB_REPOSITORY": "example/forest", "FIXTURE_RUNS": str(runs),
+                    "PATH": f"{root}:{os.environ['PATH']}", "FOREST": "true", "FORAGE": "true",
+                }
+                outputs.write_text("")
+                result = bash(check, env, cwd=runner)
+                self.assertEqual(result.returncode == 0, lookup_ok, result.stderr)
+                superseded = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                outputs.write_text("")
+                result = bash(matrix, {
+                    **env, "OWNER": "owner", "FOREST": "true", "FORAGE": "true",
+                    "TERRAFORM_PROVIDER": "true", "FILTER": filter_outcome,
+                    "SUPERSESSION": "success" if lookup_ok else "failure",
+                    "FOREST_SUPERSEDED": superseded.get("forest", ""),
+                    "FORAGE_SUPERSEDED": superseded.get("forage", ""),
+                }, cwd=runner)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selected = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                self.assertEqual([entry["app"] for entry in json.loads(selected["matrix"])["include"]], expected)
+                for app in ("forest", "forage"):
+                    self.assertEqual(selected[app], str(app in expected).lower())
+                self.assertEqual(selected["any"], str(bool(expected)).lower())
+                self.assertEqual(selected["terraform_provider"], "true")
+
+            both = ["forest", "forage"]
+            assert_builds(oldest, both)
+            docs = commit("docs/unrelated", "new")
+            push(oldest, docs)
+            assert_builds(oldest, both)
+            provider = commit("apps/terraform-provider-forest/input", "new")
+            assert_builds(oldest, both)  # No CI run for this push.
+            push(docs, provider, status="completed", conclusion="skipped")
+            assert_builds(oldest, both)
+            push(docs, provider, status="completed", conclusion="success",
+                 jobs=[("build and push", "completed", "skipped")])
+            assert_builds(oldest, both)
+            push(docs, provider)
+            assert_builds(oldest, both)  # Queued workflow has not selected Forest.
+            push(docs, provider, jobs=[("build and push forest", "queued", None)])
+            assert_builds(oldest, ["forage"])
+            forage = commit("apps/forage/input", "new")
+            push(provider, forage, jobs=[("build and push forage", "in_progress", None)])
+            assert_builds(oldest, [])
+            assert_builds(oldest, both, filter_outcome="failure")
+            assert_builds(forage, both)
+            forage_revert = commit("apps/forage/input", "old")
+            assert_builds(oldest, ["forage"])  # The late Forage guard would allow it again.
+            ci_change = commit(".github/workflows/ci.yaml", "new")
+            push(forage_revert, ci_change, status="completed", conclusion="success", jobs=[
+                ("build and push forest", "completed", "success"),
+                ("build and push forage", "completed", "success"),
+            ])
+            assert_builds(forage, [])
+            commit("apps/forest/input", "changed")
+            reverted = commit("apps/forest/input", "old")
+            push(ci_change, reverted, jobs=[("build and push forest", "queued", None)])
+            assert_builds(ci_change, both)
+
+            # A different history (e.g. a force push), or an unavailable
+            # remote, cannot replace any app selected for this run.
+            git("switch", "--quiet", "--orphan", "rewritten")
+            commit("apps/forest/input", "rewritten")
+            git("branch", "-f", "main", "HEAD")
+            assert_builds(reverted, both, lookup_ok=False)
+            git("remote", "set-url", "origin", str(root / "missing"), cwd=runner)
+            assert_builds(reverted, both, lookup_ok=False)
+
+    def test_supersession_is_only_considered_for_main_pushes_with_selected_apps(self):
+        check = step(self.ci["changes"], "Check whether newer main work replaces this push")
+        for event, ref, outcome, selected, expected in [
+            ("push", "refs/heads/main", "success", "true", True),
+            ("push", "refs/heads/main", "success", "false", False),
+            ("push", "refs/heads/main", "failure", "true", False),
+            ("push", "refs/heads/topic", "success", "true", False),
+            ("pull_request", "refs/pull/1/merge", "success", "true", False),
+            ("workflow_dispatch", "refs/heads/main", "success", "true", False),
+        ]:
+            with self.subTest(event=event, ref=ref, outcome=outcome, selected=selected):
+                github = SimpleNamespace(event_name=event, ref=ref)
+                steps = SimpleNamespace(filter=SimpleNamespace(
+                    outcome=outcome, outputs=SimpleNamespace(forest="false", forage=selected),
+                ))
+                self.assertEqual(enabled(check["if"], github=github, steps=steps), expected)
 
     def test_sqlx_requires_success_to_merge_or_deploy_when_forest_is_selected(self):
         merge = self.ci["build-ok"]
@@ -58,16 +201,19 @@ class ForestWorkflowTests(unittest.TestCase):
         class Needs(dict):
             __getattr__ = dict.__getitem__
 
-        for selected, result, allowed in [
-            ("true", "success", True),
-            ("true", "failure", False),
-            ("true", "cancelled", False),
-            ("true", "skipped", False),
-            ("false", "skipped", True),
+        for selected, any_app, result, allowed in [
+            ("true", "true", "success", True),
+            ("true", "true", "failure", False),
+            ("true", "true", "cancelled", False),
+            ("true", "true", "skipped", False),
+            ("false", "true", "skipped", True),
+            ("false", "false", "skipped", True),
         ]:
-            with self.subTest(selected=selected, result=result):
+            with self.subTest(selected=selected, any_app=any_app, result=result):
                 needs = Needs({
-                    "changes": SimpleNamespace(result="success", outputs=SimpleNamespace(forest=selected)),
+                    "changes": SimpleNamespace(result="success", outputs=SimpleNamespace(
+                        forest=selected, any=any_app,
+                    )),
                     "build-and-push": success, "forage-tests": success, "forest-tests": success,
                     "forest-sqlx": SimpleNamespace(result=result),
                 })
@@ -77,7 +223,7 @@ class ForestWorkflowTests(unittest.TestCase):
                     "FOREST_SQLX": result,
                 })
                 self.assertEqual(verdict.returncode == 0, allowed, verdict.stdout + verdict.stderr)
-                self.assertEqual(enabled(deploy["if"], github=gh, needs=needs), allowed)
+                self.assertEqual(enabled(deploy["if"], github=gh, needs=needs), allowed and any_app == "true")
 
     def test_only_a_set_stop_halts_forest_prod_before_aws(self):
         hold = step(self.deploy, "Refuse a prod forest deploy while prod is on hold")

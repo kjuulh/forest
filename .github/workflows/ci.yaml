@@ -28,6 +28,11 @@ jobs:
   changes:
     name: what changed
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      checks: read
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       any: ${{ steps.matrix.outputs.any }}
@@ -59,6 +64,99 @@ jobs:
               - 'apps/forest/interface/proto/**'
               - '.github/workflows/ci.yaml'
 
+      - name: Check whether newer main work replaces this push
+        id: supersession
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && steps.filter.outcome == 'success'
+          && (steps.filter.outputs.forest == 'true' || steps.filter.outputs.forage == 'true')
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FOREST: ${{ steps.filter.outputs.forest }}
+          FORAGE: ${{ steps.filter.outputs.forage }}
+        run: |
+          set -euo pipefail
+
+          # Snapshot main once. If history or run metadata cannot be verified,
+          # keep ordinary app selection; the deploy guard decides under lock.
+          git fetch --quiet --no-tags --depth=32 origin refs/heads/main
+          tip=$(git rev-parse FETCH_HEAD)
+          if [ "$GITHUB_SHA" = "$tip" ]; then
+            exit 0
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" "$tip"
+
+          # A commit on main need not have triggered CI (e.g. [skip ci]).
+          # Check each actual newer push's before/after, not a single commit's
+          # parent: a multi-commit push can revert its own app changes.
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs?branch=main&event=push&per_page=10" \
+            --jq '.workflow_runs[] | select(.status != "completed" or .conclusion == "success") |
+              [.head_sha, .check_suite_id, .id, .run_attempt] | @tsv')
+          while IFS=$'\t' read -r sha suite run attempt; do
+            if [ -z "$sha" ] || [ "$sha" = "$GITHUB_SHA" ] ||
+               ! git merge-base --is-ancestor "$GITHUB_SHA" "$sha" ||
+               ! git merge-base --is-ancestor "$sha" "$tip"; then
+              continue
+            fi
+            before=$(gh api "repos/$GITHUB_REPOSITORY/check-suites/$suite" \
+              --jq "select(.after == \"$sha\") | .before // empty")
+            if [ -z "$before" ] || [ "$before" = "$sha" ] ||
+               ! git merge-base --is-ancestor "$GITHUB_SHA" "$before" ||
+               ! git merge-base --is-ancestor "$before" "$sha"; then
+              continue
+            fi
+
+            jobs=""
+            for app in forest forage; do
+              case "$app" in
+                forest) selected="$FOREST" ;;
+                forage) selected="$FORAGE" ;;
+              esac
+              if [ "$selected" != "true" ]; then continue; fi
+              # Same path sets as the locked guard in deploy-ecs.yml.
+              paths=("apps/$app" .github/workflows/ci.yaml)
+              if [ "$app" = forest ]; then
+                paths+=(apps/terraform-provider-forest .github/workflows/deploy-ecs.yml scripts/forest_prod_deploy.py)
+              fi
+              if git diff --quiet "$before" "$sha" -- "${paths[@]}"; then
+                continue
+              else
+                status=$?
+                if [ "$status" -ne 1 ]; then exit "$status"; fi
+              fi
+              # Forage's deploy guard uses the net diff to main; a later
+              # revert can make this older image eligible to deploy again.
+              if [ "$app" = forage ]; then
+                if git diff --quiet "$GITHUB_SHA" "$tip" -- "${paths[@]}"; then
+                  continue
+                else
+                  status=$?
+                  if [ "$status" -ne 1 ]; then exit "$status"; fi
+                fi
+              fi
+              # A queued or green workflow may itself skip this app. Only
+              # transfer responsibility after its image job is visible.
+              if [ -z "$jobs" ]; then
+                jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt/jobs?per_page=100" --jq '.jobs')
+              fi
+              if ! jq -e --arg app "$app" '
+                any(.[]; .name == ("build and push " + $app) and
+                    (.status == "queued" or .status == "in_progress" or .conclusion == "success"))
+              ' <<<"$jobs" >/dev/null; then
+                continue
+              fi
+              echo "::notice::$app is superseded by main push $sha (CI check suite $suite)"
+              echo "$app=true" >> "$GITHUB_OUTPUT"
+              case "$app" in
+                forest) FOREST=false ;;
+                forage) FORAGE=false ;;
+              esac
+            done
+            if [ "$FOREST" != "true" ] && [ "$FORAGE" != "true" ]; then break; fi
+          done <<<"$runs"
+
       - name: Build the matrix
         id: matrix
         env:
@@ -67,6 +165,9 @@ jobs:
           FORAGE: ${{ steps.filter.outputs.forage }}
           TERRAFORM_PROVIDER: ${{ steps.filter.outputs.terraform_provider }}
           FILTER: ${{ steps.filter.outcome }}
+          SUPERSESSION: ${{ steps.supersession.outcome }}
+          FOREST_SUPERSEDED: ${{ steps.supersession.outputs.forest }}
+          FORAGE_SUPERSEDED: ${{ steps.supersession.outputs.forage }}
         run: |
           set -euo pipefail
 
@@ -77,10 +178,11 @@ jobs:
           include='[]'
           for app in forest forage; do
             case "$app" in
-              forest) changed="$FOREST" ;;
-              forage) changed="$FORAGE" ;;
+              forest) changed="$FOREST"; superseded="$FOREST_SUPERSEDED" ;;
+              forage) changed="$FORAGE"; superseded="$FORAGE_SUPERSEDED" ;;
             esac
-            if [ "$changed" = "true" ] || [ "$FILTER" != "success" ]; then
+            if [ "$FILTER" != "success" ] ||
+               { [ "$changed" = "true" ] && { [ "$SUPERSESSION" != "success" ] || [ "$superseded" != "true" ]; }; }; then
               echo "$app=true" >> "$GITHUB_OUTPUT"
               include=$(jq -c --arg app "$app" --arg owner "$OWNER" '
                 . + [{
@@ -666,8 +768,8 @@ jobs:
           fi
 
           # `skipped` is a pass on purpose, and it is the whole point of this
-          # job: the app did not change, or the commit touched neither app, or
-          # this is a fork PR that cannot reach the deploy key. None of those
+          # job: the app did not change, newer main work replaces it, or this
+          # is a fork PR that cannot reach the deploy key. None of those
           # is a build failure, and none of them should hold a PR shut.
           case "$FORAGE_TESTS" in
             success|skipped) ;;
@@ -701,6 +803,7 @@ jobs:
     if: >-
       !cancelled()
       && needs.changes.result == 'success'
+      && needs.changes.outputs.any == 'true'
       && !contains(fromJSON('["failure", "cancelled"]'), needs['build-and-push'].result)
       && !contains(fromJSON('["failure", "cancelled"]'), needs['forage-tests'].result)
       && !contains(fromJSON('["failure", "cancelled"]'), needs['forest-tests'].result)
