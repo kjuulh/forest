@@ -3,7 +3,7 @@ use std::fmt::{self, Write};
 use forest_plan_summary::{PlanAction, PublishedChange};
 
 use super::super::*;
-use super::{Markdown, scope};
+use super::{Link, Markdown, project_url, scope};
 
 const MAX_IDENTITIES: usize = 100;
 const ACTION_GROUPS: [(PlanAction, &str, &str); 5] = [
@@ -14,36 +14,144 @@ const ACTION_GROUPS: [(PlanAction, &str, &str); 5] = [
     (PlanAction::Update, "Update", "! UPDATE"),
 ];
 
-pub(super) fn previews(out: &mut Markdown, plans: &[PreviewPlan<'_>]) -> fmt::Result {
-    out.write_str("\n## Speculative plans\n\nThese plans cannot be applied. Individual preview plans are not linked here.\n")?;
+pub(super) fn previews<'a>(
+    out: &mut Markdown,
+    origin: &ForestOrigin,
+    plans: &'a [PreviewPlan<'a>],
+) -> Result<(), &'a PreviewPlan<'a>> {
+    // Even when the summary overflows, destructive changes come first.
+    for destructive in [true, false] {
+        for plan in plans {
+            let destroys = matches!(plan.plan, PlanView::Ready(s) if s.counts().destroyed > 0);
+            if destroys == destructive {
+                out.block(|out| row(out, origin, plan)).map_err(|_| plan)?;
+            }
+        }
+    }
     for plan in plans {
-        out.block(|out| {
-            scope(out, plan.scope)?;
-            facts(out, plan.plan)
-        })?;
+        if let (PlanView::Ready(_), Some(diff)) = (plan.plan, plan.diff)
+            && !diff.text().is_empty()
+        {
+            out.block(|out| display(out, origin, plan, diff))
+                .map_err(|_| plan)?;
+        }
     }
     Ok(())
 }
 
+pub(super) fn run<'a>(origin: &'a ForestOrigin, plan: &PreviewPlan<'a>) -> Link<'a> {
+    Link {
+        release: Some(plan.release.0),
+        ..project_url(origin, plan.scope.project)
+    }
+}
+
+fn row(out: &mut Markdown, origin: &ForestOrigin, plan: &PreviewPlan<'_>) -> fmt::Result {
+    write!(out, "- {} · ", plan.scope.destination)?;
+    status(out, plan.plan)?;
+    if let PlanView::Ready(summary) = plan.plan {
+        match plan.diff {
+            Some(diff) => {
+                if diff.warnings() != 0 {
+                    write!(out, " · **Warnings: {}**", diff.warnings())?;
+                }
+                if diff.incomplete() {
+                    out.write_str(" · **Some resource details unavailable**")?;
+                }
+            }
+            None if !summary.changes().is_empty() => out.write_str(" · Diff unavailable")?,
+            None => {}
+        }
+    }
+    writeln!(out, " · [Run]({})", run(origin, plan))
+}
+
 pub(super) fn facts(out: &mut Markdown, plan: PlanView<'_>) -> fmt::Result {
+    out.write_str("  - ")?;
+    status(out, plan)?;
+    writeln!(out)
+}
+
+fn status(out: &mut Markdown, plan: PlanView<'_>) -> fmt::Result {
     match plan {
         PlanView::Ready(summary) => {
-            let counts = summary.counts();
-            writeln!(
-                out,
-                "  - Plan: {} to import, {} to add, {} to change, {} to destroy · **REPLACE**: {}",
-                counts.imported, counts.added, counts.changed, counts.destroyed, counts.replaced
-            )?;
-            if counts.destroyed > 0 {
-                out.write_str("  - **DESTROY**: destroy totals include replacement legs.\n")?;
+            let c = summary.counts();
+            write!(out, "{} add · {} change · ", c.added, c.changed)?;
+            if c.destroyed > 0 {
+                write!(out, "**{} destroy**", c.destroyed)?;
+            } else {
+                out.write_str("0 destroy")?;
             }
-            Ok(())
+            if c.replaced > 0 {
+                write!(
+                    out,
+                    " · **{} replace** (included in add/destroy)",
+                    c.replaced
+                )?;
+            } else {
+                out.write_str(" · 0 replace")?;
+            }
+            write!(out, " · {} import", c.imported)
         }
-        PlanView::Pending => out.write_str("  - Plan pending.\n"),
-        PlanView::Failed(reason) => writeln!(out, "  - Plan failed; inspect Forest ({reason})."),
-        PlanView::Unavailable => out.write_str("  - Plan unavailable.\n"),
-        PlanView::Stale => out.write_str("  - Plan stale; current changes are not known.\n"),
+        PlanView::Pending => out.write_str("Plan pending"),
+        PlanView::Failed(reason) => write!(out, "Plan failed ({reason})"),
+        PlanView::Unavailable => out.write_str("Plan unavailable"),
+        PlanView::Stale => out.write_str("Plan stale; current changes unknown"),
     }
+}
+
+fn display(
+    out: &mut Markdown,
+    origin: &ForestOrigin,
+    plan: &PreviewPlan<'_>,
+    diff: &forest_plan_summary::preview::PreviewDiff,
+) -> fmt::Result {
+    writeln!(
+        out,
+        "\n<details>\n<summary>OpenTofu plan · {}</summary>\n",
+        plan.scope.destination
+    )?;
+    out.write_str("<pre><code>")?;
+    let notice = format!(
+        "\nTruncated — [full plan in Forest]({}#logs)\n",
+        run(origin, plan)
+    );
+    const CLOSE: &str = "</code></pre>\n";
+    const END: &str = "\n</details>\n";
+    let limit = out.limit;
+    out.limit = limit
+        .checked_sub(CLOSE.len() + notice.len() + END.len())
+        .filter(|&n| n >= out.text.len())
+        .ok_or(fmt::Error)?;
+    let cut = code(out, diff.text()).is_err();
+    out.limit = limit;
+    out.write_str(CLOSE)?;
+    if cut || diff.truncated() {
+        out.write_str(&notice)?;
+    }
+    out.write_str(END)
+}
+
+// An HTML code block keeps arbitrary runs of backticks literal. Write entities
+// atomically so even a budget cut cannot produce markup or a mention.
+fn code(out: &mut Markdown, text: &str) -> fmt::Result {
+    for ch in text.chars() {
+        match ch {
+            '<' => out.write_str("&lt;")?,
+            '>' => out.write_str("&gt;")?,
+            '&' => out.write_str("&amp;")?,
+            '@' => out.write_str("&#64;")?,
+            '`' => out.write_str("&#96;")?,
+            '\n' | '\t' => out.write_char(ch)?,
+            '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => out.write_char(' ')?,
+            c if c.is_control() => out.write_char(' ')?,
+            _ => out.write_char(ch)?,
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Display for FailureReason {
@@ -145,10 +253,7 @@ impl IdentityBudget {
         prefix: &str,
         changes: impl Iterator<Item = &'a PublishedChange>,
     ) -> fmt::Result {
-        write!(
-            out,
-            "\n<details>\n<summary>{heading}</summary>\n\n```diff\n"
-        )?;
+        write!(out, "\n{heading}\n\n```diff\n")?;
         for change in changes {
             if !self.has_room() {
                 break;
@@ -163,6 +268,6 @@ impl IdentityBudget {
             writeln!(out, "{prefix} {}{also_imported}", change.address())?;
             self.shown += 1;
         }
-        out.write_str("```\n\n</details>\n")
+        out.write_str("```\n")
     }
 }

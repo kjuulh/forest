@@ -6,6 +6,8 @@ Forest since v0.3.20. Background: [Integration Events](../concepts/integration-e
 
 In the private HubSpot pilot after v0.3.24, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. The preview cannot be applied and does not produce a deployment event.
 
+The App edits one PR comment and mirrors it in the head check. Each destination has a **Run** link and counts for add, change, destroy, replace and import. A replacement counts as both an add and a destroy. Expand **OpenTofu plan** for resource changes or **Debug** for routing and revision details. The comment is limited to 32 KiB, with up to 4 KiB per resource and 12 KiB per destination before escaping. A truncated display links to the run logs. Counts cover the whole plan.
+
 ## Event schema
 
 `schema: forest.integration_event.v1`. Fields are only added within v1. A rename or removal ships as v2, alongside v1.

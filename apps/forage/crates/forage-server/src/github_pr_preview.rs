@@ -18,7 +18,7 @@ use forage_core::integrations::github_pr::{
 };
 use forage_core::integrations::{IntegrationConfig, IntegrationStore};
 use forage_grpc::record_github_pr_observation_request;
-use forest_plan_summary::read_opaque_worker_summary;
+use forest_plan_summary::{preview::PreviewDiff, read_opaque_worker_summary};
 use notmad::{Component, ComponentInfo, MadError};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -54,6 +54,7 @@ const NUMBER_KEY: &str = "forest_pr_number";
 const TARGET_BRANCH_KEY: &str = "forest_pr_target_branch";
 const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
 const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
+const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
 const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
 
 #[derive(Clone)]
@@ -670,9 +671,14 @@ impl Bot {
             candidate: RouteSnapshot::Resolved(&routes),
             registered: None,
         };
+        let diff = metadata
+            .get(PLAN_DIFF_KEY)
+            .and_then(|json| PreviewDiff::read(json));
         let plans = [PreviewPlan {
             scope: render_scope,
+            release: ForestId::new(&annotation.slug)?,
             plan: plan_view,
+            diff: diff.as_ref(),
         }];
         let rollout = Rollout::Open {
             state: rollout_state,

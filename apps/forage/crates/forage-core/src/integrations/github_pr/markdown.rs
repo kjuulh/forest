@@ -70,20 +70,17 @@ pub(super) fn render<'target>(
             rollout,
         } => {
             let (title, state) = check_outcome(rollout);
-            let footer = format!("\n[View in Forest]({})\n", project_url(origin, *project));
-            // Comment and check share the same projection. Reserve a complete
-            // marker, omission notice and authenticated link before writing facts.
-            let limit = MAX_BYTES
-                .checked_sub(marker.len() + 1 + footer.len() + TRUNCATED.len())
-                .ok_or(RenderError::OutputLimit)?;
             let mut out = Markdown {
-                text: String::new(),
-                limit,
+                text: format!("**{title}**"),
+                limit: MAX_BYTES - marker.len() - 1 - TRUNCATED.len() - "\n</details>\n".len(),
             };
-            if render_facts(&mut out, origin, target, route.as_ref(), rollout, title).is_err() {
+            answer(&mut out, origin, *project, rollout).map_err(|_| RenderError::OutputLimit)?;
+            out.write_str("\n<details>\n<summary>Debug</summary>\n\n")
+                .map_err(|_| RenderError::OutputLimit)?;
+            if debug(&mut out, target, route.as_ref(), rollout).is_err() {
                 out.text.push_str(TRUNCATED);
             }
-            out.text.push_str(&footer);
+            out.text.push_str("\n</details>\n");
             (title, state, out.text)
         }
     };
@@ -236,26 +233,59 @@ fn check_outcome(rollout: &Rollout<'_>) -> (&'static str, CheckState) {
     }
 }
 
-fn render_facts(
+fn answer(
     out: &mut Markdown,
     origin: &ForestOrigin,
+    project: ProjectRef<'_>,
+    rollout: &Rollout<'_>,
+) -> fmt::Result {
+    // Reserve room for two bounded links, the omission notice and Debug header.
+    let limit = out.limit;
+    out.limit -= 2048;
+    let result = match rollout {
+        Rollout::Open { plans, .. } if !plans.is_empty() => {
+            out.write_str(" · Plan only\n\n")?;
+            plans::previews(out, origin, plans).map_err(Some)
+        }
+        Rollout::Merged { stages, .. } if !stages.is_empty() => {
+            progress::merged(out, origin, stages).map_err(|_| None)
+        }
+        _ => {
+            writeln!(out, " · [View in Forest]({})", project_url(origin, project))?;
+            Ok(())
+        }
+    };
+    out.limit = limit;
+    if let Err(skipped) = result {
+        out.write_str(TRUNCATED)?;
+        if let Some(plan) = skipped
+            && matches!(plan.plan, PlanView::Ready(_))
+            && plan.diff.is_some()
+        {
+            writeln!(
+                out,
+                "Truncated — [full plan in Forest]({}#logs)",
+                plans::run(origin, plan)
+            )?;
+        }
+        writeln!(out, "[View in Forest]({})", project_url(origin, project))?;
+    }
+    Ok(())
+}
+
+fn debug(
+    out: &mut Markdown,
     target: &PrTarget,
     route: Option<&RouteComparison<'_>>,
     rollout: &Rollout<'_>,
-    title: &str,
 ) -> fmt::Result {
-    if let Some(route) = route {
-        routes::comparison(out, target, route, title)?;
-    } else {
-        writeln!(out, "**{title}**\n\nHead: {}", Label(target.head_sha()))?;
+    if let Rollout::Merged { merge_sha, .. } = rollout {
+        writeln!(out, "Merge commit: {}\n", Label(merge_sha.as_str()))?;
     }
-    match rollout {
-        Rollout::Open { plans: [], .. } => return Ok(()),
-        Rollout::Open { plans, .. } => plans::previews(out, plans)?,
-        Rollout::Merged {
-            merge_sha, stages, ..
-        } => progress::merged(out, origin, merge_sha, stages)?,
-        Rollout::ClosedUnmerged => {}
+    if let Some(route) = route {
+        routes::comparison(out, target, route)?;
+    } else {
+        writeln!(out, "Head: {}", Label(target.head_sha()))?;
     }
     plans::details(out, rollout)
 }

@@ -6,16 +6,9 @@ use super::{Markdown, labels, plans, release_url, scope};
 pub(super) fn merged(
     out: &mut Markdown,
     origin: &ForestOrigin,
-    merge_sha: &CommitSha,
     stages: &[StageProgress<'_>],
 ) -> fmt::Result {
-    out.block(|out| {
-        writeln!(
-            out,
-            "\n## Plans and progress\n\nMerge commit: {}",
-            Label(merge_sha.as_str())
-        )
-    })?;
+    out.write_str("\n\n")?;
     for stage in stages {
         out.block(|out| {
             stage_identity(out, origin, stage)?;

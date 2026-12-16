@@ -54,7 +54,9 @@ Example: `merge to data-dev → trigger deploy-data-dev → pipeline data-dev �
 
 Forage maintains one App-owned sticky comment per repository/PR, covering every mapped Forest project, and one active `Forest / PR #<number> rollout` check per head/lifecycle generation. Output labels its target branch; two PRs sharing a SHA have different check names, not falsely PR-scoped results under one shared name. Check IDs remain tied to head SHA; merge correlation adds the actual merge/release SHA. Both surfaces use the same sanitised model. The check is informational, not a required merge check. Fork/unavailable head checks fall back to the permitted safe comment, not a promise to create a base-repository check on a foreign SHA. No review-inline annotations or plan bodies.
 
-The comment has three sections:
+In the private HubSpot preview, the answer comes first: status, one count and warning row per destination, and authenticated run links. Expand the destination's OpenTofu plan to see the resource diff. A single final **Debug** disclosure collects route snapshots, triggers, revisions, resolved time and opaque resource identities. This supersedes the earlier no-plan-body rule for the pilot only.
+
+The comment covers three kinds of facts:
 1. **Merge route:** current resolved route and before/after changes, including explicit disabled/no-match/conditional outcomes.
 2. **Plans and progress:** one row per project, environment, destination, exact intent and stage, with counts, approval and apply state. Terraform roots get a speculative plan on open/update when trusted; services always get routing and later actual release progress, without fake Terraform counts for other destination types.
 3. **Result:** release slug, applied Forest state version and Terraform serial, and authenticated Forest links. State identifiers must be the versions written by this execution, not whichever state happens to be latest later. Multiple roots/destinations have separate receipts. If apply or its state receipt is unknown/interrupted, say so, not “applied”.

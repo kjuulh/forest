@@ -7,10 +7,16 @@ pub(super) fn comparison(
     out: &mut Markdown,
     target: &PrTarget,
     route: &RouteComparison<'_>,
-    title: &str,
 ) -> fmt::Result {
     out.block(|out| {
-        writeln!(out, "**{title}**\n\n## Merge route\n\nTarget branch: {}  \nHead: {}  \nBase: {}  \nResolved at: {}", route.target_branch, Label(target.head_sha()), Label(route.base_sha.as_str()), route.resolved_at.format("%Y-%m-%d %H:%M:%S UTC"))
+        writeln!(
+            out,
+            "Target branch: {}  \nHead: {}  \nBase: {}  \nResolved at: {}",
+            route.target_branch,
+            Label(target.head_sha()),
+            Label(route.base_sha.as_str()),
+            route.resolved_at.format("%Y-%m-%d %H:%M:%S UTC")
+        )
     })?;
     snapshot(out, "Base route", route.before)?;
     snapshot(out, "Candidate merge route", route.candidate)?;

@@ -489,7 +489,9 @@ pub enum MergeState {
 #[derive(Clone, Copy)]
 pub struct PreviewPlan<'a> {
     pub scope: Scope<'a>,
+    pub release: ForestId<'a>,
     pub plan: PlanView<'a>,
+    pub diff: Option<&'a forest_plan_summary::preview::PreviewDiff>,
 }
 
 #[derive(Clone, Copy)]
