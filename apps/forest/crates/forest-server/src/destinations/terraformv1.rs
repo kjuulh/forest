@@ -8,7 +8,9 @@ use axum::{
     routing::post,
 };
 use axum::{response::IntoResponse, routing::get};
+use forest_domain::native_route::{Route, bootstrap};
 use forest_domain::terraform_state::{Operation, Scope};
+use forest_infrastructure::ports::terraform::reader::proposal::{Phase, Run as ProposalRun};
 use forest_infrastructure::ports::terraform::{
     CATALOG, OpenTofu, PROFILE_KEY, approved_plan, read_plan, reader,
 };
@@ -81,6 +83,10 @@ pub struct TerraformStateStore {
 #[derive(Debug, thiserror::Error)]
 #[error("protected Terraform state is held")]
 struct ProtectedStateHeld;
+
+#[derive(Debug, thiserror::Error)]
+#[error("bootstrap proposal state head changed")]
+struct ProposalHeadChanged;
 
 async fn require_legacy(db: impl sqlx::PgExecutor<'_>, state_id: &str) -> anyhow::Result<()> {
     legacy_result(
@@ -799,7 +805,7 @@ impl TerraformStateStore {
         let release_id = holder.release_id();
         let replica = holder.replica().map(str::to_string);
         if let Some(job) = job_scope(principal) {
-            let authority = if info.operation == INTAKE_OPERATION {
+            let authority = if info.operation == INTAKE_OPERATION || verified.head.is_some() {
                 job.check_leased(tx).await
             } else {
                 job.check(tx).await
@@ -809,6 +815,8 @@ impl TerraformStateStore {
                 Err(e) if release_jobs::is_fenced(&e) => return Ok(LockState::Fenced),
                 Err(e) => return Err(e),
             }
+        } else if verified.head.is_some() {
+            return Ok(LockState::Fenced);
         }
 
         let row = sqlx::query!(
@@ -863,6 +871,23 @@ impl TerraformStateStore {
             }
         };
 
+        if let (LockState::Held, Some(head)) = (&outcome, &verified.head) {
+            // A new READ COMMITTED statement sees the latest write after
+            // acquiring the lock, including writes done while the child started.
+            let matches: Option<bool> = sqlx::query_scalar(
+                "SELECT id=$2 AND encode(sha256(convert_to(content, 'UTF8')), 'hex')=$3
+                 FROM terraform_states WHERE state_id=$1 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(head.version)
+            .bind(&head.sha256)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if matches != Some(true) {
+                // Return an error, not a conflict outcome: roll back the insert.
+                return Err(ProposalHeadChanged.into());
+            }
+        }
         if info.operation == INTAKE_OPERATION {
             let job = job_scope(principal).context("intake needs a release job")?;
             Intake::check_deadline(tx, &job).await?;
@@ -1040,6 +1065,7 @@ fn list_or_none(names: &[String]) -> String {
     }
 }
 
+#[derive(Debug)]
 enum LockState {
     Held,
     Wait,
@@ -1289,6 +1315,7 @@ impl TerraformV1Server {
             Err(error) if error.is::<ProtectedStateHeld>() => {
                 return Err(ApiError::protected_held());
             }
+            Err(error) if error.is::<ProposalHeadChanged>() => return Err(ApiError::Locked),
             Err(e) => {
                 tracing::warn!("failed to lock state: {e:#}");
                 return Err(ApiError::InternalServerError);
@@ -1678,6 +1705,215 @@ async fn wait_for_intake_child(
         return Err(error);
     }
     Ok(output)
+}
+
+struct ProposalJob<'a> {
+    server: &'a TerraformV1Destination,
+    route: &'a Route,
+    release: &'a ReleaseItem,
+    job: JobScope,
+    state_id: String,
+    run: ProposalRun<'a>,
+    report: Option<String>,
+}
+
+fn proposal_report(saved: &[SavedPlan], run: &ProposalRun<'_>) -> String {
+    use std::fmt::Write as _;
+    let contract = run.contract;
+    let summary = match run.root {
+        bootstrap::Root::Aws => {
+            "AWS targeted plan. Update aws_backup_global_settings.cross_account in place; cross-account backup remains enabled."
+        }
+        bootstrap::Root::IamCore => {
+            "IAM Core targeted plan. Create 7 inline policies and replace 7 ViewOnlyAccess attachments with ReadOnlyAccess (create before delete)."
+        }
+    };
+    let mut report = format!(
+        "{summary} No other changes. State version: {}.\nSaved plan SHA-256: {}\n",
+        contract.state_version,
+        saved_plans_digest(saved),
+    );
+    for (address, policy) in &contract.inline_policy_contracts {
+        let _ = writeln!(
+            report,
+            "{address}: {} ({})",
+            policy.role, policy.policy_sha256
+        );
+    }
+    report
+}
+
+fn check_apply_window(
+    expires: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expires - now >= chrono::Duration::minutes(30),
+        "insufficient time to start bootstrap apply"
+    );
+    Ok(())
+}
+
+impl ProposalJob<'_> {
+    async fn fence(&self) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.server.tf_state.db.begin().await?;
+        crate::services::release_registry::ReleaseRegistry::check_proposal(
+            &mut tx,
+            self.route,
+            self.release,
+            &self.job,
+            self.run.phase.mode(),
+            self.report.as_deref(),
+        )
+        .await?;
+        TerraformStateStore::require_plaintext(
+            &mut tx,
+            &self.state_id,
+            &self.route.organisation,
+            &self.route.destination,
+        )
+        .await?;
+        crate::secrets::check_reader_grants(
+            &mut tx,
+            &self.route.organisation,
+            std::slice::from_ref(&self.run.grant),
+        )
+        .await?;
+        Ok(tx)
+    }
+
+    async fn child(
+        &self,
+        mut cmd: tokio::process::Command,
+        scope: Option<Scope>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut tx = self.fence().await?;
+        let expires = self.run.contract.expires_at.parse()?;
+        if let Some(scope) = scope {
+            let state = &self.server.tf_state;
+            let password = state.key.issue_pinned(
+                &self.state_id,
+                scope,
+                &self.job.principal(),
+                self.run.contract.state_version,
+                &self.run.contract.state_sha256,
+            );
+            proposal_backend(&mut cmd, state, &self.state_id, password);
+        }
+        if scope == Some(Scope::ReadWrite) {
+            // Expiry gates admission, not a running mutating process. The
+            // scheduler's existing drain/lease-loss signal interrupts OpenTofu
+            // gracefully so it can write state and unlock before teardown.
+            check_child_lease(&mut tx, &self.job).await?;
+            crate::release_drain::ensure_not_interrupted()?;
+            check_apply_window(expires, chrono::Utc::now())?;
+            let mut child = cmd.spawn()?;
+            drop(cmd);
+            let fence = tx.commit().await;
+            let status = crate::release_drain::wait_interruptible(&mut child).await?;
+            fence?;
+            anyhow::ensure!(
+                status.success(),
+                "bootstrap apply failed; reconcile before retry"
+            );
+            return Ok(Vec::new());
+        }
+        let mut pin = self.server.tf_state.db.acquire().await?;
+        run_intake_child(&mut pin, tx, &self.job, expires, cmd).await
+    }
+
+    async fn action(&self) -> anyhow::Result<()> {
+        let mut cmd = self.run.action()?;
+        self.fence().await?.commit().await?;
+        let scope = match self.run.phase {
+            Phase::Plan => Scope::Plan,
+            Phase::Apply => {
+                check_apply_window(self.run.contract.expires_at.parse()?, chrono::Utc::now())?;
+                release_jobs::apply_starting().await?;
+                Scope::ReadWrite
+            }
+        };
+        let purpose = format!(
+            "native-proposal:{}:{}",
+            self.run.phase.mode(),
+            self.job.principal()
+        );
+        let grant = &self.run.grant;
+        let secret = self
+            .server
+            .secrets
+            .resolve_reader(&self.route.organisation, &purpose, grant)
+            .await?;
+        grant.inject(&mut cmd, &secret.value)?;
+        drop(secret);
+        self.child(cmd, Some(scope)).await?;
+        Ok(())
+    }
+
+    async fn inspect(&self) -> anyhow::Result<serde_json::Value> {
+        let output = self.child(self.run.show(), None).await?;
+        let plan = serde_json::from_slice(&output)
+            .map_err(|_| anyhow::anyhow!("invalid proposal plan JSON"))?;
+        self.run.contract.check_plan(self.run.root, &plan)?;
+        Ok(plan)
+    }
+
+    async fn execute(mut self) -> anyhow::Result<String> {
+        let (intent, destination) = (self.release.release_intent_id, self.release.destination_id);
+        let plans = &self.server.plans;
+        let mut saved = plans.load(intent, destination).await?;
+        if self.run.phase == Phase::Apply {
+            let [plan] = saved.as_slice() else {
+                anyhow::bail!("requires exactly one saved plan")
+            };
+            anyhow::ensure!(
+                plan.has_changes && plan.work_dir == ".",
+                "invalid proposal root"
+            );
+            self.report = Some(proposal_report(&saved, &self.run));
+            self.run.restore(&plan.plan, plan.lock_file.as_deref())?;
+        } else {
+            anyhow::ensure!(saved.is_empty(), "proposal already planned");
+        }
+        self.child(self.run.init(), Some(Scope::Plan)).await?;
+        if self.run.phase == Phase::Apply {
+            self.inspect().await?;
+            self.run.verify_approved_bytes(&saved[0].plan).await?;
+            self.action().await?;
+            self.run.close()?;
+            plans
+                .discard_fenced(intent, destination, Some(&self.job))
+                .await?;
+            return Ok(String::new());
+        }
+
+        self.action().await?;
+        let (bytes, lock) = self.run.saved().await?;
+        let plan = self.inspect().await?;
+        self.run.verify_approved_bytes(&bytes).await?;
+        saved.push(SavedPlan {
+            work_dir: ".".into(),
+            plan: bytes,
+            lock_file: Some(lock),
+            has_changes: true,
+        });
+        let report = proposal_report(&saved, &self.run);
+        self.fence().await?.commit().await?;
+        self.run.close()?;
+        self.server
+            .release_policies
+            .record_plan(
+                self.release.id,
+                forest_policy::reduce(&plan)?,
+                1,
+                saved_plans_digest(&saved),
+            )
+            .await?;
+        plans
+            .save_fenced(intent, destination, &saved, Some(&self.job))
+            .await?;
+        Ok(report)
+    }
 }
 
 pub struct TerraformV1Destination {
@@ -2085,12 +2321,58 @@ impl TerraformV1Destination {
         }
     }
 
+    async fn proposal(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+        phase: Phase,
+    ) -> anyhow::Result<String> {
+        let job = release_jobs::current()
+            .context("missing local proposal job")?
+            .job;
+        let route = self
+            .artifact_files
+            .intake_route(release.id, release.artifact, &destination.environment)
+            .await?;
+        anyhow::ensure!(
+            route.proposal().is_some()
+                && route.project_id == release.project_id
+                && route.destination_id == release.destination_id
+                && route.destination == destination.name
+                && route.organisation == destination.organisation
+                && !self.plans.is_destroy_plan(release.id).await?
+                && !self
+                    .plans
+                    .intent_destroys(release.release_intent_id, release.destination_id)
+                    .await?,
+            "no matching proposal for this operation"
+        );
+        let profile = destination
+            .metadata
+            .get(PROFILE_KEY)
+            .context("missing engine binding")?;
+        let files = self.native_files(release, destination, route).await?;
+        let run = ProposalRun::prepare(route, profile, phase, files).await?;
+        let state_id =
+            TerraformStateStore::legacy_state_id(&route.environment, &route.project_id.to_string());
+        ProposalJob {
+            server: self,
+            route,
+            release,
+            job,
+            state_id,
+            run,
+            report: None,
+        }
+        .execute()
+        .await
+    }
+
     async fn preview(
         &self,
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Intake> {
-        use crate::services::destination_selector::parse_items;
         let job = release_jobs::current()
             .context("preview requires a leased plan job")?
             .job;
@@ -2111,29 +2393,7 @@ impl TerraformV1Destination {
             crate::services::release_registry::check_live_intake(&mut tx, release.id).await?;
         tx.commit().await?;
         let catalog_until = route.intake_clearance(chrono::Utc::now())?;
-        let mut files: Vec<_> = self
-            .artifact_files
-            .verified_deployment(release.artifact, route)
-            .await?
-            .into_iter()
-            .map(|file| (std::path::PathBuf::from(file.file_name), file.content))
-            .collect();
-        let items = parse_items(&files)?;
-        let [item] = items.as_slice() else {
-            anyhow::bail!("preview requires one native root")
-        };
-        anyhow::ensure!(
-            item.item.env == destination.environment
-                && item.item.destination == format!("^{}$", destination.name)
-                && item.item.destination_type == "forest/terraform@1",
-            "preview destination mismatch"
-        );
-        for (path, _) in &mut files {
-            *path = path
-                .strip_prefix(&item.root)
-                .context("file outside native root")?
-                .to_owned();
-        }
+        let files = self.native_files(release, destination, route).await?;
         let (mut preview, cleared_until) = reader::Preview::prepare(
             reader::Request {
                 organisation: &destination.organisation,
@@ -2159,6 +2419,7 @@ impl TerraformV1Destination {
             scope: Scope::Plan,
             // Internal operation, never signed or converted into a bearer.
             expires_at: 0,
+            head: None,
         };
         let lock = LockInfo {
             id: uuid::Uuid::new_v4().to_string(),
@@ -2197,6 +2458,38 @@ impl TerraformV1Destination {
         // From here retain the durable lock on any uncertain exit.
         self.locked_preview(preview, &job, &mut intake).await?;
         Ok(intake)
+    }
+
+    async fn native_files(
+        &self,
+        release: &ReleaseItem,
+        destination: &Destination,
+        route: &Route,
+    ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
+        let mut files: Vec<_> = self
+            .artifact_files
+            .verified_deployment(release.artifact, route)
+            .await?
+            .into_iter()
+            .map(|file| (std::path::PathBuf::from(file.file_name), file.content))
+            .collect();
+        let items = crate::services::destination_selector::parse_items(&files)?;
+        let [item] = items.as_slice() else {
+            anyhow::bail!("preview requires one native root")
+        };
+        anyhow::ensure!(
+            item.item.env == destination.environment
+                && item.item.destination == format!("^{}$", destination.name)
+                && item.item.destination_type == "forest/terraform@1",
+            "preview destination mismatch"
+        );
+        for (path, _) in &mut files {
+            *path = path
+                .strip_prefix(&item.root)
+                .context("file outside native root")?
+                .to_owned();
+        }
+        Ok(files)
     }
 
     async fn locked_preview(
@@ -3373,6 +3666,26 @@ async fn logged_command(
     cmd
 }
 
+fn http_backend_protocol(cmd: &mut tokio::process::Command) {
+    cmd.env("TF_HTTP_LOCK_METHOD", "POST")
+        .env("TF_HTTP_UNLOCK_METHOD", "POST")
+        .env("TF_HTTP_USERNAME", "forest-terraform-v1");
+}
+
+fn proposal_backend(
+    cmd: &mut tokio::process::Command,
+    state: &TerraformStateStore,
+    state_id: &str,
+    password: String,
+) {
+    let (base, lock, unlock) = state.addresses(state_id);
+    http_backend_protocol(cmd);
+    cmd.env("TF_HTTP_ADDRESS", base)
+        .env("TF_HTTP_LOCK_ADDRESS", lock)
+        .env("TF_HTTP_UNLOCK_ADDRESS", unlock)
+        .env("TF_HTTP_PASSWORD", password);
+}
+
 async fn command(
     destination: &Destination,
     path: &std::path::Path,
@@ -3384,12 +3697,10 @@ async fn command(
         tokio::process::Command::new(resolve_terraform_exe())
     };
     cmd.env_clear().envs(inherited_env(std::env::vars()));
+    http_backend_protocol(&mut cmd);
     cmd.current_dir(path)
         .env("NO_COLOR", "1")
         .env("TF_IN_AUTOMATION", "true")
-        .env("TF_HTTP_LOCK_METHOD", "POST")
-        .env("TF_HTTP_UNLOCK_METHOD", "POST")
-        .env("TF_HTTP_USERNAME", "forest-terraform-v1")
         .env("TF_HTTP_RETRY_MAX", "10")
         .env("TF_HTTP_RETRY_WAIT_MAX", "30")
         .env("CI", "true");
@@ -3676,6 +3987,10 @@ impl DestinationEdge for TerraformV1Destination {
             logger.log_stdout("forest: applying the plan approved in this release's plan stage");
             return Ok(());
         }
+        anyhow::ensure!(
+            !bootstrap::protected_project(release.project_id),
+            "missing approved bootstrap plan"
+        );
         self.refuse_without_approved_plan(release).await?;
 
         self.run_unplanned(logger, release, destination, Mode::Prepare)
@@ -3692,6 +4007,10 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<()> {
         refuse_preview_execution(destination)?;
+        if bootstrap::protected_project(release.project_id) {
+            self.proposal(release, destination, Phase::Apply).await?;
+            return Ok(());
+        }
         let (intent, dest) = (release.release_intent_id, release.destination_id);
         let saved = self.plans.load(intent, dest).await?;
 
@@ -3734,6 +4053,10 @@ impl DestinationEdge for TerraformV1Destination {
     ) -> anyhow::Result<Option<usize>> {
         let (intent, dest) = (release.release_intent_id, release.destination_id);
         refuse_preview_execution(destination)?;
+        anyhow::ensure!(
+            !bootstrap::protected_project(release.project_id),
+            "interrupted bootstrap apply requires reconciliation"
+        );
         let destroy = self.plans.intent_destroys(intent, dest).await?;
         let env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
@@ -3774,6 +4097,12 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<Option<String>> {
         refuse_preview_execution(destination)?;
+        if bootstrap::protected_project(release.project_id) {
+            return self
+                .proposal(release, destination, Phase::Plan)
+                .await
+                .map(Some);
+        }
         let output = self
             .plan_and_save(logger, release, destination)
             .await
@@ -3801,6 +4130,10 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<Option<Vec<DriftReport>>> {
         refuse_preview_execution(destination)?;
+        anyhow::ensure!(
+            !bootstrap::protected_project(deployed.project_id),
+            "bootstrap requires an explicit plan"
+        );
         let env = self.backend_env(deployed, destination).await?;
         let staged = self.stage(deployed, destination).await?;
         let reports = drift_roots(logger, destination, &env, &staged.root, &staged.dirs).await?;
@@ -3943,7 +4276,7 @@ mod tests {
             .execute(&mut *conn).await?;
         sqlx::query("INSERT INTO terraform_state_bindings(state_id,organisation,destination) VALUES($1,$2,$3)")
             .bind(&proof.state_id).bind(&proof.organisation).bind(&proof.destination).execute(&mut *conn).await?;
-        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (1,$1,'{}')")
+        sqlx::query("INSERT INTO terraform_states(state_id,content) VALUES ($1,'{}')")
             .bind(&proof.state_id)
             .execute(&mut *conn)
             .await?;
@@ -3957,6 +4290,318 @@ mod tests {
         .execute(&mut *conn)
         .await?;
         Ok((proof, job))
+    }
+
+    async fn proposal_state(db: &PgPool) -> anyhow::Result<(JobScope, i64, String)> {
+        use sha2::Digest as _;
+        let (_, job) = intake_fixture(db).await?;
+        let seed = r#"{"version":4,"terraform_version":"1.13.11","serial":42,"lineage":"4a379b09-3b16-4291-b89f-8779b3c079d2","outputs":{},"resources":[]}"#;
+        let version = sqlx::query_scalar(
+            "INSERT INTO terraform_states(state_id,content) VALUES ('aws.fixture',$1) RETURNING id",
+        )
+        .bind(seed)
+        .fetch_one(db)
+        .await?;
+        Ok((job, version, format!("{:x}", sha2::Sha256::digest(seed))))
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_proposal_backend_lock_checks_the_exact_state_after_the_child_starts(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        let (job, version, hash) = proposal_state(&db).await?;
+        let store = TerraformStateStore {
+            db: db.clone(),
+            key: CredentialKey::derive(b"isolated test"),
+            stale_lock_after: std::time::Duration::ZERO,
+            replica_gone_after: std::time::Duration::ZERO,
+            external_url: String::new(),
+        };
+        let id = "aws.fixture";
+        let lock = LockInfo {
+            id: "proposal".into(),
+            ..Default::default()
+        };
+        for scope in [Scope::Plan, Scope::ReadWrite] {
+            let check = |version, sha| {
+                store.key.verify(
+                    id,
+                    &store
+                        .key
+                        .issue_pinned(id, scope, &job.principal(), version, sha),
+                )
+            };
+            let exact = check(version, &hash).unwrap();
+            assert!(matches!(
+                store.attempt_lock(id.into(), &lock, &exact).await?,
+                LockState::Held
+            ));
+            assert!(matches!(
+                store.attempt_unlock(id.into(), &lock.id, &exact).await?,
+                UnlockState::Available
+            ));
+
+            for pin in [
+                check(version + 1, &hash).unwrap(),
+                check(version, &"f".repeat(64)).unwrap(),
+            ] {
+                assert!(
+                    store
+                        .attempt_lock(id.into(), &lock, &pin)
+                        .await
+                        .unwrap_err()
+                        .is::<ProposalHeadChanged>()
+                );
+                assert!(store.current_lock(id).await?.is_none());
+            }
+        }
+        let exact = store
+            .key
+            .verify(
+                id,
+                &store
+                    .key
+                    .issue_pinned(id, Scope::ReadWrite, &job.principal(), version, &hash),
+            )
+            .unwrap();
+        // Another lock holder posts different bytes with the same Terraform serial and lineage.
+        let operator = store
+            .key
+            .verify(
+                id,
+                &store.key.issue(
+                    id,
+                    Scope::ReadWrite,
+                    "operator:other",
+                    terraform_credentials::RUNNER_TTL,
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.attempt_lock(id.into(), &lock, &operator).await?,
+            LockState::Held
+        ));
+        let state = store.get(id).await?.unwrap();
+        store
+            .add(id, &lock.id, &format!("{state}\n"), &operator.principal)
+            .await?;
+        store.attempt_unlock(id.into(), &lock.id, &operator).await?;
+        assert!(
+            store
+                .attempt_lock(id.into(), &lock, &exact)
+                .await
+                .unwrap_err()
+                .is::<ProposalHeadChanged>()
+        );
+        assert!(store.current_lock(id).await?.is_none());
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "set FOREST_TEST_OPENTOFU to OpenTofu 1.13.11 and provide the Forest test services"]
+    async fn opentofu_proposal_plans_and_applies_with_separate_backend_credentials(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        use tempfile::tempdir;
+        let (job, version, hash) = proposal_state(&db).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = crate::state::tests::base_config();
+        config.terraform_external_host = format!("http://{}", listener.local_addr()?);
+        let state = State::with_migrated_pool(
+            config,
+            std::sync::Arc::new(crate::dns::MockDnsResolver::new()),
+            db,
+        )
+        .await?;
+        let store = state.terraform_state_store();
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, TerraformV1Server::router(state)).await
+        }));
+
+        let root = tempdir()?;
+        std::fs::write(
+            root.path().join("main.tf"),
+            r#"
+terraform {
+  backend "http" {}
+}
+resource "terraform_data" "proof" {
+  input = "saved-plan"
+}
+"#,
+        )?;
+        let tofu = std::env::var("FOREST_TEST_OPENTOFU")?;
+        let id = "aws.fixture";
+        let run = |scope, args: &[&str]| {
+            let mut cmd = tokio::process::Command::new(&tofu);
+            cmd.env_clear()
+                .current_dir(root.path())
+                .kill_on_drop(true)
+                .args(args);
+            proposal_backend(
+                &mut cmd,
+                &store,
+                id,
+                store
+                    .key
+                    .issue_pinned(id, scope, &job.principal(), version, &hash),
+            );
+            async move {
+                let output =
+                    tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await??;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+        };
+        run(Scope::Plan, &["init", "-input=false", "-no-color"]).await?;
+        run(
+            Scope::Plan,
+            &["plan", "-input=false", "-no-color", "-out=proposal.tfplan"],
+        )
+        .await?;
+        assert_eq!(store.version(id, 0).await?.unwrap().0, version);
+        assert!(store.current_lock(id).await?.is_none());
+        run(
+            Scope::ReadWrite,
+            &["apply", "-input=false", "-no-color", "proposal.tfplan"],
+        )
+        .await?;
+        let (next, _, content) = store.version(id, 0).await?.unwrap();
+        assert!(next > version);
+        assert!(content.contains("saved-plan"));
+        assert!(store.current_lock(id).await?.is_none());
+        drop(server);
+        Ok(())
+    }
+
+    #[test]
+    fn short_clearance_refuses_an_apply_before_the_writer_is_resolved() {
+        let now = chrono::Utc::now();
+        let expiry = now + chrono::Duration::minutes(30);
+        assert!(check_apply_window(expiry, now).is_ok());
+        assert!(check_apply_window(expiry, now + chrono::Duration::milliseconds(1)).is_err());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn aws_proposal_requires_its_own_parity_head_and_exact_saved_plan(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        assert_proposal_authority(db, "aws", "iam-core").await
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn iam_core_proposal_requires_its_own_parity_head_and_exact_saved_plan(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        assert_proposal_authority(db, "iam-core", "aws").await
+    }
+
+    async fn assert_proposal_authority(
+        db: PgPool,
+        root: &str,
+        foreign: &str,
+    ) -> anyhow::Result<()> {
+        use forest_persistence::native_route::{proposal_authority, require_parity};
+        use serde_json::json;
+        use uuid::Uuid;
+        let (proof, job) = intake_fixture(&db).await?;
+        let mut conn = db.acquire().await?;
+        let stage = format!("plan-{root}");
+        let other_stage = format!("plan-{foreign}");
+        let (project, dest, intent): (Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT project_id, destination_id, release_intent_id FROM release_states WHERE release_id=$1"
+        ).bind(proof.release).fetch_one(&mut *conn).await?;
+        let route: Route = serde_json::from_value(json!({
+            "project_id":project, "project":"test", "organisation":"example", "git_ref":"refs/heads/main",
+            "environment_id":Uuid::now_v7(), "environment":root, "destination":root,
+            "destination_id":dest, "pipeline_id":Uuid::now_v7(), "repository":"test",
+            "approved":{"artifact_id":proof.release,"files":{},"commit":proof.git_sha,
+                "proposal":{"state_version":2, "state_sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                 "parity_sha256":proof.policy_sha256, "plan_version":1,"apply_version":1,
+                 "parity_clearance":"{}", "parity_approval":"{}",
+                 "expires_at":proof.cleared_until, "targets":[],"inputs":{},"plan_role_arns":{},
+                 "apply_role_arns":{},"inline_policy_contracts":{}}}
+        }))?;
+        let contract = route.proposal().unwrap();
+        let state = format!("{root}.{project}");
+        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (2,$1,'{}')")
+            .bind(&state)
+            .execute(&mut *conn)
+            .await?;
+        let plan = Uuid::now_v7();
+        sqlx::query(
+            "WITH a AS (
+                INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
+                VALUES('parity',gen_random_uuid(),'{}','{}','{}',$1,'{}') RETURNING *
+            ), i AS (
+                INSERT INTO release_intents(artifact,annotation_id,project_id,stages,status)
+                SELECT artifact_id,id,project_id,$2,'SUCCEEDED' FROM a RETURNING *
+            )
+            INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id,plan_output)
+            SELECT $3,id,project_id,$4,artifact,'FAILED','plan',$5,'matched' FROM i"
+        ).bind(project).bind(json!({(&stage):{"native_intake":proof.policy_sha256,"native_destination":dest}}))
+            .bind(plan).bind(dest).bind(&other_stage).execute(&mut *conn).await?;
+        assert!(require_parity(&mut conn, &route, contract).await.is_err());
+        sqlx::query("UPDATE release_states SET status='SUCCEEDED' WHERE release_id=$1")
+            .bind(plan)
+            .execute(&mut *conn)
+            .await?;
+        assert!(require_parity(&mut conn, &route, contract).await.is_err());
+        sqlx::query("UPDATE release_states SET stage_id=$1 WHERE release_id=$2")
+            .bind(&stage)
+            .bind(plan)
+            .execute(&mut *conn)
+            .await?;
+        require_parity(&mut conn, &route, contract).await?;
+        sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (3,$1,'{}')")
+            .bind(&state)
+            .execute(&mut *conn)
+            .await?;
+        assert!(require_parity(&mut conn, &route, contract).await.is_err());
+
+        let saved = Uuid::now_v7();
+        sqlx::query("UPDATE release_states SET mode='deploy',stage_id=$2 WHERE release_id=$1")
+            .bind(proof.release)
+            .bind(format!("deploy-{root}"))
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE release_intents SET stage_states=$1 WHERE id=$2")
+            .bind(json!({(&stage):{"release_ids":[saved]}}))
+            .bind(intent)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id,plan_output)
+             VALUES($1,$2,$3,$4,$5,'SUCCEEDED','plan',$6,'digest A')"
+        ).bind(saved).bind(intent).bind(project).bind(dest).bind(proof.release).bind(stage).execute(&mut *conn).await?;
+        proposal_authority(
+            &mut conn,
+            proof.release,
+            intent,
+            &route,
+            &job.job_id,
+            "deploy",
+            Some("digest A"),
+        )
+        .await?;
+        assert!(
+            proposal_authority(
+                &mut conn,
+                proof.release,
+                intent,
+                &route,
+                &job.job_id,
+                "deploy",
+                Some("digest B")
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -4072,6 +4717,7 @@ mod tests {
             scope: Scope::ReadWrite,
             principal: "operator:other".into(),
             expires_at: 0,
+            head: None,
         };
         let lock = LockInfo {
             id: "competing".into(),

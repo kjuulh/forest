@@ -5,7 +5,7 @@ description: Proposed. Each destination has separate IAM users for plans and app
 resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/destinations/terraformv1.rs
 tags: [terraform, aws, secrets, approvals]
 status: draft
-generated: { by: openai-codex/gpt-6.3-astra, at: 2026-12-15T10:14:00Z }
+generated: { by: openai-codex/gpt-6.3-astra, at: 2026-12-15T21:42:00Z }
 ---
 
 **Keep the provider's `assume_role` call. Do not share the old `holdbar-iac` key.** This is an opt-in exception for reviewed native roots, not a change to component deployers or a replacement for their task roles. No new identity broker. Forest still authenticates the submitter independently. A CI submission does not receive AWS credentials.
@@ -57,6 +57,10 @@ provider "aws" {
 The provider assumes the role directly from the user. Forest does not first assume a destination role. Verify the source identity and expected effective STS account **and role** for each alias, not merely the region or `allowed_account_ids`. Hold roots where identity-dependent expressions would change the approved operations. Prove with OpenTofu 1.13.11 and the locked provider that a saved plan can run with only this provider input and credentials changed, with no replanning, credential capture or second hop.
 
 ## IAM change, activation and rotation
+
+**Bootstrap proposals:** `aws` and `iam-core` each need their own successful terminal parity receipt and a fresh, pinned `main` artifact for a separate, expiring proposal. The proposal rechecks the measured state head and exact saved plan before resolving the writer. The backend checks the signed head version and SHA-256 again while acquiring the state lock; matching Terraform serial and lineage alone do not suffice. Each phase uses only `forest-iac-<destination>-plan` or `forest-iac-<destination>-apply`, with policy exactly `destination:<destination>`. Neither terminal parity nor installation of the route approves an apply. AWS admits only the in-place resend of the currently enabled cross-account Backup setting; IAM Core admits only the seven reviewed reader policy swaps. Other resource or output changes are refused.
+
+**Bootstrap proposal interruption:** keep the pipeline disabled and the destination frozen. Compare the latest private state read-back, the approved actions and successful CloudTrail writes. Check the original worker is gone and reconcile any missing state with the owner before releasing an abandoned lock. Never replay a partial apply. Require a fresh comparison and approval.
 
 - **IAM review first, no keys.** In `infrastructure-iam-core`, use plain users like `gift-card-pause-agent.tf`, not `modules/user` (creates key material). Guard the IAM and DEV account IDs. Give each user one ARN and deny assumption elsewhere. Create the DEV reader trusting only the plan user; start with `ViewOnlyAccess` and deny chaining and `iam:PassRole`. It is not proof of full refresh coverage. Review missing read actions by resource, never promote the plan to the writer. Leave the existing TrustedEntity trust untouched. If it does not delegate to this IAM account, require a separate target-owner change for the precise principal. No production, shared user, task role, key, password or credential output changes.
 - **Runner and root reviews next.** Enforce the resolver and stage boundaries before provisioning even a plan key. Test another project on the same destination, a recreated destination, forged phase, alternate metadata reference, disabled key and wrong alias. Require denials before credentials reach the job. Prove that the reader cannot assume the writer directly or through the plan role. Compare a complete refreshed plan. Do not provision an apply key until parity, independent approval and the cutover gate. Never use a partial plan as proof.

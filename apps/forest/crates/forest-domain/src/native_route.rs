@@ -69,6 +69,8 @@ struct Build {
     // Omit when absent to preserve the receipt of existing promotion routes.
     #[serde(skip_serializing_if = "Option::is_none")]
     intake_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal: Option<Box<bootstrap::proposal::Proposal>>,
 }
 
 pub fn intake_stage(stages: &Value) -> Option<&str> {
@@ -251,7 +253,10 @@ impl Route {
         }
         if let Some(build) = &self.approved {
             build.validate()?;
-            if build.intake_sha256.is_some() {
+            if let Some(proposal) = &build.proposal {
+                self.check_plaintext_pilot()?;
+                proposal.check_route(self, build.intake_sha256.is_some())?;
+            } else if build.intake_sha256.is_some() {
                 self.check_plaintext_pilot()?;
             } else if bootstrap::Root::named(&self.destination).is_some()
                 || bootstrap::protected_project(self.project_id)
@@ -393,6 +398,18 @@ impl Route {
             .ok_or(Refused("missing or expired independent intake clearance"))
     }
 
+    pub fn proposal(&self) -> Option<&bootstrap::proposal::Proposal> {
+        self.approved.as_ref()?.proposal.as_deref()
+    }
+
+    pub fn proposal_files(&self) -> Result<&BTreeMap<String, String>> {
+        self.approved
+            .as_ref()
+            .filter(|build| build.proposal.is_some())
+            .map(|build| &build.files)
+            .ok_or(Refused("no approved proposal files"))
+    }
+
     pub fn intake(&self) -> Option<(&str, &str)> {
         let build = self.approved.as_ref()?;
         Some((&build.commit, build.intake_sha256.as_deref()?))
@@ -420,6 +437,9 @@ impl Route {
         {
             expected[&plan]["native_intake"] = json!(digest);
             expected[&plan]["native_files"] = json!(build.files);
+        }
+        if let Some(proposal) = self.proposal() {
+            expected[&plan]["native_proposal"] = json!(proposal.parity_sha256);
         }
         expected[plan]["native_receipt"] = Value::String(self.receipt());
         Ok(expected)
@@ -450,6 +470,9 @@ impl Route {
             return Err(Refused(
                 "intake is a terminal plan, never an approval or deploy",
             ));
+        }
+        if self.proposal().is_some() {
+            bootstrap::proposal::manual_approval(mode, plan)?;
         }
         if mode == "deploy"
             && (plan["approval_status"] != "APPROVED" || plan["status"] != "SUCCEEDED")

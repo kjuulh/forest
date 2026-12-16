@@ -139,7 +139,9 @@ jobs:
           NATIVE_WORKER: ${{ vars.FOREST_NATIVE_WORKER }}
           DATA_DEV_CLEARANCE: ${{ vars.FOREST_NATIVE_DATA_DEV_CLEARANCE }}
           AWS_CLEARANCE: ${{ vars.FOREST_NATIVE_AWS_CLEARANCE }}
+          AWS_PROPOSAL: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && vars.FOREST_NATIVE_WORKER == 'bootstrap' && vars.FOREST_NATIVE_AWS_PROPOSAL || '' }}
           IAM_CORE_CLEARANCE: ${{ vars.FOREST_NATIVE_IAM_CORE_CLEARANCE }}
+          IAM_CORE_PROPOSAL: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && vars.FOREST_NATIVE_WORKER == 'bootstrap' && vars.FOREST_NATIVE_IAM_CORE_PROPOSAL || '' }}
           FINANCE_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && vars.FOREST_NATIVE_WORKER == 'native-routes' && vars.FOREST_NATIVE_FINANCE_CLEARANCE || '' }}
           PLATFORM_DEV_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && vars.FOREST_NATIVE_WORKER == 'native-routes' && vars.FOREST_NATIVE_PLATFORM_DEV_CLEARANCE || '' }}
           PLATFORM_PROD_CLEARANCE: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && vars.FOREST_NATIVE_WORKER == 'native-routes' && vars.FOREST_NATIVE_PLATFORM_PROD_CLEARANCE || '' }}

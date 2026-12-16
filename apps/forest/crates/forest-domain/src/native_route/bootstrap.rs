@@ -5,6 +5,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub mod proposal;
+
 pub const ACCOUNTS: [&str; 14] = [
     "115578597962",
     "175686757891",

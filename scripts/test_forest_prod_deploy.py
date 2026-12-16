@@ -87,6 +87,32 @@ def documents(route, commit, *, review=None, preview=None, clearance=None):
     return {"previews": policy, "reader-reviews": reader, "clearances": json.dumps(receipt) + "\n"}
 
 
+def proposal():
+    doc = {k: deploy.IAM_CORE[k] for k in ("organisation", "project_id", "destination_id",
+                                          "destination", "environment")}
+    targets, policies = [], {}
+    for module in ("data_dev", "data_prod", "platform_dev", "platform_prod", "finance", "core_dev", "core_prod"):
+        prefix = f"module.forest_native_{module}.aws_iam_role_policy"
+        policy = prefix + ".plan_secret_values[0]"
+        targets.extend((prefix + "_attachment.inventory", policy))
+        policies[policy] = {"name": "ForestNativePlanSecretValues", "policy_sha256": digest(module),
+                            "role": "ForestNative" + module.title().replace("_", "") + "Plan"}
+    targets.extend(f"module.github_oidc_{name}.data.tls_certificate.this" for name in
+                   ("dev", "prod", "integrations_dev", "integrations_prod", "platform_dev", "platform_prod"))
+    doc.update(artifact=str(uuid5(NAMESPACE_URL, "proposal")), git_sha="b" * 40,
+               files={".terraform.lock.hcl": digest("lock"), "forest/config.json": digest("{}")},
+               proposal={
+                   "state_version": 42, "state_sha256": digest("fixture"), "plan_version": 1, "apply_version": 1,
+                   "parity_sha256": digest("parity"),
+                   "parity_approval": "{}", "parity_clearance": "{}",
+                   "expires_at": END, "inputs": {"region": "eu-west-1"}, "targets": targets,
+                   "plan_role_arns": {"123456789012": "arn:aws:iam::123456789012:role/ForestNativeIamCorePlan"},
+                   "apply_role_arns": {"123456789012": "arn:aws:iam::123456789012:role/ForestNativeIamCoreApply"},
+                   "inline_policy_contracts": policies,
+               })
+    return doc
+
+
 def document(data):
     return json.dumps(data, indent=2) + "\n"
 
@@ -174,6 +200,8 @@ class NativeReaderTests(unittest.TestCase):
             [*entrypoint[:-1], "bash", "-c", 'source "$1"; unset EPOCHSECONDS; EPOCHSECONDS=1704068100; install_routes',
              "test-reader", INSTALLER], cwd=root, capture_output=True, text=True, timeout=5, env=env,
         )
+        if controls.get("IAM_CORE_PROPOSAL") or controls.get("AWS_PROPOSAL"):
+            self.assertEqual((result.stdout, result.stderr), ("", ""))
         if reject:
             self.assertNotEqual(result.returncode, 0)
             return
@@ -238,10 +266,97 @@ class NativeReaderTests(unittest.TestCase):
         self.install_routes(reject=True, IAM_CORE_CLEARANCE=envelope(documents(deploy.IAM_CORE, AWS_COMMIT)))
         self.install_routes(reject=True, AWS_CLEARANCE=envelope(documents(deploy.AWS, IAM_COMMIT)))
 
+    def test_proposal_approves_only_the_reserved_build_without_creating_an_intake(self):
+        doc = proposal()
+        control = envelope(doc)
+        root, catalog = self.install_routes(IAM_CORE_PROPOSAL=control,
+                                            AWS_CLEARANCE=envelope(documents(deploy.AWS, AWS_COMMIT)))
+        self.assertEqual(catalog["iam-core"], dict(deploy.IAM_CORE, approved={
+            "artifact_id": doc["artifact"], "commit": doc["git_sha"], "files": doc["files"],
+            "proposal": doc["proposal"],
+        }))
+        self.assertIn("intake_sha256", catalog["aws"]["approved"])
+        self.assertEqual(catalog["data-dev"], deploy.DATA_DEV)
+        for directory in ("previews", "reader-reviews", "clearances"):
+            self.assertFalse((root / directory / f"{doc['destination_id']}.json").exists())
+        self.assertEqual(list((root / "routes").iterdir()), [root / "routes/catalog.json"])
+        self.assertNotIn(control, json.dumps(self.task["containerDefinitions"][:-1]))
+        _, catalog = self.install_routes()
+        self.assertEqual(catalog["iam-core"], deploy.IAM_CORE)
+        self.assertNotIn(control, json.dumps(self.task))
+
+    def test_bootstrap_proposals_can_coexist_but_cannot_replace_one_another(self):
+        iam = proposal()
+        aws = iam | {k: deploy.AWS[k] for k in ("project_id", "destination_id", "destination", "environment")}
+        aws["artifact"] = str(uuid5(NAMESPACE_URL, "aws proposal"))
+        aws["proposal"] = iam["proposal"] | {
+            "targets": ["aws_backup_global_settings.cross_account"], "inline_policy_contracts": {},
+        }
+        _, catalog = self.install_routes(AWS_PROPOSAL=envelope(aws), IAM_CORE_PROPOSAL=envelope(iam))
+        for doc in (aws, iam):
+            route = catalog[doc["destination"]]
+            self.assertEqual(route["approved"]["artifact_id"], doc["artifact"])
+            self.assertEqual(route["approved"]["proposal"], doc["proposal"])
+            self.assertNotIn("intake_sha256", route["approved"])
+        self.install_routes(reject=True, AWS_PROPOSAL=envelope(iam))
+        self.install_routes(reject=True, IAM_CORE_PROPOSAL=envelope(aws))
+        oversized = "1704070800:" + "A" * 12288
+        with self.assertRaisesRegex(deploy.DeployError, "combined"):
+            deploy.install_reader(self.task, "bootstrap", "", aws_proposal=oversized, iam_core_proposal=oversized)
+        for mode in ("", "data-dev", "native-routes", "bootstrap"):
+            with self.subTest(mode=mode), self.assertRaises(deploy.DeployError):
+                deploy.install_reader(self.task, mode, "", aws_proposal=envelope(aws),
+                                      aws_clearance=envelope(documents(deploy.AWS, AWS_COMMIT)))
+
+    def test_proposal_requires_bootstrap_and_cannot_coexist_with_an_iam_intake(self):
+        control = envelope(proposal())
+        for mode in ("", "data-dev"):
+            with self.subTest(mode=mode), self.assertRaises(deploy.DeployError):
+                deploy.install_reader(self.task, mode, "", iam_core_proposal=control)
+        intake = envelope(documents(deploy.IAM_CORE, IAM_COMMIT))
+        with self.assertRaises(deploy.DeployError):
+            deploy.install_reader(self.task, "bootstrap", "", iam_core_clearance=intake, iam_core_proposal=control)
+        with self.assertRaises(deploy.DeployError):
+            deploy.install_reader(self.task, "bootstrap", "", iam_core_proposal="malformed")
+
+    def test_proposal_requires_exact_expiry_within_one_day_and_retires_as_a_reservation(self):
+        doc = proposal()
+        self.install_routes(reject=True, IAM_CORE_PROPOSAL=envelope(doc, cutoff=1704070799))
+        doc["proposal"]["expires_at"] = "2024-01-02T00:15:00+00:00"
+        _, catalog = self.install_routes(IAM_CORE_PROPOSAL=envelope(doc, cutoff=1704154500))
+        self.assertEqual(catalog["iam-core"]["approved"]["proposal"], doc["proposal"])
+        doc["proposal"]["expires_at"] = "2024-01-02T00:15:01Z"
+        self.install_routes(reject=True, IAM_CORE_PROPOSAL=envelope(doc, cutoff=1704154501))
+        doc["proposal"]["expires_at"] = "2024-01-01T00:17:00Z"
+        _, catalog = self.install_routes(IAM_CORE_PROPOSAL=envelope(doc, cutoff=1704068220))
+        self.assertEqual(catalog["iam-core"], deploy.IAM_CORE)
+
+    def test_proposal_rejects_foreign_builds_unknown_fields_and_invalid_phase_contracts(self):
+        doc = proposal()
+        for change in (
+            {"organisation": "other"}, {"project_id": deploy.AWS["project_id"]},
+            {"destination_id": deploy.AWS["destination_id"]}, {"environment": "aws"}, {"destination": "aws"},
+            {"files": {}}, {"git_sha": "main"}, {"artifact": "00000000-0000-0000-0000-000000000000"},
+            {"intake_sha256": digest("intake")}, {"proposal": None},
+        ):
+            with self.subTest(change=change):
+                self.install_routes(reject=True, IAM_CORE_PROPOSAL=envelope(doc | change))
+        for change in (
+            {"extra": True}, {"apply_version": 0}, {"plan_version": 1.5}, {"state_sha256": "short"},
+            {"inputs": {"region": 123}}, {"plan_role_arns": {"123456789012": "arn:aws:iam::111111111111:role/X"}},
+            {"inline_policy_contracts": {}}, {"targets": doc["proposal"]["targets"][:-1] + ["other"]},
+            {"inputs": {"region": "x" * 131072}},
+        ):
+            with self.subTest(field=next(iter(change))):
+                self.install_routes(reject=True, IAM_CORE_PROPOSAL=envelope(dict(doc, proposal=doc["proposal"] | change)))
+        self.install_routes(reject=True, IAM_CORE_PROPOSAL="1704070800:YWJj")
+
     def test_evidence_shares_one_task_budget(self):
         large = "1704070800:" + "A" * 12288
         with self.assertRaisesRegex(deploy.DeployError, "combined 24 KiB"):
             deploy.install_reader(self.task, "bootstrap", "", aws_clearance=large, iam_core_clearance=large)
+        with self.assertRaisesRegex(deploy.DeployError, "combined"):
+            deploy.install_reader(self.task, "bootstrap", large, iam_core_proposal=large)
         native = dict.fromkeys(deploy.NEW_CLEARANCES, large)
         with self.assertRaisesRegex(deploy.DeployError, "combined 48 KiB"):
             deploy.install_reader(self.task, "native-routes", "", native)

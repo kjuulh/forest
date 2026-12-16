@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use super::{CATALOG, MODULE_CATALOG, ModuleMirror, OpenTofu, PROFILE_KEY};
 
+pub mod proposal;
+
 pub const KEY: &str = "forest_native_preview";
 pub use activation::check_activation;
 

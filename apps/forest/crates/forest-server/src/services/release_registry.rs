@@ -617,6 +617,34 @@ impl ReleaseRegistry {
         Ok(())
     }
 
+    fn check_proposal_destination(
+        route: &Route,
+        proposal: &forest_domain::native_route::bootstrap::proposal::Proposal,
+        live: serde_json::Value,
+        dispatch: Option<&Destination>,
+    ) -> anyhow::Result<()> {
+        let metadata: HashMap<String, String> =
+            serde_json::from_value(live).map_err(|_| Refused("invalid proposal metadata"))?;
+        let profile = metadata
+            .get(forest_infrastructure::ports::terraform::PROFILE_KEY)
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        if dispatch.is_some_and(|d| d.metadata != metadata)
+            || metadata.len() != proposal.inputs.len() + 2
+            || !proposal
+                .inputs
+                .iter()
+                .all(|(k, v)| metadata.get(k) == Some(v))
+            || metadata.get(destination_selector::RELEASE_PROJECT)
+                != Some(&route.project_id.to_string())
+            || profile
+                != Some(serde_json::json!([{"project_id":route.project_id,
+                    "environment":route.environment, "version":"1.13.11"}]))
+        {
+            return Err(Refused("proposal destination inputs, engine or owner changed").into());
+        }
+        Ok(())
+    }
+
     async fn native_snapshot(
         conn: &mut PgConnection,
         route: &Route,
@@ -667,6 +695,11 @@ impl ReleaseRegistry {
             plan["native_destination"] = serde_json::to_value(route.destination_id)?;
             plan["native_destination_name"] = serde_json::Value::String(authority.destination);
             plan["native_organisation"] = serde_json::Value::String(authority.organisation);
+        } else if let Some(proposal) = route.proposal() {
+            Self::check_proposal_destination(route, proposal, authority.metadata, dispatch)?;
+            native_route::require_parity(conn, route, proposal).await?;
+            snapshot[format!("plan-{}", route.destination)]["native_authority"] =
+                serde_json::Value::String(authority.fingerprint);
         } else if authority
             .metadata
             .get(forest_infrastructure::ports::terraform::reader::KEY)
@@ -675,6 +708,36 @@ impl ReleaseRegistry {
             return Err(Refused("native purpose no longer matches destination").into());
         }
         Ok(snapshot)
+    }
+
+    pub(crate) async fn check_proposal(
+        conn: &mut PgConnection,
+        route: &Route,
+        release: &ReleaseItem,
+        job: &crate::services::release_jobs::JobScope,
+        mode: &str,
+        expected_report: Option<&str>,
+    ) -> anyhow::Result<()> {
+        job.check_leased(conn).await?;
+        lock_intake_scope(conn, release.project_id, release.artifact).await?;
+        let (annotation, frozen, states) = native_route::proposal_authority(
+            conn,
+            release.id,
+            release.release_intent_id,
+            route,
+            &job.job_id,
+            mode,
+            expected_report,
+        )
+        .await?;
+        let current =
+            Self::native_snapshot(conn, route, release.artifact, annotation, None).await?;
+        if frozen != current {
+            return Err(Refused("proposal binding changed").into());
+        }
+        let stage = format!("{mode}-{}", route.destination);
+        route.check_dispatch(mode, Some(&stage), &states, release.id)?;
+        Ok(())
     }
 
     pub(crate) async fn dispatch_branch(
@@ -953,7 +1016,7 @@ impl ReleaseRegistry {
         let guarded = matches!(selection, PipelineSelection::Native(..));
         let (stages_json, stage_states) = match selection {
             PipelineSelection::Native(route, pins) => {
-                if route.intake().is_some() {
+                if route.intake().is_some() || route.proposal().is_some() {
                     lock_intake_scope(scope.tx(), *project_id, *artifact_id).await?;
                 }
                 let mut snapshot =

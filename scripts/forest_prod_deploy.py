@@ -145,7 +145,7 @@ def ready(url):
 
 
 # Reservations have no release authority. A time-limited operator envelope can
-# add an intake receipt for its own route, not choose a different target.
+# add an intake receipt or a bootstrap proposal to its own route, not choose a different target.
 DATA_DEV = {
     "organisation": "understory", "project": "infrastructure-data",
     "project_id": "948669f1-de1a-4ace-ad32-7a91284a3101",
@@ -214,9 +214,14 @@ MOUNTS = ("providers", "git-modules", "routes", "previews", "reader-reviews", "c
 NEW_CLEARANCES = tuple(f"{r['destination'].upper().replace('-', '_')}_CLEARANCE" for r in NATIVE_ROUTES)
 
 
-def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearance="", iam_core_clearance=""):
+def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearance="", iam_core_clearance="",
+                   aws_proposal="", iam_core_proposal=""):
     if task["family"] != "forest" or mode not in ("", "data-dev", "bootstrap", "native-routes"):
         raise DeployError("Invalid Forest prod reader configuration")
+    bootstrap = (("AWS", aws_clearance, aws_proposal), ("IAM_CORE", iam_core_clearance, iam_core_proposal))
+    for root, intake, proposal in bootstrap:
+        if proposal and (mode != "bootstrap" or intake):
+            raise DeployError(f"{root}_PROPOSAL requires bootstrap mode without {root}_CLEARANCE")
     server, = (c for c in task["containerDefinitions"] if c["name"] == "forest")
     # Start from Terraform's shape, even when the latest revision came from CI.
     remove_reader(task, server)
@@ -226,7 +231,10 @@ def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearan
     controls = {"DATA_DEV_CLEARANCE": clearance}
     if mode == "bootstrap":
         routes.extend((AWS, IAM_CORE))
-        controls.update(AWS_CLEARANCE=aws_clearance, IAM_CORE_CLEARANCE=iam_core_clearance)
+        for root, intake, proposal in bootstrap:
+            controls[f"{root}_CLEARANCE"] = intake
+            if proposal:
+                controls[f"{root}_PROPOSAL"] = proposal
     elif mode == "native-routes":
         routes.extend(NATIVE_ROUTES)
         native_clearances = native_clearances or {}
@@ -458,7 +466,8 @@ def main():
     if args.mode == "install-reader":
         task = json.loads(args.definition.read_text())
         mode = os.environ.get("NATIVE_WORKER", "")
-        options = {}
+        options = dict(aws_proposal=os.environ.get("AWS_PROPOSAL", ""),
+                       iam_core_proposal=os.environ.get("IAM_CORE_PROPOSAL", ""))
         if mode == "bootstrap":
             options.update(aws_clearance=os.environ.get("AWS_CLEARANCE", ""),
                            iam_core_clearance=os.environ.get("IAM_CORE_CLEARANCE", ""))

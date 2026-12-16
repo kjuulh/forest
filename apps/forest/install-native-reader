@@ -77,6 +77,11 @@ install_mirrors() {
     check_mirrors "$1"
 }
 
+unpack_evidence() {
+    printf '%s' "${1#*:}" | base64 -d | gzip -dc | head -c 131073 > routes/evidence
+    [[ $(stat -c %s routes/evidence) -le 131072 ]]
+}
+
 install_clearance() {
     local destination=$1 source=$2 envelope=$3 id dir
     [[ -n $envelope ]] || return 0
@@ -90,8 +95,7 @@ install_clearance() {
 
     # Only the reservation supplies a filename. Preserve each reviewed string
     # byte-for-byte, including whitespace covered by the SHA-256 chain.
-    printf '%s' "${envelope#*:}" | base64 -d | gzip -dc | head -c 131073 > routes/evidence
-    [[ $(stat -c %s routes/evidence) -le 131072 ]]
+    unpack_evidence "$envelope"
     for dir in previews reader-reviews clearances; do
         jq -serj --arg dir "$dir" '
             select(length == 1) | .[0] | select(keys == ["clearances","previews","reader-reviews"])
@@ -142,12 +146,86 @@ install_clearance() {
     mv routes/active.json routes/catalog.json
 }
 
+install_proposal() {
+    local destination=$1 envelope=$2 cutoff=${2%%:*}
+    [[ $envelope =~ ^[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}$ ]]
+    (( cutoff > EPOCHSECONDS + 120 )) || return 0
+    (( cutoff <= EPOCHSECONDS + 86400 ))
+
+    # Only public build metadata belongs in this envelope. Do not echo decoder
+    # diagnostics containing operator input. The server verifies the pinned
+    # phase and policy contracts independently before admitting a proposal.
+    unpack_evidence "$envelope" 2>/dev/null
+    jq -e --arg destination "$destination" --argjson cutoff "$cutoff" --slurpfile evidence routes/evidence '
+        def identity: {organisation, project_id, destination_id, destination, environment};
+        def sha256: type == "string" and test("^[a-f0-9]{64}\\z");
+        def version: type == "number" and . > 0 and . == floor and . < 9223372036854775808;
+        def roles:
+            type == "object" and length > 0 and all(to_entries[];
+                .key as $account | ($account | test("^[0-9]{12}\\z")) and
+                (.value | type == "string" and test("^arn:aws:iam::" + $account + ":role/[A-Za-z0-9_+=,.@-]+\\z")));
+        def managed:
+            "module.forest_native_" + ("data_dev","data_prod","platform_dev","platform_prod",
+                                       "finance","core_dev","core_prod");
+        def policies: managed + ".aws_iam_role_policy.plan_secret_values[0]";
+        def targets:
+            (managed + ".aws_iam_role_policy_attachment.inventory"), policies,
+            ("module.github_oidc_" + ("dev","prod","integrations_dev","integrations_prod",
+                                      "platform_dev","platform_prod") + ".data.tls_certificate.this");
+        def proposal:
+            keys == ["apply_role_arns","apply_version","expires_at","inline_policy_contracts","inputs",
+                     "parity_approval","parity_clearance","parity_sha256","plan_role_arns","plan_version","state_sha256","state_version","targets"]
+            and all(.parity_approval, .parity_clearance; type == "string" and (fromjson | type == "object"))
+            and (.parity_sha256 | sha256)
+            and (.expires_at | sub("(\\.0+)?(Z|\\+00:00)\\z"; "Z") == ($cutoff | todateiso8601))
+            and (.state_sha256 | sha256) and all(.state_version, .plan_version, .apply_version; version)
+            and (.plan_role_arns | roles) and (.apply_role_arns | roles)
+            and ((.plan_role_arns | keys) == (.apply_role_arns | keys))
+            and (.inputs | type == "object" and all(.[]; type == "string"))
+            and (if $destination == "aws" then
+                .targets == ["aws_backup_global_settings.cross_account"] and .inline_policy_contracts == {}
+            else
+                (.targets | type == "array" and sort == ([targets] | sort))
+                and (.inline_policy_contracts | keys == ([policies] | sort) and all(.[];
+                    keys == ["name","policy_sha256","role"] and .name == "ForestNativePlanSecretValues"
+                    and (.policy_sha256 | sha256) and (.role | type == "string" and length > 0)))
+            end);
+
+        select($evidence | length == 1) | $evidence[0] as $p
+        | select($p | keys == ["artifact","destination","destination_id","environment","files",
+                               "git_sha","organisation","project_id","proposal"])
+        | [.[] | select(.destination == $destination)] as $reserved
+        | select(($reserved | length == 1) and ($reserved[0] | has("approved") | not)
+                 and ($reserved[0] | identity) == ($p | identity))
+        | select($p | (.artifact | type == "string" and . != "00000000-0000-0000-0000-000000000000"
+                       and test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\\z"))
+                 and (.git_sha | type == "string" and test("^[a-f0-9]{40}\\z"))
+                 and (.files | type == "object" and length > 0 and all(.[]; sha256))
+                 and (.proposal | proposal))
+        | (.[] | select(.destination == $destination)).approved = {
+            artifact_id: $p.artifact, commit: $p.git_sha, files: $p.files, proposal: $p.proposal
+        }
+    ' routes/catalog.json > routes/active.json 2>/dev/null
+    rm routes/evidence
+    mv routes/active.json routes/catalog.json
+}
+
 install_routes() {
     # A missing or expired envelope leaves just that destination reserved.
+    [[ -z ${AWS_CLEARANCE:-} || -z ${AWS_PROPOSAL:-} ]]
+    [[ -z ${IAM_CORE_CLEARANCE:-} || -z ${IAM_CORE_PROPOSAL:-} ]]
     printf '%s\n' "$RESERVED_ROUTES" > routes/catalog.json
     install_clearance data-dev "" "${DATA_DEV_CLEARANCE:-}"
-    install_clearance aws 01a7aeae8b333c9a1e1ba22f74cdb89fb2b9832c "${AWS_CLEARANCE:-}"
-    install_clearance iam-core 37cf68f2d0d94ac06d1ec67882d6627abe80e1d2 "${IAM_CORE_CLEARANCE:-}"
+    if [[ -n ${AWS_PROPOSAL:-} ]]; then
+        install_proposal aws "$AWS_PROPOSAL"
+    else
+        install_clearance aws 01a7aeae8b333c9a1e1ba22f74cdb89fb2b9832c "${AWS_CLEARANCE:-}"
+    fi
+    if [[ -n ${IAM_CORE_PROPOSAL:-} ]]; then
+        install_proposal iam-core "$IAM_CORE_PROPOSAL"
+    else
+        install_clearance iam-core 37cf68f2d0d94ac06d1ec67882d6627abe80e1d2 "${IAM_CORE_CLEARANCE:-}"
+    fi
 }
 
 install_native_clearance() {

@@ -138,6 +138,13 @@ struct DispatchTarget {
     retry: Option<i32>,
 }
 
+// Both readers and proposals rely on a local job lease and an operator-mounted catalog.
+fn local_only(dest: &forest_models::Destination, project: Uuid) -> bool {
+    dest.metadata
+        .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
+        || forest_domain::native_route::bootstrap::protected_project(project)
+}
+
 impl SchedulerInner {
     async fn reject_queued(&self, release_id: Uuid, reason: String) -> anyhow::Result<()> {
         self.release_event_store
@@ -188,16 +195,14 @@ impl SchedulerInner {
             ReleaseJobsMode::On => self.release_jobs.retry_attempt(release.release_id).await?,
             ReleaseJobsMode::Off => None,
         };
-        if destination
-            .metadata
-            .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
+        if local_only(&destination, release.project_id)
             && (retry.is_some()
                 || self.release_jobs_mode != ReleaseJobsMode::On
                 || self.disable_in_process)
         {
             self.reject_queued(
                 release.release_id,
-                "intake requires one leased local attempt".into(),
+                "native operation requires one leased local attempt".into(),
             )
             .await?;
             return Ok(None);
@@ -417,9 +422,7 @@ impl SchedulerInner {
         };
 
         // Remote assignments do not carry the local reader's admission and lease checks.
-        if !dest
-            .metadata
-            .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
+        if !local_only(&dest, release_state.project_id)
             && let Some((runner_id, work_sender)) =
                 self.runner_manager.try_assign(&dest_index).await
         {

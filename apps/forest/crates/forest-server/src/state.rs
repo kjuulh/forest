@@ -387,10 +387,10 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn base_config() -> Config {
+    pub(crate) fn base_config() -> Config {
         Config {
             external_host: "http://localhost:0".into(),
             terraform_external_host: "http://localhost:0".into(),

@@ -125,7 +125,8 @@ pub async fn require_unconsumed<'a>(
     let (used, scope): (bool, Option<String>) = sqlx::query_as(
         "SELECT EXISTS (
             SELECT FROM artifacts a JOIN release_intents i ON i.artifact = a.id
-            WHERE a.artifact_id = $1 AND jsonb_path_exists(i.stages, '$.*.native_intake')
+            WHERE a.artifact_id = $1 AND (jsonb_path_exists(i.stages, '$.*.native_intake')
+                    OR jsonb_path_exists(i.stages, '$.*.native_proposal'))
          ), CASE WHEN EXISTS (
             SELECT FROM projects p JOIN release_intents i ON i.project_id = p.id
             WHERE p.organisation = owner.organisation
@@ -210,10 +211,13 @@ pub async fn guard_upload(
         }
         return Ok(());
     };
-    if native
-        .and_then(forest_domain::native_route::intake_stage)
-        .is_none()
-    {
+    if !native.is_some_and(|s| {
+        s.as_object().is_some_and(|stages| {
+            stages
+                .values()
+                .any(|stage| stage["native_proposal"].is_string())
+        }) || forest_domain::native_route::intake_stage(s).is_some()
+    }) {
         let ordinary = native.is_none().then_some(project);
         if let Some(org) = require_unconsumed(&mut *db, upload, ordinary).await? {
             reject_intake_copy(db, &org, upload, None).await?;
@@ -235,6 +239,86 @@ pub async fn guard_upload(
         );
     }
     Ok(())
+}
+
+/// The operator pins the clearance of the successful, non-promotable intake,
+/// never its artifact. Recheck the committed head at every handoff.
+pub async fn require_parity(
+    conn: &mut PgConnection,
+    route: &forest_domain::native_route::Route,
+    proposal: &forest_domain::native_route::bootstrap::proposal::Proposal,
+) -> anyhow::Result<()> {
+    let scope = format!("{}.{}", route.environment, route.project_id);
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT $1::timestamptz > clock_timestamp()
+            AND $1::timestamptz <= clock_timestamp() + interval '24 hours'
+            AND terraform_legacy_locator_available($2)
+            AND EXISTS (SELECT FROM terraform_states t WHERE t.state_id=$2 AND t.id=$3
+                AND encode(sha256(convert_to(t.content, 'UTF8')), 'hex')=$4
+                AND NOT EXISTS (SELECT FROM terraform_states WHERE state_id=$2 AND id>$3))
+            AND EXISTS (SELECT FROM release_intents i JOIN release_states r ON r.release_intent_id=i.id
+                WHERE i.project_id=$5 AND r.destination_id=$6 AND r.mode='plan'
+                  AND i.status='SUCCEEDED' AND r.status='SUCCEEDED' AND r.plan_output IS NOT NULL
+                  AND r.stage_id=$9
+                  AND i.stages->$9::text->>'native_intake'=$7
+                  AND i.stages->$9::text->>'native_destination'=$6::uuid::text
+                  AND i.artifact<>$8)",
+    )
+    .bind(proposal.expires_at.parse::<chrono::DateTime<chrono::Utc>>()
+        .map_err(|_| forest_domain::native_route::Refused("invalid proposal expiry"))?)
+    .bind(scope).bind(proposal.state_version).bind(&proposal.state_sha256)
+    .bind(route.project_id).bind(route.destination_id).bind(&proposal.parity_sha256)
+    .bind(route.approved_artifact()).bind(format!("plan-{}", route.destination))
+    .fetch_one(conn).await?;
+    if !allowed {
+        return Err(forest_domain::native_route::Refused(
+            "expired proposal, changed state or missing parity",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Lock the active phase and the published plan digest through the child handoff.
+pub async fn proposal_authority(
+    conn: &mut PgConnection,
+    release: Uuid,
+    intent: Uuid,
+    route: &forest_domain::native_route::Route,
+    job: &str,
+    mode: &str,
+    report: Option<&str>,
+) -> anyhow::Result<(Uuid, Value, Value)> {
+    let row = sqlx::query_as(
+        "SELECT i.annotation_id, i.stages, i.stage_states
+         FROM release_states r JOIN release_intents i ON i.id=r.release_intent_id
+         JOIN release_jobs j ON j.release_state_id=r.release_id
+         WHERE r.release_id=$1 AND i.id=$2 AND r.project_id=$3 AND i.project_id=$3
+           AND r.destination_id=$4 AND i.artifact=$5 AND r.artifact_id=$5
+           AND j.id=$6 AND j.attempt=1 AND r.mode=$7 AND r.stage_id=$9
+           AND r.status='RUNNING' AND i.status='ACTIVE'
+           AND ( ($7='plan' AND $8::text IS NULL)
+                 OR ($7='deploy' AND EXISTS (
+                     SELECT FROM release_states p WHERE p.release_intent_id=i.id
+                     AND p.destination_id=$4 AND p.artifact_id=$5 AND p.mode='plan'
+                     AND p.stage_id=$10 AND p.status='SUCCEEDED' AND p.plan_output=$8
+                     AND i.stage_states->$10::text->'release_ids'=jsonb_build_array(p.release_id)
+                 )))
+         FOR SHARE OF r,i",
+    )
+    .bind(release)
+    .bind(intent)
+    .bind(route.project_id)
+    .bind(route.destination_id)
+    .bind(route.approved_artifact())
+    .bind(job)
+    .bind(mode)
+    .bind(report)
+    .bind(format!("{mode}-{}", route.destination))
+    .bind(format!("plan-{}", route.destination))
+    .fetch_optional(conn)
+    .await?;
+    row.ok_or_else(|| forest_domain::native_route::Refused("missing approved proposal job").into())
 }
 
 pub struct IntakeTargets(Vec<(Option<Uuid>, String)>);

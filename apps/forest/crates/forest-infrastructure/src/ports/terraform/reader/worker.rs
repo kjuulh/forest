@@ -430,49 +430,58 @@ pub(super) fn stage_moduleless_root<'a>(
 
 impl Approval {
     pub(super) fn stage(&self, root: &Path, files: Vec<(PathBuf, String)>) -> anyhow::Result<()> {
-        ensure!(
-            files.len() == self.files.len()
-                && self.files.contains_key(".terraform.lock.hcl")
-                && self.files.contains_key("forest/config.json"),
-            "incomplete preview root"
-        );
-        let mut backend = Backend::default();
-        for (relative, mut text) in files {
-            let name = relative.to_str().context("non-UTF8 deployment path")?;
-            ensure!(
-                name.split('/').all(|c| !matches!(c, "" | "." | ".."))
-                    && !relative.starts_with(".terraform")
-                    && !relative.starts_with("terraform.tfstate.d")
-                    && name != "terraform.tfstate",
-                "unapproved deployment file"
-            );
-            let bytes = forest_domain::native_route::verified_bytes(&self.files, name, &text)?;
-            let path = root.join(&relative);
-            fs::create_dir_all(path.parent().context("invalid deployment path")?)?;
-            if name.ends_with(".zip") {
-                private_file(&path, bytes.as_ref())?;
-                continue;
-            }
-            if !name.contains('/') && !name.starts_with('.') {
-                ensure!(
-                    !name.ends_with(".tf.json") && !name.ends_with(".tofu.json"),
-                    "native preview requires HCL root configuration"
-                );
-                if name.ends_with(".tf") || name.ends_with(".tofu") {
-                    // OpenTofu ignores a .tf when the matching .tofu exists.
-                    if let Some(base) = name.strip_suffix(".tf") {
-                        ensure!(
-                            !self.files.contains_key(&format!("{base}.tofu")),
-                            "shadowed preview configuration"
-                        );
-                    }
-                    backend.stage(name, &mut text, true)?;
-                }
-            }
-            private_file(&path, text.as_bytes())?;
-        }
-        backend.finish()
+        stage_files(root, files, &self.files, true)
     }
+}
+
+pub(super) fn stage_files(
+    root: &Path,
+    files: Vec<(PathBuf, String)>,
+    pins: &std::collections::BTreeMap<String, String>,
+    local: bool,
+) -> anyhow::Result<()> {
+    ensure!(
+        files.len() == pins.len()
+            && pins.contains_key(".terraform.lock.hcl")
+            && pins.contains_key("forest/config.json"),
+        "incomplete preview root"
+    );
+    let mut backend = Backend::default();
+    for (relative, mut text) in files {
+        let name = relative.to_str().context("non-UTF8 deployment path")?;
+        ensure!(
+            name.split('/').all(|c| !matches!(c, "" | "." | ".."))
+                && !relative.starts_with(".terraform")
+                && !relative.starts_with("terraform.tfstate.d")
+                && name != "terraform.tfstate",
+            "unapproved deployment file"
+        );
+        let bytes = forest_domain::native_route::verified_bytes(pins, name, &text)?;
+        let path = root.join(&relative);
+        fs::create_dir_all(path.parent().context("invalid deployment path")?)?;
+        if name.ends_with(".zip") {
+            private_file(&path, bytes.as_ref())?;
+            continue;
+        }
+        if !name.contains('/') && !name.starts_with('.') {
+            ensure!(
+                !name.ends_with(".tf.json") && !name.ends_with(".tofu.json"),
+                "native preview requires HCL root configuration"
+            );
+            if name.ends_with(".tf") || name.ends_with(".tofu") {
+                // OpenTofu ignores a .tf when the matching .tofu exists.
+                if let Some(base) = name.strip_suffix(".tf") {
+                    ensure!(
+                        !pins.contains_key(&format!("{base}.tofu")),
+                        "shadowed preview configuration"
+                    );
+                }
+                backend.stage(name, &mut text, local)?;
+            }
+        }
+        private_file(&path, text.as_bytes())?;
+    }
+    backend.finish()
 }
 
 // A root can keep a TFC workspace declaration only when a separate override
