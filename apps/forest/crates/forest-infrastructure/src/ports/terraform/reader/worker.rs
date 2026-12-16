@@ -777,7 +777,11 @@ pub(super) mod tests {
     }
 
     pub(in super::super) fn reap_adopted_zombie(pid: i32) {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("read the descendant's stat: {error}"),
+        };
         let (_, fields) = stat.rsplit_once(") ").unwrap();
         let mut fields = fields.split_whitespace();
         assert_eq!(fields.next(), Some("Z"));

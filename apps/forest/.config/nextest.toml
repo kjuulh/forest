@@ -1,0 +1,25 @@
+# nextest runs every test in its own process, so a lock or fixture held in a
+# test binary's statics no longer spans the tests that relied on it.
+
+[profile.default]
+# The acceptance suite shares one server, scheduler and database between its
+# tests. Run it in one process: `cargo test -p forest-server --test tests`.
+default-filter = 'not (package(forest-server) & binary(tests))'
+
+[test-groups]
+outbox = { max-threads = 1 }
+
+# These share one outbox backlog and notification channel.
+[[profile.default.overrides]]
+filter = '''
+  (package(forest-persistence) & test(/^outbox::tests::/))
+  | (package(forest-features) & test(/^commands::relay_outbox::tests::/))
+'''
+test-group = 'outbox'
+
+# No retries: a test that needs them gets its own override here, by name.
+[profile.ci]
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"

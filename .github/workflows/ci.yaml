@@ -343,6 +343,12 @@ jobs:
           workspaces: apps/forage
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - &install-nextest
+        name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.152
+
       - name: Start a throwaway Postgres for forage-db
         run: |
           set -euo pipefail
@@ -359,7 +365,20 @@ jobs:
           echo "FORAGE_TEST_DATABASE_URL=postgresql://forage:forage@127.0.0.1:$port/forage" >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --locked -p forage-ui -p forage-server -p forage-core -p forage-db
+        run: cargo nextest run --locked --profile ci -p forage-ui -p forage-server -p forage-core -p forage-db
+
+      # nextest does not run doctests.
+      - name: Test doctests
+        run: cargo test --locked --doc -p forage-ui -p forage-server -p forage-core -p forage-db
+
+      - name: Upload the test report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forage-tests-junit-${{ github.run_attempt }}
+          path: apps/forage/target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Stop the forage-db Postgres
         if: always() && env.FORAGE_DB_TEST_CONTAINER != ''
@@ -426,6 +445,8 @@ jobs:
       - &forest-install-sqlx
         name: Install sqlx-cli
         run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features postgres,rustls
+
+      - *install-nextest
 
       - name: Install OpenTofu
         uses: opentofu/setup-opentofu@v1
@@ -524,8 +545,13 @@ jobs:
         name: Migrate
         run: cargo sqlx migrate run --source ./crates/forest-server/migrations/
 
-      - name: Test remaining workspace binaries and doctests
-        run: 'cargo test --workspace -- --skip accepttest::'
+      # .config/nextest.toml leaves the acceptance binary to the step above.
+      - name: Test remaining workspace binaries
+        run: cargo nextest run --workspace --profile ci
+
+      # nextest does not run doctests.
+      - name: Test workspace doctests
+        run: cargo test --workspace --doc
 
       - name: Publish Forest test workspace objects
         if: steps.workspace_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -546,6 +572,15 @@ jobs:
           log="$RUNNER_TEMP/forest-acceptance.log"
           tail -n +1 -f --pid="$PID" "$log"
           exit "$(cat "$log.status")"
+
+      - name: Upload the test report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forest-tests-junit-${{ github.run_attempt }}
+          path: apps/forest/target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
 
   forest-sqlx:
     name: forest sqlx metadata

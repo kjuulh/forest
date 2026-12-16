@@ -27,6 +27,25 @@ async fn jobs() -> ReleaseJobs {
     jobs_in(db).await
 }
 
+async fn pick_past_concurrent_locks(jobs: &ReleaseJobs, expected: &[Uuid]) -> Vec<Uuid> {
+    let mut picked = Vec::new();
+    for _ in 0..50 {
+        picked = jobs
+            .releases
+            .pick_queued_releases(1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.release_id)
+            .collect();
+        if expected.iter().all(|id| picked.contains(id)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    picked
+}
+
 async fn jobs_in(db: PgPool) -> ReleaseJobs {
     let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let nats = async_nats::connect(nats_url).await.expect("nats");
@@ -199,10 +218,10 @@ async fn validation_releases_never_enter_the_plan_or_deploy_queue() {
     assert_eq!(state.status, "VALIDATING");
     assert_eq!(state.mode, "validate");
 
-    let queued_rows = jobs.releases.pick_queued_releases(1000).await.unwrap();
-    assert!(queued_rows.iter().any(|row| row.release_id == queued));
+    let queued_rows = pick_past_concurrent_locks(&jobs, &[queued]).await;
+    assert!(queued_rows.contains(&queued));
     assert!(
-        !queued_rows.iter().any(|row| row.release_id == validation),
+        !queued_rows.contains(&validation),
         "validation must never enter the plan/deploy queue"
     );
     assert!(
@@ -1379,14 +1398,7 @@ async fn two_queued_retries_for_one_target_are_both_swept() {
     expire_now(&jobs, &deploy_job).await;
     expire_now(&jobs, &plan_job).await;
 
-    let picked: Vec<Uuid> = jobs
-        .releases
-        .pick_queued_releases(1000)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.release_id)
-        .collect();
+    let picked = pick_past_concurrent_locks(&jobs, &[deploy, plan]).await;
     assert!(
         picked.contains(&deploy) && picked.contains(&plan),
         "neither retry holds the other"

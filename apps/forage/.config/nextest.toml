@@ -1,0 +1,17 @@
+# nextest runs every test in its own process, so a lock held in a test
+# binary's statics no longer spans the tests that relied on it.
+
+[test-groups]
+forage-db-postgres = { max-threads = 1 }
+
+# The forage-db integration tests share the tables of one database.
+[[profile.default.overrides]]
+filter = 'package(forage-db) & kind(test)'
+test-group = 'forage-db-postgres'
+
+# No retries: a test that needs them gets its own override here, by name.
+[profile.ci]
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
