@@ -165,6 +165,7 @@ mod tests {
             wait_until: None,
             release_ids: vec![],
             approval_status: approval.map(|a| a.to_string()),
+            approval_reason: None,
             auto_approve: None,
             gate_deadline: None,
             gate_waiting_on: vec![],

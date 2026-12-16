@@ -1571,6 +1571,7 @@ fn convert_pipeline_stage_state(
         wait_until: s.wait_until,
         release_ids: s.release_ids,
         approval_status: s.approval_status,
+        approval_reason: s.approval_reason,
         auto_approve: s.auto_approve,
         gate_deadline: s.gate_deadline,
         gate_waiting_on: s.gate_waiting_on,

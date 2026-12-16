@@ -119,6 +119,7 @@ fn stage(id: &str, status: &str, deps: &[&str]) -> PipelineRunStageState {
         auto_approve: None,
         gate_deadline: None,
         gate_waiting_on: vec![],
+        approval_reason: None,
     }
 }
 

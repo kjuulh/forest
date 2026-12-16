@@ -666,6 +666,8 @@ struct StageView {
     error_message: Option<String>,
     approval_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    approval_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<PolicyDecisionView>,
 }
 
@@ -840,6 +842,7 @@ impl ShowOutput {
                 completed_at: s.completed_at.clone(),
                 error_message: s.error_message.clone(),
                 approval_status: s.approval_status.clone(),
+                approval_reason: s.approval_reason.clone(),
                 policy: plan_outputs
                     .get(&s.stage_id)
                     .and_then(|p| p.policy_decision.as_ref())
@@ -1179,6 +1182,9 @@ fn render_stage(out: &mut String, s: &StageView) {
             ""
         },
     );
+    if let Some(reason) = &s.approval_reason {
+        let _ = writeln!(out, "    {reason}");
+    }
     if let Some(err) = &s.error_message {
         if stale {
             let _ = writeln!(out, "    {err}");
@@ -1732,6 +1738,7 @@ mod tests {
             completed_at: None,
             error_message: None,
             approval_status: approval_status.map(Into::into),
+            approval_reason: None,
             policy: None,
         }
     }

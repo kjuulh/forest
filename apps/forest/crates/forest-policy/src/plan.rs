@@ -23,6 +23,8 @@ const VALUES: &[(&str, &[&str])] = &[
 pub enum PlanError {
     #[error("plan JSON has no `resource_changes` array where one was expected")]
     Malformed,
+    #[error("a resource change has no valid actions")]
+    MalformedActions,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +105,7 @@ impl Plan {
 
 pub fn reduce(show_json: &Value) -> Result<Plan, PlanError> {
     let changes = match show_json.get("resource_changes") {
-        None | Some(Value::Null) => &[][..],
+        None => &[][..], // OpenTofu omits the field if no resources change.
         Some(Value::Array(changes)) => changes.as_slice(),
         Some(_) => return Err(PlanError::Malformed),
     };
@@ -114,13 +116,16 @@ pub fn reduce(show_json: &Value) -> Result<Plan, PlanError> {
         let actions: Vec<String> = change
             .get("actions")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
+            .filter(|actions| !actions.is_empty())
+            .ok_or(PlanError::MalformedActions)?
+            .iter()
+            .map(|action| {
+                action
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(PlanError::MalformedActions)
             })
-            .unwrap_or_default();
+            .collect::<Result<_, _>>()?;
         match actions_kind(&actions) {
             ActionKind::Unchanged => continue,
             ActionKind::Create => plan.summary.create += 1,
@@ -822,6 +827,20 @@ mod tests {
         );
         assert_eq!(split.summary.update + split.summary.replace, 2);
         assert!(!Plan::merge([empty]).image_only);
+    }
+
+    #[test]
+    fn invalid_actions_are_not_silently_removed_from_policy_evidence() {
+        for actions in [json!(["update", null]), json!([]), json!(null)] {
+            assert!(matches!(
+                reduce(&json!({"resource_changes": [{"change": {"actions": actions}}]})),
+                Err(PlanError::MalformedActions)
+            ));
+        }
+        assert!(matches!(
+            reduce(&json!({"resource_changes": null})),
+            Err(PlanError::Malformed)
+        ));
     }
 
     #[test]

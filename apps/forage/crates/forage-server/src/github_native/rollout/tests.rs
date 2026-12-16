@@ -682,6 +682,34 @@ fn a_released_commit_gets_one_status_per_environment_without_diagnostics() {
 }
 
 #[test]
+fn a_successful_merge_check_explains_its_policy_approval() {
+    let released = annotation("ci", PUSH, MERGE);
+    let mut run = pipeline(&[
+        ("plan-staging", "plan", "SUCCEEDED", Some("APPROVED")),
+        ("deploy-staging", "deploy", "SUCCEEDED", None),
+    ]);
+    let reason = "auto-approved by policy: no destroys/replaces";
+    run.stages[0].approval_reason = Some(reason.into());
+    let runs = [run];
+    let stages = commit_stages("infra-ledger", &released, &runs).unwrap();
+    let stages: Vec<_> = stages.into_iter().map(|(_, stage)| stage).collect();
+    let check = render_release_check(
+        &origin(),
+        ProjectRef {
+            organisation: ForestId::new("tenant").unwrap(),
+            project: ForestId::new("infra-ledger").unwrap(),
+        },
+        ForestId::new("ci").unwrap(),
+        MergeState::Succeeded,
+        &stages,
+    )
+    .unwrap();
+    let summary = check.summary.replace("&#x3a;", ":").replace("&#x2f;", "/");
+    assert!(summary.contains(reason), "{summary}");
+    assert!(!check.summary.contains("private diagnostic"));
+}
+
+#[test]
 fn a_commit_status_follows_the_release_from_queued_to_its_outcome() {
     use StageStatus::*;
     let status = |stages: &[StageStatus]| {

@@ -226,6 +226,13 @@ pub struct StageState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_at: Option<String>,
 
+    /// This plan belongs to a pipeline triggered by a GitHub merge, not a replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_auto_approval_eligible: bool,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_reason: Option<String>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_by: Option<String>,
 
@@ -286,6 +293,8 @@ impl StageState {
             wait_until: None,
             approval_status: None,
             approval_at: None,
+            merge_auto_approval_eligible: false,
+            approval_reason: None,
             approved_by: None,
             gate_deadline: None,
             gate_waiting_on: None,

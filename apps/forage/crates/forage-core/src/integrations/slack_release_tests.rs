@@ -50,6 +50,7 @@ fn stage(id: &str, kind: &str, env: &str, status: &str, deps: &[&str]) -> Pipeli
         wait_until: None,
         release_ids: vec![],
         approval_status: None,
+        approval_reason: None,
         auto_approve: None,
         gate_deadline: None,
         gate_waiting_on: vec![],

@@ -262,6 +262,7 @@ pub(crate) async fn intent_to_stage_states(
                 wait_until,
                 release_ids,
                 approval_status,
+                approval_reason: state.and_then(|s| s.approval_reason.clone()),
                 gate_deadline: state.and_then(|s| s.gate_deadline.clone()),
                 gate_waiting_on: state
                     .and_then(|s| s.gate_waiting_on.clone())

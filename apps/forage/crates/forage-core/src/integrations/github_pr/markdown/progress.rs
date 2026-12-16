@@ -55,7 +55,7 @@ pub(super) fn released(
             if let Some(environment) = stage.environment {
                 write!(out, " · {environment}")?;
             }
-            writeln!(
+            write!(
                 out,
                 " · {}",
                 match stage.status {
@@ -69,7 +69,11 @@ pub(super) fn released(
                     StageStatus::Cancelled => "Cancelled",
                     StageStatus::Superseded => "Superseded",
                 }
-            )
+            )?;
+            if let Some(reason) = stage.approval_reason {
+                write!(out, " · {reason}")?;
+            }
+            writeln!(out)
         })?;
     }
     Ok(())

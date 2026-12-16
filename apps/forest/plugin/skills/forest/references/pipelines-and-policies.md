@@ -116,9 +116,19 @@ the branch and source with `use_pipeline: true` and target the environment.
 Use any pipeline and stage names. A PR prefers a pipeline with a plan and no
 deploy in that environment; a push prefers one with a deploy. Ties use name
 order. A shared pipeline works: the PR skips deploy and destroy stages and
-never acquires an approval. Make deploy depend on plan. A push waits for
-manual approval even if that pipeline normally auto-approves. The selected
-pipeline must cover all trigger environments; Forest runs the full graph.
+never acquires an approval. Make deploy depend on plan. A push ignores the
+pipeline's `auto_approve` flag. The selected pipeline must cover all trigger
+environments; Forest runs the full graph.
+
+A Terraform destination may set `forest_merge_auto_approval` to
+`no-destroys-replaces`. A pipeline triggered by a GitHub merge approves its
+plan stage only if it is the only plan stage for that environment, every
+destination in it opts in, and each saved plan contains only creates, updates,
+or no changes. Deletes, replacements, unknown
+actions, and missing plan evidence require manual approval. Direct pushes,
+manual replays, and PR previews do not use this policy. The release and the
+GitHub rollout checks show `auto-approved by policy: no destroys/replaces`
+when the policy actually approved the plan.
 
 A merge gets a separate normal release and its own plan; never approve or apply
 the preview. Keep source paths and the lock file committed. Forage uses the

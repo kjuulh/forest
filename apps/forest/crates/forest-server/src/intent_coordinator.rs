@@ -366,7 +366,11 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 stage_states.insert(stage_id.clone(), updated);
                 changed = true;
             }
-            StageConfig::Plan { auto_approve, .. } => {
+            StageConfig::Plan {
+                auto_approve,
+                environment,
+                ..
+            } => {
                 let stage_releases = releases_by_stage.get(stage_id);
                 let releases: &[ReleaseRow] = stage_releases.map(|v| v.as_slice()).unwrap_or(&[]);
 
@@ -411,9 +415,31 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     }
                     stage_states.insert(stage_id.clone(), updated);
                     changed = true;
-                } else if finish_plan(&mut updated, proposed, *auto_approve, &now_str) {
-                    stage_states.insert(stage_id.clone(), updated);
-                    changed = true;
+                } else {
+                    if !proposed
+                        && current.merge_auto_approval_eligible
+                        && current.approval_status.is_none()
+                        && current.stale_by.is_none()
+                        // The saved-plan slot is shared within the intent.
+                        // A second plan stage in this environment can overwrite it.
+                        && !stages.iter().any(|(other_id, other)| {
+                            other_id != stage_id
+                                && matches!(&other.config, StageConfig::Plan { environment: other_env, .. } if other_env == environment)
+                        })
+                        && crate::services::release_policy::may_auto_approve_merge(
+                            state, intent_id, stage_id,
+                        )
+                        .await
+                    {
+                        updated.approval_reason = Some(
+                            crate::services::release_policy::MERGE_AUTO_APPROVAL_REASON.into(),
+                        );
+                    }
+                    let auto = *auto_approve || updated.approval_reason.is_some();
+                    if finish_plan(&mut updated, proposed, auto, &now_str) {
+                        stage_states.insert(stage_id.clone(), updated);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -822,6 +848,9 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     new_release_ids.push(rid);
                 }
 
+                let merge_auto_approval_eligible = stage_states
+                    .get(stage_id)
+                    .is_some_and(|s| s.merge_auto_approval_eligible);
                 stage_states.insert(
                     stage_id.clone(),
                     StageState {
@@ -829,6 +858,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                         queued_at: Some(now_str.clone()),
                         started_at: Some(now_str.clone()),
                         release_ids: Some(release_ids),
+                        merge_auto_approval_eligible,
                         ..StageState::pending()
                     },
                 );

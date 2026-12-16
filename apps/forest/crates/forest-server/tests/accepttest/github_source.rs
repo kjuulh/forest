@@ -5,7 +5,14 @@ use forest_grpc_interface::{
     Project, Ref, Source, UploadArtifactRequest,
 };
 use forest_server::{
-    intent_coordinator, services::artifact_staging_registry::ArtifactStagingRegistryState,
+    destinations::{
+        terraform_plans::{SavedPlan, TerraformPlanStore},
+        terraformv1::saved_plans_digest,
+    },
+    intent_coordinator,
+    services::{
+        artifact_staging_registry::ArtifactStagingRegistryState, release_policy::ReleasePolicies,
+    },
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -24,7 +31,7 @@ fn signed<T>(body: T) -> tonic::Request<T> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
+async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_approve(
     db: sqlx::PgPool,
 ) -> anyhow::Result<()> {
     let fixture =
@@ -97,9 +104,24 @@ async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
             true,
             Some(Uuid::now_v7()),
         ),
-        ("d", "release/next", "Docs: merge", false, true, None),
+        ("d", "release/next", "Docs: manual merge", false, true, None),
+        ("f", "main", "Docs: safe merge", false, true, None),
+        ("1", "main", "Docs: direct push", false, true, None),
+        ("2", "main", "Docs: replacement merge", false, true, None),
+        ("3", "main", "Docs: unverified merge", false, true, None),
         ("e", "main", "Docs: shared pipeline", true, true, None),
+        ("4", "main", "Docs: competing plans", false, true, None),
     ] {
+        if revision == "f" {
+            sqlx::query("UPDATE destinations SET metadata = metadata || '{\"forest_merge_auto_approval\":\"no-destroys-replaces\"}' WHERE id=$1")
+                .bind(destination).execute(&db).await?;
+        }
+        if revision == "4" {
+            sqlx::query("UPDATE release_pipelines SET stages = stages || $1 WHERE name = 'ship'")
+                .bind(json!({"second-plan":{"type":"plan","environment":"live","depends_on":["pause"]}}))
+                .execute(&db)
+                .await?;
+        }
         if revision == "e" {
             sqlx::query("UPDATE release_pipelines SET enabled=false WHERE name='inspect'")
                 .execute(&db)
@@ -134,6 +156,8 @@ async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
         let mut metadata = HashMap::new();
         if proposed {
             metadata.insert("forest_pr_number".into(), "7".into());
+        } else if matches!(revision, "d" | "f" | "2" | "3" | "4") {
+            metadata.insert("forest.pr.number".into(), "7".into());
         }
         if let Some(event) = event {
             metadata.insert("forest_pr_event_fingerprint".into(), event.to_string());
@@ -243,6 +267,33 @@ async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
                 .execute(&db)
                 .await?;
         }
+        if matches!(revision, "d" | "f" | "1" | "2" | "3" | "e" | "4") {
+            let saved = [SavedPlan {
+                work_dir: ".".into(),
+                plan: vec![1],
+                lock_file: None,
+                has_changes: true,
+            }];
+            TerraformPlanStore::new(db.clone())
+                .save(*intent, destination, &saved)
+                .await?;
+            let actions = if revision == "2" {
+                vec!["create", "delete"]
+            } else {
+                vec!["update"]
+            };
+            let reduced = forest_policy::reduce(&json!({
+                "resource_changes": [{"change": {"actions": actions}}]
+            }))?;
+            let digest = if revision == "3" {
+                "not the saved plan".into()
+            } else {
+                saved_plans_digest(&saved)
+            };
+            ReleasePolicies::new(fixture.state.event_store.clone())
+                .record_plan(release, reduced, 1, digest)
+                .await?;
+        }
         sqlx::query("UPDATE release_states SET status='SUCCEEDED' WHERE release_id=$1")
             .bind(release)
             .execute(&db)
@@ -281,9 +332,18 @@ async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
                     1
                 );
             }
+        } else if revision == "f" {
+            assert_eq!(states[stage]["status"], "SUCCEEDED");
+            assert_eq!(states[stage]["approval_status"], "APPROVED");
+            assert_eq!(
+                states[stage]["approval_reason"],
+                "auto-approved by policy: no destroys/replaces"
+            );
+            assert_eq!(states["pause"]["status"], "ACTIVE");
         } else {
             assert_eq!(status, "ACTIVE");
             assert_eq!(states[stage]["approval_status"], "AWAITING_APPROVAL");
+            assert!(states[stage]["approval_reason"].is_null());
             assert_eq!(states["publish"]["status"], "PENDING");
         }
         assert_eq!(

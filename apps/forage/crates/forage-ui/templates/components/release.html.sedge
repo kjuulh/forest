@@ -87,7 +87,9 @@ component StageRow(stage: &Stage, proposed: bool, logs: Option<&str>, actions: O
       <span class="text-xs text-gray-400 tabular-nums"><Timeago value={at} /></span>
     }}
   </div>
-  {if let Some(note) = stage.hold_note() {
+  {if let Some(reason) = &stage.approval_reason {
+    <div class="px-4 pb-3"><p class="text-xs text-gray-600">{reason}</p></div>
+  }}{if let Some(note) = stage.hold_note() {
     <div class="px-4 pb-3"><p data-plan-hold class="text-xs text-gray-600 break-words">{note}</p></div>
   }}
   {if let Some(message) = stage.failure_message() {

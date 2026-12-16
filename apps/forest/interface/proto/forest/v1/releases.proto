@@ -234,6 +234,8 @@ message PipelineStageState {
   optional bool auto_approve = 14;
   optional string gate_deadline = 15;
   repeated string gate_waiting_on = 16;
+  // Present when a release policy actually approved the saved plan.
+  optional string approval_reason = 17;
 }
 
 message ReleaseStepState {

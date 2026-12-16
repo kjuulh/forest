@@ -3730,6 +3730,7 @@ async fn command(
     for (k, v) in &destination.metadata {
         if k != PROFILE_KEY
             && k != PLAN_EXCERPT_KEY
+            && k != crate::services::release_policy::MERGE_AUTO_APPROVAL_KEY
             && k != NORMAL_MODULE_MIRROR_KEY
             && k != crate::secret_refs::GITHUB_MODULES
             && (!split
@@ -3980,6 +3981,18 @@ impl DestinationEdge for TerraformV1Destination {
                               counts only, \"true\" turns it on elsewhere. Values in \
                               attributes not marked sensitive become visible to everyone who \
                               can read the repository."
+                    .into(),
+                required: false,
+                field_type: "text".into(),
+                default_value: String::new(),
+                sensitive: false,
+            },
+            forest_models::MetadataFieldSchema {
+                name: crate::services::release_policy::MERGE_AUTO_APPROVAL_KEY.into(),
+                label: "Merge plan approval".into(),
+                description: "\"no-destroys-replaces\" auto-approves a verified GitHub merge \
+                              plan with only creates, updates or no changes. Otherwise, \
+                              approval stays manual. Pull request previews never apply."
                     .into(),
                 required: false,
                 field_type: "text".into(),

@@ -3023,6 +3023,9 @@ pub struct PipelineStageState {
     pub gate_deadline: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, repeated, tag="16")]
     pub gate_waiting_on: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Present when a release policy actually approved the saved plan.
+    #[prost(string, optional, tag="17")]
+    pub approval_reason: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReleaseStepState {

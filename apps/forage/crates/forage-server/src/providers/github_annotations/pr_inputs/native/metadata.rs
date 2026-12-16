@@ -108,6 +108,8 @@ struct AssociatedPull {
     #[serde(default, deserialize_with = "lenient")]
     merge_commit_sha: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    merged_at: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     user: Option<Account>,
@@ -132,7 +134,8 @@ fn merged_as(
     sha: CommitSha,
 ) -> Option<PrDetails> {
     let mut merged = pulls.into_iter().filter(|pull| {
-        pull.merge_commit_sha.as_deref() == Some(sha.as_str())
+        pull.merged_at.is_some()
+            && pull.merge_commit_sha.as_deref() == Some(sha.as_str())
             && pull.base.as_ref().is_some_and(|base| {
                 base.git_ref == branch
                     && base

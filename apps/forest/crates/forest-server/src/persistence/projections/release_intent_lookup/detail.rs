@@ -25,6 +25,7 @@ pub(crate) struct DisplayStage {
     environment: Option<String>,
     depends_on: Vec<String>,
     approval_status: Option<String>,
+    approval_reason: Option<String>,
     queued_at: Option<DateTime<Utc>>,
     started_at: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
@@ -65,6 +66,7 @@ impl From<DisplayStage> for PipelineStageState {
             status: status as i32,
             environment: row.environment,
             approval_status: row.approval_status,
+            approval_reason: row.approval_reason,
             queued_at: row.queued_at.map(|t| t.to_rfc3339()),
             started_at: row.started_at.map(|t| t.to_rfc3339()),
             completed_at: row.completed_at.map(|t| t.to_rfc3339()),
@@ -121,6 +123,9 @@ pub(crate) async fn read(
                 CASE WHEN src.updated = i.updated_at
                   AND src.stage_states -> s.stage_id ->> 'status' = s.status
                   THEN src.stage_states -> s.stage_id ->> 'error_message' END AS error_message,
+                CASE WHEN src.updated = i.updated_at
+                  AND src.stage_states -> s.stage_id ->> 'approval_status' = s.approval_status
+                  THEN src.stage_states -> s.stage_id ->> 'approval_reason' END AS approval_reason,
                 s.status = 'PENDING' AND s.stage_type IN ('deploy','plan') AND NOT EXISTS (
                     SELECT FROM unnest(s.depends_on) AS dependency(id)
                     LEFT JOIN forest_release_stage d

@@ -362,6 +362,8 @@ pub struct PipelineRunStageState {
     pub release_ids: Vec<String>,
     #[serde(default)]
     pub approval_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_reason: Option<String>,
     #[serde(default)]
     pub auto_approve: Option<bool>,
     #[serde(default)]

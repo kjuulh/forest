@@ -21,6 +21,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	ReleaseService_AnnotateRelease_FullMethodName        = "/forest.v1.ReleaseService/AnnotateRelease"
 	ReleaseService_Release_FullMethodName                = "/forest.v1.ReleaseService/Release"
+	ReleaseService_ValidateRelease_FullMethodName        = "/forest.v1.ReleaseService/ValidateRelease"
 	ReleaseService_ReportReleaseFailed_FullMethodName    = "/forest.v1.ReleaseService/ReportReleaseFailed"
 	ReleaseService_WaitRelease_FullMethodName            = "/forest.v1.ReleaseService/WaitRelease"
 	ReleaseService_GetArtifactBySlug_FullMethodName      = "/forest.v1.ReleaseService/GetArtifactBySlug"
@@ -45,6 +46,7 @@ const (
 type ReleaseServiceClient interface {
 	AnnotateRelease(ctx context.Context, in *AnnotateReleaseRequest, opts ...grpc.CallOption) (*AnnotateReleaseResponse, error)
 	Release(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error)
+	ValidateRelease(ctx context.Context, in *ValidateReleaseRequest, opts ...grpc.CallOption) (*ValidateReleaseResponse, error)
 	ReportReleaseFailed(ctx context.Context, in *ReportReleaseFailedRequest, opts ...grpc.CallOption) (*ReportReleaseFailedResponse, error)
 	WaitRelease(ctx context.Context, in *WaitReleaseRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WaitReleaseEvent], error)
 	GetArtifactBySlug(ctx context.Context, in *GetArtifactBySlugRequest, opts ...grpc.CallOption) (*GetArtifactBySlugResponse, error)
@@ -85,6 +87,16 @@ func (c *releaseServiceClient) Release(ctx context.Context, in *ReleaseRequest, 
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ReleaseResponse)
 	err := c.cc.Invoke(ctx, ReleaseService_Release_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *releaseServiceClient) ValidateRelease(ctx context.Context, in *ValidateReleaseRequest, opts ...grpc.CallOption) (*ValidateReleaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ValidateReleaseResponse)
+	err := c.cc.Invoke(ctx, ReleaseService_ValidateRelease_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +278,7 @@ func (c *releaseServiceClient) CheckDrift(ctx context.Context, in *CheckDriftReq
 type ReleaseServiceServer interface {
 	AnnotateRelease(context.Context, *AnnotateReleaseRequest) (*AnnotateReleaseResponse, error)
 	Release(context.Context, *ReleaseRequest) (*ReleaseResponse, error)
+	ValidateRelease(context.Context, *ValidateReleaseRequest) (*ValidateReleaseResponse, error)
 	ReportReleaseFailed(context.Context, *ReportReleaseFailedRequest) (*ReportReleaseFailedResponse, error)
 	WaitRelease(*WaitReleaseRequest, grpc.ServerStreamingServer[WaitReleaseEvent]) error
 	GetArtifactBySlug(context.Context, *GetArtifactBySlugRequest) (*GetArtifactBySlugResponse, error)
@@ -297,6 +310,9 @@ func (UnimplementedReleaseServiceServer) AnnotateRelease(context.Context, *Annot
 }
 func (UnimplementedReleaseServiceServer) Release(context.Context, *ReleaseRequest) (*ReleaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Release not implemented")
+}
+func (UnimplementedReleaseServiceServer) ValidateRelease(context.Context, *ValidateReleaseRequest) (*ValidateReleaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ValidateRelease not implemented")
 }
 func (UnimplementedReleaseServiceServer) ReportReleaseFailed(context.Context, *ReportReleaseFailedRequest) (*ReportReleaseFailedResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportReleaseFailed not implemented")
@@ -399,6 +415,24 @@ func _ReleaseService_Release_Handler(srv interface{}, ctx context.Context, dec f
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ReleaseServiceServer).Release(ctx, req.(*ReleaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ReleaseService_ValidateRelease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ValidateReleaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReleaseServiceServer).ValidateRelease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReleaseService_ValidateRelease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReleaseServiceServer).ValidateRelease(ctx, req.(*ValidateReleaseRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -698,6 +732,10 @@ var ReleaseService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Release",
 			Handler:    _ReleaseService_Release_Handler,
+		},
+		{
+			MethodName: "ValidateRelease",
+			Handler:    _ReleaseService_ValidateRelease_Handler,
 		},
 		{
 			MethodName: "ReportReleaseFailed",

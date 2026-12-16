@@ -530,6 +530,25 @@ async fn a_plan_held_by_another_release_says_who_it_waits_for_not_that_it_failed
 }
 
 #[tokio::test]
+async fn a_policy_approved_plan_explains_why_without_an_approval_button() {
+    let reason = "auto-approved by policy: no destroys/replaces";
+    let plan = PipelineRunStageState {
+        approval_status: Some("APPROVED".into()),
+        approval_reason: Some(reason.into()),
+        ..stage("plan-prod", "plan", "SUCCEEDED", Some("prod"))
+    };
+    let html = page(with_plan(behaviour(), plan)).await;
+    assert!(html.contains(reason));
+    assert!(
+        form(
+            &html,
+            "/api/orgs/testorg/projects/my-api/plan-stages/plan-prod/approve"
+        )
+        .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn a_stale_plan_offers_reject_but_not_approve() {
     let reason = "stale: release brave-otter planned prod-eu after this plan; reject it and release again to plan afresh";
     let plan = PipelineRunStageState {

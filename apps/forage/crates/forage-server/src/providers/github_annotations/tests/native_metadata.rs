@@ -51,6 +51,7 @@ fn pulls(status: StatusCode, body: Value) -> Step {
 fn pull(number: u64, merged_as: &str, base: &str, repository: u64) -> Value {
     json!({
         "number":number,"title":format!("Change {number}"),"merge_commit_sha":merged_as,
+        "merged_at":"2026-12-10T09:00:00Z",
         "html_url":"https://untrusted.invalid/never-used",
         "user":{"login":"octo-author","id":1001},
         "head":{"ref":format!("feature/{number}"),"repo":{"id":repository}},
@@ -131,6 +132,7 @@ async fn a_push_names_only_the_pull_request_merged_into_this_branch_as_this_comm
                 pull(2, SHA, "release", 93),
                 pull(3, SHA, "main", 94),
                 {"number":"malformed"},
+                {"number":6,"merge_commit_sha":SHA,"merged_at":null,"base":{"ref":"main","repo":{"id":93}}},
                 pull(4, SHA, "main", 93),
             ]),
         ),

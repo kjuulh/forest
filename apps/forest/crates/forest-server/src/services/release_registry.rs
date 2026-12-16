@@ -292,8 +292,8 @@ impl ReleaseRegistry {
             let mut stages = pipeline_registry
                 .for_release(&project_id, targets, proposed)
                 .await?;
-            // A protected push always needs a fresh manual decision. Snapshot
-            // that setting on the ordinary plan stages, not on the pipeline.
+            // A protected push always needs a fresh plan decision. Only the
+            // destination policy may auto-approve it; the pipeline flag cannot.
             if source.as_deref() == Some("github_push") {
                 for stage in stages.values_mut() {
                     if let forest_domain::release_pipelines::StageConfig::Plan {
@@ -316,6 +316,13 @@ impl ReleaseRegistry {
                     event_store,
                     stages,
                     matches!(routing, Routing::Trigger(_)),
+                    // The instance service account is the existing trust
+                    // boundary for Forage's signed GitHub source.
+                    matches!(actor, Actor::ServiceAccount { .. })
+                        && source.as_deref() == Some("github_push")
+                        && metadata["forest.pr.number"].as_str().is_some_and(|number| {
+                            number.parse::<u64>().is_ok_and(|number| number > 0)
+                        }),
                 )
                 .await;
         }
@@ -678,6 +685,7 @@ impl ReleaseRegistry {
         event_store: &crate::services::release_event_store::ReleaseEventStore,
         stages: PipelineStages,
         triggered: bool,
+        github_merge: bool,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         let mut scope = event_store.events.begin_transaction().await?;
         pr_preview::lock_upload(scope.tx(), *artifact_id).await?;
@@ -697,7 +705,21 @@ impl ReleaseRegistry {
             });
         }
         let stages_json = serde_json::to_value(&stages)?;
-        let stage_states_json = serde_json::to_value(init_stage_states(&stages))?;
+        let mut stage_states = init_stage_states(&stages);
+        if triggered && github_merge {
+            for (id, def) in &stages {
+                if matches!(
+                    def.config,
+                    forest_domain::release_pipelines::StageConfig::Plan { destroy: false, .. }
+                ) {
+                    stage_states
+                        .get_mut(id)
+                        .expect("initialized stage")
+                        .merge_auto_approval_eligible = true;
+                }
+            }
+        }
+        let stage_states_json = serde_json::to_value(stage_states)?;
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();

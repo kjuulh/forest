@@ -199,6 +199,11 @@ fn commit_stages<'a>(
                 name: Label::new(&stage.stage_id)?,
                 environment: Some(Label::new(environment)?),
                 status: stage_status(&stage.status, stage.approval_status.as_deref()),
+                approval_reason: stage
+                    .approval_reason
+                    .as_deref()
+                    .map(Label::new)
+                    .transpose()?,
                 intent: id,
             },
         ));
@@ -211,6 +216,7 @@ fn commit_stages<'a>(
                     name: Label::new(&step.destination_name)?,
                     environment: Some(Label::new(&step.environment)?),
                     status: stage_status(&step.status, None),
+                    approval_reason: None,
                     intent: id,
                 },
             ));
@@ -274,6 +280,11 @@ fn render_released<'t>(
                 name: Label::new(&stage.stage_id)?,
                 environment: stage.environment.as_deref().map(Label::new).transpose()?,
                 status: stage_status(&stage.status, stage.approval_status.as_deref()),
+                approval_reason: stage
+                    .approval_reason
+                    .as_deref()
+                    .map(Label::new)
+                    .transpose()?,
                 intent: id,
             });
         }
@@ -283,6 +294,7 @@ fn render_released<'t>(
                     name: Label::new(&step.destination_name)?,
                     environment: Some(Label::new(&step.environment)?),
                     status: stage_status(&step.status, None),
+                    approval_reason: None,
                     intent: id,
                 });
             }

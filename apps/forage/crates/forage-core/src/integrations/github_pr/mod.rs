@@ -531,6 +531,7 @@ pub struct ReleaseStage<'a> {
     pub environment: Option<Label<'a>>,
     pub status: StageStatus,
     pub intent: Label<'a>,
+    pub approval_reason: Option<Label<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -92,6 +92,7 @@ pub struct Stage {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
     pub error_message: Option<String>,
+    pub approval_reason: Option<String>,
     pub plan_output: Option<String>,
 }
 
