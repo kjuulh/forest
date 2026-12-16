@@ -877,7 +877,7 @@ fn a_large_plan_folds_with_literal_output_and_links_to_its_log() {
         diff: Some(&diff),
     };
     let west_display = format!(
-        "OpenTofu will perform the following actions:\n\n  # example.gone will be destroyed\n  - resource \"example\" \"gone\" {{\n      - old = <<-EOT\n{}          ~ literal, not an action\n        EOT -> null\n    }}\n   ```\n  ~ changed = \"a\" -> \"b\"\n  + added = \"<value>\"\n\nPlan: 0 to add, 0 to change, 1 to destroy.\n",
+        "OpenTofu will perform the following actions:\n\n  # example.gone will be destroyed\n  # (moved from example.old)\n  - resource \"example\" \"gone\" {{\n      - old = <<-EOT\n{}          ~ literal, not an action\n        EOT -> null\n    }}\n   ```\n  ~ changed = \"a\" -> \"b\"\n  + added = \"<value>\"\n\nPlan: 0 to add, 0 to change, 1 to destroy.\n",
         "          old text\n".repeat(32)
     );
     let west_diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&west_display);
@@ -933,7 +933,7 @@ fn a_large_plan_folds_with_literal_output_and_links_to_its_log() {
     assert!(first.starts_with("**Preview ready**"));
     assert!(first.contains(plan_summary));
     assert!(first.contains(
-        "[View in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/destroy-run)"
+        "[View highlighted plan in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/destroy-run)"
     ));
     let (details, debug) = rest.split_once("<summary>Debug</summary>").unwrap();
     assert_eq!(body.matches(plan_summary).count(), 2);
@@ -942,10 +942,8 @@ fn a_large_plan_folds_with_literal_output_and_links_to_its_log() {
     assert!(details.contains("Warning: example diagnostic\n\nOpenTofu"));
     assert!(details.contains("old = \"value\" -> null"));
     let expected = west_display
-        .replace("  - resource", "-   resource")
-        .replace("      - old", "-       old")
-        .replace("  ~ changed", "!   changed")
-        .replace("  + added", "+   added");
+        .replace("  # example.gone", "- # example.gone")
+        .replace("  - resource", "-   resource");
     assert!(details.contains(&format!("````diff\n{expected}````")));
     let merged = render_trusted(
         route(RouteSnapshot::NoMatch),

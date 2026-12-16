@@ -62,7 +62,15 @@ fn row(
     } else {
         status(out, plan.plan)?;
     }
-    if link {
+    if matches!(plan.plan, PlanView::Ready(_))
+        && plan.diff.is_some_and(|diff| !diff.text().is_empty())
+    {
+        write!(
+            out,
+            " · [View highlighted plan in Forest]({})",
+            run(origin, plan)
+        )?;
+    } else if link {
         write!(out, " · [View in Forest]({})", run(origin, plan))?;
     }
     writeln!(out)
@@ -158,8 +166,9 @@ fn fenced_text(text: &str) -> (&str, String) {
 }
 
 fn code(out: &mut Markdown, text: &str) -> fmt::Result {
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
     let mut heredoc_indent = None;
-    for line in text.split_inclusive('\n') {
+    for (at, line) in lines.iter().enumerate() {
         out.block(|out| {
             let rest = line.trim_start_matches(' ');
             let indent = line.len() - rest.len();
@@ -174,21 +183,35 @@ fn code(out: &mut Markdown, text: &str) -> fmt::Result {
                 }
                 out.write_str(line)?;
             } else {
-                let action = rest
-                    .split_once(' ')
-                    .filter(|(marker, _)| matches!(*marker, "+" | "-" | "~" | "-/+" | "+/-"));
                 let trimmed = rest.trim_end();
                 if trimmed.ends_with("<<-EOT") || trimmed.ends_with("<<-EOT # forces replacement") {
+                    let marker = rest
+                        .split_once(' ')
+                        .filter(|(marker, _)| matches!(*marker, "+" | "-" | "~" | "-/+" | "+/-"));
                     heredoc_indent =
-                        Some(indent + action.map_or(0, |(marker, _)| marker.len() + 1));
+                        Some(indent + marker.map_or(0, |(marker, _)| marker.len() + 1));
                 }
-                if let Some((marker, tail)) = action {
-                    out.write_str(if marker == "~" { "!" } else { marker })?;
-                    out.write_str(&line[..indent])?;
-                    out.write_char(' ')?;
-                    out.write_str(tail)?;
+                let comment = line.starts_with("  # ");
+                let action = if comment {
+                    lines[at..]
+                        .iter()
+                        .find(|next| !next.starts_with("  # "))
+                        .and_then(|next| header(next))
                 } else {
-                    out.write_str(line)?;
+                    header(line)
+                };
+                match action {
+                    Some(_) if line.starts_with("  # (") => out.write_str(line)?,
+                    Some(marker) if comment => {
+                        out.write_str(&marker[..1])?;
+                        out.write_str(&line[1..])?;
+                    }
+                    Some(marker) => {
+                        out.write_str(marker)?;
+                        out.write_str(&"    "[marker.len()..])?;
+                        out.write_str(&line[4..])?;
+                    }
+                    None => out.write_str(line)?,
                 }
             }
             if !line.ends_with('\n') {
@@ -198,6 +221,17 @@ fn code(out: &mut Markdown, text: &str) -> fmt::Result {
         })?;
     }
     Ok(())
+}
+
+fn header(line: &str) -> Option<&str> {
+    let marker = line.get(..3)?.trim_start_matches(' ');
+    let keyword = line.get(3..)?.strip_prefix(' ')?;
+    (matches!(marker, "+" | "-" | "-/+" | "+/-")
+        && keyword.starts_with(|ch: char| !ch.is_whitespace())
+        && (keyword.starts_with("resource \"")
+            || keyword.starts_with("data \"")
+            || !keyword.contains(" = ")))
+    .then_some(marker)
 }
 
 impl fmt::Display for FailureReason {
