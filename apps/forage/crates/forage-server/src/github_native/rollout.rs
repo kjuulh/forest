@@ -41,7 +41,7 @@ const SUBSCRIPTION: DurableSubscription = DurableSubscription {
 };
 const GENERATION: u64 = 1;
 const ORGANISATIONS_INTERVAL: Duration = Duration::from_secs(60);
-const MAX_ATTEMPTS: u32 = 5;
+const MAX_ATTEMPTS: u32 = 8;
 const MERGED_CACHE: usize = 512;
 
 pub(crate) struct Publisher {
@@ -54,7 +54,7 @@ pub(crate) struct Publisher {
     repositories: Mutex<HashMap<String, RepositoryTarget>>,
     pilot_repository: Option<u64>,
     provider_not_before: Mutex<Option<Instant>>,
-    failing: Mutex<(i64, u32)>,
+    failing: Mutex<HashMap<String, (i64, u32)>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -170,11 +170,16 @@ fn stage_status(status: &str, approval: Option<&str>) -> StageStatus {
     }
 }
 
-/// The first stage outcome that decides the whole release, in this order.
+/// Final only once nothing is running or waiting: a check completes once,
+/// so one failed stage must not seal it while another is still moving.
 fn release_state(stages: &[StageStatus]) -> MergeState {
     use StageStatus::*;
     let any = |wanted| stages.contains(&wanted);
-    if any(Rejected) {
+    if any(WaitingForApproval) {
+        MergeState::WaitingForApproval
+    } else if any(Running) {
+        MergeState::Applying
+    } else if any(Rejected) {
         MergeState::Rejected
     } else if any(Superseded) {
         MergeState::Superseded
@@ -182,8 +187,6 @@ fn release_state(stages: &[StageStatus]) -> MergeState {
         MergeState::Failed
     } else if any(Cancelled) {
         MergeState::Cancelled
-    } else if any(WaitingForApproval) {
-        MergeState::WaitingForApproval
     } else if stages.iter().all(|s| matches!(s, Succeeded | Skipped)) {
         MergeState::Succeeded
     } else {
@@ -495,6 +498,7 @@ impl Publisher {
         }
         let attempts = {
             let mut failing = self.failing.lock().expect("rollout attempts lock");
+            let failing = failing.entry(organisation.to_owned()).or_default();
             if failing.0 != event.sequence {
                 *failing = (event.sequence, 0);
             }
@@ -589,6 +593,7 @@ impl Publisher {
             return Ok(());
         };
         if head.is_some_and(|head| head != proposed.head)
+            || self.pilot_repository == Some(route.repository.repository_id())
             || !self
                 .binding_is_live(route.organisation, &route.repository)
                 .await?
@@ -600,7 +605,8 @@ impl Publisher {
             number,
             proposed.head.into(),
             GENERATION,
-        )?;
+        )?
+        .for_project(route.project_name())?;
         let head = CommitSha::parse(target.head_sha())?;
         let open = || -> BoxFuture<'_, Result<bool, GitHubAnnotationError>> {
             Box::pin(async move {
@@ -675,7 +681,11 @@ impl Publisher {
         let Some((number, head)) = self.merged_pull(&repository, merge, branch).await? else {
             return Ok(());
         };
-        let target = PrTarget::new(repository.clone(), number, head.as_str().into(), GENERATION)?;
+        let Some(project) = released.project.as_ref() else {
+            return Ok(());
+        };
+        let target = PrTarget::new(repository.clone(), number, head.as_str().into(), GENERATION)?
+            .for_project(&project.project)?;
         let current = || std::future::ready(Ok(true));
         let Some(route) = route else {
             let Some(rendered) = render_released(
@@ -761,7 +771,7 @@ impl Publisher {
                     && self
                         .binding_is_live(organisation, target.repository())
                         .await
-                        .map_err(|_| GitHubAnnotationError::StalePublication)?)
+                        .map_err(|_| GitHubAnnotationError::Transport)?)
             })
         };
         match self

@@ -80,9 +80,17 @@ pub struct PrTarget {
     number: u64,
     head_sha: CommitSha,
     generation: u64,
+    project: Option<String>,
 }
 
 impl PrTarget {
+    /// A check and comment of their own for one Forest project, so several
+    /// projects released from the same pull request do not overwrite each other.
+    pub fn for_project(mut self, project: &str) -> Result<Self, RenderError> {
+        self.project = Some(ForestId::new(project)?.0.to_owned());
+        Ok(self)
+    }
+
     pub fn new(
         repository: RepositoryTarget,
         number: u64,
@@ -97,6 +105,7 @@ impl PrTarget {
             number,
             head_sha: CommitSha::parse(&head_sha)?,
             generation,
+            project: None,
         })
     }
 
@@ -114,24 +123,36 @@ impl PrTarget {
     }
 
     pub fn check_name(&self) -> String {
-        format!("Forest / PR #{} rollout", self.number)
+        match &self.project {
+            Some(project) => format!("Forest / {project} PR #{} rollout", self.number),
+            None => format!("Forest / PR #{} rollout", self.number),
+        }
     }
 
     pub fn comment_marker(&self) -> String {
+        let project = self.project.iter().flat_map(|project| [":", project]);
         format!(
-            "<!-- forest:pr-annotation:v1:{}:{}:{} -->",
-            self.repository.installation_id, self.repository.repository_id, self.number
+            "<!-- forest:pr-annotation:v1:{}:{}:{}{} -->",
+            self.repository.installation_id,
+            self.repository.repository_id,
+            self.number,
+            project.collect::<String>()
         )
     }
 
     pub fn external_id(&self) -> String {
+        let project = self
+            .project
+            .iter()
+            .flat_map(|project| ["/project/", project]);
         format!(
-            "forest/pr-annotation/v1/{}/{}/{}/{}/{}",
+            "forest/pr-annotation/v1/{}/{}/{}/{}/{}{}",
             self.repository.installation_id,
             self.repository.repository_id,
             self.number,
             self.head_sha(),
-            self.generation
+            self.generation,
+            project.collect::<String>()
         )
     }
 }

@@ -95,7 +95,10 @@ fn proposed(id: &str, number: u64, head: &str) -> Artifact {
 }
 
 fn target(route: &Route<'_>, number: u64) -> PrTarget {
-    PrTarget::new(route.repository.clone(), number, HEAD.into(), GENERATION).unwrap()
+    PrTarget::new(route.repository.clone(), number, HEAD.into(), GENERATION)
+        .unwrap()
+        .for_project(route.project_name())
+        .unwrap()
 }
 
 fn origin() -> ForestOrigin {
@@ -616,4 +619,45 @@ fn any_pipeline_reports_its_own_stages_and_never_a_diagnostic() {
             .comment_body()
             .contains("<code>ledger</code> · <code>staging</code> · Running")
     );
+}
+
+#[test]
+fn a_running_stage_keeps_the_check_open_after_another_failed() {
+    use StageStatus::*;
+    for (stages, state) in [
+        (vec![Failed, Running], MergeState::Applying),
+        (
+            vec![Failed, WaitingForApproval],
+            MergeState::WaitingForApproval,
+        ),
+        (vec![Failed, Pending], MergeState::Failed),
+        (vec![Succeeded, Pending], MergeState::Applying),
+        (vec![Cancelled, Succeeded], MergeState::Cancelled),
+        (vec![Succeeded, Skipped], MergeState::Succeeded),
+    ] {
+        assert_eq!(release_state(&stages), state, "{stages:?}");
+    }
+}
+
+#[test]
+fn projects_released_from_one_pull_request_keep_separate_checks_and_comments() {
+    let destination = destination();
+    let route = Route::configured(&destination, "tenant").unwrap();
+    let shared = PrTarget::new(route.repository.clone(), 712, HEAD.into(), GENERATION).unwrap();
+    let ledger = shared.clone().for_project("infra-ledger").unwrap();
+    let billing = shared.clone().for_project("infra-billing").unwrap();
+    for other in [&shared, &billing] {
+        assert_ne!(ledger.check_name(), other.check_name());
+        assert_ne!(ledger.comment_marker(), other.comment_marker());
+        assert!(
+            !ledger
+                .external_id()
+                .starts_with(&format!("{}/attempt", other.external_id()))
+        );
+        assert!(!other.comment_marker().contains(&ledger.comment_marker()));
+        assert!(!ledger.comment_marker().contains(&other.comment_marker()));
+    }
+    assert!(ledger.external_id().starts_with(&shared.external_id()));
+    assert_eq!(ledger.check_name(), "Forest / infra-ledger PR #712 rollout");
+    assert!(shared.for_project("../escape").is_err());
 }

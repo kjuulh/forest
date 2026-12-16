@@ -24,7 +24,7 @@ After v0.3.25, Forage publishes a release on its pull request for every project 
 | Protected-branch release of a destination with `forest_github_source` | The same pull request | Plan → Approval → Deploy with plan counts and the pipeline image |
 | Proposed release of such a destination | The pull request Forest admitted it for, while that head is open and it is the newest proposal | Plan counts and the pipeline image |
 
-The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment never contains resource attributes, addresses, logs or diagnostics: a failed stage says only that it failed. A commit GitHub attributes to several pull requests and a direct push stay unlinked. The check completes with the release's first final outcome; a later re-release of the same artifact does not reopen it. Releases created before the Forage rollout are not published afterwards, and re-running the check does not start anything.
+The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment never contains resource attributes, addresses, logs or diagnostics: a failed stage says only that it failed. A commit GitHub attributes to several pull requests and a direct push stay unlinked. Each project has its own check and comment on the pull request, so several projects released from one repository do not overwrite each other. The check stays open while any stage is running or waiting, then completes with the release's final outcome; a later re-release of the same artifact does not reopen it. Releases created before the Forage rollout are not published afterwards, and re-running the check does not start anything.
 
 ## GitHub PR previews
 
