@@ -117,8 +117,12 @@ async fn installation_token_from(api: &str, credentials: &str) -> anyhow::Result
     Ok(token.token)
 }
 
+pub fn git_basic_auth(token: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
+}
+
 pub fn git_env(token: &str) -> Vec<(String, String)> {
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    let basic = git_basic_auth(token);
     let mut config = vec![(
         "http.https://github.com/.extraHeader".to_owned(),
         format!("Authorization: Basic {basic}"),

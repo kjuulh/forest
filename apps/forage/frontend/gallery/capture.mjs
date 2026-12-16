@@ -289,15 +289,23 @@ try {
     const tl = await browser.newPage({ viewport: { width: 1180, height: 900 } });
     const decisions = [];
     tl.on("request", (r) => { if (/plan-stages\/[^/]+\/(approve|reject)/.test(r.url())) decisions.push(r.url()); });
+    const summary = "Plan: 1 to add, 0 to change, 0 to destroy; 0 to forget, 0 to replace.";
+    const body = "a: Reading...\n".repeat(41) + "\nPlan: 1 to add, 0 to change, 0 to destroy.\n";
     await tl.route("**/plan-stages/**/output**", (route) =>
-      route.fulfill({ contentType: "application/json", body: JSON.stringify({ status: "AWAITING_APPROVAL", plan_output: "a: Reading...\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n", outputs: [] }) }));
+      route.fulfill({ contentType: "application/json", body: JSON.stringify({ status: "AWAITING_APPROVAL", plan_output: `${summary}\n\n${body}`, outputs: [] }) }));
     await tl.goto(URL, { waitUntil: "load" });
     await tl.waitForSelector("body[data-gallery-ready='true']");
     const card = tl.locator('release-timeline[project="awaiting-plan"]').first();
     const view = card.locator("button", { hasText: "View plan" }).first();
     await view.evaluate((b) => { b.closest("details").open = true; });
     await view.click();
-    const box = card.locator(".pv").first();
+    const details = card.locator("[data-plan-output]").first();
+    const box = details.locator(".pv");
+    if (await box.isVisible()) failures.push("timeline plan view: long plan is not folded");
+    if (await card.locator("[data-plan-summary]").textContent() !== summary) failures.push("timeline plan view: folded plan lost its highlight");
+    if (!(await card.getByRole("link", { name: "View full logs" }).isVisible())) failures.push("timeline plan view: folded plan lost its log link");
+    await details.locator("summary").click();
+    if (await box.locator("pre").textContent() !== body) failures.push("timeline plan view: native text changed");
     await box.locator("[data-plan-expand]").click();
     const covered = await tl.evaluate(() => document.elementFromPoint(10, 10)?.classList.contains("pv-backdrop"));
     if (!covered) failures.push("timeline plan view: in full screen, the backdrop must cover the page");

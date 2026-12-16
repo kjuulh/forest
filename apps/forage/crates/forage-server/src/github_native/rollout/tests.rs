@@ -249,7 +249,7 @@ fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
         Some("https://forest.example/orgs/tenant/projects/infra-ledger/releases/slug-a")
     );
     let body = ready.comment_body();
-    assert!(body.contains("0 add · 1 change · 0 destroy"));
+    assert!(body.contains("Plan: 0 to add, 1 to change, 0 to destroy; 0 to forget, 0 to replace."));
     assert!(body.contains("![Forest pipeline](https://forest.example/github/rollout/v1/"));
     assert!(!body.contains("example.one"));
     assert!(body.len() < 4096);
@@ -596,7 +596,7 @@ fn arbitrary_stage_names_show_only_the_current_successful_plan() {
     assert!(
         waiting
             .comment_body()
-            .contains("0 add · 1 change · 0 destroy")
+            .contains("Plan: 0 to add, 1 to change, 0 to destroy; 0 to forget, 0 to replace.")
     );
     intent.stages[0].release_ids = vec!["retry".into()];
     assert!(!view(&intent).comment_body().contains("1 change"));

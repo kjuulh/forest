@@ -1,11 +1,10 @@
 <script>
   import { tick } from "svelte";
-  import { countTone, parsePlan, refreshToggleLabel } from "./lib/plan.js";
+  import { parsePlan } from "./lib/plan.js";
 
-  let { text = "", label = "Plan output" } = $props();
+  let { text, label = "Plan output", logsHref } = $props();
 
   let plan = $derived(parsePlan(text));
-  let showRefresh = $state(false);
   let expanded = $state(false);
   let copied = $state(false);
   let box;
@@ -24,7 +23,7 @@
       event.preventDefault();
       setExpanded(false);
     } else if (event.key === "Tab") {
-      const focusable = [...box.querySelectorAll("button, input, [tabindex='0']")];
+      const focusable = box.querySelectorAll("button, [tabindex='0']");
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
       const inside = box.contains(document.activeElement);
@@ -40,7 +39,7 @@
 
   async function copy() {
     if (!navigator.clipboard) return;
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(plan.body);
     copied = true;
     setTimeout(() => (copied = false), 1500);
   }
@@ -48,43 +47,26 @@
 
 <svelte:window onkeydown={onKeydown} />
 
+{#if plan.summary}
+  <p class="pv-summary" data-plan-summary>{plan.summary}</p>
+{/if}
+{#if plan.long}
+  <a class="pv-logs" href={logsHref}>View full logs</a>
+{/if}
 {#if expanded}
   <button type="button" class="pv-backdrop" tabindex="-1" aria-label="Exit full screen" onclick={() => setExpanded(false)}></button>
 {/if}
-<div
-  class="pv"
-  class:pv-expanded={expanded}
-  bind:this={box}
-  role={expanded ? "dialog" : "group"}
-  aria-modal={expanded ? "true" : undefined}
-  aria-label={label}
->
-  <div class="pv-bar">
-    {#if plan.summaries.length > 0}
-      <div class="pv-summary" data-plan-summary>
-        {#each plan.summaries as summary, i (i)}
-          <p>
-            {#if summary.root}<span class="pv-root">{summary.root}</span>{/if}
-            {#if summary.counts.length === 0}
-              <span class="pv-none">No changes.</span>
-            {:else}
-              <span class="pv-muted">Plan:</span>
-              {#each summary.counts as count, j (j)}
-                {#if j > 0}<span class="pv-muted">,</span>{/if}
-                <span class="pv-count" data-plan-action={count.action} data-tone={countTone(count)}>{count.count} to {count.action}</span>
-              {/each}
-            {/if}
-          </p>
-        {/each}
-      </div>
-    {/if}
-    <div class="pv-controls">
-      {#if plan.refreshLines > 0}
-        <label class="pv-control">
-          <input type="checkbox" data-plan-refresh-toggle bind:checked={showRefresh} />
-          {refreshToggleLabel(plan.refreshLines)}
-        </label>
-      {/if}
+<details data-plan-output open={!plan.long}>
+  <summary>Plan</summary>
+  <div
+    class="pv"
+    class:pv-expanded={expanded}
+    bind:this={box}
+    role={expanded ? "dialog" : "group"}
+    aria-modal={expanded ? "true" : undefined}
+    aria-label={label}
+  >
+    <div class="pv-bar">
       <button type="button" class="pv-control" onclick={copy}>{copied ? "Copied!" : "Copy"}</button>
       <button
         type="button"
@@ -95,12 +77,18 @@
         onclick={() => setExpanded(!expanded)}
       >{expanded ? "Exit full screen" : "Full screen"}</button>
     </div>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <pre bind:this={pre} tabindex="0" aria-label={label}>{plan.body}</pre>
   </div>
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <pre bind:this={pre} tabindex="0" aria-label={label}>{#each plan.segments as segment, i (i)}{#if !segment.refresh || showRefresh}<span data-plan-refresh={segment.refresh ? "" : undefined}>{segment.text}</span>{/if}{/each}</pre>
-</div>
+</details>
 
 <style>
+  summary {
+    color: var(--ink-soft);
+    cursor: pointer;
+    margin-bottom: 4px;
+  }
+
   .pv {
     display: flex;
     flex-direction: column;
@@ -138,43 +126,21 @@
 
   .pv-bar {
     display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    gap: 6px 16px;
+    justify-content: flex-end;
+    gap: 12px;
     padding: 6px 11px;
     border-bottom: 1px solid var(--line);
     font-size: 11.5px;
   }
 
-  .pv-summary p {
-    margin: 0;
+  .pv-summary {
+    margin: 0 0 4px;
     overflow-wrap: anywhere;
-  }
-
-  .pv-root {
-    margin-right: 6px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: var(--ink-faint);
+    font-weight: 600;
   }
 
-  .pv-muted { color: var(--ink-faint); }
-  .pv-none { font-weight: 600; color: var(--ink-soft); }
-
-  .pv-count { font-weight: 600; }
-  .pv-count[data-tone="none"] { font-weight: 400; color: var(--ink-faint); }
-  .pv-count[data-tone="other"] { color: var(--ink); }
-  .pv-count[data-tone="destroy"] { color: var(--sig-fail); }
-  .pv-count[data-tone="change"] { color: var(--sig-attn); }
-  .pv-count[data-tone="add"] { color: var(--sig-ok); }
-  .pv-count[data-tone="import"] { color: var(--sig-run); }
-
-  .pv-controls {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 12px;
-    margin-left: auto;
-  }
+  .pv-logs { text-decoration: underline; }
 
   .pv-control {
     display: inline-flex;
@@ -201,8 +167,7 @@
     font-size: 11.5px;
     line-height: 1.55;
     color: var(--ink-soft);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    white-space: pre;
   }
 
   .pv-expanded pre { max-height: none; }

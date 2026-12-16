@@ -23,7 +23,7 @@ fn stage_rows() {
     let actions = |out: &mut String| out.push_str("<form></form>");
     let awaiting = Stage {
         plan_output: Some(
-            "t.old: Refreshing state... [id=1]\n+ table <new>\nPlan: 1 to add, 0 to change, 1 to destroy.\n"
+            "Plan: 1 to add, 0 to change, 1 to destroy; 0 to forget, 1 to replace.\n\nt.old: Refreshing state... [id=1]\n+ table <new>\nPlan: 1 to add, 0 to change, 1 to destroy.\n"
                 .into(),
         ),
         error_message: Some("short reason".into()),
@@ -77,19 +77,14 @@ fn stage_rows() {
         "a pending deploy has no log"
     );
     assert!(!out[0].contains("<release-logs"), "a plan shows its plan");
-    assert!(out[0].contains(r#"<details data-plan-output class="px-4 pb-3" open>"#));
-    assert!(
-        out[0].contains("+ table &lt;new&gt;"),
-        "plan output is escaped"
-    );
-    assert!(out[0].contains(
-        r#"<span data-plan-action="destroy" class="text-red-700 font-semibold">1 to destroy</span>"#
-    ));
+    assert!(out[0].contains("<details data-plan-output open>"));
     assert!(
         out[0]
-            .contains("<span data-plan-refresh>t.old: Refreshing state... [id=1]\n</span>+ table")
+            .contains(">Plan: 1 to add, 0 to change, 1 to destroy; 0 to forget, 1 to replace.</p>")
     );
-    assert!(out[0].contains("Show 1 refresh line"));
+    assert!(out[0].contains(
+        "<code>t.old: Refreshing state... [id=1]\n+ table &lt;new&gt;\nPlan: 1 to add, 0 to change, 1 to destroy.\n</code>"
+    ));
     assert!(out[0].contains("<form></form>"));
     assert!(out[0].contains("bg-pink-100 text-pink-800\">prod</span>"));
     assert!(out[1].contains("opacity-50") && out[1].contains("Deploy to"));

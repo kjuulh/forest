@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Instant};
+use std::{net::SocketAddr, process::Stdio, time::Instant};
 
 use anyhow::Context;
 use axum::{
@@ -9,7 +9,6 @@ use axum::{
 };
 use axum::{response::IntoResponse, routing::get};
 use forest_domain::pr_preview::PullRequestPreview;
-use forest_domain::terraform_output_values::OutputValues;
 use forest_domain::terraform_state::{Operation, Scope};
 use forest_features::sagas::pr_preview_plan::PreviewReport;
 use forest_infrastructure::ports::terraform::{
@@ -29,6 +28,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing::Span;
+
+use crate::secret_refs::Masks;
+use crate::services::release_logs_registry::LogChannel;
 
 mod proposed {
     use std::path::Path;
@@ -103,9 +105,9 @@ mod proposed {
             let mut tx = self.tf_state.db.begin().await?;
             job.check_leased(&mut tx).await?;
             let result = match result {
-                Ok((version, summary)) => {
+                Ok((version, summary, display)) => {
                     match snapshot(&mut tx, release, destination, false).await {
-                        Ok((current, _)) if current == version => Ok(summary),
+                        Ok((current, _)) if current == version => Ok((summary, display)),
                         Ok(_) => Err(failure(
                             "stale",
                             "Terraform state changed during the proposed plan",
@@ -116,7 +118,7 @@ mod proposed {
                 Err(failure) => Err(failure),
             };
             match result {
-                Ok(summary) => {
+                Ok((summary, display)) => {
                     pr_preview::record_preview_ready(
                         &mut *tx,
                         annotation,
@@ -127,7 +129,10 @@ mod proposed {
                     tx.commit().await?;
                     self.emit_preview_event(release, destination, preview, "ready")
                         .await;
-                    Ok(summary.totals)
+                    Ok(format!(
+                        "{NATIVE_PLAN_PREFIX}{}\n\n{display}",
+                        summary.totals
+                    ))
                 }
                 Err(failure) => {
                     let written = pr_preview::record_preview_failure_if_pending(
@@ -151,7 +156,7 @@ mod proposed {
             logger: &DestinationLogger,
             release: &ReleaseItem,
             destination: &Destination,
-        ) -> Result<(Option<i64>, PreviewReport), PreviewPlanFailure> {
+        ) -> Result<(Option<i64>, PreviewReport, String), PreviewPlanFailure> {
             let started = Instant::now();
             let staged = self
                 .stage_source(release, destination, false)
@@ -217,10 +222,7 @@ mod proposed {
                         }
                     })?;
                 let summary = self.preview_report(destination, &plan, &display)?;
-                for line in summary.resources.lines() {
-                    logger.log_stdout(line);
-                }
-                Ok((version, summary))
+                Ok((version, summary, display))
             }
             .await;
             if let Err(e) = tokio::fs::remove_dir_all(&staged.root).await
@@ -328,7 +330,8 @@ mod proposed {
         )
         .await?;
         step_succeeded(logger, "init", code == 0, &errors)?;
-        let (code, errors) = proposed_command(
+        let started = Instant::now();
+        let (code, display) = run_logged(
             logger,
             destination,
             dir,
@@ -338,14 +341,18 @@ mod proposed {
                 "-input=false",
                 "-lock=false",
                 "-detailed-exitcode",
-                "-json",
                 "-out",
                 PLAN_FILE,
             ],
-            Output::Errors,
+            Capture::Stdout,
+            true,
         )
         .await?;
-        step_succeeded(logger, "plan", matches!(code, 0 | 2), &errors)?;
+        log_plan_timing(logger, "plan", started);
+        anyhow::ensure!(
+            matches!(code, 0 | 2),
+            "proposed Terraform plan failed; see the destination log"
+        );
         let (code, output) = proposed_command(
             logger,
             destination,
@@ -357,20 +364,7 @@ mod proposed {
         .await?;
         anyhow::ensure!(code == 0, "proposed Terraform show failed");
         let plan = serde_json::from_slice(&output).context("invalid proposed plan document")?;
-        if !super::publishes_plan_excerpt(destination) {
-            return Ok((plan, String::new()));
-        }
-        let (code, display) = proposed_command(
-            logger,
-            destination,
-            dir,
-            env,
-            &["show", "-no-color", PLAN_FILE],
-            Output::Document,
-        )
-        .await?;
-        anyhow::ensure!(code == 0, "proposed Terraform show failed");
-        Ok((plan, logger.mask(&String::from_utf8_lossy(&display))))
+        Ok((plan, display))
     }
 
     fn step_succeeded(
@@ -432,33 +426,28 @@ mod proposed {
             .kill_on_drop(true)
             .process_group(0)
             .spawn()?;
-        let _group = ProcessGroupGuard {
+        let mut group = ProcessGroupGuard {
             pgid: child.id().and_then(|id| i32::try_from(id).ok()),
         };
         let output = child.stdout.take();
-        let (status, data) = tokio::try_join!(
-            async {
-                Ok::<_, anyhow::Error>(crate::release_drain::wait_interruptible(&mut child).await?)
-            },
-            async {
-                let mut data = Vec::new();
-                match (output, capture) {
-                    (Some(output), Output::Errors) => data = error_lines(output).await?,
-                    (Some(output), Output::Document) => {
-                        output
-                            .take(MAX_PLAN_JSON_BYTES + 1)
-                            .read_to_end(&mut data)
-                            .await?;
-                        anyhow::ensure!(
-                            data.len() as u64 <= MAX_PLAN_JSON_BYTES,
-                            "proposed plan JSON exceeds limit"
-                        );
-                    }
-                    (None, _) => {}
+        let (status, data) = tokio::try_join!(group.wait_and_close_pipes(&mut child), async {
+            let mut data = Vec::new();
+            match (output, capture) {
+                (Some(output), Output::Errors) => data = error_lines(output).await?,
+                (Some(output), Output::Document) => {
+                    output
+                        .take(MAX_PLAN_JSON_BYTES + 1)
+                        .read_to_end(&mut data)
+                        .await?;
+                    anyhow::ensure!(
+                        data.len() as u64 <= MAX_PLAN_JSON_BYTES,
+                        "proposed plan JSON exceeds limit"
+                    );
                 }
-                Ok(data)
-            },
-        )?;
+                (None, _) => {}
+            }
+            Ok(data)
+        },)?;
         log_plan_timing(logger, args[0], started);
         Ok((status.code().unwrap_or(-1), data))
     }
@@ -514,15 +503,8 @@ mod proposed {
                 &env,
             )
             .await?;
-            assert!(display.is_empty());
-            let (_, display) = plan_on_snapshot(
-                &DestinationLogger::detached(),
-                &destination_with(&[("forest_pr_plan_excerpt", "true")]),
-                dir,
-                &env,
-            )
-            .await?;
-            assert!(display.contains("changed"));
+            assert!(display.contains("Changes to Outputs:"));
+            assert!(display.contains(r#"changed = "before" -> "after""#));
             assert_eq!(plan["output_changes"]["changed"]["before"], "before");
             assert_eq!(plan["output_changes"]["changed"]["after"], "after");
             assert_eq!(tokio::fs::read(dir.join(STATE_FILE)).await?, before);
@@ -567,8 +549,7 @@ mod proposed {
         }
 
         #[tokio::test]
-        async fn a_failed_proposed_plan_reports_opentofus_errors_without_source_or_values()
-        -> anyhow::Result<()> {
+        async fn a_failed_proposed_plan_keeps_diagnostics_in_the_log() -> anyhow::Result<()> {
             let _exe = TERRAFORM_EXE_LOCK.lock().await;
             let temp = tempfile::tempdir()?;
             let dir = temp.path();
@@ -592,23 +573,9 @@ mod proposed {
                 &env,
             )
             .await
-            .unwrap_err()
-            .downcast::<StepFailure>()?;
-            assert_eq!(failure.step, "plan");
-            assert_eq!(
-                failure.to_string(),
-                "proposed Terraform plan failed; OpenTofu's errors are in the destination log"
-            );
-            let [error] = failure.errors.as_slice() else {
-                panic!("{:?}", failure.errors)
-            };
-            assert!(
-                error.starts_with("Error: Invalid function argument (main.tf:3): "),
-                "{error}"
-            );
-            assert!(error.contains("data/policy.json"), "{error}");
-            assert!(!error.contains("snippet-only-value"), "{error}");
-            assert!(!error.contains("local.hidden"), "{error}");
+            .unwrap_err();
+            assert!(failure.to_string().contains("see the destination log"));
+            assert!(!failure.to_string().contains("data/policy.json"));
             Ok(())
         }
 
@@ -2095,6 +2062,9 @@ struct RunEnv {
     modules: Option<String>,
 }
 
+// Distinguish masked new output from rows that need legacy value hiding.
+pub(crate) const NATIVE_PLAN_PREFIX: &str = "\u{1e}OpenTofu\n";
+
 const PLAN_FILE: &str = "forest.tfplan";
 const LOCK_FILE: &str = ".terraform.lock.hcl";
 
@@ -2384,7 +2354,6 @@ impl TerraformV1Destination {
         logger: &DestinationLogger,
         release: &ReleaseItem,
         destination: &Destination,
-        github: bool,
     ) -> anyhow::Result<String> {
         let destroy = self.plans.is_destroy_plan(release.id).await?;
         let mut env = self
@@ -2394,7 +2363,7 @@ impl TerraformV1Destination {
         let staged = self.stage(release, destination).await?;
         log_plan_timing(logger, "stage source", started);
         env.modules = staged.modules;
-        let (mut outputs, saved) = plan_roots(
+        let (outputs, saved) = plan_roots(
             logger,
             destination,
             &env,
@@ -2405,35 +2374,29 @@ impl TerraformV1Destination {
         .await?;
 
         // Count from the saved plan even on exit 0; never infer counts from log text.
-        let excerpt = publishes_plan_excerpt(destination);
-        let counted = github || excerpt;
-        let dir = &staged.dirs[0];
-        let shown = if crate::secret_refs::private_inputs_active() {
-            // The public count, GitHub summary and approval policy use the
-            // same private JSON document. Never render it again for the count.
-            let plan = timed_show_plan(logger, destination, dir, &env, None).await?;
-            let count = pending_changes(&plan);
-            outputs[0].1 = format!(
-                "Terraform planned {count} changes. Raw output is withheld for private inputs."
-            );
-            Some(plan)
-        } else if counted {
-            timed_show_plan(logger, destination, dir, &env, Some(POLICY_SHOW_TIMEOUT))
-                .await
-                .ok()
-        } else {
-            None
+        let shown = timed_show_plan(
+            logger,
+            destination,
+            &staged.dirs[0],
+            &env,
+            Some(POLICY_SHOW_TIMEOUT),
+        )
+        .await
+        .ok();
+        let report = shown
+            .as_ref()
+            .and_then(|plan| self.preview_report(destination, plan, &outputs[0].1).ok());
+        let (totals, excerpt) = match report {
+            Some(report) => (
+                Some(report.totals),
+                Some((report.summary_json, report.diff_json)),
+            ),
+            None => (None, None),
         };
-        let display = counted.then(
-            || forest_persistence::repositories::pr_preview::ReleasePlan {
-                step: release.id,
-                excerpt: shown.as_ref().and_then(|plan| {
-                    let text = if excerpt { outputs[0].1.as_str() } else { "" };
-                    let report = self.preview_report(destination, plan, text).ok()?;
-                    Some((report.summary_json, report.diff_json))
-                }),
-            },
-        );
+        let display = Some(forest_persistence::repositories::pr_preview::ReleasePlan {
+            step: release.id,
+            excerpt,
+        });
 
         let started = Instant::now();
         self.plans
@@ -2462,13 +2425,18 @@ impl TerraformV1Destination {
 
         log_plan_timing(logger, "record policy input", started);
         let output = join_plan_outputs(outputs);
-        if destroy {
-            return Ok(format!(
+        let output = if destroy {
+            format!(
                 "⚠ DESTROY PLAN — approving this removes everything shown below, and the deploy \
                  stage applies it as-is.\n\n{output}"
-            ));
-        }
-        Ok(output)
+            )
+        } else {
+            output
+        };
+        Ok(match totals {
+            Some(totals) => format!("{NATIVE_PLAN_PREFIX}{totals}\n\n{output}"),
+            None => format!("{NATIVE_PLAN_PREFIX}{output}"),
+        })
     }
 
     async fn apply_saved(
@@ -3098,33 +3066,12 @@ async fn show_plan(
         .output()
         .await
         .context("terraform show -json")?;
-    if !output.status.success() {
-        if env.scratch.is_some() || crate::secret_refs::private_inputs_active() {
-            anyhow::bail!(
-                "terraform show -json failed: {}",
-                output.status.code().unwrap_or(-1)
-            );
-        }
-        anyhow::bail!(
-            "terraform show -json failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
+    anyhow::ensure!(
+        output.status.success(),
+        "terraform show -json failed: {}",
+        output.status.code().unwrap_or(-1)
+    );
     serde_json::from_slice(&output.stdout).context("parse terraform show -json")
-}
-
-async fn run_command_capture(
-    logger: &DestinationLogger,
-    destination: &Destination,
-    path: &std::path::Path,
-    tf_envs: &RunEnv,
-    args: &[&str],
-) -> anyhow::Result<String> {
-    let (code, output) = run_command_status(logger, destination, path, tf_envs, args).await?;
-    if code != 0 {
-        anyhow::bail!("terraform failed: {code}");
-    }
-    Ok(output)
 }
 
 async fn run_command_status(
@@ -3134,91 +3081,113 @@ async fn run_command_status(
     tf_envs: &RunEnv,
     args: &[&str],
 ) -> anyhow::Result<(i32, String)> {
-    run_command_captured(logger, destination, path, tf_envs, args, false).await
+    run_logged(
+        logger,
+        destination,
+        path,
+        tf_envs,
+        args,
+        Capture::Stdout,
+        false,
+    )
+    .await
 }
 
-async fn run_command_captured(
+#[derive(Clone, Copy)]
+enum Capture {
+    None,
+    Stdout,
+    Both,
+}
+
+async fn run_logged(
     logger: &DestinationLogger,
     destination: &Destination,
     path: &std::path::Path,
     tf_envs: &RunEnv,
     args: &[&str],
-    capture_stderr: bool,
+    capture: Capture,
+    proposed: bool,
 ) -> anyhow::Result<(i32, String)> {
-    tracing::debug!(path =% path.display(), "running terraform {} (capture)", args.join(" "));
-
     crate::release_drain::ensure_not_interrupted()?;
-
-    let (mut command, inputs) =
-        logged_command(logger, destination, path, tf_envs, args, false).await?;
-    if inputs.is_some() {
-        let code = wait_without_terraform_output(&mut command).await?;
-        return Ok((code, "Terraform output withheld for private inputs.".into()));
-    }
+    let (mut command, _inputs) =
+        logged_command(logger, destination, path, tf_envs, args, proposed).await?;
+    let masks = logger.masks().extended(
+        command
+            .as_std()
+            .get_envs()
+            .filter(|(key, _)| {
+                matches!(
+                    key.to_str(),
+                    Some("TF_HTTP_PASSWORD" | "AWS_CONTAINER_AUTHORIZATION_TOKEN")
+                )
+            })
+            .filter_map(|(_, value)| Some(zeroize::Zeroizing::new(value?.to_str()?.to_owned()))),
+    );
     let mut proc = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
+        .process_group(0)
         .spawn()?;
-
-    let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
-    let quiet = tf_envs.scratch.is_some();
-
-    let stdout_task = proc.stdout.take().map(|stdout| {
-        let logger = logger.clone();
-        let captured = captured.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            let mut outputs = OutputValues::default();
-            while let Ok(Some(line)) = lines.next_line().await {
-                for line in outputs.line(&line) {
-                    if !quiet {
-                        tracing::debug!("terraform@1: {}", logger.mask(&line));
-                        logger.log_stdout(&line);
-                    }
-                    let mut buf = captured.lock().await;
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&logger.mask(&line));
-                }
-            }
-        })
-    });
-    let stderr_task = proc.stderr.take().map(|stderr| {
-        let logger = logger.clone();
-        let captured = captured.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !quiet {
-                    tracing::debug!("terraform@1: {}", logger.mask(&line));
-                    logger.log_stderr(&line);
-                }
-                if capture_stderr {
-                    let mut buf = captured.lock().await;
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&logger.mask(&line));
-                }
-            }
-        })
-    });
-
-    let exit = crate::release_drain::wait_interruptible(&mut proc)
-        .await
-        .context("terraform failed")?;
-    if let Some(task) = stdout_task {
-        let _ = task.await;
-    }
-    if capture_stderr && let Some(task) = stderr_task {
-        let _ = task.await;
-    }
-
-    let output = captured.lock().await.clone();
+    let mut group = ProcessGroupGuard {
+        pgid: proc.id().and_then(|id| i32::try_from(id).ok()),
+    };
+    let stdout = proc.stdout.take().context("missing terraform stdout")?;
+    let stderr = proc.stderr.take().context("missing terraform stderr")?;
+    let logger = (proposed || tf_envs.scratch.is_none()).then_some(logger);
+    let (exit, mut output, errors) = tokio::try_join!(
+        group.wait_and_close_pipes(&mut proc),
+        stream_output(
+            stdout,
+            logger,
+            &masks,
+            LogChannel::Stdout,
+            !matches!(capture, Capture::None)
+        ),
+        stream_output(
+            stderr,
+            logger,
+            &masks,
+            LogChannel::Stderr,
+            matches!(capture, Capture::Both)
+        ),
+    )?;
+    output.push_str(&errors);
     Ok((exit.code().unwrap_or(-1), output))
+}
+
+async fn stream_output(
+    reader: impl AsyncRead + Unpin,
+    logger: Option<&DestinationLogger>,
+    masks: &Masks,
+    channel: LogChannel,
+    capture: bool,
+) -> anyhow::Result<String> {
+    let mut reader = BufReader::new(reader);
+    let mut pending = Vec::new();
+    let mut captured = String::new();
+    loop {
+        let n = reader.read_until(b'\n', &mut pending).await?;
+        if pending.is_empty() {
+            return Ok(captured);
+        }
+        let text = String::from_utf8_lossy(&pending);
+        if n != 0 && text.ends_with('\n') && masks.awaits_more(&text) {
+            continue;
+        }
+        let text = masks.apply(&text);
+        if let Some(logger) = logger {
+            for line in text.split_terminator('\n') {
+                logger.log_native(channel, line.to_owned());
+            }
+        }
+        if capture {
+            captured.push_str(&text);
+        }
+        pending.clear();
+    }
 }
 
 async fn drift_roots(
@@ -3272,16 +3241,6 @@ enum LockFilePolicy {
 const LOCK_FILE_POLICY_KEY: &str = "terraform_lock_file";
 const PLAN_EXCERPT_KEY: &str = "forest_pr_plan_excerpt";
 
-/// Whether pull requests show changed resource attributes as OpenTofu renders
-/// them, sensitive values hidden. Unset, a GitHub source destination does.
-/// Once set, only "true" shows them, so a mistyped opt-out stays closed.
-fn publishes_plan_excerpt(destination: &Destination) -> bool {
-    match destination.metadata.get(PLAN_EXCERPT_KEY) {
-        Some(value) => value.trim().eq_ignore_ascii_case("true"),
-        None => proposed::enabled(destination),
-    }
-}
-
 fn lock_file_policy(destination: &Destination) -> anyhow::Result<LockFilePolicy> {
     match destination
         .metadata
@@ -3319,13 +3278,14 @@ async fn init_readonly(
     dir: &std::path::Path,
     env: &RunEnv,
 ) -> anyhow::Result<ReadonlyInit> {
-    let (code, output) = run_command_captured(
+    let (code, output) = run_logged(
         logger,
         destination,
         dir,
         env,
         &["init", "-input=false", "-lockfile=readonly"],
-        true,
+        Capture::Both,
+        false,
     )
     .await?;
     Ok(match code {
@@ -3488,6 +3448,21 @@ struct ProcessGroupGuard {
     pgid: Option<i32>,
 }
 
+impl ProcessGroupGuard {
+    async fn wait_and_close_pipes(
+        &mut self,
+        child: &mut tokio::process::Child,
+    ) -> anyhow::Result<std::process::ExitStatus> {
+        let status = crate::release_drain::wait_interruptible(child)
+            .await
+            .context("terraform failed")?;
+        // A provider can outlive the CLI and hold a pipe open. Close those
+        // writers before waiting for EOF, then drain bytes already written.
+        kill_process_group(self.pgid.take());
+        Ok(status)
+    }
+}
+
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         kill_process_group(self.pgid);
@@ -3575,82 +3550,18 @@ async fn run_command(
     tf_envs: &RunEnv,
     args: &[&str],
 ) -> anyhow::Result<()> {
-    tracing::debug!(path =% path.display(), "running terraform {}", args.join(" "));
-
-    crate::release_drain::ensure_not_interrupted()?;
-
-    let (mut command, inputs) =
-        logged_command(logger, destination, path, tf_envs, args, false).await?;
-    if inputs.is_some() {
-        let code = wait_without_terraform_output(&mut command).await?;
-        anyhow::ensure!(
-            code == 0,
-            "terraform failed: {code} (output withheld for private inputs)"
-        );
-        return Ok(());
-    }
-    let mut proc = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-
-    let quiet = tf_envs.scratch.is_some();
-    if let Some(stdout) = proc.stdout.take() {
-        let logger = logger.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            let mut outputs = OutputValues::default();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if quiet {
-                    continue;
-                }
-                for line in outputs.line(&line) {
-                    tracing::debug!("terraform@1: {}", logger.mask(&line));
-                    logger.log_stdout(&line);
-                }
-            }
-        });
-    }
-    if let Some(stderr) = proc.stderr.take() {
-        let logger = logger.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !quiet {
-                    tracing::debug!("terraform@1: {}", logger.mask(&line));
-                    logger.log_stderr(&line);
-                }
-            }
-        });
-    }
-
-    let exit = crate::release_drain::wait_interruptible(&mut proc)
-        .await
-        .context("terraform failed")?;
-    if !exit.success() {
-        anyhow::bail!("terraform failed: {}", exit.code().unwrap_or(-1));
-    }
-
-    tracing::debug!("terraform command success");
-
+    let (code, _) = run_logged(
+        logger,
+        destination,
+        path,
+        tf_envs,
+        args,
+        Capture::None,
+        false,
+    )
+    .await?;
+    anyhow::ensure!(code == 0, "terraform failed: {code}");
     Ok(())
-}
-
-async fn wait_without_terraform_output(
-    command: &mut tokio::process::Command,
-) -> anyhow::Result<i32> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    Ok(crate::release_drain::wait_interruptible(&mut child)
-        .await?
-        .code()
-        .unwrap_or(-1))
 }
 
 async fn logged_command(
@@ -4026,21 +3937,6 @@ impl DestinationEdge for TerraformV1Destination {
                 sensitive: false,
             },
             forest_models::MetadataFieldSchema {
-                name: PLAN_EXCERPT_KEY.into(),
-                label: "Plan excerpt on pull requests".into(),
-                description: "Pull request comments show the changed resources as OpenTofu \
-                              renders them, with sensitive attributes hidden. On by default \
-                              for a destination with forest_github_source; \"false\" keeps \
-                              counts only, \"true\" turns it on elsewhere. Values in \
-                              attributes not marked sensitive become visible to everyone who \
-                              can read the repository."
-                    .into(),
-                required: false,
-                field_type: "text".into(),
-                default_value: String::new(),
-                sensitive: false,
-            },
-            forest_models::MetadataFieldSchema {
                 name: crate::services::release_policy::MERGE_AUTO_APPROVAL_KEY.into(),
                 label: "Merge plan approval".into(),
                 description: "\"on-merge\" auto-approves a successful plan from a verified GitHub \
@@ -4213,7 +4109,6 @@ impl DestinationEdge for TerraformV1Destination {
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Plan,
         )?;
-        let github = proposed::enabled(destination);
         let _slot = terraform_slot(logger).await?;
         if let Some((annotation_id, preview)) = self.preview_metadata(release).await? {
             return self
@@ -4222,7 +4117,7 @@ impl DestinationEdge for TerraformV1Destination {
                 .map(Some);
         }
         let output = self
-            .plan_and_save(logger, release, destination, github)
+            .plan_and_save(logger, release, destination)
             .await
             .context("terraform plan failed")?;
 
@@ -4938,7 +4833,9 @@ resource "terraform_data" "fixture" {
             let (code, output) =
                 run_command_status(&logger, &destination, root, &env, &args).await?;
             assert_eq!(code, 0);
-            assert_eq!(output, "Terraform output withheld for private inputs.");
+            assert!(output.contains("Plan: 1 to add, 0 to change, 0 to destroy."));
+            assert!(!output.contains("plan-secret-fixture"));
+            assert!(!output.contains("persistent-fixture"));
             let plan_json = show_plan(&destination, root, &env).await?;
             assert!(plan_json.pointer("/variables/payload").is_none());
             assert_eq!(
@@ -6112,7 +6009,7 @@ resource "terraform_data" "probe" {
                 .totals
                 .contains("0 to add, 0 to change, 0 to destroy")
         );
-        assert!(report.resources.is_empty());
+        assert!(report.diff_json.contains("No changes"));
     }
 
     #[tokio::test]
@@ -6347,7 +6244,60 @@ resource "local_file" "x" {{
     }
 
     #[tokio::test]
-    async fn a_plan_names_a_changed_output_without_its_value() {
+    async fn terraform_exit_drains_output_even_when_a_descendant_holds_the_pipe()
+    -> anyhow::Result<()> {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 30 & printf native"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut group = ProcessGroupGuard {
+            pgid: child.id().and_then(|id| i32::try_from(id).ok()),
+        };
+        let mut stdout = child.stdout.take().context("missing output pipe")?;
+        let mut output = String::new();
+        let (status, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::try_join!(group.wait_and_close_pipes(&mut child), async {
+                Ok::<_, anyhow::Error>(stdout.read_to_string(&mut output).await?)
+            },)
+        })
+        .await??;
+        assert!(status.success());
+        assert_eq!(output, "native");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn output_streams_before_exit_without_leaking_a_multiline_match() -> anyhow::Result<()> {
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let (logger, mut events) = DestinationLogger::for_test();
+        let masks = Masks::new([zeroize::Zeroizing::new("one\ntwo".to_owned())]);
+        let (output, ()) = tokio::try_join!(
+            stream_output(reader, Some(&logger), &masks, LogChannel::Stdout, true),
+            async {
+                writer.write_all(b"\nrefresh\n").await?;
+                for expected in ["", "refresh"] {
+                    let event =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+                            .await?
+                            .context("output did not stream")?;
+                    assert_eq!(event, (LogChannel::Stdout, expected.to_owned(), true));
+                }
+                writer.write_all(b"prefix one\n").await?;
+                writer.write_all(b"two suffix\nlast").await?;
+                writer.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            }
+        )?;
+        assert_eq!(output, "\nrefresh\nprefix *** suffix\nlast");
+        let (_, masked, _) = events.recv().await.context("masked line not streamed")?;
+        assert_eq!(masked, "prefix *** suffix");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plan_keeps_native_output_layout_and_masks_a_known_credential() {
         let _exe = TERRAFORM_EXE_LOCK.lock().await;
         require_terraform();
         let state = tempfile::tempdir().unwrap();
@@ -6367,8 +6317,12 @@ output "service_user" {{
 "#,
             state.path().display()
         ));
+        let logger =
+            DestinationLogger::detached().with_masks(Masks::new([zeroize::Zeroizing::new(
+                "plain-output-credential".to_owned(),
+            )]));
         let (outputs, _) = plan_roots(
-            &DestinationLogger::detached(),
+            &logger,
             &destination_with(&[]),
             &RunEnv::default(),
             root.path(),
@@ -6378,10 +6332,8 @@ output "service_user" {{
         .await
         .expect("plan");
         let plan = &outputs[0].1;
-        assert!(
-            plan.contains("Changes to Outputs:\n  + service_user = (value hidden)"),
-            "{plan}"
-        );
+        assert!(plan.contains("Changes to Outputs:\n  + service_user = {"));
+        assert!(plan.contains(r#"access_key = "***""#));
         assert!(!plan.contains("plain-output-credential"), "{plan}");
     }
 

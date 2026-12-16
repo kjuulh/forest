@@ -1197,6 +1197,7 @@
 
                       {#if stage.stage_type === "plan" && planOutputs[`${release.release_intent_id}:${stage.id}`]}
                         {@const planData = planOutputs[`${release.release_intent_id}:${stage.id}`]}
+                        {@const logsHref = `/orgs/${org}/projects/${release.project_name || project}/releases/${release.slug}#logs`}
                         <li class="rt-plan-output">
                           <div class="rt-plan-head">
                             <span>Plan output</span>
@@ -1210,7 +1211,7 @@
                                   <span class="rt-muted">{destOutput.status}</span>
                                 </div>
                                 {#if destOutput.plan_output}
-                                  <PlanView text={destOutput.plan_output} label={`Plan output for ${destOutput.destination_name}`} />
+                                  <PlanView text={destOutput.plan_output} label={`Plan output for ${destOutput.destination_name}`} {logsHref} />
                                 {:else}
                                   <pre>(no output)</pre>
                                 {/if}
@@ -1218,7 +1219,7 @@
                             {/each}
                           {:else}
                             {#if planData.plan_output}
-                              <PlanView text={planData.plan_output} />
+                              <PlanView text={planData.plan_output} {logsHref} />
                             {:else}
                               <pre>(no output)</pre>
                             {/if}

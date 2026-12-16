@@ -454,6 +454,7 @@ impl RunnerService for RunnerServer {
                 channel,
                 line: msg.line,
                 timestamp: msg.timestamp as u128,
+                native: false,
             });
 
             if buffer.len() >= 100 {

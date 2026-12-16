@@ -7,12 +7,11 @@ const BOX = `
   <button type="button" data-plan-backdrop tabindex="-1" aria-label="Exit full screen" hidden></button>
   <div id="plan-box-prod" data-plan-box role="group">
     <div>
-      <label><input type="checkbox" data-plan-refresh-toggle> Show 1 refresh line</label>
       <button type="button" data-copy="plan-prod">Copy</button>
       <button type="button" data-plan-expand aria-controls="plan-box-prod" aria-expanded="false" hidden>Full screen</button>
     </div>
-    <pre id="plan-prod" tabindex="0"><span data-plan-refresh>a: Refreshing state...
-</span>Plan: 1 to add, 0 to change, 0 to destroy.</pre>
+    <pre id="plan-prod" tabindex="0"><code>a: Refreshing state...
+Plan: 1 to add, 0 to change, 0 to destroy.</code></pre>
   </div>
 </details>
 <a href="/elsewhere">elsewhere</a>`;
@@ -111,7 +110,7 @@ describe("the plan's full-screen toggle", () => {
     const { toggle, text, doc, key } = load();
     toggle.click();
     expect(key("Tab").defaultPrevented).toBe(true);
-    expect(doc.activeElement).toBe(doc.querySelector("[data-plan-refresh-toggle]"));
+    expect(doc.activeElement).toBe(doc.querySelector("[data-copy]"));
     expect(key("Tab", { shiftKey: true }).defaultPrevented).toBe(true);
     expect(doc.activeElement).toBe(text);
   });

@@ -123,7 +123,7 @@ fn behaviour() -> MockPlatformBehavior {
             destinations: vec![deployed, queued],
         })),
         get_plan_output_result: Some(Ok(PlanOutput {
-            plan_output: "ledger.old: Refreshing state... [id=1]\n+ ledger_table <new>\nPlan: 1 to add, 0 to change, 1 to destroy.\n".into(),
+            plan_output: "Plan: 1 to add, 0 to change, 1 to destroy; 0 to forget, 1 to replace.\n\nledger.old: Refreshing state... [id=1]\n+ ledger_table <new>\nPlan: 1 to add, 0 to change, 1 to destroy.\n".into(),
             status: "SUCCEEDED".into(),
             outputs: vec![],
         })),
@@ -356,7 +356,7 @@ async fn a_plan_awaiting_approval_posts_to_the_plan_stage_api_and_returns_here()
         r#"/plan-stages/plan-prod/reject" class="inline" data-confirm="Reject this plan?""#
     ));
     assert!(html.contains("Awaiting plan approval"));
-    assert!(html.contains(r#"<details data-plan-output class="px-4 pb-3" open>"#));
+    assert!(html.contains("<details data-plan-output open>"));
     assert!(html.contains(r#"id="plan-plan-prod""#));
     assert!(
         html.contains("+ ledger_table &lt;new&gt;"),
@@ -365,21 +365,16 @@ async fn a_plan_awaiting_approval_posts_to_the_plan_stage_api_and_returns_here()
 }
 
 #[tokio::test]
-async fn a_plan_shows_its_summary_and_hides_refresh_lines_behind_a_toggle() {
+async fn a_plan_shows_one_highlight_above_literal_output() {
     let html = page(behaviour()).await;
-    let summary = html
-        .split("<div data-plan-summary")
-        .nth(1)
-        .expect("the plan's summary line is shown");
-    assert!(summary.contains(
-        r#"<span data-plan-action="add" class="text-green-700 font-semibold">1 to add</span>"#
-    ));
-    assert!(summary.contains(
-        r#"<span data-plan-action="destroy" class="text-red-700 font-semibold">1 to destroy</span>"#
-    ));
-    assert!(html.contains("Show 1 refresh line"));
-    assert!(html.contains(
-        "<span data-plan-refresh>ledger.old: Refreshing state... [id=1]\n</span>+ ledger_table &lt;new&gt;\nPlan: 1 to add"
+    let (before, output) = html.split_once("<details data-plan-output").unwrap();
+    assert!(
+        before
+            .contains(">Plan: 1 to add, 0 to change, 1 to destroy; 0 to forget, 1 to replace.</p>")
+    );
+    assert_eq!(html.matches("data-plan-summary").count(), 1);
+    assert!(output.contains(
+        "<code>ledger.old: Refreshing state... [id=1]\n+ ledger_table &lt;new&gt;\nPlan: 1 to add, 0 to change, 1 to destroy.\n</code>"
     ));
     assert!(
         regex::Regex::new(
@@ -392,17 +387,38 @@ async fn a_plan_shows_its_summary_and_hides_refresh_lines_behind_a_toggle() {
 }
 
 #[tokio::test]
-async fn an_errored_plan_shows_no_summary() {
+async fn a_long_proposed_plan_folds_the_output_and_links_to_logs() {
+    let mut behavior = behaviour();
+    behavior.get_artifact_by_slug_result = Some(Ok(Artifact {
+        proposed: true,
+        ..artifact()
+    }));
+    let summary = "Plan: 0 to add, 0 to change, 1 to destroy; 0 to forget, 0 to replace.";
+    let body = "ledger.old: Refreshing state... [id=1]\n".repeat(41);
+    behavior.get_plan_output_result = Some(Ok(PlanOutput {
+        plan_output: format!("{summary}\n\n{body}"),
+        status: "SUCCEEDED".into(),
+        outputs: vec![],
+    }));
+    let html = page(behavior).await;
+    let (before, output) = html.split_once("<details data-plan-output>").unwrap();
+    assert!(before.contains(summary));
+    assert!(before.contains("href=\"#logs\""));
+    assert!(output.contains(&format!("<code>{body}</code>")));
+    assert!(html.contains(r#"id="logs""#));
+}
+
+#[tokio::test]
+async fn an_errored_plan_is_literal_and_shows_no_summary() {
     let mut behavior = behaviour();
     behavior.get_plan_output_result = Some(Ok(PlanOutput {
-        plan_output: "Error: Invalid reference\n\n  on main.tf line 3:\n".into(),
+        plan_output: "\nError: Invalid reference\n\n  on main.tf line 3:\n".into(),
         status: "FAILED".into(),
         outputs: vec![],
     }));
     let html = page(behavior).await;
-    assert!(html.contains("Error: Invalid reference"));
+    assert!(html.contains("<code>\nError: Invalid reference\n\n  on main.tf line 3:\n</code>"));
     assert!(!html.contains("data-plan-summary"));
-    assert!(!html.contains("refresh line"));
 }
 
 #[tokio::test]
@@ -855,7 +871,9 @@ async fn decide_plan(action: &str, redirect_to: Option<&str>) -> axum::response:
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/api/orgs/testorg/projects/my-api/plan-stages/plan-prod/{action}"))
+                .uri(format!(
+                    "/api/orgs/testorg/projects/my-api/plan-stages/plan-prod/{action}"
+                ))
                 .header("cookie", &cookie)
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(body))
@@ -878,7 +896,11 @@ async fn a_plan_decision_never_redirects_off_site() {
             "/\n/evil.example",
         ] {
             let response = decide_plan(action, Some(target)).await;
-            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{action} {target}");
+            assert_eq!(
+                response.status(),
+                StatusCode::SEE_OTHER,
+                "{action} {target}"
+            );
             assert_eq!(
                 response.headers()["location"],
                 "/orgs/testorg/projects/my-api/releases",

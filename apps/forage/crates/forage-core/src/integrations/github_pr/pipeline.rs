@@ -1,5 +1,4 @@
-//! Immutable, public snapshots for GitHub's image proxy. Only the enrolled
-//! destination, stage indicators and counts cross the image boundary.
+//! Immutable, public stage snapshots for GitHub's image proxy.
 
 mod svg;
 
@@ -33,9 +32,6 @@ struct Row<'a> {
     destination: &'a str,
     plan: Node,
     rollout: Option<[Node; 2]>,
-    counts: Option<[usize; 5]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    forgotten: Option<usize>,
 }
 
 impl ForestOrigin {
@@ -129,26 +125,15 @@ impl ForestOrigin {
             }
             Rollout::Released { .. } | Rollout::ClosedUnmerged => return None,
         };
-        let (counts, forgotten) = match plans {
-            [] => (None, None),
-            [p] if p.scope.destination.0 == destination => match p.plan {
-                PlanView::Ready(summary) => {
-                    let c = summary.counts();
-                    (
-                        Some([c.added, c.changed, c.destroyed, c.replaced, c.imported]),
-                        (c.forgotten > 0).then_some(c.forgotten),
-                    )
-                }
-                _ => (None, None),
-            },
+        match plans {
+            [] => {}
+            [plan] if plan.scope.destination.0 == destination => {}
             _ => return None,
-        };
+        }
         let row = Row {
             destination,
             plan,
             rollout: deploy,
-            counts,
-            forgotten,
         };
         // Opaque version changes even for visually similar phases (e.g.
         // deploying → finalizing). Do not put run IDs or revisions in URLs.

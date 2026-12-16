@@ -441,12 +441,6 @@ mod terraform {
         Ok(())
     }
 
-    pub(crate) fn private_inputs_active() -> bool {
-        PHASE_ENV
-            .try_with(|env| env.inputs.is_some())
-            .unwrap_or_default()
-    }
-
     pub(crate) fn set_phase_env(command: &mut tokio::process::Command) {
         let _ = PHASE_ENV.try_with(|phase| {
             command.envs(phase.env.iter().map(|(key, value)| (key, value.as_str())));
@@ -548,14 +542,24 @@ mod terraform {
         fn collect(value: &serde_json::Value, out: &mut Vec<Zeroizing<String>>) {
             match value {
                 serde_json::Value::String(text) => out.push(Zeroizing::new(text.clone())),
-                serde_json::Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
-                serde_json::Value::Object(map) => map.values().for_each(|v| collect(v, out)),
-                _ => {}
+                serde_json::Value::Array(items) => {
+                    out.push(Zeroizing::new(value.to_string()));
+                    items.iter().for_each(|v| collect(v, out));
+                }
+                serde_json::Value::Object(map) => {
+                    out.push(Zeroizing::new(value.to_string()));
+                    map.values().for_each(|v| collect(v, out));
+                }
+                serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+                    out.push(Zeroizing::new(value.to_string()));
+                }
+                serde_json::Value::Null => {}
             }
         }
         let mut out = Vec::new();
-        if let Ok(value) = serde_json::from_str(json) {
-            collect(&value, &mut out);
+        if let Ok(values) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
+        {
+            values.values().for_each(|v| collect(v, &mut out));
         }
         out
     }
@@ -730,6 +734,11 @@ mod terraform {
             env.iter()
                 .map(|(_, value)| value.clone())
                 .chain(module_token.clone())
+                .chain(
+                    module_token
+                        .as_ref()
+                        .map(|token| Zeroizing::new(github_modules::git_basic_auth(token))),
+                )
                 .chain(inputs.iter().flat_map(|inputs| input_values(&inputs.json))),
         );
         env.extend(
@@ -755,11 +764,21 @@ mod terraform {
         const KIND: (&str, &str, usize) = ("forest", "terraform", 1);
 
         #[test]
-        fn every_private_input_string_becomes_a_mask() {
+        fn private_input_collections_and_their_leaves_become_masks() {
             let values = input_values(r#"{"a":"one","b":{"c":["two",3,true]},"d":null}"#);
             let mut values: Vec<&str> = values.iter().map(|v| v.as_str()).collect();
             values.sort_unstable();
-            assert_eq!(values, ["one", "two"]);
+            assert_eq!(
+                values,
+                [
+                    "3",
+                    r#"["two",3,true]"#,
+                    "one",
+                    "true",
+                    "two",
+                    r#"{"c":["two",3,true]}"#
+                ]
+            );
         }
 
         #[test]
@@ -1087,8 +1106,8 @@ mod terraform {
 
 pub(crate) use terraform::{
     GITHUB_MODULES, PrivateInputFile, TerraformPhase, has_phase_credentials, phase_metadata_key,
-    private_inputs_active, require_phase, resolve_for_phase, set_module_fetch_env, set_phase_env,
-    stage_phase_inputs, validate_phase_metadata,
+    require_phase, resolve_for_phase, set_module_fetch_env, set_phase_env, stage_phase_inputs,
+    validate_phase_metadata,
 };
 
 const MASK: &str = "***";
@@ -1099,23 +1118,47 @@ pub struct Masks(Arc<Vec<Zeroizing<String>>>);
 
 impl Masks {
     pub fn new(values: impl IntoIterator<Item = Zeroizing<String>>) -> Self {
-        let mut masks: Vec<Zeroizing<String>> = Vec::new();
+        let mut masks = Vec::new();
         for value in values {
             if value.is_empty() {
                 continue;
             }
-            if value.contains('\n') {
-                for line in value.lines().map(str::trim) {
-                    if line.len() >= MIN_MASKED_LINE {
-                        masks.push(Zeroizing::new(line.to_string()));
-                    }
-                }
+            for line in value
+                .lines()
+                .map(str::trim)
+                .filter(|line| value.contains('\n') && line.len() >= MIN_MASKED_LINE)
+            {
+                mask_spellings(Zeroizing::new(line.to_owned()), &mut masks);
             }
-            masks.push(value);
+            mask_spellings(value, &mut masks);
         }
-        masks.sort_by_key(|m| std::cmp::Reverse(m.len()));
+        masks.sort_unstable_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
         masks.dedup_by(|a, b| a.as_str() == b.as_str());
         Self(Arc::new(masks))
+    }
+
+    pub(crate) fn extended(&self, values: impl IntoIterator<Item = Zeroizing<String>>) -> Self {
+        let extra = Self::new(values);
+        if extra.is_empty() {
+            return self.clone();
+        }
+        Self(Arc::new(
+            self.0.iter().chain(extra.0.iter()).cloned().collect(),
+        ))
+    }
+
+    // Only newline-spanning literals can be incomplete after a whole line.
+    pub(crate) fn awaits_more(&self, text: &str) -> bool {
+        self.0.iter().any(|mask| {
+            mask.match_indices('\n').any(|(i, _)| {
+                let end = i + 1;
+                end < mask.len() && text.ends_with(&mask[..end])
+            })
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1123,14 +1166,84 @@ impl Masks {
     }
 
     pub fn apply(&self, text: &str) -> String {
-        let mut out = text.to_string();
+        // Find matches in the original, not in text altered by another mask.
+        // Overlapping matches hide their union without exposing either suffix.
+        let mut ranges = Vec::new();
         for mask in self.0.iter() {
-            if out.contains(mask.as_str()) {
-                out = out.replace(mask.as_str(), MASK);
+            let mut start = 0;
+            while let Some(i) = text[start..].find(mask.as_str()) {
+                start += i;
+                ranges.push((start, start + mask.len()));
+                start += text[start..].chars().next().unwrap().len_utf8();
             }
         }
+        if ranges.is_empty() {
+            return text.to_owned();
+        }
+        ranges.sort_unstable();
+        let mut out = String::new();
+        let mut consumed = 0;
+        for (start, end) in ranges {
+            if start >= consumed {
+                out.push_str(&text[consumed..start]);
+                out.push_str(MASK);
+            }
+            consumed = consumed.max(end);
+        }
+        out.push_str(&text[consumed..]);
         out
     }
+}
+
+fn mask_spellings(value: Zeroizing<String>, out: &mut Vec<Zeroizing<String>>) {
+    use base64::{Engine as _, engine::general_purpose};
+    use std::fmt::Write as _;
+
+    for engine in [
+        general_purpose::STANDARD,
+        general_purpose::STANDARD_NO_PAD,
+        general_purpose::URL_SAFE,
+        general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        out.push(Zeroizing::new(engine.encode(value.as_bytes())));
+    }
+    let mut json =
+        Zeroizing::new(serde_json::to_string(value.as_str()).expect("string serializes"));
+    json.pop();
+    json.remove(0);
+    // OpenTofu quotes literal interpolation and directive introducers in HCL.
+    if json.contains("${") || json.contains("%{") {
+        let template = Zeroizing::new(json.replace("${", "$${"));
+        out.push(Zeroizing::new(template.replace("%{", "%%{")));
+    }
+    out.push(json);
+
+    for form in [false, true] {
+        let mut upper = Zeroizing::new(String::new());
+        let mut lower = Zeroizing::new(String::new());
+        for b in value.bytes() {
+            match b {
+                b' ' if form => {
+                    upper.push('+');
+                    lower.push('+');
+                }
+                b if b.is_ascii_alphanumeric()
+                    || b"-._".contains(&b)
+                    || b == if form { b'*' } else { b'~' } =>
+                {
+                    upper.push(char::from(b));
+                    lower.push(char::from(b));
+                }
+                b => {
+                    write!(*upper, "%{b:02X}").unwrap();
+                    write!(*lower, "%{b:02x}").unwrap();
+                }
+            }
+        }
+        out.push(upper);
+        out.push(lower);
+    }
+    out.push(value);
 }
 
 #[derive(Default)]
@@ -1253,7 +1366,16 @@ pub async fn resolve_destination(
     }
     refs.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut values = Vec::with_capacity(refs.len());
+    let mut values: Vec<_> = destination
+        .metadata
+        .iter()
+        .filter(|(key, value)| {
+            (destination.sensitive_keys.contains(key)
+                || forest_models::sensitive_key::looks_sensitive(key))
+                && !SecretReference::is_reference(value)
+        })
+        .map(|(_, value)| Zeroizing::new(value.clone()))
+        .collect();
     let mut keys = Vec::with_capacity(refs.len());
     let mut used = Vec::with_capacity(refs.len());
     for (key, reference) in refs {
@@ -1333,6 +1455,36 @@ mod tests {
             "token=*** and again ***"
         );
         assert_eq!(m.apply("nothing here"), "nothing here");
+    }
+
+    #[test]
+    fn masks_literal_base64_json_and_url_spellings() {
+        let m = masks(&["secret /+\"?"]);
+        for spelling in [
+            "secret /+\"?",
+            "c2VjcmV0IC8rIj8=",
+            "c2VjcmV0IC8rIj8",
+            r#"secret /+\"?"#,
+            "secret%20%2F%2B%22%3F",
+            "secret+%2f%2b%22%3f",
+        ] {
+            assert_eq!(m.apply(&format!("<{spelling}>")), "<***>");
+        }
+        let m = masks(&["abc", "bcd"]);
+        assert_eq!(m.apply("abcd"), "***");
+        let basic = forest_infrastructure::ports::terraform::github_modules::git_basic_auth(
+            "synthetic-token",
+        );
+        let m = masks(&[&basic]);
+        assert_eq!(
+            m.apply(&format!("Authorization: Basic {basic}")),
+            "Authorization: Basic ***"
+        );
+        let m = masks(&["token-${value}-%{value}-\""]);
+        assert_eq!(
+            m.apply(r#"value = "token-$${value}-%%{value}-\"""#),
+            r#"value = "***""#
+        );
     }
 
     #[test]

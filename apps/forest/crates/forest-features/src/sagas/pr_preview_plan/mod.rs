@@ -1,4 +1,4 @@
-//! The opaque counts contract stays independent of the pilot's display excerpt.
+//! Counts from the saved plan and display from masked OpenTofu stdout.
 
 use std::collections::BTreeMap;
 
@@ -10,7 +10,6 @@ pub const FAILURE_UNSUPPORTED_SUMMARY: &str = "unsupported_summary";
 pub struct PreviewReport {
     pub summary_json: String,
     pub diff_json: String,
-    pub resources: String,
     pub totals: String,
 }
 
@@ -23,25 +22,12 @@ impl PreviewReport {
     ) -> Result<Self, &'static str> {
         let summary = summarize_plan(plan, address_key, &BTreeMap::new())
             .map_err(|_| FAILURE_UNSUPPORTED_SUMMARY)?;
-        let mut resources = String::new();
-        let diff = PreviewDiff::from_masked_plan(masked_display, plan, |block| {
-            resources.push_str(block);
-        });
-        let counts = summary.counts();
+        let diff = PreviewDiff::from_masked_plan(masked_display);
         Ok(Self {
-            totals: format!(
-                "Proposed plan: {} to add, {} to change, {} to destroy. Replacements: {}. Imports: {}. Forget (no destruction): {}.",
-                counts.added,
-                counts.changed,
-                counts.destroyed,
-                counts.replaced,
-                counts.imported,
-                counts.forgotten,
-            ),
+            totals: summary.counts().to_string(),
             summary_json: serde_json::to_string(&summary)
                 .map_err(|_| FAILURE_UNSUPPORTED_SUMMARY)?,
             diff_json: serde_json::to_string(&diff).map_err(|_| FAILURE_UNSUPPORTED_SUMMARY)?,
-            resources,
         })
     }
 }
@@ -64,12 +50,10 @@ mod tests {
         let report = PreviewReport::from_plan(&plan, &[42; 32], display).unwrap();
         assert_eq!(
             report.totals,
-            "Proposed plan: 0 to add, 1 to change, 0 to destroy. Replacements: 0. Imports: 1. Forget (no destruction): 0."
+            "Plan: 0 to add, 1 to change, 0 to destroy; 0 to forget, 0 to replace."
         );
         let excerpt = PreviewDiff::read(&report.diff_json).unwrap();
-        assert!(excerpt.text().contains(&report.resources));
-        assert!(excerpt.text().contains("  # example.name\n"));
-        assert!(excerpt.text().contains("label = \"old\" -> \"new\""));
+        assert_eq!(excerpt.text(), display);
         assert!(!report.diff_json.contains("SECRET"));
         assert!(!report.summary_json.contains("SECRET"));
         let summary =

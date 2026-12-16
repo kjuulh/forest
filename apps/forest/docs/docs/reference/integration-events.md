@@ -9,12 +9,12 @@ Forage publishes a release on its pull request for every project of an organisat
 | Release | Published on | Shows |
 |---|---|---|
 | Any release with a recorded commit and `--repo-url` on GitHub, including `forest release annotate` from CI | The one pull request GitHub merged as exactly that commit | One row per pipeline stage (or per destination when there is no pipeline) with its state, and a link to the release |
-| Protected-branch release of a destination with `forest_github_source` | The same pull request | The actual pipeline stages and approval state, with counts and a plan image for the saved plan |
-| Proposed release of such a destination | The pull request Forest admitted it for, while that head is open and it is the newest proposal | Plan counts and the pipeline image |
+| Protected-branch release of a destination with `forest_github_source` | The same pull request | Pipeline stages, approval state and the saved OpenTofu plan text |
+| Proposed release of such a destination | The pull request Forest admitted it for, while that head is open and it is the newest proposal | Masked OpenTofu plan text with one summary |
 
 The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment shows counts and stage states by default, never diagnostics. A commit GitHub attributes to several pull requests and a direct push stay unlinked. Each project has its own check and comment on the pull request. The check stays open while any stage is running or waiting, then completes with the release's final outcome; a later re-release of the same artifact does not reopen it.
 
-Unless the destination sets [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests) to `false`, the comment shows changed resources as OpenTofu rendered them, without the output section or provider diagnostics. Counts cover the full plan even if the excerpt is truncated. A destructive replacement counts as both an add and a destroy. After v0.3.25, the excerpt includes full resource addresses subject to masking, and `forget` means removal from state without destroying the resource. Forgetting the old instance and creating a new one counts as a forget and an add, not a destroy. The check and comment link to the run in Forest. A proposed release cannot be approved or applied; a protected-branch release has its own plan and never substitutes the preview for a missing release plan.
+The comment shows [masked OpenTofu plan text](configuration-files.md#plan-excerpt-on-pull-requests). Long plans fold with a link to the full Forest log. Counts cover the entire plan: a destructive replacement counts as both an add and a destroy, and a forget removes the object from state without destroying it. Forgetting and creating counts as a forget and an add, not a destroy. A proposed release cannot be approved or applied; a protected-branch release has its own plan and never substitutes the preview for a missing release plan.
 
 ## GitHub checks and deployments on the released commit
 

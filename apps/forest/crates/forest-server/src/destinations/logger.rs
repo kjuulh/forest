@@ -10,13 +10,14 @@ use crate::services::{
 
 #[derive(Clone)]
 pub struct DestinationLogger {
-    input: UnboundedSender<(LogChannel, String)>,
+    input: UnboundedSender<(LogChannel, String, bool)>,
     masks: Masks,
 }
 
 impl DestinationLogger {
     pub fn new(release: ReleaseItem, registry: ReleaseLogsRegistry) -> Self {
-        let (input, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let (input, mut output) =
+            tokio::sync::mpsc::unbounded_channel::<(LogChannel, String, bool)>();
 
         let _release = release.clone();
         let _handle = tokio::spawn(async move {
@@ -38,7 +39,7 @@ impl DestinationLogger {
             );
 
             loop {
-                let msg: Option<(LogChannel, String)> = tokio::select! {
+                let msg = tokio::select! {
                     _ = interval.tick() => {
                         if current_size != 0 {
                             if let Err(e) = registry.insert_log_block(
@@ -69,7 +70,7 @@ impl DestinationLogger {
                 };
 
                 match msg {
-                    Some((channel, line)) => {
+                    Some((channel, line, native)) => {
                         current_size += channel.size() + line.len();
 
                         if current_size > max_size {
@@ -94,6 +95,7 @@ impl DestinationLogger {
                         buffer.push(LogLine {
                             channel,
                             line,
+                            native,
                             timestamp: std::time::SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .expect("to be able to get system time")
@@ -128,12 +130,28 @@ impl DestinationLogger {
     }
 
     pub fn detached() -> Self {
-        let (input, mut output) = tokio::sync::mpsc::unbounded_channel::<(LogChannel, String)>();
+        let (input, mut output) =
+            tokio::sync::mpsc::unbounded_channel::<(LogChannel, String, bool)>();
         tokio::spawn(async move { while output.recv().await.is_some() {} });
         Self {
             input,
             masks: Masks::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<(LogChannel, String, bool)>,
+    ) {
+        let (input, output) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                input,
+                masks: Masks::default(),
+            },
+            output,
+        )
     }
 
     pub fn with_masks(mut self, masks: Masks) -> Self {
@@ -145,6 +163,20 @@ impl DestinationLogger {
         self.masks.apply(text)
     }
 
+    pub(crate) fn masks(&self) -> &Masks {
+        &self.masks
+    }
+
+    pub(crate) fn log_native(&self, channel: LogChannel, line: String) {
+        self.send(channel, line, true);
+    }
+
+    fn send(&self, channel: LogChannel, line: String, native: bool) {
+        if self.input.send((channel, line, native)).is_err() {
+            tracing::warn!("failed to send log line");
+        }
+    }
+
     pub fn log_stdout(&self, line: &str) {
         self.log(LogChannel::Stdout, line);
     }
@@ -154,8 +186,6 @@ impl DestinationLogger {
     }
 
     fn log(&self, channel: LogChannel, line: &str) {
-        if let Err(e) = self.input.send((channel, self.masks.apply(line))) {
-            tracing::warn!("failed to send log line: {:?}", e);
-        }
+        self.send(channel, self.masks.apply(line), false);
     }
 }

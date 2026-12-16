@@ -4,13 +4,15 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { byKey } from "./lib/fixtures.js";
 
-const PLAN =
+const SUMMARY = "Plan: 0 to add, 1 to change, 1 to destroy; 0 to forget, 1 to replace.";
+const NATIVE_PLAN =
   "aws_s3_bucket.logs: Refreshing state... [id=logs]\n" +
   "data.aws_iam_policy.read: Reading...\n" +
   "data.aws_iam_policy.read: Read complete after 0s [id=arn]\n" +
   "\n  # aws_s3_bucket.old will be destroyed\n" +
   '  - resource "aws_s3_bucket" "old" {}\n' +
   "\nPlan: 0 to add, 1 to change, 1 to destroy.\n";
+const PLAN = `${SUMMARY}\n\n${NATIVE_PLAN}`;
 
 beforeAll(() => {
   globalThis.EventSource = class {
@@ -57,37 +59,40 @@ const key = (k) => {
 };
 
 describe("the timeline's plan view", () => {
-  it("pins the plan's summary above it, one colour per action", async () => {
+  it("highlights one summary above short plans without rewriting the native output", async () => {
     const out = await openPlan(PLAN);
-    const counts = [...out.querySelectorAll("[data-plan-summary] [data-plan-action]")];
-    expect(counts.map((c) => [c.textContent, c.dataset.tone])).toEqual([
-      ["0 to add", "none"],
-      ["1 to change", "change"],
-      ["1 to destroy", "destroy"],
-    ]);
+    const summaries = out.querySelectorAll("[data-plan-summary]");
+    expect([...summaries].map((s) => s.textContent)).toEqual([SUMMARY]);
+    expect(out.querySelector("[data-plan-output]").open).toBe(true);
+    expect(out.querySelector("pre").textContent).toBe(NATIVE_PLAN);
+  });
+
+  it("folds long output but shows the summary and a link to the release logs", async () => {
+    const body = "data.example: Reading...\n".repeat(41);
+    const out = await openPlan(`${SUMMARY}\n\n${body}`);
+    const details = out.querySelector("[data-plan-output]");
+    expect(details.open).toBe(false);
+    expect(details.contains(out.querySelector("[data-plan-summary]"))).toBe(false);
+    expect(out.querySelector("a").getAttribute("href")).toBe(
+      "/orgs/acme/projects/awaiting-plan/releases/awaiting-plan#logs",
+    );
+    expect(details.contains(out.querySelector("a"))).toBe(false);
+    expect(details.querySelector("pre").textContent).toBe(body);
   });
 
   it("shows nothing extra when the plan has no summary", async () => {
-    const out = await openPlan("Error: Invalid reference\n");
+    const text = "\nError: Invalid reference\n\n  on main.tf line 3:\n";
+    const out = await openPlan(text);
     expect(out.querySelector("[data-plan-summary]")).toBeNull();
-    expect(out.querySelector("pre").textContent).toBe("Error: Invalid reference\n");
+    expect(out.querySelector("pre").textContent).toBe(text);
   });
 
-  it("hides refresh lines until asked, and copies the whole plan", async () => {
+  it("copies native text with the refresh lines and without the display highlight", async () => {
     const out = await openPlan(PLAN);
-    const pre = out.querySelector("pre");
-    expect(pre.textContent).not.toContain("Refreshing state");
-    expect(pre.textContent.startsWith("  # aws_s3_bucket.old will be destroyed")).toBe(true);
-    const toggle = out.querySelector("[data-plan-refresh-toggle]");
-    expect(toggle.parentElement.textContent.trim()).toBe("Show 3 refresh lines");
-    toggle.click();
-    await vi.waitFor(() => expect(pre.textContent).toBe(PLAN));
-
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    toggle.click();
     [...out.querySelectorAll("button")].find((b) => b.textContent === "Copy").click();
-    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(PLAN));
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(NATIVE_PLAN));
   });
 
   it("goes full screen and closes on Esc, returning focus to the toggle", async () => {

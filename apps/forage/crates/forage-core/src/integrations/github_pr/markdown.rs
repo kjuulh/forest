@@ -422,11 +422,10 @@ fn debug(
         progress::released_details(out, stages)?;
     }
     if let Some(route) = route {
-        routes::comparison(out, target, route)?;
+        routes::comparison(out, target, route)
     } else {
-        writeln!(out, "Head: {}", Label(target.head_sha()))?;
+        writeln!(out, "Head: {}", Label(target.head_sha()))
     }
-    plans::details(out, rollout)
 }
 
 fn project_scope(

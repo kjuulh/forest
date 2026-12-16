@@ -319,10 +319,6 @@ svg {
   font-weight: 600;
 }
 
-[data-plan-box]:not(:has([data-plan-refresh-toggle]:checked)) [data-plan-refresh] {
-  display: none;
-}
-
 [data-plan-backdrop] {
   position: fixed;
   inset: 0;

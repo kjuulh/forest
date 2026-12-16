@@ -390,6 +390,7 @@ async fn log_once(db: &PgPool, release: &ReleaseState, line: String) -> anyhow::
     let entry = LogLine {
         channel: LogChannel::Stdout,
         line: line.clone(),
+        native: false,
         timestamp: std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())

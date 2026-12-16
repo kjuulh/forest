@@ -180,9 +180,9 @@ The embedded worker is not a sandbox: a process runs with the worker's OS
 identity and network access. The phase split controls the credentials Forest
 passes to it, not host isolation.
 
-Only opaque plan results are published. Raw plans, state and command output
-are not attached to the release. After v0.3.25, a step that fails attaches
-OpenTofu's error diagnostics in [redacted form](release-intent-reads.md#proposed-releases-in-forage).
+Only counts and masked OpenTofu text are published. Binary plans and state are
+not attached to the proposed release. A step that fails puts its diagnostics in
+the Forest log, not in the pull request comment.
 A result is refused if Forest observes a
 new state version before publishing it. A protected-branch push gets a new
 release and uses the ordinary saved-plan workflow, with the selected engine
@@ -190,20 +190,16 @@ and provider lock. It cannot apply the proposed plan.
 
 ### Plan excerpt on pull requests
 
-After v0.3.25, a `forest/terraform@1` destination with `forest_github_source`
-keeps the changed resources of a single-root plan as OpenTofu renders them, for
-both proposed and ordinary releases, and Forage shows them on the pull request
-under **OpenTofu plan**. Set the metadata key `forest_pr_plan_excerpt` to
-`false` to show counts only, or to `true` to turn the excerpt on for a
-destination without a GitHub source. Any value other than `true` counts as
-`false`. OpenTofu hides attributes marked sensitive; anything else in a changed
-attribute becomes visible to everyone who can read the repository. After
-v0.3.25 the excerpt also includes full resource addresses, which can contain
-instance keys. Opt out for roots whose addresses or attributes are not safe
-to show there. Values Forest resolved for the run are masked as in the release
-log. An ordinary release that uses private
-inputs withholds its raw plan output, so it keeps counts only. The key is a
-runner setting and is not passed to Terraform.
+Forage shows OpenTofu's own plan text for proposed and saved Terraform plans,
+with a summary above it. Long plans fold or link to the full Forest log. The
+old `forest_pr_plan_excerpt` setting no longer controls visibility.
+
+Forest masks exact matches for injected secrets, including private inputs
+and provider credentials, plus common base64, JSON-escaped and URL-encoded
+forms, before it stores or streams the text. OpenTofu still hides values
+marked sensitive. Forest cannot mask secrets it did not inject or arbitrary
+transformations of a secret. Resource addresses, unmarked values and other
+output can be visible to anyone who can read the repository.
 
 ### GitHub App source for Terraform
 

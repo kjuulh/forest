@@ -236,7 +236,7 @@ fn public_terminal_notices_cancel_checks_without_disclosing_rollout_metadata() {
 }
 
 #[test]
-fn public_plan_counts_keep_imports_and_replacement_legs_without_exposing_values() {
+fn plan_without_native_text_shows_counts_without_exposing_json_values_or_identities() {
     let summary = summarize_plan(&json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
         {"address":"resource.secret_instance[\"ADDRESS_SECRET\"]", "mode":"managed", "change":{"actions":["no-op"],"importing":{"id":"IMPORT_SECRET"}}},
         {"address":"resource.update", "mode":"managed", "change":{"actions":["update"],"before":{"value":"BEFORE_SECRET"},"after":{"value":"AFTER_SECRET"}}},
@@ -264,15 +264,13 @@ fn public_plan_counts_keep_imports_and_replacement_legs_without_exposing_values(
         Some("https://forest.example:8443/orgs/example/projects/infra/releases/preview-run")
     );
     for output in [rendered.comment_body(), rendered.check_summary()] {
-        let (summary, debug) = output.split_once("<summary>Debug</summary>").unwrap();
-        assert!(summary.contains("1 add · 1 change · **1 destroy** · **1 replace**"));
-        assert!(summary.contains("included in add/destroy") && summary.contains("1 import"));
-        assert!(summary.contains("Diff unavailable"));
         assert!(
-            debug.contains("+ IMPORT") && debug.contains("! UPDATE") && debug.contains("- REPLACE")
+            output.contains(
+                "**Plan: 1 to add, 1 to change, 1 to destroy; 0 to forget, 1 to replace.**"
+            )
         );
-        assert_eq!(output.matches("resource#").count(), 3);
-        assert!(!output.contains("SECRET"));
+        assert!(output.contains("Diff unavailable"));
+        assert!(!output.contains("resource#") && !output.contains("SECRET"));
     }
 }
 
@@ -803,7 +801,7 @@ fn preview_image_is_plan_only_and_cannot_be_retargeted_or_edited() {
 }
 
 #[test]
-fn forget_preview_shows_non_destructive_counts_and_full_addresses() {
+fn short_plan_is_inline_with_literal_native_text_and_one_highlight() {
     let address = r#"module.shared["<team>"].terraform_data.detached[1]"#;
     let json = json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
         {"address":address, "type":"terraform_data", "name":"detached", "change":{"actions":["forget"]}},
@@ -813,8 +811,7 @@ fn forget_preview_shows_non_destructive_counts_and_full_addresses() {
         "OpenTofu will perform the following actions:\n\n  # {address} will be removed from the OpenTofu state but will not be destroyed\n  . resource \"terraform_data\" \"detached\" {{}}\n\n  # terraform_data.recreated will be replaced, as requested - older instance will not be destroyed (lifecycle.destroy = false)\n  ./+ resource \"terraform_data\" \"recreated\" {{}}\n\nPlan: 1 to add, 0 to change, 0 to destroy, 2 to forget.\n"
     );
     let summary = summarize_plan(&json, &[42; 32], &BTreeMap::new()).unwrap();
-    let diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&display, &json, |_| {});
-    assert!(!diff.incomplete());
+    let diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&display);
     let plans = [PreviewPlan {
         scope: scope(),
         release: id("forget-run"),
@@ -839,12 +836,16 @@ fn forget_preview_shows_non_destructive_counts_and_full_addresses() {
     )
     .unwrap();
     for body in [view.comment_body(), view.check_summary()] {
-        assert!(body.contains(
-            "1 add · 0 change · 0 destroy · 0 replace · 0 import · 2 forget (no destruction)"
-        ));
-        assert!(body.contains(r#"module.shared["&lt;team&gt;"].terraform_data.detached[1] will be removed from OpenTofu state without being destroyed"#));
-        assert!(body.contains("terraform_data.recreated will be forgotten and recreated without destroying the old instance"));
-        assert!(body.contains("FORGET + CREATE resource#"));
+        let summary = "**Plan: 1 to add, 0 to change, 0 to destroy; 2 to forget, 0 to replace.**";
+        let inline = format!(
+            "<pre><code>{}</code></pre>",
+            display.replace("<team>", "&lt;team&gt;")
+        );
+        let (_, after_summary) = body.split_once(summary).unwrap();
+        assert!(!after_summary.contains(summary));
+        assert!(after_summary.contains(&inline));
+        assert!(!body.contains("resource#") && !body.contains("#logs"));
+        assert_eq!(body.matches("<details>").count(), 1);
     }
     let image = view
         .comment_body()
@@ -855,32 +856,40 @@ fn forget_preview_shows_non_destructive_counts_and_full_addresses() {
         .unwrap()
         .strip_suffix(')')
         .unwrap();
-    assert!(origin.pipeline_svg(image).unwrap().contains("2 forget"));
+    let svg = origin.pipeline_svg(image).unwrap();
+    assert!(svg.contains("Preview: complete"));
+    assert!(!svg.contains("forget") && !svg.contains("destroy"));
 }
 
 #[test]
-fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces() {
+fn a_large_plan_folds_with_literal_output_and_links_to_its_log() {
     let json = json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
         {"address":"example.gone", "type":"example", "name":"gone", "change":{"actions":["delete"]}}
     ]});
     let summary = summarize_plan(&json, &[42; 32], &BTreeMap::new()).unwrap();
     let display = format!(
-        "OpenTofu will perform the following actions:\n\n  # example.gone will be destroyed\n  - resource \"example\" \"gone\" {{\n      - old = \"value\" -> null\n      - note = \"</code></pre></details> ``` @team {}\"\n    }}\n\nPlan: 1 to destroy.\nWarning: do not copy this diagnostic\n",
-        "界<&".repeat(100_000)
+        "{}Warning: example diagnostic\n\nOpenTofu will perform the following actions:\n\n  # example.gone will be destroyed\n  - resource \"example\" \"gone\" {{\n      - old = \"value\" -> null\n      - note = \"</code></pre></details> ``` @team\"\n    }}\n\nPlan: 0 to add, 0 to change, 1 to destroy.\n",
+        "resource: Refreshing state...\n".repeat(800)
     );
-    let diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&display, &json, |_| {});
+    let diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&display);
     let plan = PreviewPlan {
         scope: scope(),
         release: id("destroy-run"),
         plan: PlanView::Ready(&summary),
         diff: Some(&diff),
     };
+    let west_display = format!(
+        "OpenTofu will perform the following actions:\n\n  # example.gone will be destroyed\n  - resource \"example\" \"gone\" {{\n      - old = <<-EOT\n{}        EOT\n    }}\n\nPlan: 0 to add, 0 to change, 1 to destroy.\n",
+        "          old text\n".repeat(32)
+    );
+    let west_diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&west_display);
     let other = PreviewPlan {
         scope: Scope {
             destination: label("west"),
             ..scope()
         },
         release: id("west-run"),
+        diff: Some(&west_diff),
         ..plan
     };
     let rendered = render_trusted(
@@ -921,18 +930,23 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
         rendered.comment_body(),
         format!("{}\n{body}", target.comment_marker())
     );
-    let (answer, rest) = body.split_once("<details>").unwrap();
-    assert!(answer.starts_with("**Preview ready**"));
-    assert_eq!(answer.matches("**1 destroy**").count(), 2);
-    assert_eq!(answer.matches("**Warnings: 1**").count(), 2);
-    assert!(answer.contains(
+    let plan_summary = "**Plan: 0 to add, 0 to change, 1 to destroy; 0 to forget, 0 to replace.**";
+    let (first, rest) = body.split_once("<details>").unwrap();
+    assert!(first.starts_with("**Preview ready**"));
+    assert!(first.contains(plan_summary));
+    assert!(first.contains(
         "[View in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/destroy-run)"
     ));
-    assert!(answer.contains("west") && !answer.contains(SHA));
     let (details, debug) = rest.split_once("<summary>Debug</summary>").unwrap();
+    assert_eq!(body.matches(plan_summary).count(), 2);
     assert_eq!(details.matches("OpenTofu plan").count(), 2);
+    assert_eq!(details.matches("Plan excerpt truncated.").count(), 1);
+    assert!(details.contains("Warning: example diagnostic\n\nOpenTofu"));
     assert!(details.contains("old = \"value\" -&gt; null"));
-    assert!(details.contains("resource truncated"));
+    assert!(details.contains(&format!(
+        "<pre><code>{}</code></pre>",
+        west_display.replace('<', "&lt;")
+    )));
     let merged = render_trusted(
         route(RouteSnapshot::NoMatch),
         Rollout::Merged {
@@ -945,10 +959,12 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
         },
     );
     let (_, previous) = merged.comment_body().split_once("Last PR preview").unwrap();
+    assert!(previous.contains("not for approval"));
     assert!(previous.contains("/west-run#logs") && previous.contains("old = "));
+    assert!(!merged.check_summary().contains("Last PR preview"));
     for output in [merged.comment_body(), merged.check_summary()] {
         assert!(output.len() <= 32 * 1024);
-        assert!(output.contains("**1 destroy**") && output.contains("/destroy-run#logs"));
+        assert!(output.contains(plan_summary) && output.contains("/destroy-run#logs"));
         assert_eq!(
             output.matches("<details>").count(),
             output.matches("</details>").count()
@@ -961,8 +977,9 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
         assert!(!output.contains("@team"));
     }
     assert!(details.contains("/destroy-run#logs)") && details.contains("/west-run#logs)"));
-    assert!(debug.contains(SHA) && debug.contains("resource#"));
-    assert!(!body.contains("@team") && !body.contains("copy this diagnostic"));
+    assert!(debug.contains(SHA) && !debug.contains("resource#"));
+    assert!(details.contains("&#96;&#96;&#96; &#64;team"));
+    assert!(!body.contains("@team"));
     assert!(body.len() < 32 * 1024);
     assert_eq!(body.matches("<details>").count(), 3);
     assert_eq!(body.matches("</details>").count(), 3);
@@ -974,25 +991,24 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
 }
 
 #[test]
-fn a_destroy_after_many_destinations_is_never_buried_by_the_budget() {
+fn plans_follow_input_order_instead_of_prioritizing_destroy() {
     let summary = summarize_plan(&json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
         {"address":"example.gone", "change":{"actions":["delete"]}}
     ]}), &[42; 32], &BTreeMap::new()).unwrap();
-    let mut plans = vec![
+    let plans = [
         PreviewPlan {
             scope: scope(),
             release: id("slow"),
             plan: PlanView::Pending,
-            diff: None
-        };
-        1000
+            diff: None,
+        },
+        PreviewPlan {
+            scope: scope(),
+            release: id("danger"),
+            plan: PlanView::Ready(&summary),
+            diff: None,
+        },
     ];
-    plans.push(PreviewPlan {
-        scope: scope(),
-        release: id("danger"),
-        plan: PlanView::Ready(&summary),
-        diff: None,
-    });
     let rendered = render_trusted(
         route(RouteSnapshot::NoMatch),
         Rollout::Open {
@@ -1000,39 +1016,8 @@ fn a_destroy_after_many_destinations_is_never_buried_by_the_budget() {
             plans: &plans,
         },
     );
-    let body = rendered.comment_body();
-    assert!(body.len() <= 32 * 1024);
-    assert!(body.find("**1 destroy**").unwrap() < body.find("Plan pending").unwrap());
-    assert!(body.contains("/danger)") && body.contains("Additional details omitted"));
-    assert_eq!(body.matches("<details>").count(), 1);
-    assert!(body.ends_with("</details>\n"));
-    assert_eq!(
-        body.matches("<code>").count(),
-        body.matches("</code>").count()
-    );
-    assert_eq!(body.matches("```").count() % 2, 0);
-}
-
-#[test]
-fn address_limit_is_shared_across_plans_and_never_changes_full_plan_counts() {
-    let changes = (0..101).map(|i| json!({"address":format!("resource.item[{i}]"), "mode":"managed", "change":{"actions":["create"]}})).collect::<Vec<_>>();
-    let summary = summarize_plan(&json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":changes}), &[42; 32], &BTreeMap::new()).unwrap();
-    let plans = [PreviewPlan {
-        scope: scope(),
-        release: id("preview-run"),
-        plan: PlanView::Ready(&summary),
-        diff: None,
-    }; 2];
-    let rendered = render_trusted(
-        route(RouteSnapshot::NoMatch),
-        Rollout::Open {
-            state: PreviewState::Ready,
-            plans: &plans,
-        },
-    );
-    for output in [rendered.comment_body(), rendered.check_summary()] {
-        assert_eq!(output.matches("101 add").count(), 2);
-        assert_eq!(output.matches("resource#").count(), 100);
-        assert!(output.contains("Additional resource identities omitted"));
+    for body in [rendered.comment_body(), rendered.check_summary()] {
+        assert!(body.find("/slow)").unwrap() < body.find("/danger)").unwrap());
+        assert!(body.contains("Plan pending") && body.contains("1 to destroy"));
     }
 }

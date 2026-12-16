@@ -2,7 +2,7 @@
   if (window.__foragePlanOutput) return;
   window.__foragePlanOutput = true;
 
-  var FOCUSABLE = "button:not([hidden]), input, [tabindex='0']";
+  var FOCUSABLE = "button:not([hidden]), [tabindex='0']";
 
   function revealToggles() {
     document.querySelectorAll("[data-plan-expand][hidden]").forEach(function (button) {

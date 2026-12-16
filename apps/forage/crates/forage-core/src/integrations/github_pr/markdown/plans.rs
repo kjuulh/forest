@@ -1,24 +1,14 @@
 use std::fmt::{self, Write};
 
-use forest_plan_summary::{PlanAction, PublishedChange};
-
 use super::super::*;
-use super::{Link, Markdown, project_url, scope};
+use super::{Link, Markdown, project_url};
 
-const MAX_IDENTITIES: usize = 100;
-const ACTION_GROUPS: [(PlanAction, &str, &str); 7] = [
-    (PlanAction::Replace, "Replace", "- REPLACE"),
-    (PlanAction::Delete, "Destroy", "- DESTROY"),
-    (PlanAction::Import, "Import", "+ IMPORT"),
-    (PlanAction::Create, "Create", "+ CREATE"),
-    (PlanAction::Update, "Update", "! UPDATE"),
-    (PlanAction::Forget, "Forget (no destruction)", "! FORGET"),
-    (
-        PlanAction::ForgetThenCreate,
-        "Forget and create (no destruction)",
-        "+ FORGET + CREATE",
-    ),
-];
+const INLINE_BYTES: usize = 4 * 1024;
+const INLINE_LINES: usize = 30;
+const EXCERPT_BYTES: usize = 12 * 1024;
+const CLOSE_DETAILS: &str = "\n</details>\n\n";
+const OPEN_CODE: &str = "<pre><code>";
+const CLOSE_CODE: &str = "</code></pre>\n";
 
 pub(super) fn render<'a>(
     out: &mut Markdown,
@@ -26,23 +16,11 @@ pub(super) fn render<'a>(
     plans: &'a [PreviewPlan<'a>],
     link_rows: bool,
 ) -> Result<(), &'a PreviewPlan<'a>> {
-    // Even when the summary overflows, destructive changes come first.
-    for destructive in [true, false] {
-        for plan in plans {
-            let destroys = matches!(plan.plan, PlanView::Ready(s) if s.counts().destroyed > 0);
-            if destroys == destructive {
-                out.block(|out| row(out, origin, plan, link_rows))
-                    .map_err(|_| plan)?;
-            }
-        }
-    }
     for plan in plans {
-        if let (PlanView::Ready(_), Some(diff)) = (plan.plan, plan.diff)
-            && !diff.text().is_empty()
-        {
-            out.block(|out| display(out, origin, plan, diff))
-                .map_err(|_| plan)?;
-        }
+        out.block(|out| row(out, origin, plan, link_rows))
+            .map_err(|_| plan)?;
+        out.block(|out| display(out, origin, plan, false))
+            .map_err(|_| plan)?;
     }
     Ok(())
 }
@@ -61,14 +39,15 @@ pub(super) fn previous(
 ) -> fmt::Result {
     out.write_str("\n<details>\n<summary>Last PR preview · not for approval</summary>\n\n")?;
     row(out, origin, plan, true)?;
-    if let (PlanView::Ready(_), Some(diff)) = (plan.plan, plan.diff)
-        && !diff.text().is_empty()
-    {
-        out.write_str("\n")?;
-        excerpt(out, origin, plan, diff)
-    } else {
-        out.write_str("\n</details>\n")
-    }
+    let limit = out.limit;
+    out.limit = limit
+        .checked_sub(CLOSE_DETAILS.len())
+        .filter(|&n| n >= out.text.len())
+        .ok_or(fmt::Error)?;
+    let result = display(out, origin, plan, true);
+    out.limit = limit;
+    result?;
+    out.write_str(CLOSE_DETAILS)
 }
 
 fn row(
@@ -78,20 +57,13 @@ fn row(
     link: bool,
 ) -> fmt::Result {
     write!(out, "- {} · ", plan.scope.destination)?;
-    status(out, plan.plan)?;
     if let PlanView::Ready(summary) = plan.plan {
-        match plan.diff {
-            Some(diff) => {
-                if diff.warnings() != 0 {
-                    write!(out, " · **Warnings: {}**", diff.warnings())?;
-                }
-                if diff.incomplete() && !diff.text().is_empty() {
-                    out.write_str(" · **Some resource details unavailable**")?;
-                }
-            }
-            None if !summary.changes().is_empty() => out.write_str(" · Diff unavailable")?,
-            None => {}
+        write!(out, "**{}**", summary.counts())?;
+        if plan.diff.is_none() && !summary.changes().is_empty() {
+            out.write_str(" · Diff unavailable")?;
         }
+    } else {
+        status(out, plan.plan)?;
     }
     if link {
         write!(out, " · [View in Forest]({})", run(origin, plan))?;
@@ -107,29 +79,7 @@ pub(super) fn facts(out: &mut Markdown, plan: PlanView<'_>) -> fmt::Result {
 
 fn status(out: &mut Markdown, plan: PlanView<'_>) -> fmt::Result {
     match plan {
-        PlanView::Ready(summary) => {
-            let c = summary.counts();
-            write!(out, "{} add · {} change · ", c.added, c.changed)?;
-            if c.destroyed > 0 {
-                write!(out, "**{} destroy**", c.destroyed)?;
-            } else {
-                out.write_str("0 destroy")?;
-            }
-            if c.replaced > 0 {
-                write!(
-                    out,
-                    " · **{} replace** (included in add/destroy)",
-                    c.replaced
-                )?;
-            } else {
-                out.write_str(" · 0 replace")?;
-            }
-            write!(out, " · {} import", c.imported)?;
-            if c.forgotten > 0 {
-                write!(out, " · {} forget (no destruction)", c.forgotten)?;
-            }
-            Ok(())
-        }
+        PlanView::Ready(_) => out.write_str("Plan ready"),
         PlanView::Pending => out.write_str("Plan pending"),
         PlanView::Failed(reason) => write!(out, "Plan failed ({reason})"),
         PlanView::Unavailable => out.write_str("Plan unavailable"),
@@ -141,41 +91,53 @@ fn display(
     out: &mut Markdown,
     origin: &ForestOrigin,
     plan: &PreviewPlan<'_>,
-    diff: &forest_plan_summary::preview::PreviewDiff,
+    already_folded: bool,
 ) -> fmt::Result {
-    writeln!(
-        out,
-        "\n<details>\n<summary>OpenTofu plan · {}</summary>\n",
-        plan.scope.destination
-    )?;
-    excerpt(out, origin, plan, diff)
-}
-
-fn excerpt(
-    out: &mut Markdown,
-    origin: &ForestOrigin,
-    plan: &PreviewPlan<'_>,
-    diff: &forest_plan_summary::preview::PreviewDiff,
-) -> fmt::Result {
-    out.write_str("<pre><code>")?;
-    let notice = format!(
-        "\nTruncated — [full plan in Forest]({}#logs)\n",
-        run(origin, plan)
-    );
-    const CLOSE: &str = "</code></pre>\n";
-    const END: &str = "\n</details>\n";
+    let (PlanView::Ready(_), Some(diff)) = (plan.plan, plan.diff) else {
+        return Ok(());
+    };
+    let text = diff.text();
+    if text.is_empty() {
+        return Ok(());
+    }
+    out.write_str("\n")?;
+    if !diff.truncated()
+        && text.len() <= INLINE_BYTES
+        && text.lines().take(INLINE_LINES + 1).count() <= INLINE_LINES
+        && out
+            .block(|out| {
+                out.write_str(OPEN_CODE)?;
+                code(out, text)?;
+                out.write_str(CLOSE_CODE)
+            })
+            .is_ok()
+    {
+        return Ok(());
+    }
+    if !already_folded {
+        writeln!(
+            out,
+            "<details>\n<summary>OpenTofu plan · {}</summary>\n",
+            plan.scope.destination
+        )?;
+    }
+    writeln!(out, "[Full plan in Forest]({}#logs)\n", run(origin, plan))?;
+    out.write_str(OPEN_CODE)?;
+    const CUT_NOTICE: &str = "\nPlan excerpt truncated.\n";
+    let end = if already_folded { "" } else { CLOSE_DETAILS };
     let limit = out.limit;
     out.limit = limit
-        .checked_sub(CLOSE.len() + notice.len() + END.len())
+        .checked_sub(CLOSE_CODE.len() + CUT_NOTICE.len() + end.len())
         .filter(|&n| n >= out.text.len())
-        .ok_or(fmt::Error)?;
-    let cut = code(out, diff.text()).is_err();
+        .ok_or(fmt::Error)?
+        .min(out.text.len() + EXCERPT_BYTES);
+    let cut = code(out, text).is_err();
     out.limit = limit;
-    out.write_str(CLOSE)?;
+    out.write_str(CLOSE_CODE)?;
     if cut || diff.truncated() {
-        out.write_str(&notice)?;
+        out.write_str(CUT_NOTICE)?;
     }
-    out.write_str(END)
+    out.write_str(end)
 }
 
 // An HTML code block keeps arbitrary runs of backticks literal. Write entities
@@ -188,12 +150,6 @@ fn code(out: &mut Markdown, text: &str) -> fmt::Result {
             '&' => out.write_str("&amp;")?,
             '@' => out.write_str("&#64;")?,
             '`' => out.write_str("&#96;")?,
-            '\n' | '\t' => out.write_char(ch)?,
-            '\u{061c}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => out.write_char(' ')?,
-            c if c.is_control() => out.write_char(' ')?,
             _ => out.write_char(ch)?,
         }
     }
@@ -207,118 +163,5 @@ impl fmt::Display for FailureReason {
             Self::TimedOut => "timed out",
             Self::UnsupportedSummary => "summary unsupported",
         })
-    }
-}
-
-#[derive(Default)]
-struct IdentityBudget {
-    shown: usize,
-    omitted: bool,
-}
-
-pub(super) fn details(out: &mut Markdown, rollout: &Rollout<'_>) -> fmt::Result {
-    let mut budget = IdentityBudget::default();
-    match rollout {
-        Rollout::Open { plans, .. } | Rollout::Released { plans, .. } => {
-            for plan in *plans {
-                if let PlanView::Ready(summary) = plan.plan {
-                    budget.plan(out, plan.scope, None, summary)?;
-                }
-            }
-        }
-        Rollout::Merged { stages, plans, .. } => {
-            for plan in *plans {
-                if let PlanView::Ready(summary) = plan.plan {
-                    budget.plan(out, plan.scope, None, summary)?;
-                }
-            }
-            for stage in *stages {
-                if let StageActivity::Plan(PlanView::Ready(summary)) = stage.activity {
-                    budget.plan(out, stage.scope, Some(stage.stage), summary)?;
-                }
-            }
-        }
-        Rollout::ClosedUnmerged => {}
-    }
-    if budget.omitted {
-        out.write_str(
-            "\nAdditional resource identities omitted; plan totals include all changes.\n",
-        )?;
-    }
-    Ok(())
-}
-
-impl IdentityBudget {
-    fn plan(
-        &mut self,
-        out: &mut Markdown,
-        plan_scope: Scope<'_>,
-        stage: Option<ForestId<'_>>,
-        summary: &PublicPlanSummary,
-    ) -> fmt::Result {
-        self.omitted |= summary.omitted_changes() > 0;
-        if summary.changes().is_empty() || !self.has_room() {
-            return Ok(());
-        }
-        out.block(|out| {
-            if self.shown == 0 {
-                out.write_str("\n## Resource identities\n")?;
-            }
-            writeln!(out)?;
-            scope(out, plan_scope)?;
-            if let Some(stage) = stage {
-                writeln!(out, "  - Stage: {}", Label(stage.0))?;
-            }
-            Ok(())
-        })?;
-        for (action, heading, prefix) in ACTION_GROUPS {
-            let mut changes = summary
-                .changes()
-                .iter()
-                .filter(|change| change.action == action)
-                .peekable();
-            if changes.peek().is_none() {
-                continue;
-            }
-            if !self.has_room() {
-                break;
-            }
-            out.block(|out| self.group(out, action, heading, prefix, changes))?;
-        }
-        Ok(())
-    }
-
-    // Called only when another identity exists: reaching the cap on the final
-    // row is not by itself an omission.
-    fn has_room(&mut self) -> bool {
-        let full = self.shown == MAX_IDENTITIES;
-        self.omitted |= full;
-        !full
-    }
-
-    fn group<'a>(
-        &mut self,
-        out: &mut Markdown,
-        action: PlanAction,
-        heading: &str,
-        prefix: &str,
-        changes: impl Iterator<Item = &'a PublishedChange>,
-    ) -> fmt::Result {
-        write!(out, "\n{heading}\n\n```diff\n")?;
-        for change in changes {
-            if !self.has_room() {
-                break;
-            }
-            // The domain reducer emits only [A-Za-z0-9_.-] labels and a
-            // hexadecimal fingerprint, so the fence cannot be terminated.
-            let also_imported = if action != PlanAction::Import && change.importing {
-                " (also imported)"
-            } else {
-                ""
-            };
-            writeln!(out, "{prefix} {}{also_imported}", change.address())?;
-            self.shown += 1;
-        }
-        out.write_str("```\n")
     }
 }

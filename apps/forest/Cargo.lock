@@ -2131,7 +2131,6 @@ dependencies = [
 name = "forest-plan-summary"
 version = "0.1.0"
 dependencies = [
- "hcl-edit",
  "hmac 0.12.1",
  "serde",
  "serde_json",

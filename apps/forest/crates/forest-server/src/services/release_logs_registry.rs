@@ -216,6 +216,9 @@ pub struct LogLine {
     pub channel: LogChannel,
     pub line: String,
     pub timestamp: u128,
+    // Legacy producers relied on value hiding during replay.
+    #[serde(default)]
+    pub(crate) native: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

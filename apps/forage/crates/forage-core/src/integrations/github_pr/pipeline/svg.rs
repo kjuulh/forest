@@ -3,27 +3,8 @@ use std::fmt::Write;
 use super::{Node, Row};
 
 pub(super) fn render(row: &Row<'_>) -> String {
-    let mut counts = String::new();
-    if let Some([add, change, destroy, replace, import]) = row.counts {
-        write!(counts, "+{add}  ~{change}  −{destroy}").unwrap();
-        if replace != 0 {
-            write!(counts, "  {replace} replace").unwrap();
-        }
-        if import != 0 {
-            write!(counts, "  {import} import").unwrap();
-        }
-        if let Some(forget) = row.forgotten {
-            write!(counts, "  {forget} forget").unwrap();
-        }
-    }
     let name_width = 24 + row.destination.len() * 8;
-    let end = name_width + if row.rollout.is_some() { 306 } else { 96 };
-    let width = end
-        + if counts.is_empty() {
-            0
-        } else {
-            22 + counts.chars().count() * 8
-        };
+    let width = name_width + if row.rollout.is_some() { 306 } else { 96 };
     // Opaque local fills keep the same contrast on light and dark pages.
     let mut svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="32" viewBox="0 0 {width} 32" font-family="monospace" font-size="12" fill="#253346"><rect y="1" width="{width}" height="30" rx="8" fill="#edf1f6"/><text x="12" y="20" font-weight="bold">{}</text>"##,
@@ -40,14 +21,6 @@ pub(super) fn render(row: &Row<'_>) -> String {
         pill(&mut svg, name_width + 208, 90, "Deploy", deploy);
     } else {
         pill(&mut svg, name_width, 90, "Preview", row.plan);
-    }
-    if !counts.is_empty() {
-        write!(
-            svg,
-            r#"<text x="{}" y="20" xml:space="preserve">{counts}</text>"#,
-            end + 6
-        )
-        .unwrap();
     }
     svg.push_str("</svg>");
     svg

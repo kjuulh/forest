@@ -1341,11 +1341,13 @@ impl ReleaseService for ReleaseServer {
                                                 block.log_lines.iter().flat_map(|log_line| {
                                                     let lines: Vec<String> = match log_line.channel
                                                     {
-                                                        LogChannel::Stdout => shown
-                                                            .line(&log_line.line)
-                                                            .map(|line| line.into_owned())
-                                                            .collect(),
-                                                        LogChannel::Stderr => {
+                                                        LogChannel::Stdout if !log_line.native => {
+                                                            shown
+                                                                .line(&log_line.line)
+                                                                .map(|line| line.into_owned())
+                                                                .collect()
+                                                        }
+                                                        LogChannel::Stdout | LogChannel::Stderr => {
                                                             vec![log_line.line.clone()]
                                                         }
                                                     };
@@ -2292,9 +2294,14 @@ impl ReleaseService for ReleaseServer {
             .map(|r| PlanDestinationOutput {
                 destination_id: r.destination_id.to_string(),
                 destination_name: r.destination_name.clone(),
-                plan_output: terraform_output_values::hide(
-                    r.plan_output.as_deref().unwrap_or_default(),
-                ),
+                plan_output: {
+                    let output = r.plan_output.as_deref().unwrap_or_default();
+                    match output.strip_prefix(crate::destinations::terraformv1::NATIVE_PLAN_PREFIX)
+                    {
+                        Some(native) => native.to_owned(),
+                        None => terraform_output_values::hide(output),
+                    }
+                },
                 status: r.status.clone(),
             })
             .collect();

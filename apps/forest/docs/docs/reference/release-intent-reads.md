@@ -54,21 +54,7 @@ Legacy approval state does not prompt for approval. The plan remains readable,
 but the release graph and detail page omit approval actions, including admin
 bypass, and the detail page omits the deploy form.
 
-After v0.3.25, a proposed plan that fails in OpenTofu reports the errors
-OpenTofu raised. The stage and destination error is `proposed Terraform plan
-failed; OpenTofu's errors are in the destination log` (or `init failed; …`).
-Notifications carry that error and nothing more. The destination log, shown on
-the release and by `forest release show`, lists up to eight distinct errors,
-one per line, then a count of any others:
-
-```text
-Error: Invalid function argument (manage-users.tf:22): Invalid value for "path" parameter: no file exists at "./data/mfa_policy.json"; …
-```
-
-Each line holds the error's summary, file and line, resource address and
-detail. Forest leaves out the source snippet and the values OpenTofu evaluated
-for it, cuts a detail at 600 characters, and masks resolved secret values, AWS
-access key IDs and any unbroken run of 40 or more letters, digits, `+`, `/` or
-`=` outside the file name. A long path or digest inside a detail is masked too;
-shorter tokens are not. Warnings, provider logs and plan output of a failed run
-are not shown.
+Proposed plans stream OpenTofu's output and diagnostics to the destination log
+while they run. Forest masks injected secrets before it writes those lines.
+A failed plan's diagnostics remain in the Forest log; the pull request comment
+and notifications show only the failure status.

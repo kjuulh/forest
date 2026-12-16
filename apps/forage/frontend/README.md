@@ -53,18 +53,10 @@ drift apart:
   means a person is needed — so an environment in the wrong bucket is a
   correctness bug, and there is a test asserting no environment can ever take a
   warm colour.
-- `src/lib/plan.js` reads a plan's summary line (`Plan: … to destroy.` or
-  `No changes.`) and marks its refresh lines, for the timeline's plan view. The
-  release page renders the same reading on the server from
-  `crates/forage-ui/src/plan.rs`. Both parsers run the cases in
-  `src/lib/plan-cases.json` (`npm test` and `cargo test -p forage-ui --test
-  plan`), so a case added there checks both and they cannot drift apart
-  unnoticed. A plan without exactly one summary per root shows none, because a
-  guessed count next to an approve button is worse than no count. The
-  full-screen view is also written twice, in `PlanView.svelte` and in
-  `static/js/plan-output.js` for the server-rendered page; a change to its
-  focus, Esc or backdrop handling belongs in both, and `gallery:capture`
-  clicks the backdrop of each.
+- The timeline and release detail show native plan output as text. Only a
+  Forest summary at the beginning is highlighted; long output is folded beside
+  a link to the release logs. Both views use the same cases in
+  `src/lib/plan-cases.json`.
 
 **`npm run gallery:capture`** — what the component actually renders. Mounts the
 real custom element in a browser once per fixture with `fetch` and `EventSource`

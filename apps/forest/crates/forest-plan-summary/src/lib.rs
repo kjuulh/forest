@@ -33,6 +33,16 @@ pub struct PlanCounts {
     forgotten_and_created: usize,
 }
 
+impl fmt::Display for PlanCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Plan: {} to add, {} to change, {} to destroy; {} to forget, {} to replace.",
+            self.added, self.changed, self.destroyed, self.forgotten, self.replaced,
+        )
+    }
+}
+
 fn is_zero(count: &usize) -> bool {
     *count == 0
 }
