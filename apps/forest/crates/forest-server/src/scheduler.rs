@@ -751,7 +751,9 @@ impl SchedulerInner {
                     &mut dest,
                     Some(&release_item.project),
                     &purpose,
-                    if is_plan_mode || reconcile {
+                    if preview.is_some() {
+                        TerraformPhase::Preview
+                    } else if is_plan_mode || reconcile {
                         TerraformPhase::Plan
                     } else {
                         TerraformPhase::Apply

@@ -75,8 +75,17 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   12-digit root input. The root needs an ephemeral provider-only role input.
   `forest_plan_provider_env` /
   `forest_apply_provider_env` map supported provider credential environment
-  names to whole destination-only secret refs. Both phases can use these maps
-  without an AWS pair. See the [provider name list](../../../../docs/docs/reference/organisation-secrets.md#terraform-phase-credentials).
+  names to destination-only secret refs; use `#field` to select a JSON string
+  rather than the whole secret. Both phases can use these maps without an
+  AWS pair. See the [provider name list](../../../../docs/docs/reference/organisation-secrets.md#terraform-phase-credentials).
+- On servers that support private inputs, set both `forest_plan_private_inputs_secret`
+  and `forest_apply_private_inputs_secret` to distinct whole destination-only refs.
+  Each secret is a strict JSON object of root variable names and values. The
+  root declares those variables with `ephemeral = true` and `sensitive = true`;
+  use write-only resource attributes when a private input must stay out of state.
+  A GitHub proposed plan needs a distinct `forest_preview_private_inputs_secret`
+  with inputs approved for unmerged code. It never uses the normal plan grant.
+  Upgrade all executors before setting these keys or using `#field` in a provider map.
 - Configure as an org admin. Remove legacy AWS credentials, ordinary secret
   refs and sensitive metadata. Plan, drift and interrupted-apply reconciliation
   use only plan grants. Deploy runs in-process, uses only apply grants and

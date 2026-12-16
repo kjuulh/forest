@@ -10,22 +10,37 @@ use crate::{
 };
 
 mod terraform {
-    use std::{borrow::Cow, collections::BTreeMap};
+    use std::{
+        borrow::Cow,
+        collections::{BTreeMap, HashSet},
+        path::Path,
+    };
 
-    use super::{HashMap, Masks, Resolved, SecretReference, SecretStore, Zeroizing, resolve_error};
+    use forest_infrastructure::ports::terraform::{private_input_names, require_ephemeral_inputs};
+
+    use crate::secrets::TerraformGrant;
+
+    use super::{
+        Arc, HashMap, Masks, Resolved, SecretReference, SecretStore, Zeroizing, resolve_error,
+    };
 
     const PLAN: PhaseKeys = PhaseKeys {
         aws: "forest_plan_secret",
         providers: "forest_plan_provider_env",
         roles: "forest_plan_role_arns",
         role: "aws_plan_role_arn",
+        inputs: "forest_plan_private_inputs_secret",
     };
     const APPLY: PhaseKeys = PhaseKeys {
         aws: "forest_apply_secret",
         providers: "forest_apply_provider_env",
         roles: "forest_apply_role_arns",
         role: "aws_apply_role_arn",
+        inputs: "forest_apply_private_inputs_secret",
     };
+    const PREVIEW_INPUTS: &str = "forest_preview_private_inputs_secret";
+    const PREVIEW_PROVIDERS: &str = "forest_preview_provider_env";
+
     const PROVIDER_ENV: &[&str] = &[
         "ALGOLIA_API_KEY",
         "CLOUDFLARE_API_TOKEN",
@@ -38,6 +53,7 @@ mod terraform {
     pub(crate) enum TerraformPhase {
         Plan,
         Apply,
+        Preview,
     }
 
     struct PhaseKeys {
@@ -45,33 +61,52 @@ mod terraform {
         providers: &'static str,
         roles: &'static str,
         role: &'static str,
+        inputs: &'static str,
+    }
+
+    type ProviderRefs = Vec<(&'static str, SecretReference)>;
+
+    struct PreviewRefs {
+        inputs: Option<SecretReference>,
+        providers: Option<ProviderRefs>,
     }
 
     struct PhaseRefs<'a> {
         keys: &'a PhaseKeys,
         aws: Option<SecretReference>,
-        providers: Vec<(&'static str, SecretReference)>,
+        providers: ProviderRefs,
         role: Option<(&'static str, &'a str)>,
+        inputs: Option<SecretReference>,
     }
 
     impl PhaseRefs<'_> {
         fn refs(&self) -> impl Iterator<Item = &SecretReference> {
-            self.aws.iter().chain(self.providers.iter().map(|(_, r)| r))
+            self.aws
+                .iter()
+                .chain(self.inputs.iter())
+                .chain(self.providers.iter().map(|(_, r)| r))
         }
     }
 
     pub(crate) fn phase_metadata_key(key: &str) -> bool {
-        [&PLAN, &APPLY].iter().any(|phase| {
-            key == phase.aws || key == phase.providers || key == phase.roles || key == phase.role
-        })
+        matches!(key, PREVIEW_INPUTS | PREVIEW_PROVIDERS)
+            || [&PLAN, &APPLY].iter().any(|phase| {
+                key == phase.aws
+                    || key == phase.providers
+                    || key == phase.roles
+                    || key == phase.role
+                    || key == phase.inputs
+            })
     }
 
     pub(crate) fn has_phase_credentials(metadata: &HashMap<String, String>) -> bool {
-        [&PLAN, &APPLY].iter().any(|phase| {
-            [phase.aws, phase.providers, phase.roles]
-                .iter()
-                .any(|key| metadata.contains_key(*key))
-        })
+        metadata.contains_key(PREVIEW_INPUTS)
+            || metadata.contains_key(PREVIEW_PROVIDERS)
+            || [&PLAN, &APPLY].iter().any(|phase| {
+                [phase.aws, phase.providers, phase.roles, phase.inputs]
+                    .iter()
+                    .any(|key| metadata.contains_key(*key))
+            })
     }
 
     fn account_id(value: &str) -> bool {
@@ -108,13 +143,19 @@ mod terraform {
             })
     }
 
-    fn whole_ref(organisation: &str, key: &str, value: &str) -> Result<SecretReference, String> {
+    fn phase_ref(
+        organisation: &str,
+        key: &str,
+        value: &str,
+        allow_field: bool,
+    ) -> Result<SecretReference, String> {
         SecretReference::parse(value)
             .and_then(Result::ok)
-            .filter(|reference| reference.key.is_none() && reference.organisation == organisation)
+            .filter(|r| (allow_field || r.key.is_none()) && r.organisation == organisation)
             .ok_or_else(|| {
+                let whole = if allow_field { "" } else { "whole " };
                 format!(
-                    "metadata key '{key}' requires a whole same-organisation secret:// reference"
+                    "metadata key '{key}' requires a {whole}same-organisation secret:// reference"
                 )
             })
     }
@@ -124,6 +165,24 @@ mod terraform {
             .map_err(|_| format!("metadata key '{key}' must be a JSON object with string values"))
     }
 
+    fn provider_refs(organisation: &str, key: &str, value: &str) -> Result<ProviderRefs, String> {
+        string_map(key, value)?
+            .into_iter()
+            .map(|(env, value)| {
+                let env = PROVIDER_ENV
+                    .iter()
+                    .copied()
+                    .find(|name| *name == env)
+                    .ok_or_else(|| {
+                        format!(
+                            "metadata key '{key}' contains an unsupported provider environment name"
+                        )
+                    })?;
+                Ok((env, phase_ref(organisation, key, &value, true)?))
+            })
+            .collect()
+    }
+
     fn parse_phase<'a>(
         organisation: &str,
         metadata: &'a HashMap<String, String>,
@@ -131,24 +190,17 @@ mod terraform {
     ) -> Result<PhaseRefs<'a>, String> {
         let aws = metadata
             .get(keys.aws)
-            .map(|value| whole_ref(organisation, keys.aws, value))
+            .map(|value| phase_ref(organisation, keys.aws, value, false))
             .transpose()?;
-        let mut providers = Vec::new();
-        if let Some(value) = metadata.get(keys.providers) {
-            for (env, value) in string_map(keys.providers, value)? {
-                let env = PROVIDER_ENV
-                    .iter()
-                    .copied()
-                    .find(|name| *name == env)
-                    .ok_or_else(|| {
-                        format!(
-                            "metadata key '{}' contains an unsupported provider environment name",
-                            keys.providers
-                        )
-                    })?;
-                providers.push((env, whole_ref(organisation, keys.providers, &value)?));
-            }
-        }
+        let inputs = metadata
+            .get(keys.inputs)
+            .map(|value| phase_ref(organisation, keys.inputs, value, false))
+            .transpose()?;
+        let providers = metadata
+            .get(keys.providers)
+            .map(|value| provider_refs(organisation, keys.providers, value))
+            .transpose()?
+            .unwrap_or_default();
         let roles = metadata.get(keys.roles).map(String::as_str);
         if let Some(roles) = roles {
             if aws.is_none()
@@ -177,10 +229,10 @@ mod terraform {
         let role = single
             .map(|arn| ("TF_VAR_forest_role_arn", arn))
             .or_else(|| roles.map(|map| ("TF_VAR_forest_role_arns", map)));
-        if aws.is_none() && providers.is_empty() {
+        if aws.is_none() && providers.is_empty() && inputs.is_none() {
             return Err(format!(
-                "configure '{}' or '{}' for each Terraform phase",
-                keys.aws, keys.providers
+                "configure '{}', '{}' or '{}' for each Terraform phase",
+                keys.aws, keys.providers, keys.inputs
             ));
         }
         Ok(PhaseRefs {
@@ -188,6 +240,7 @@ mod terraform {
             aws,
             providers,
             role,
+            inputs,
         })
     }
 
@@ -195,7 +248,7 @@ mod terraform {
         organisation: &str,
         kind: (&str, &str, usize),
         metadata: &'a HashMap<String, String>,
-    ) -> Result<[PhaseRefs<'a>; 2], String> {
+    ) -> Result<([PhaseRefs<'a>; 2], PreviewRefs), String> {
         if kind != ("forest", "terraform", 1) {
             return Err("Terraform phase credentials require forest/terraform@1".into());
         }
@@ -235,13 +288,60 @@ mod terraform {
         if single(&plan) != single(&apply) {
             return Err("aws_plan_role_arn and aws_apply_role_arn must be set together".into());
         }
+        if plan.inputs.is_some() != apply.inputs.is_some() {
+            return Err(
+                "forest_plan_private_inputs_secret and forest_apply_private_inputs_secret must be set together"
+                    .into(),
+            );
+        }
         if plan
             .refs()
-            .any(|plan| apply.refs().any(|apply| plan == apply))
+            .any(|plan| apply.refs().any(|apply| plan.name == apply.name))
         {
             return Err("Terraform plan and apply must reference different secrets".into());
         }
-        Ok([plan, apply])
+        let inputs = metadata
+            .get(PREVIEW_INPUTS)
+            .map(|value| phase_ref(organisation, PREVIEW_INPUTS, value, false))
+            .transpose()?;
+        let providers = metadata
+            .get(PREVIEW_PROVIDERS)
+            .map(|value| provider_refs(organisation, PREVIEW_PROVIDERS, value))
+            .transpose()?;
+        if (inputs.is_some() || providers.is_some())
+            && !metadata.contains_key(forest_domain::github_source::CONFIG)
+        {
+            return Err("Terraform preview grants require a GitHub source".into());
+        }
+        if inputs.is_some() && plan.inputs.is_none() {
+            return Err("preview private inputs require plan/apply private inputs".into());
+        }
+        if let Some(providers) = &providers
+            && !providers
+                .iter()
+                .map(|(k, _)| k)
+                .eq(plan.providers.iter().map(|(k, _)| k))
+        {
+            return Err(
+                "Terraform preview provider bindings must cover the plan provider names".into(),
+            );
+        }
+        let preview_refs = inputs
+            .iter()
+            .chain(providers.iter().flatten().map(|(_, r)| r));
+        for reference in preview_refs {
+            if plan
+                .refs()
+                .chain(apply.refs())
+                .any(|other| other.name == reference.name)
+            {
+                return Err(
+                    "Terraform preview grants must be separate from normal plan and apply grants"
+                        .into(),
+                );
+            }
+        }
+        Ok(([plan, apply], PreviewRefs { inputs, providers }))
     }
 
     pub(crate) fn validate_phase_metadata(
@@ -268,6 +368,12 @@ mod terraform {
         phase: TerraformPhase,
         env: Vec<(&'static str, Zeroizing<String>)>,
         role: Option<(&'static str, String)>,
+        inputs: Option<Arc<PrivateInputs>>,
+    }
+
+    struct PrivateInputs {
+        json: Zeroizing<String>,
+        names: HashSet<String>,
     }
 
     tokio::task_local! {
@@ -287,11 +393,18 @@ mod terraform {
         anyhow::ensure!(
             !has_phase_credentials(metadata)
                 || PHASE_ENV
-                    .try_with(|env| env.phase == phase)
+                    .try_with(|env| env.phase == phase
+                        || (phase == TerraformPhase::Plan && env.phase == TerraformPhase::Preview))
                     .unwrap_or_default(),
             "Terraform credentials were not resolved for this phase"
         );
         Ok(())
+    }
+
+    pub(crate) fn private_inputs_active() -> bool {
+        PHASE_ENV
+            .try_with(|env| env.inputs.is_some())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_phase_env(command: &mut tokio::process::Command) {
@@ -301,6 +414,77 @@ mod terraform {
                 command.env(key, value);
             }
         });
+    }
+
+    pub(crate) struct PrivateInputFile {
+        _file: std::fs::File,
+        directory: tempfile::TempDir,
+    }
+
+    impl PrivateInputFile {
+        pub(crate) fn path(&self) -> std::path::PathBuf {
+            self.directory.path().join("inputs.tfvars.json")
+        }
+
+        #[cfg(target_os = "linux")]
+        fn open(json: &str) -> anyhow::Result<Self> {
+            use std::{
+                io::Write,
+                os::fd::{AsRawFd, FromRawFd},
+            };
+
+            // SAFETY: static, NUL-terminated name; successful calls return an owned fd.
+            let fd = unsafe {
+                libc::memfd_create(c"forest-terraform-inputs".as_ptr(), libc::MFD_CLOEXEC)
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file.write_all(json.as_bytes())?;
+            // Only a symlink can remain after a crash. Its private directory is
+            // outside the staged root, and the unnamed file closes with Forest.
+            let target = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+            let input = Self {
+                _file: file,
+                directory: tempfile::tempdir()?,
+            };
+            std::os::unix::fs::symlink(target, input.path())?;
+            Ok(input)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn open(_: &str) -> anyhow::Result<Self> {
+            anyhow::bail!("private Terraform inputs require a Linux executor")
+        }
+    }
+
+    pub(crate) async fn stage_phase_inputs(
+        destination: &forest_models::Destination,
+        root: &Path,
+        step: Option<&str>,
+        proposed: bool,
+    ) -> anyhow::Result<Option<PrivateInputFile>> {
+        let phase = match step {
+            Some("plan") if proposed => TerraformPhase::Preview,
+            Some("plan") => TerraformPhase::Plan,
+            Some("apply") => TerraformPhase::Apply,
+            _ => return Ok(None),
+        };
+        if !has_phase_credentials(&destination.metadata) {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            PHASE_ENV
+                .try_with(|env| env.phase == phase)
+                .unwrap_or_default(),
+            "Terraform command requires the matching credential scope"
+        );
+        let Some(inputs) = PHASE_ENV.with(|env| env.inputs.clone()) else {
+            return Ok(None);
+        };
+        require_ephemeral_inputs(root, &inputs.names).await?;
+        Ok(Some(PrivateInputFile::open(&inputs.json)?))
     }
 
     #[derive(serde::Deserialize)]
@@ -327,7 +511,7 @@ mod terraform {
             return super::resolve_destination(store, destination, project, purpose).await;
         }
         let kind = &destination.destination_type;
-        let [plan, apply] = parse(
+        let ([plan, apply], preview) = parse(
             &destination.organisation,
             (&kind.organisation, &kind.name, kind.version),
             &destination.metadata,
@@ -340,11 +524,37 @@ mod terraform {
                 .any(|key| destination.metadata.contains_key(key)),
             "Terraform phase credential destinations do not accept sensitive metadata"
         );
-        let active = match phase {
-            TerraformPhase::Plan => plan,
+        let mut active = match phase {
+            TerraformPhase::Plan | TerraformPhase::Preview => plan,
             TerraformPhase::Apply => apply,
         };
+        let mut provider_key = active.keys.providers;
+        let inputs_key = if phase == TerraformPhase::Preview {
+            anyhow::ensure!(
+                active.inputs.is_none() || preview.inputs.is_some(),
+                "Terraform preview requires a separate private-input grant"
+            );
+            active.inputs = preview.inputs;
+            if let Some(providers) = preview.providers {
+                active.providers = providers;
+                provider_key = PREVIEW_PROVIDERS;
+            } else {
+                anyhow::ensure!(
+                    !active
+                        .providers
+                        .iter()
+                        .any(|(_, reference)| super::reader::reserved(&reference.name)),
+                    "Terraform preview requires separate provider grants for migrated plan credentials"
+                );
+            }
+            PREVIEW_INPUTS
+        } else {
+            active.keys.inputs
+        };
         let mut resolved = Resolved::default();
+        let github = destination
+            .metadata
+            .contains_key(forest_domain::github_source::CONFIG);
         let mut env =
             Vec::with_capacity(active.providers.len() + 2 * usize::from(active.aws.is_some()));
         if let Some(reference) = active.aws {
@@ -354,10 +564,7 @@ mod terraform {
                     &reference.name,
                     purpose,
                     &destination.name,
-                    destination
-                        .metadata
-                        .contains_key(forest_domain::github_source::CONFIG)
-                        .then_some(phase),
+                    github.then_some((phase, TerraformGrant::Aws)),
                 )
                 .await
                 .map_err(|error| resolve_error(active.keys.aws, &reference, error))?;
@@ -383,27 +590,70 @@ mod terraform {
                     &reference.name,
                     purpose,
                     &destination.name,
-                    None,
+                    github.then_some((phase, TerraformGrant::Provider(key))),
                 )
                 .await
-                .map_err(|error| resolve_error(active.keys.providers, &reference, error))?;
+                .map_err(|error| resolve_error(provider_key, &reference, error))?;
+            let value = match &reference.key {
+                Some(field) => super::select_key(&secret.value, field).map_err(|why| {
+                    anyhow::anyhow!(
+                        "metadata key '{}' refers to {reference}, but {why}",
+                        provider_key
+                    )
+                })?,
+                None => secret.value,
+            };
             anyhow::ensure!(
-                valid_env_value(&secret.value),
+                valid_env_value(&value),
                 "metadata key '{}' requires a non-empty environment value without NUL",
-                active.keys.providers
+                provider_key
             );
-            resolved.used.push((
-                format!("{} ({key})", active.keys.providers),
-                reference,
-                secret.version,
-            ));
-            env.push((key, secret.value));
+            resolved
+                .used
+                .push((format!("{provider_key} ({key})"), reference, secret.version));
+            env.push((key, value));
         }
+        let inputs = if let Some(reference) = active.inputs {
+            let secret = store
+                .resolve_for_terraform(
+                    &destination.organisation,
+                    &reference.name,
+                    purpose,
+                    &destination.name,
+                    github.then_some((phase, TerraformGrant::PrivateInputs)),
+                )
+                .await
+                .map_err(|error| resolve_error(inputs_key, &reference, error))?;
+            let names = private_input_names(&secret.value)?;
+            anyhow::ensure!(
+                !names.is_empty()
+                    && names.iter().all(|name| {
+                        let mut bytes = name.bytes();
+                        bytes
+                            .next()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                            && !destination.metadata.contains_key(name)
+                            && !matches!(name.as_str(), "forest_role_arn" | "forest_role_arns")
+                    }),
+                "private Terraform inputs must name distinct root variables, not metadata or phase roles"
+            );
+            resolved
+                .used
+                .push((inputs_key.to_owned(), reference, secret.version));
+            Some(Arc::new(PrivateInputs {
+                json: secret.value,
+                names,
+            }))
+        } else {
+            None
+        };
         resolved.masks = Masks::new(env.iter().map(|(_, value)| value.clone()));
         resolved.phase = Some(PhaseEnvironment {
             phase,
             env,
             role: active.role.map(|(key, value)| (key, value.to_owned())),
+            inputs,
         });
         Ok(resolved)
     }
@@ -491,7 +741,7 @@ mod terraform {
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
-            let [plan, apply] = parse("example", KIND, &metadata).unwrap();
+            let ([plan, apply], _) = parse("example", KIND, &metadata).unwrap();
             assert_eq!(
                 plan.role,
                 Some(("TF_VAR_forest_role_arn", &metadata[PLAN.role][..]))
@@ -540,6 +790,25 @@ mod terraform {
         }
 
         #[test]
+        fn private_inputs_need_distinct_whole_grants_for_both_phases() {
+            let plan = "secret://example/plan";
+            let mut metadata = HashMap::from([(PLAN.inputs.into(), plan.into())]);
+            for invalid in [
+                None,
+                Some(plan),
+                Some("secret://example/apply#field"),
+                Some("secret://other/apply"),
+            ] {
+                if let Some(value) = invalid {
+                    metadata.insert(APPLY.inputs.into(), value.into());
+                }
+                assert!(parse("example", KIND, &metadata).is_err());
+            }
+            metadata.insert(APPLY.inputs.into(), "secret://example/apply".into());
+            assert!(parse("example", KIND, &metadata).is_ok());
+        }
+
+        #[test]
         fn both_phases_can_use_provider_tokens_without_aws_keys() {
             let metadata = [
                 (
@@ -564,8 +833,9 @@ mod terraform {
 }
 
 pub(crate) use terraform::{
-    TerraformPhase, has_phase_credentials, phase_metadata_key, require_phase, resolve_for_phase,
-    set_phase_env, validate_phase_metadata,
+    PrivateInputFile, TerraformPhase, has_phase_credentials, phase_metadata_key,
+    private_inputs_active, require_phase, resolve_for_phase, set_phase_env, stage_phase_inputs,
+    validate_phase_metadata,
 };
 
 const MASK: &str = "***";

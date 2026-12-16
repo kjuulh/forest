@@ -70,18 +70,36 @@ destination; remote runners do not receive these credentials.
 | `forest_plan_secret`, `forest_apply_secret` | A pair of different, whole `secret://<org>/<name>` references. Each secret is a JSON object with non-empty `access_key_id` and `secret_access_key` strings. They become `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for their phase. `aws_region`, if set, supplies the region. |
 | `forest_plan_role_arns`, `forest_apply_role_arns` | Optional literal JSON maps of account keys to role ARN strings. Each requires that phase's AWS secret. Only the active map becomes `TF_VAR_forest_role_arns`; the OpenTofu root declares that input `ephemeral = true` and uses it only for provider configuration. |
 | `aws_plan_role_arn`, `aws_apply_role_arn` | On a server that supports single-account phase roles, supply both literal IAM role ARNs and the AWS secret pair instead of role maps. Only the active ARN becomes `TF_VAR_forest_role_arn`; declare that input `ephemeral = true` and use it only in provider configuration. `aws_account_id`, if set, supplies the literal 12-digit root input, not a credential. |
-| `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider credential environment names to whole, same-org secret references. These may accompany the AWS pair or supply both phases on their own. Supported names: `ALGOLIA_API_KEY`, `CLOUDFLARE_API_TOKEN`, `HUBSPOT_ACCESS_TOKEN`, `MAILGUN_API_KEY`, `VERCEL_API_TOKEN`. Secret values are non-empty strings without NUL. |
+| `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider credential environment names to same-org secret references. These may accompany the AWS pair or supply both phases on their own. Supported names: `ALGOLIA_API_KEY`, `CLOUDFLARE_API_TOKEN`, `HUBSPOT_ACCESS_TOKEN`, `MAILGUN_API_KEY`, `VERCEL_API_TOKEN`. The selected value is a non-empty string without NUL. Use `#field` for a string in a JSON grant (for example `#api_key`). |
+| `forest_plan_private_inputs_secret`, `forest_apply_private_inputs_secret` | Optional pair of different whole same-org secret references for destinations that opt in to split credentials or a GitHub source. Each contains a non-empty JSON object keyed by root variable name, with no duplicate members at any level. Set both keys. Declare the bound variables with literal `ephemeral = true` and `sensitive = true` in each root; an override of a bound variable also needs both flags. |
+| `forest_preview_private_inputs_secret` | Separate whole same-org grant for GitHub proposed plans when plan/apply private inputs are configured. Proposed code can read every value in this grant. Use only inputs separately approved for unmerged code. Without it, a proposed plan fails before resolving any phase grants. It is never resolved for main-branch plan or apply. |
+| `forest_preview_provider_env` | For GitHub proposed plans, a matching set of provider environment names with separate grants approved for unmerged code. Required when the normal plan references migrated vendor grants from the reserved namespace. AWS uses the destination's existing read-only plan grant. |
 
 Every secret needs exactly one use policy selector, `destination:<destination>`
 without wildcards. The same reference cannot appear in both phases. Remove
 legacy AWS credentials, ordinary secret references and raw sensitive metadata
 when opting in. The phase keys and resolved credentials do not become
-`TF_VAR_*` inputs; only the selected role ARN or role map does.
+`TF_VAR_*` inputs; only the selected role ARN or role map does. Private inputs
+require upgraded Linux executors and an engine supporting ephemeral variables
+in saved plans (verified with OpenTofu 1.13.11). A memory-backed file outside
+the root holds the active values only while the command runs. Each staged
+root must declare the full set of bound variables. Forest discards raw output
+from plan/apply commands that receive private inputs; it reports plan change
+counts. OpenTofu does not serialize ephemeral inputs in the saved plan or state;
+resource and provider behavior can still persist or disclose values. Use
+write-only resource attributes when a private input must stay out of state.
+
+Private inputs do not isolate jobs from each other. Use this feature only
+when all code sharing the executor is trusted with its credentials, including
+unmerged code on a shared proposed-plan worker.
 
 For a GitHub source, the existing reserved `forest-iac-<destination>-plan` and
 `forest-iac-<destination>-apply` grants are accepted only in the matching AWS
 phase for that exact destination. Neither ordinary metadata nor a provider
-environment map can use these grants. Other reserved names remain unavailable.
+environment map can use these AWS grants. GitHub source destinations can also use
+`forest-<destination>-inputs-<phase>` in the matching private-input binding
+and `forest-<provider>-<destination>-<phase>` for matching Cloudflare, Algolia,
+or Vercel environment bindings. Other reserved names remain unavailable.
 
 Plan and drift use the plan grants. Deploy uses the apply grants and requires
 the saved plan for that release and destination; it does not fall back to

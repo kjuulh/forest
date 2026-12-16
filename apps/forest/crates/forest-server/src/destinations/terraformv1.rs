@@ -279,7 +279,7 @@ mod proposed {
         Ok(())
     }
 
-    async fn plan_on_snapshot(
+    pub(super) async fn plan_on_snapshot(
         logger: &DestinationLogger,
         destination: &Destination,
         dir: &Path,
@@ -338,8 +338,9 @@ mod proposed {
         capture: bool,
     ) -> anyhow::Result<(i32, Vec<u8>)> {
         crate::release_drain::ensure_not_interrupted()?;
-        let mut child = logged_command(logger, destination, dir, env, args)
-            .await
+        let (mut command, _inputs) =
+            logged_command(logger, destination, dir, env, args, true).await?;
+        let mut child = command
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(if capture {
@@ -393,7 +394,8 @@ mod proposed {
     terraform {
         backend "remote" { organization = "fixture" }
     }
-    output "changed" { value = "after" }
+    module "local" { source = "./local" }
+    output "changed" { value = module.local.result }
     "#,
             )
             .await?;
@@ -404,6 +406,12 @@ mod proposed {
         backend "http" { address = "http://127.0.0.1:1/not-a-backend" }
     }
     "#,
+            )
+            .await?;
+            tokio::fs::create_dir(dir.join("local")).await?;
+            tokio::fs::write(
+                dir.join("local/main.tf"),
+                r#"output "result" { value = "after" }"#,
             )
             .await?;
             let lock = "# no external providers\n";
@@ -3732,7 +3740,7 @@ async fn plan_roots(
             .await
             .context("terraform init")?;
 
-        let (code, output) = run_command_status(logger, destination, dir, env, &plan_args)
+        let (code, mut output) = run_command_status(logger, destination, dir, env, &plan_args)
             .await
             .context("terraform plan")?;
         let has_changes = match code {
@@ -3741,6 +3749,12 @@ async fn plan_roots(
             other => anyhow::bail!("terraform plan failed: {other}"),
         };
 
+        if crate::secret_refs::private_inputs_active() {
+            let count = pending_changes(&show_plan(destination, dir, env).await?);
+            output = format!(
+                "Terraform planned {count} changes. Raw output is withheld for private inputs."
+            );
+        }
         let plan = read_plan_with_modules(
             &dir.join(PLAN_FILE),
             env.engine.as_ref(),
@@ -4068,7 +4082,7 @@ async fn show_plan(
         .await
         .context("terraform show -json")?;
     if !output.status.success() {
-        if env.scratch.is_some() {
+        if env.scratch.is_some() || crate::secret_refs::private_inputs_active() {
             anyhow::bail!(
                 "terraform show -json failed: {}",
                 output.status.code().unwrap_or(-1)
@@ -4118,8 +4132,13 @@ async fn run_command_captured(
 
     crate::release_drain::ensure_not_interrupted()?;
 
-    let mut proc = logged_command(logger, destination, path, tf_envs, args)
-        .await
+    let (mut command, inputs) =
+        logged_command(logger, destination, path, tf_envs, args, false).await?;
+    if inputs.is_some() {
+        let code = wait_without_terraform_output(&mut command).await?;
+        return Ok((code, "Terraform output withheld for private inputs.".into()));
+    }
+    let mut proc = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4529,8 +4548,17 @@ async fn run_command(
 
     crate::release_drain::ensure_not_interrupted()?;
 
-    let mut proc = logged_command(logger, destination, path, tf_envs, args)
-        .await
+    let (mut command, inputs) =
+        logged_command(logger, destination, path, tf_envs, args, false).await?;
+    if inputs.is_some() {
+        let code = wait_without_terraform_output(&mut command).await?;
+        anyhow::ensure!(
+            code == 0,
+            "terraform failed: {code} (output withheld for private inputs)"
+        );
+        return Ok(());
+    }
+    let mut proc = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4575,21 +4603,54 @@ async fn run_command(
     Ok(())
 }
 
+async fn wait_without_terraform_output(
+    command: &mut tokio::process::Command,
+) -> anyhow::Result<i32> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    Ok(crate::release_drain::wait_interruptible(&mut child)
+        .await?
+        .code()
+        .unwrap_or(-1))
+}
+
 async fn logged_command(
     logger: &DestinationLogger,
     destination: &Destination,
     path: &std::path::Path,
     tf_envs: &RunEnv,
     args: &[&str],
-) -> tokio::process::Command {
+    proposed: bool,
+) -> anyhow::Result<(
+    tokio::process::Command,
+    Option<crate::secret_refs::PrivateInputFile>,
+)> {
     let mut cmd = command(destination, path, tf_envs).await;
+    let inputs =
+        crate::secret_refs::stage_phase_inputs(destination, path, args.first().copied(), proposed)
+            .await?;
     if args.first() == Some(&"init")
         && let Some(engine) = &tf_envs.engine
     {
         logger.log_stdout(&format!("forest: verified engine {}", engine.identity()));
     }
-    cmd.args(args).arg("-no-color");
-    cmd
+    if let Some(inputs) = &inputs {
+        let (operation, flags) = args
+            .split_first()
+            .expect("private inputs require plan or apply");
+        cmd.arg(operation)
+            .arg("-var-file")
+            .arg(inputs.path())
+            .args(flags);
+    } else {
+        cmd.args(args);
+    }
+    cmd.arg("-no-color");
+    Ok((cmd, inputs))
 }
 
 fn http_backend_protocol(cmd: &mut tokio::process::Command) {
@@ -6135,7 +6196,7 @@ resource "terraform_data" "proof" {
     async fn terraform_phase_credentials_never_resolve_or_forward_the_other_phase(db: PgPool) {
         use crate::{
             secret_refs::{TerraformPhase, require_phase, resolve_for_phase},
-            secrets::{KeyConfig, SecretSettings, SecretStore},
+            secrets::{KeyConfig, SecretSettings, SecretStore, TerraformGrant},
         };
 
         const PLAN_ROLES: &str = r#"{"111111111111":"arn:aws:iam::111111111111:role/Plan"}"#;
@@ -6193,7 +6254,7 @@ resource "terraform_data" "proof" {
         )
         .await
         .unwrap();
-        for wrong in [None, Some(TerraformPhase::Apply)] {
+        for wrong in [None, Some((TerraformPhase::Apply, TerraformGrant::Aws))] {
             assert!(matches!(
                 store
                     .resolve_for_terraform(
@@ -6288,7 +6349,7 @@ resource "terraform_data" "proof" {
                             "forest-iac-aws-apply",
                             "wrong phase",
                             "aws",
-                            Some(TerraformPhase::Plan)
+                            Some((TerraformPhase::Plan, TerraformGrant::Aws))
                         )
                         .await,
                     Err(crate::secrets::SecretError::Denied { .. })
@@ -6362,6 +6423,299 @@ resource "terraform_data" "proof" {
             resolves,
             ["forest-iac-aws-plan", "plan-token", "forest-iac-aws-apply"]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[sqlx::test(migrations = "./migrations")]
+    async fn private_inputs_are_reloaded_for_apply_and_absent_from_the_saved_plan_and_state(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        use crate::{
+            secret_refs::{TerraformPhase, resolve_for_phase},
+            secrets::{KeyConfig, SecretSettings, SecretStore, TerraformGrant},
+        };
+
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        let events = mire::EventStore::new(db.clone());
+        events.migrate().await?;
+        sqlx::query(
+            "INSERT INTO organisations (id, name) VALUES (gen_random_uuid(), 'understory')",
+        )
+        .execute(&db)
+        .await?;
+        let store = SecretStore::new(
+            db,
+            events,
+            Some(KeyConfig::Local {
+                master_key: zeroize::Zeroizing::new(vec![1; 32]),
+            }),
+        );
+        let mut destination = destination_with(&[
+            ("forest_github_source", "{}"),
+            (
+                "forest_plan_secret",
+                "secret://understory/forest-iac-core-dev-plan",
+            ),
+            (
+                "forest_apply_secret",
+                "secret://understory/forest-iac-core-dev-apply",
+            ),
+            (
+                "forest_plan_provider_env",
+                r#"{"ALGOLIA_API_KEY":"secret://understory/forest-algolia-core-dev-plan#api_key"}"#,
+            ),
+            (
+                "forest_plan_private_inputs_secret",
+                "secret://understory/forest-core-dev-inputs-plan",
+            ),
+            (
+                "forest_apply_private_inputs_secret",
+                "secret://understory/forest-core-dev-inputs-apply",
+            ),
+            (
+                "forest_apply_provider_env",
+                r#"{"ALGOLIA_API_KEY":"secret://understory/forest-algolia-core-dev-apply#api_key"}"#,
+            ),
+        ]);
+        destination.name = "core-dev".into();
+        let set = |name, value, policy: &str| {
+            store.set_with(
+                "understory",
+                name,
+                value,
+                SecretSettings {
+                    policy: Some(vec![policy.into()]),
+                    ..Default::default()
+                },
+                "test",
+            )
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        tokio::fs::write(
+            root.join("main.tf"),
+            r#"
+variable "payload" {
+  type = object({ token = string })
+  ephemeral = true
+  sensitive = true
+}
+resource "terraform_data" "fixture" {
+  provisioner "local-exec" {
+    command = "printf '%s' \"$PAYLOAD\" > applied"
+    environment = { PAYLOAD = var.payload.token }
+  }
+}
+"#,
+        )
+        .await?;
+        let logger = DestinationLogger::detached();
+        let env = RunEnv::default();
+        for (grant, json) in [
+            (
+                "forest-iac-core-dev-plan",
+                r#"{"access_key_id":"test-reader-id","secret_access_key":"test-reader-key"}"#,
+            ),
+            (
+                "forest-iac-core-dev-apply",
+                r#"{"access_key_id":"test-writer-id","secret_access_key":"test-writer-key"}"#,
+            ),
+            (
+                "forest-algolia-core-dev-plan",
+                r#"{"api_key":"test-normal-plan-key"}"#,
+            ),
+            (
+                "forest-core-dev-inputs-plan",
+                r#"{"payload":{"token":"plan-secret-fixture"}} "#,
+            ),
+            (
+                "forest-algolia-core-dev-apply",
+                r#"{"api_key":"provider-secret-fixture","app_id":"public-id"}"#,
+            ),
+        ] {
+            set(grant, json, "destination:core-dev").await?;
+        }
+        assert!(matches!(
+            store
+                .resolve_for_terraform(
+                    "understory",
+                    "forest-core-dev-inputs-plan",
+                    "wrong-phase",
+                    "core-dev",
+                    Some((TerraformPhase::Apply, TerraformGrant::PrivateInputs)),
+                )
+                .await,
+            Err(crate::secrets::SecretError::Denied { .. })
+        ));
+        let plan = resolve_for_phase(
+            &store,
+            &mut destination,
+            None,
+            "private:test",
+            TerraformPhase::Plan,
+        )
+        .await?;
+        let attempted_preview = resolve_for_phase(
+            &store,
+            &mut destination,
+            None,
+            "private:preview-no-grant",
+            TerraformPhase::Preview,
+        )
+        .await;
+        assert!(
+            matches!(attempted_preview, Err(error) if error.to_string().contains("separate private-input grant"))
+        );
+
+        let preview_key = "forest_preview_private_inputs_secret";
+        destination.metadata.insert(
+            preview_key.into(),
+            "secret://understory/forest-core-dev-inputs-preview".into(),
+        );
+        set(
+            "forest-core-dev-inputs-preview",
+            r#"{"payload":{"token":"preview-input-fixture"}}"#,
+            "destination:core-dev",
+        )
+        .await?;
+        let attempted = resolve_for_phase(
+            &store,
+            &mut destination,
+            None,
+            "private:preview-no-provider",
+            TerraformPhase::Preview,
+        )
+        .await;
+        assert!(
+            matches!(attempted, Err(error) if error.to_string().contains("separate provider grants"))
+        );
+        destination.metadata.insert(
+            "forest_preview_provider_env".into(),
+            r#"{"ALGOLIA_API_KEY":"secret://understory/forest-algolia-core-dev-preview#api_key"}"#
+                .into(),
+        );
+        set(
+            "forest-algolia-core-dev-preview",
+            r#"{"api_key":"test-preview-key"}"#,
+            "destination:core-dev",
+        )
+        .await?;
+        let preview = resolve_for_phase(
+            &store,
+            &mut destination,
+            None,
+            "private:preview",
+            TerraformPhase::Preview,
+        )
+        .await?;
+        preview            .scope(async {
+                let child = command(&destination, root, &env).await;
+                let values: BTreeMap<_, _> = child.as_std().get_envs().collect();
+                assert_eq!(values.get(std::ffi::OsStr::new("AWS_ACCESS_KEY_ID")).copied().flatten(), Some(std::ffi::OsStr::new("test-reader-id")));
+                assert_eq!(values.get(std::ffi::OsStr::new("ALGOLIA_API_KEY")).copied().flatten(), Some(std::ffi::OsStr::new("test-preview-key")));
+                let mismatch =
+                    run_command_status(&logger, &destination, root, &env, &["plan"]).await;
+            assert!(matches!(mismatch, Err(error) if error.to_string().contains("matching credential scope")));
+            tokio::fs::write(root.join(LOCK_FILE), "# fixture lock\n").await?;
+            let report = proposed::plan_on_snapshot(&logger, &destination, root, &env).await?;
+            assert!(report.pointer("/variables/payload").is_none());
+            Ok::<_, anyhow::Error>(())
+        }).await?;
+        tokio::fs::remove_file(root.join(PLAN_FILE)).await?;
+        tokio::fs::remove_file(root.join(LOCK_FILE)).await?;
+        plan.scope(async {
+            init(&logger, &destination, root, &env).await?;
+            tokio::fs::write(
+                root.join("override.tf.json"),
+                r#"{"variable":{"payload":{"ephemeral":false,"sensitive":true}}}"#,
+            )
+            .await?;
+            let args = ["plan", "-input=false", "-out", PLAN_FILE];
+            let fault = run_command(&logger, &destination, root, &env, &args)
+                .await
+                .unwrap_err();
+            assert!(fault.to_string().contains("ephemeral = true"));
+            assert!(!root.join(PLAN_FILE).exists());
+            tokio::fs::remove_file(root.join("override.tf.json")).await?;
+            let (code, output) =
+                run_command_status(&logger, &destination, root, &env, &args).await?;
+            assert_eq!(code, 0);
+            assert_eq!(output, "Terraform output withheld for private inputs.");
+            let plan_json = show_plan(&destination, root, &env).await?;
+            assert!(plan_json.pointer("/variables/payload").is_none());
+            let bytes = tokio::fs::read(root.join(PLAN_FILE)).await?;
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+            let needle = b"plan-secret-fixture";
+            for i in 0..archive.len() {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut archive.by_index(i)?, &mut bytes)?;
+                assert!(!bytes.windows(needle.len()).any(|window| window == needle));
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+
+        store
+            .delete("understory", "forest-core-dev-inputs-plan", "test")
+            .await?;
+        set(
+            "forest-core-dev-inputs-apply",
+            r#"{"payload":{"token":"wrong-scope"}}"#,
+            "destination:other",
+        )
+        .await?;
+        assert!(
+            resolve_for_phase(
+                &store,
+                &mut destination,
+                None,
+                "private:other",
+                TerraformPhase::Apply
+            )
+            .await
+            .is_err()
+        );
+        set(
+            "forest-core-dev-inputs-apply",
+            r#"{"payload":{"token":"apply-secret-fixture${literal}"}}"#,
+            "destination:core-dev",
+        )
+        .await?;
+        let apply = resolve_for_phase(
+            &store,
+            &mut destination,
+            None,
+            "private:test",
+            TerraformPhase::Apply,
+        )
+        .await?;
+        apply
+            .scope(async {
+                let child = command(&destination, root, &env).await;
+                assert!(child.as_std().get_envs().any(|(key, value)| {
+                    key == "ALGOLIA_API_KEY"
+                        && value.is_some_and(|value| value == "provider-secret-fixture")
+                }));
+                run_command(
+                    &logger,
+                    &destination,
+                    root,
+                    &env,
+                    &["apply", "-input=false", PLAN_FILE],
+                )
+                .await
+            })
+            .await?;
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("applied")).await?,
+            "apply-secret-fixture${literal}"
+        );
+        assert!(
+            !tokio::fs::read_to_string(root.join("terraform.tfstate"))
+                .await?
+                .contains("apply-secret-fixture")
+        );
+        Ok(())
     }
 
     #[test]
