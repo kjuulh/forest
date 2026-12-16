@@ -1636,6 +1636,7 @@ dependencies = [
  "forage-db",
  "forage-grpc",
  "forage-ui",
+ "forest-hubspot-pr-source",
  "futures-util",
  "hmac 0.12.1",
  "image",
@@ -1701,6 +1702,13 @@ name = "foreign-types-shared"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+
+[[package]]
+name = "forest-hubspot-pr-source"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+]
 
 [[package]]
 name = "forest-plan-summary"

@@ -326,11 +326,14 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
             "forest-domain",
             "forest-grpc-interface",
             "forest-grpc-mapping",
+            "forest-hubspot-pr-source",
             "forest-infrastructure",
             "forest-persistence",
             "forest-pipeline",
+            "forest-plan-summary",
             "forest-release-intents-proto",
         ],
+        "forest-hubspot-pr-source" => &[],
         "forest-grpc-interface" => &[],
         "forest-grpc-mapping" => &[
             "forest-domain",
@@ -341,6 +344,7 @@ fn allowed_crate_dependencies(name: &str) -> &'static [&'static str] {
         "forest-hello" => &[],
         "forest-infrastructure" => &[
             "forest-domain",
+            "forest-hubspot-pr-source",
             "forest-pipeline",
             "forest-plan-summary",
             "forest-state-envelope",

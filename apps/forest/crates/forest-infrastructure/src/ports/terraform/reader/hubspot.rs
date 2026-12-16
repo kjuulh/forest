@@ -22,20 +22,13 @@ use tokio::time::{Instant, timeout_at};
 
 use super::{CATALOG, OpenTofu, digest, worker};
 
-// Keep in step with the approved candidate source reader, not a file glob.
-pub const ROOT_FILES: [&str; 7] = [
-    ".terraform.lock.hcl",
-    "forest.cue",
-    "forest_override.tf",
-    "main.tf",
-    "properties.tf",
-    "providers.tf",
-    "variables.tf",
-];
+pub use forest_hubspot_pr_source::ROOT_FILES;
 
-const MAX_FILE_BYTES: usize = 256 * 1024;
+pub const READER_SECRET: &str = "forest-hubspot-hubspot-plan";
+pub const READER_VERSION: i64 = 1;
+pub const MAX_FILE_BYTES: usize = 256 * 1024;
 // Same hard cap as the state-store snapshot read.
-const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SHOW_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHILD_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PROBE_BYTES: u64 = 4 * 1024;

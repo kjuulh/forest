@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 /// The exact state approved for one preview. Supply these values from trusted
 /// approval, never from PR contents or from a lookup of the latest version.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pin {
     pub organisation_id: Uuid,
     pub project_id: Uuid,
@@ -35,9 +36,14 @@ impl Snapshot {
 /// Protected blobs require the existing authorized/audited state gate and
 /// envelope verification; this adapter never opens them or reads their legacy fallback.
 pub async fn read_snapshot(pool: &PgPool, pin: &Pin) -> Result<Option<Snapshot>, sqlx::Error> {
-    Ok(match lookup(pool, pin, true).await? {
-        Some((Some(state_id), Some(content))) => Some(Snapshot { state_id, content }),
-        _ => None,
+    Ok(snapshot(lookup(pool, pin, true, false).await?))
+}
+
+fn snapshot(row: Option<(Option<String>, Option<String>)>) -> Option<Snapshot> {
+    let (state_id, content) = row?;
+    Some(Snapshot {
+        state_id: state_id?,
+        content: content?,
     })
 }
 
@@ -45,13 +51,26 @@ pub async fn read_snapshot(pool: &PgPool, pin: &Pin) -> Result<Option<Snapshot>,
 /// False means the result must be discarded. This is a point-in-time guarantee,
 /// not a lease; neither call holds a state lock across execution or publication.
 pub async fn is_current(pool: &PgPool, pin: &Pin) -> Result<bool, sqlx::Error> {
-    Ok(lookup(pool, pin, false).await?.is_some())
+    Ok(lookup(pool, pin, false, false).await?.is_some())
+}
+
+/// Even a valid state binding outside the one pilot route is not a PR input.
+pub async fn read_pilot_snapshot(
+    pool: &PgPool,
+    pin: &Pin,
+) -> Result<Option<Snapshot>, sqlx::Error> {
+    Ok(snapshot(lookup(pool, pin, true, true).await?))
+}
+
+pub async fn is_pilot_current(pool: &PgPool, pin: &Pin) -> Result<bool, sqlx::Error> {
+    Ok(lookup(pool, pin, false, true).await?.is_some())
 }
 
 async fn lookup(
     pool: &PgPool,
     pin: &Pin,
     read_body: bool,
+    pilot_only: bool,
 ) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
     if pin.version <= 0 {
         return Ok(None);
@@ -76,6 +95,8 @@ async fn lookup(
               AND b.organisation = o.name AND b.destination = d.name
               AND b.bound_at >= GREATEST(o.created_at, p.created, d.created, e.created_at)
             WHERE o.id = $1
+              AND (NOT $8 OR (o.name = 'understory' AND p.project = 'infrastructure-hubspot'
+                              AND d.name = 'hubspot' AND e.name = 'hubspot'))
               AND d.type_organisation = 'forest' AND d.type_name = 'terraform' AND d.type_version = 1
               AND (NOT (d.metadata ? 'forest_release_project_id')
                    OR d.metadata->>'forest_release_project_id' = p.id::text)
@@ -92,7 +113,8 @@ async fn lookup(
             SELECT id, content FROM terraform_states WHERE state_id = fenced.state_id
             ORDER BY id DESC LIMIT 1
          ) head
-         WHERE head.id = $5 AND sha256(convert_to(head.content, 'UTF8')) = $6",
+         WHERE head.id = $5 AND sha256(convert_to(head.content, 'UTF8')) = $6
+           AND (NOT $8 OR octet_length(head.content) BETWEEN 1 AND 16777216)",
     )
     .bind(pin.organisation_id)
     .bind(pin.project_id)
@@ -101,9 +123,13 @@ async fn lookup(
     .bind(pin.version)
     .bind(pin.sha256.as_slice())
     .bind(read_body)
+    .bind(pilot_only)
     .fetch_optional(pool)
     .await
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "testing")]
+pub mod fixtures;

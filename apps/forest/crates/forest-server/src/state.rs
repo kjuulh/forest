@@ -4,10 +4,12 @@ use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
 mod github_pr_observations;
+mod hubspot_preview_job;
 mod policy_scripts;
 mod projection_settings;
 
 pub use github_pr_observations::GithubPrObservationScope;
+pub use hubspot_preview_job::HubspotPreviewJobState;
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,

@@ -87,7 +87,9 @@ impl FakeGitHub {
                     assert_eq!(request.method(), step.method);
                     assert_eq!(request.uri().path_and_query().unwrap().as_str(), step.path);
                     let auth = request.headers()["authorization"].to_str().unwrap();
-                    if step.path == TOKEN_PATH {
+                    if step.path.starts_with("/app/installations/")
+                        && step.path.ends_with("/access_tokens")
+                    {
                         let bearer = auth.strip_prefix("Bearer ").unwrap();
                         assert_eq!(bearer.split('.').count(), 3);
                     } else {
@@ -145,6 +147,10 @@ fn mint(permission: &str) -> Step {
 }
 
 fn mint_scoped(permission: &str, access: &str) -> Step {
+    mint_scoped_for(target().repository(), permission, access)
+}
+
+fn mint_scoped_for(repo: &RepositoryTarget, permission: &str, access: &str) -> Step {
     let token = match (permission, access) {
         ("pull_requests", "read") => PR_READ_TOKEN,
         ("checks", "read") => CHECKS_READ_TOKEN,
@@ -153,16 +159,16 @@ fn mint_scoped(permission: &str, access: &str) -> Step {
     };
     Step::json(
         Method::POST,
-        TOKEN_PATH,
+        format!("/app/installations/{}/access_tokens", repo.installation_id()),
         StatusCode::CREATED,
         json!({
             "token": token,
             "expires_at": "2099-01-01T00:00:00Z",
             "permissions": { (permission): access, "metadata": "read" },
-            "repositories": [{ "id": 93, "full_name": "Acme/Demo" }]
+            "repositories": [{ "id": repo.repository_id(), "full_name": format!("{}/{}", repo.owner(), repo.name()) }]
         }),
     )
-    .payload(json!({ "repository_ids": [93], "permissions": { (permission): access } }))
+    .payload(json!({ "repository_ids": [repo.repository_id()], "permissions": { (permission): access } }))
 }
 
 fn list_comments(page: usize, comments: Value) -> Step {

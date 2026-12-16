@@ -19,6 +19,9 @@ pub const KEY: &str = "forest_native_preview";
 pub use activation::check_activation;
 
 pub fn reserved(name: &str) -> bool {
+    if name == hubspot::READER_SECRET {
+        return true;
+    }
     [
         "forest-iac-",
         "forest-cloudflare-",

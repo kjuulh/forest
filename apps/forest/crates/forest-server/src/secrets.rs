@@ -729,6 +729,47 @@ impl SecretStore {
     }
 }
 
+fn hubspot_preview_reader() -> ReaderPin<'static> {
+    ReaderPin {
+        organisation: "understory",
+        destination: "hubspot",
+        name: reader::hubspot::READER_SECRET,
+        version: reader::hubspot::READER_VERSION,
+    }
+}
+
+#[async_trait::async_trait]
+impl forest_features::sagas::hubspot_preview_job::Reader for SecretStore {
+    async fn read(
+        &self,
+        job_id: uuid::Uuid,
+    ) -> Result<zeroize::Zeroizing<String>, forest_features::sagas::hubspot_preview_job::Error>
+    {
+        use forest_features::sagas::hubspot_preview_job::Error;
+        self.resolve_for(
+            "understory",
+            &format!("hubspot-pr-preview:{job_id}"),
+            Resolution::Reader(hubspot_preview_reader()),
+        )
+        .await
+        .map(|secret| secret.value)
+        .map_err(|_| Error::ReaderUnavailable)
+    }
+
+    async fn check(&self) -> Result<(), forest_features::sagas::hubspot_preview_job::Error> {
+        use forest_features::sagas::hubspot_preview_job::Error;
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|_| Error::ReaderUnavailable)?;
+        hubspot_preview_reader()
+            .check(&mut conn, "understory")
+            .await
+            .map_err(|_| Error::ReaderUnavailable)
+    }
+}
+
 fn domain_error(e: OrgSecretError, name: &str) -> SecretError {
     match e {
         OrgSecretError::NotFound => SecretError::NotFound(name.to_string()),
@@ -1028,6 +1069,75 @@ mod tests {
                 "{policy:?}"
             );
         }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn only_the_pr_reader_port_can_resolve_hubspot_reader_v1(db: PgPool) {
+        use forest_features::sagas::hubspot_preview_job::{Error, Reader};
+
+        let store = store(db.clone()).await;
+        sqlx::query(
+            "INSERT INTO organisations (id, name) VALUES (gen_random_uuid(), 'understory')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let name = reader::hubspot::READER_SECRET;
+        store
+            .set_with(
+                "understory",
+                name,
+                "synthetic-reader-v1",
+                settings(&["destination:hubspot"]),
+                "test",
+            )
+            .await
+            .unwrap();
+        let dest = SecretUse {
+            destination: Some("hubspot".to_owned()),
+            ..SecretUse::default()
+        };
+        assert!(matches!(
+            store.resolve("understory", name, "generic", &dest).await,
+            Err(SecretError::Denied { .. })
+        ));
+        let job = uuid::Uuid::now_v7();
+        assert_eq!(
+            Reader::read(&store, job).await.unwrap().as_str(),
+            "synthetic-reader-v1"
+        );
+        assert_eq!(Reader::check(&store).await, Ok(()));
+        let metadata: serde_json::Value = sqlx::query_scalar(
+            "SELECT metadata FROM org_events WHERE organisation = 'understory' AND action = 'resolved'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(metadata["purpose"], format!("hubspot-pr-preview:{job}"));
+        assert!(!metadata.to_string().contains("synthetic-reader-v1"));
+        store
+            .configure("understory", name, settings(&["destination:hub*"]), "test")
+            .await
+            .unwrap();
+        assert_eq!(Reader::check(&store).await, Err(Error::ReaderUnavailable));
+        store
+            .configure(
+                "understory",
+                name,
+                settings(&["destination:hubspot"]),
+                "test",
+            )
+            .await
+            .unwrap();
+        store
+            .set("understory", name, "synthetic-reader-v2", "test")
+            .await
+            .unwrap();
+        assert_eq!(Reader::check(&store).await, Err(Error::ReaderUnavailable));
+        assert_eq!(
+            Reader::read(&store, job).await.err(),
+            Some(Error::ReaderUnavailable)
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]

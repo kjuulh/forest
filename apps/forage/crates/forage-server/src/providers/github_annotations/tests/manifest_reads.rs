@@ -108,6 +108,72 @@ fn plan_source_steps(pr: Value, mut entries: Vec<Value>) -> Vec<Step> {
 }
 
 #[tokio::test]
+async fn the_handoff_app_source_reads_only_hubspot_59_and_rechecks_after_a_revision_move() {
+    use forest_hubspot_pr_source::{Revision, Source};
+
+    let repo = RepositoryTarget::new(
+        182641193,
+        1231994854,
+        "understory-io".into(),
+        "infrastructure-hubspot".into(),
+    )
+    .unwrap();
+    let revision = Revision {
+        base: [0xaa; 20],
+        head: [0x55; 20],
+        candidate: [0xbb; 20],
+    };
+    let head = "5555555555555555555555555555555555555555";
+    let pull = |base| {
+        json!({
+            "number":59,"state":"open","mergeable":true,"merge_commit_sha":MERGE,
+            "base":{"ref":"main","sha":base,"repo":{"id":1231994854}},
+            "head":{"ref":"fixture","sha":head,"repo":{"id":1231994854}}
+        })
+    };
+    let fake = FakeGitHub::start(|_| {
+        let path = "/repos/understory-io/infrastructure-hubspot/pulls/59";
+        let pr =
+            |base| Step::json(Method::GET, path, StatusCode::OK, pull(base)).bearer(PR_READ_TOKEN);
+        let mut steps = vec![
+            mint_scoped_for(&repo, "pull_requests", "read"),
+            pr(BASE),
+            mint_scoped_for(&repo, "contents", "read"),
+        ];
+        steps.extend(
+            [
+                commit(MERGE, MERGE_TREE, &[BASE, head]),
+                tree(MERGE_TREE, hubspot_root()),
+            ]
+            .into_iter()
+            .chain((0..7).map(|_| blob(MERGE_BLOB, b"immutable candidate")))
+            .map(|mut step| {
+                step.path = step.path.replacen(
+                    "/repos/acme/demo/",
+                    "/repos/understory-io/infrastructure-hubspot/",
+                    1,
+                );
+                step
+            }),
+        );
+        steps.extend([
+            pr(BASE),
+            mint_scoped_for(&repo, "pull_requests", "read"),
+            pr(BASE),
+            mint_scoped_for(&repo, "pull_requests", "read"),
+            pr(BASE_BLOB),
+        ]);
+        steps
+    })
+    .await;
+    let files = Source::read(&fake.app, revision).await.unwrap().unwrap();
+    assert_eq!(files["properties.tf"], "immutable candidate");
+    assert!(fake.app.is_current(revision).await.unwrap());
+    assert!(!fake.app.is_current(revision).await.unwrap());
+    fake.finished();
+}
+
+#[tokio::test]
 async fn hubspot_source_reads_only_the_approved_candidate_and_discards_a_late_base_change() {
     for base_changes in [false, true] {
         let fake = FakeGitHub::start(|_| {

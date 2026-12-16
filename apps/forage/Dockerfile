@@ -19,6 +19,7 @@ ENV SQLX_OFFLINE=true
 FROM chef AS planner
 
 COPY --from=forest-plan-summary-src . /mnt/forest/crates/forest-plan-summary
+COPY --from=forest-hubspot-pr-source-src . /mnt/forest/crates/forest-hubspot-pr-source
 COPY . .
 
 RUN --mount=type=ssh cargo chef prepare --recipe-path recipe.json

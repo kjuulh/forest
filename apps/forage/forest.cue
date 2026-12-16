@@ -13,6 +13,6 @@ commands: {
 	"fmt:check": ["cargo fmt -- --check"]
 
 	"docker:build": [
-		"docker build --ssh default --build-context forest-plan-summary-src=../forest/crates/forest-plan-summary -t forage/forage-server:dev .",
+		"docker build --ssh default --build-context forest-plan-summary-src=../forest/crates/forest-plan-summary --build-context forest-hubspot-pr-source-src=../forest/crates/forest-hubspot-pr-source -t forage/forage-server:dev .",
 	]
 }

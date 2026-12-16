@@ -1,20 +1,11 @@
 //! Reads the exact HubSpot PR candidate approved by the operator. Nothing
 //! returned here grants access to the state store or provider credentials.
 
-use super::*;
+use forest_hubspot_pr_source::{
+    INSTALLATION, PR, REPOSITORY, ROOT_FILES, Revision, Root, Source, SourceUnavailable,
+};
 
-// The independently reviewed HubSpot root has no child modules or tfvars.
-// A new input path requires a new root policy, not silently dropping a file
-// OpenTofu would have automatically loaded.
-const ROOT_FILES: [&str; 7] = [
-    ".terraform.lock.hcl",
-    "forest.cue",
-    "forest_override.tf",
-    "main.tf",
-    "properties.tf",
-    "providers.tf",
-    "variables.tf",
-];
+use super::*;
 
 pub struct HubspotSourcePin<'a> {
     /// A target from the configured repository binding, with the approved head.
@@ -63,10 +54,7 @@ impl GitHubApp {
         let Ok(current) = current.select(pin.target)? else {
             return Ok(None);
         };
-        if current.target_branch != "main"
-            || current.base != pin.base
-            || current.candidate != pin.candidate
-        {
+        if !matches_pin(&current, &pin) {
             return Ok(None);
         }
         let contents = self
@@ -97,6 +85,71 @@ impl GitHubApp {
             files,
         }))
     }
+}
+
+#[async_trait::async_trait]
+impl Source for GitHubApp {
+    async fn read(&self, revision: Revision) -> Result<Option<Root>, SourceUnavailable> {
+        let target = pilot_target(revision)?;
+        self.read_hubspot_plan_source(pilot_pin(&target, revision)?)
+            .await
+            .map(|source| source.map(HubspotPlanSource::into_files))
+            .map_err(|_| SourceUnavailable)
+    }
+
+    async fn is_current(&self, revision: Revision) -> Result<bool, SourceUnavailable> {
+        let target = pilot_target(revision)?;
+        let pin = pilot_pin(&target, revision)?;
+        let session = self
+            .repository_session(target.repository(), Permission::PullRequestsRead)
+            .await
+            .map_err(|_| SourceUnavailable)?;
+        let pr: PullRequest = session
+            .get_pr_object(&format!("pulls/{PR}"))
+            .await
+            .map_err(|_| SourceUnavailable)?;
+        Ok(pr
+            .select(&target)
+            .map_err(|_| SourceUnavailable)?
+            .is_ok_and(|selection| matches_pin(&selection, &pin)))
+    }
+}
+
+fn matches_pin(selection: &Selection, pin: &HubspotSourcePin<'_>) -> bool {
+    selection.target_branch == "main"
+        && selection.base == pin.base
+        && selection.candidate == pin.candidate
+}
+
+fn pilot_target(revision: Revision) -> Result<PrTarget, SourceUnavailable> {
+    let repository = RepositoryTarget::new(
+        INSTALLATION,
+        REPOSITORY,
+        "understory-io".into(),
+        "infrastructure-hubspot".into(),
+    )
+    .map_err(|_| SourceUnavailable)?;
+    PrTarget::new(repository, PR, sha_text(revision.head), 1).map_err(|_| SourceUnavailable)
+}
+
+fn pilot_pin(
+    target: &PrTarget,
+    revision: Revision,
+) -> Result<HubspotSourcePin<'_>, SourceUnavailable> {
+    Ok(HubspotSourcePin {
+        target,
+        base: parse_sha(&sha_text(revision.base)).map_err(|_| SourceUnavailable)?,
+        candidate: parse_sha(&sha_text(revision.candidate)).map_err(|_| SourceUnavailable)?,
+    })
+}
+
+fn sha_text(bytes: [u8; 20]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(40);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("writing to String is infallible");
+    }
+    hex
 }
 
 fn source_ids(

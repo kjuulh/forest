@@ -16,6 +16,7 @@ bytes.workspace = true
 chrono = "0.4"
 connectrpc.workspace = true
 forest-domain.workspace = true
+forest-hubspot-pr-source = { path = "../forest-hubspot-pr-source" }
 forest-plan-summary = { path = "../forest-plan-summary" }
 forest-state-envelope.workspace = true
 hcl-rs = "0.20.2"

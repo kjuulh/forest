@@ -2061,23 +2061,28 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "chrono",
  "connectrpc",
  "forest-domain",
  "forest-grpc-interface",
  "forest-grpc-mapping",
+ "forest-hubspot-pr-source",
  "forest-infrastructure",
  "forest-persistence",
  "forest-pipeline",
+ "forest-plan-summary",
  "forest-release-intents-proto",
  "futures",
  "hmac 0.12.1",
  "mire",
  "notmad 0.15.0",
  "opentelemetry",
+ "rand 0.10.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "subtle",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -2119,6 +2124,13 @@ name = "forest-hello"
 version = "0.1.0"
 
 [[package]]
+name = "forest-hubspot-pr-source"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+]
+
+[[package]]
 name = "forest-infrastructure"
 version = "0.1.0"
 dependencies = [
@@ -2132,6 +2144,7 @@ dependencies = [
  "chrono",
  "connectrpc",
  "forest-domain",
+ "forest-hubspot-pr-source",
  "forest-plan-summary",
  "forest-release-intents-proto",
  "forest-state-envelope",
