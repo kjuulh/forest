@@ -187,17 +187,18 @@ and provider lock. It cannot apply the proposed plan.
 
 ### Plan excerpt on pull requests
 
-After v0.3.25, a `forest/terraform@1` destination with the metadata key
-`forest_pr_plan_excerpt` set to `true` keeps the changed resources of a
-single-root plan as OpenTofu renders them, for both proposed and ordinary
-releases, and Forage shows them on the pull request under **OpenTofu plan**.
-Unset, a pull request shows counts only. OpenTofu hides attributes marked
-sensitive; anything else in a changed attribute becomes visible to everyone who
-can read the repository, so set this only for roots whose plans are safe to
-show there. Values Forest resolved for the run are masked as in the release
-log. An ordinary release that uses private inputs withholds its raw plan
-output, so it keeps counts only. The key is a runner setting and is not passed
-to Terraform.
+After v0.3.25, a `forest/terraform@1` destination with `forest_github_source`
+keeps the changed resources of a single-root plan as OpenTofu renders them, for
+both proposed and ordinary releases, and Forage shows them on the pull request
+under **OpenTofu plan**. Set the metadata key `forest_pr_plan_excerpt` to
+`false` to show counts only, or to `true` to turn the excerpt on for a
+destination without a GitHub source. Any value other than `true` counts as
+`false`. OpenTofu hides attributes marked sensitive; anything else in a changed
+attribute becomes visible to everyone who can read the repository, so opt out
+for roots whose plans are not safe to show there. Values Forest resolved for
+the run are masked as in the release log. An ordinary release that uses private
+inputs withholds its raw plan output, so it keeps counts only. The key is a
+runner setting and is not passed to Terraform.
 
 ### GitHub App source for Terraform
 

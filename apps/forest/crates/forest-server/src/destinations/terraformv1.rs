@@ -2123,7 +2123,7 @@ impl TerraformV1Destination {
         )
         .await?;
 
-        // Count from the saved plan even on exit 0. Resource details are opt-in.
+        // Count from the saved plan even on exit 0; never infer counts from log text.
         let excerpt = publishes_plan_excerpt(destination);
         let counted = github || excerpt;
         let shown = if counted && let [dir] = staged.dirs.as_slice() {
@@ -2952,13 +2952,14 @@ enum LockFilePolicy {
 const LOCK_FILE_POLICY_KEY: &str = "terraform_lock_file";
 const PLAN_EXCERPT_KEY: &str = "forest_pr_plan_excerpt";
 
-/// The destination owner's consent to show changed resource attributes, as
-/// OpenTofu renders them with sensitive values hidden, on pull requests.
+/// Whether pull requests show changed resource attributes as OpenTofu renders
+/// them, sensitive values hidden. Unset, a GitHub source destination does.
+/// Once set, only "true" shows them, so a mistyped opt-out stays closed.
 fn publishes_plan_excerpt(destination: &Destination) -> bool {
-    destination
-        .metadata
-        .get(PLAN_EXCERPT_KEY)
-        .is_some_and(|value| value.trim() == "true")
+    match destination.metadata.get(PLAN_EXCERPT_KEY) {
+        Some(value) => value.trim().eq_ignore_ascii_case("true"),
+        None => proposed::enabled(destination),
+    }
 }
 
 fn lock_file_policy(destination: &Destination) -> anyhow::Result<LockFilePolicy> {
@@ -3698,10 +3699,12 @@ impl DestinationEdge for TerraformV1Destination {
             forest_models::MetadataFieldSchema {
                 name: PLAN_EXCERPT_KEY.into(),
                 label: "Plan excerpt on pull requests".into(),
-                description: "\"true\": pull request comments show the changed resources as \
-                              OpenTofu renders them, with sensitive attributes hidden. Unset, \
-                              they show counts only. Values in attributes not marked \
-                              sensitive become visible to everyone who can read the repository."
+                description: "Pull request comments show the changed resources as OpenTofu \
+                              renders them, with sensitive attributes hidden. On by default \
+                              for a destination with forest_github_source; \"false\" keeps \
+                              counts only, \"true\" turns it on elsewhere. Values in \
+                              attributes not marked sensitive become visible to everyone who \
+                              can read the repository."
                     .into(),
                 required: false,
                 field_type: "text".into(),

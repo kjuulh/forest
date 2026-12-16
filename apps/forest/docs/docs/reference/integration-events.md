@@ -14,7 +14,7 @@ Forage publishes a release on its pull request for every project of an organisat
 
 The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment shows counts and stage states by default, never diagnostics. A commit GitHub attributes to several pull requests and a direct push stay unlinked. Each project has its own check and comment on the pull request. The check stays open while any stage is running or waiting, then completes with the release's final outcome; a later re-release of the same artifact does not reopen it.
 
-With [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests) set on the destination, the comment shows changed resources as OpenTofu rendered them, without the output section or provider diagnostics. Counts cover the full plan even if the excerpt is truncated. A replacement counts as both an add and a destroy. The check and comment link to the run in Forest. A proposed release cannot be approved or applied; a protected-branch release has its own plan and never substitutes the preview for a missing release plan.
+Unless the destination sets [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests) to `false`, the comment shows changed resources as OpenTofu rendered them, without the output section or provider diagnostics. Counts cover the full plan even if the excerpt is truncated. A replacement counts as both an add and a destroy. The check and comment link to the run in Forest. A proposed release cannot be approved or applied; a protected-branch release has its own plan and never substitutes the preview for a missing release plan.
 
 ## GitHub checks and deployments on the released commit
 
