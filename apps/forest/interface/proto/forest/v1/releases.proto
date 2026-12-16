@@ -217,6 +217,12 @@ message ReleaseIntentState {
   string created_at = 4;
   repeated PipelineStageState stages = 5;
   repeated ReleaseStepState steps = 6;
+  // The release annotation's slug, as `forest release show` takes it.
+  optional string slug = 7;
+  optional string commit_sha = 8;
+  // The pull request a preview plans, or the one a merge release came from.
+  optional uint64 pr_number = 9;
+  bool preview = 10;
 }
 
 message PipelineStageState {

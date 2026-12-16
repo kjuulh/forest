@@ -1775,25 +1775,37 @@ impl ReleaseService for ReleaseServer {
             .await
             .context("get release intent states")
             .to_internal_error()?;
-        let results = if req.exclude_previews && !results.is_empty() {
-            let ids: Vec<Uuid> = results.iter().map(|(i, _)| i.release_intent_id).collect();
-            let previews: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT ri.id FROM release_intents ri
+        let ids: Vec<Uuid> = results.iter().map(|(i, _)| i.release_intent_id).collect();
+        let mut origins: std::collections::HashMap<Uuid, IntentOrigin> = if ids.is_empty() {
+            Default::default()
+        } else {
+            sqlx::query_as::<_, IntentOrigin>(
+                "SELECT ri.id, a.slug, a.ref->>'commit_sha' AS commit_sha,
+                        COALESCE(a.metadata->>'forest_pr_number', a.metadata->>'forest.pr.number')
+                          AS pr_number,
+                        a.metadata ? 'forest_pr_preview' AS preview
+                 FROM release_intents ri
                  JOIN annotations a ON a.id = ri.annotation_id
-                 WHERE ri.id = ANY($1) AND a.metadata ? 'forest_pr_preview'",
+                 WHERE ri.id = ANY($1)",
             )
             .bind(&ids)
             .fetch_all(&self.state.db)
             .await
-            .context("find previews")
-            .to_internal_error()?;
-            results
-                .into_iter()
-                .filter(|(i, _)| !previews.contains(&i.release_intent_id))
-                .collect()
-        } else {
-            results
+            .context("read release origins")
+            .to_internal_error()?
+            .into_iter()
+            .map(|origin| (origin.id, origin))
+            .collect()
         };
+        let results: Vec<_> = results
+            .into_iter()
+            .filter(|(i, _)| {
+                !req.exclude_previews
+                    || !origins
+                        .get(&i.release_intent_id)
+                        .is_some_and(|o| o.preview == Some(true))
+            })
+            .collect();
 
         let release_ids: Vec<Uuid> = results
             .iter()
@@ -1853,6 +1865,7 @@ impl ReleaseService for ReleaseServer {
                 });
             }
 
+            let origin = origins.remove(&intent.release_intent_id);
             release_intents.push(forest_grpc_interface::ReleaseIntentState {
                 release_intent_id: intent.release_intent_id.to_string(),
                 artifact_id: intent.artifact_id.to_string(),
@@ -1860,6 +1873,12 @@ impl ReleaseService for ReleaseServer {
                 created_at: intent.created_at.to_rfc3339(),
                 stages,
                 steps: proto_steps,
+                slug: origin.as_ref().and_then(|o| o.slug.clone()),
+                commit_sha: origin.as_ref().and_then(|o| o.commit_sha.clone()),
+                pr_number: origin
+                    .as_ref()
+                    .and_then(|o| o.pr_number.as_deref()?.parse().ok()),
+                preview: origin.is_some_and(|o| o.preview == Some(true)),
             });
         }
 
@@ -2978,4 +2997,13 @@ impl From<release_registry::Project> for grpc::Project {
             metadata: Some(Default::default()),
         }
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct IntentOrigin {
+    id: Uuid,
+    slug: Option<String>,
+    commit_sha: Option<String>,
+    pr_number: Option<String>,
+    preview: Option<bool>,
 }

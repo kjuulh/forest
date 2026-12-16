@@ -102,21 +102,23 @@ mod proposed {
             job.check_leased(&mut *self.tf_state.db.acquire().await?)
                 .await?;
             let result = self.proposed_summary(logger, release, destination).await;
+            if let Ok((planned, _, _)) = &result
+                && let Ok(mut conn) = self.tf_state.db.acquire().await
+                && let Ok((current, _)) = snapshot(&mut conn, release, destination, false).await
+                && current != *planned
+            {
+                let version = |v: Option<i64>| v.map_or("none".to_string(), |v| v.to_string());
+                logger.log_stdout(&format!(
+                    "Terraform state moved from version {} to {} during this preview; \
+                     the plan shows changes against version {}",
+                    version(*planned),
+                    version(current),
+                    version(*planned),
+                ));
+            }
+            let result = result.map(|(_, summary, display)| (summary, display));
             let mut tx = self.tf_state.db.begin().await?;
             job.check_leased(&mut tx).await?;
-            let result = match result {
-                Ok((version, summary, display)) => {
-                    match snapshot(&mut tx, release, destination, false).await {
-                        Ok((current, _)) if current == version => Ok((summary, display)),
-                        Ok(_) => Err(failure(
-                            "stale",
-                            "Terraform state changed during the proposed plan",
-                        )),
-                        Err(_) => Err(failure("unavailable", "Terraform state unavailable")),
-                    }
-                }
-                Err(failure) => Err(failure),
-            };
             match result {
                 Ok((summary, display)) => {
                     pr_preview::record_preview_ready(

@@ -25,7 +25,7 @@ pub(super) struct Observation {
 
 /// The HTTP handler authenticates the unmodified bytes first.
 pub(super) fn verified(event: &str, bytes: &[u8]) -> Result<Option<Observation>, ()> {
-    if !matches!(event, "push" | "pull_request") {
+    if !matches!(event, "push" | "pull_request" | "check_run" | "check_suite") {
         return Ok(None);
     }
     let body: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
@@ -91,6 +91,27 @@ pub(super) fn verified(event: &str, bytes: &[u8]) -> Result<Option<Observation>,
                 },
             )
         }
+        "check_run" | "check_suite" if action == Some("rerequested") => {
+            let check = &body[event];
+            let head = sha(&check["head_sha"])?;
+            let mut pulls = check["pull_requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|pr| {
+                    pr["head"]["repo"]["id"].as_u64() == Some(repository)
+                        && pr["base"]["repo"]["id"].as_u64() == Some(repository)
+                        && pr["head"]["sha"].as_str() == Some(head.as_str())
+                });
+            let (Some(pr), None) = (pulls.next(), pulls.next()) else {
+                return Ok(None);
+            };
+            let number = pr["number"].as_u64().and_then(NonZeroU64::new).ok_or(())?;
+            (
+                pr["base"]["ref"].as_str().ok_or(())?,
+                Intent::Preview { number, head },
+            )
+        }
         _ => return Ok(None),
     };
     if !valid_branch(branch) {
@@ -99,8 +120,11 @@ pub(super) fn verified(event: &str, bytes: &[u8]) -> Result<Option<Observation>,
     Ok(Some(Observation {
         // Only the body is signed. A changed delivery header must not make
         // replaying an otherwise identical notification start a new proposal.
-        refresh_event: (event == "pull_request"
-            && matches!(action, Some("reopened" | "edited" | "ready_for_review")))
+        refresh_event: match event {
+            "pull_request" => matches!(action, Some("reopened" | "edited" | "ready_for_review")),
+            "check_run" | "check_suite" => true,
+            _ => false,
+        }
         .then(|| format!("{:x}", Sha256::digest(bytes))),
         installation,
         repository,

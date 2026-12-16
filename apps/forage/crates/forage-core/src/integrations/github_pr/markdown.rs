@@ -11,6 +11,7 @@ const TRUNCATED: &str = "\nAdditional details omitted to fit GitHub's size limit
 const TRUST_NOTICE: &str =
     "Forest did not publish rollout details because this pull request is not trusted for previews.";
 const VALIDATION_TITLE: &str = "Forest preview — Validation only";
+const RERUN: &str = "\nTo plan again, use **Re-run** on the Forest check.\n";
 
 pub(super) fn render<'target>(
     target: &'target PrTarget,
@@ -356,7 +357,11 @@ fn answer(
     let result = match rollout {
         Rollout::Open { plans, .. } if !plans.is_empty() => {
             out.write_str(" · Plan only\n\n")?;
-            plans::render(out, origin, plans, true).map_err(Some)
+            let rendered = plans::render(out, origin, plans, true).map_err(Some);
+            if rendered.is_ok() {
+                let _ = out.block(|out| out.write_str(RERUN));
+            }
+            rendered
         }
         Rollout::Merged { stages, plans, .. } => {
             progress::link(out, origin, project, stages)?;

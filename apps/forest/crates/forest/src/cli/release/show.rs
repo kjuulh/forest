@@ -507,6 +507,7 @@ async fn resolve_intent(
                     .into_iter()
                     .map(decode_shared)
                     .collect::<Result<_, _>>()?,
+                ..Default::default()
             },
         });
     }

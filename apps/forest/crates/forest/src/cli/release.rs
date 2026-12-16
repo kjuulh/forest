@@ -183,7 +183,7 @@ mod tests {
             project: String::new(),
             created_at: String::new(),
             stages,
-            steps: vec![],
+            ..Default::default()
         }
     }
 

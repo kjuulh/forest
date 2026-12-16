@@ -86,54 +86,38 @@ impl GitHubApp {
         let session = self
             .repository_session(target.repository(), Permission::PullRequestsRead)
             .await?;
-        // `opened` can arrive before GitHub has computed the test merge.
-        // Reuse the read session and wait only for that transient state.
+        let mut contents = None;
         let path = format!("pulls/{}", target.number());
-        let mut delays = [1, 2, 4, 8, 16].into_iter();
-        let (selection, details) = loop {
+        let mut delays = [1, 2, 4, 8, 16, 30].into_iter();
+        let (selection, details, base) = loop {
             let pr: PullRequest = session.get_pr_object(&path).await?;
             if pr.base.git_ref != branch {
                 return Ok(PrRevision::Ineligible);
             }
             let details = pr.details();
             match pr.select(target)? {
-                Ok(selection) => break (selection, details),
-                Err(ManifestUnavailable::MergePending) => {
-                    let Some(delay) = delays.next() else {
-                        return Ok(PrRevision::Pending);
-                    };
-                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                Ok(selection) => {
+                    if contents.is_none() {
+                        contents = Some(
+                            self.repository_session(target.repository(), Permission::ContentsRead)
+                                .await?,
+                        );
+                    }
+                    let contents = contents.as_ref().expect("opened above");
+                    match merge_base(contents, &selection, base_tip).await? {
+                        Merge::Ready(base) => break (selection, details, base),
+                        Merge::Diverged => return Ok(PrRevision::Pending),
+                        Merge::Older => {}
+                    }
                 }
+                Err(ManifestUnavailable::MergePending) => {}
                 Err(_) => return Ok(PrRevision::Ineligible),
             }
-        };
-        // GitHub keeps a test merge on the base it was made from when the
-        // branch moves on. Plan that merge; its own first parent is the base.
-        let contents = self
-            .repository_session(target.repository(), Permission::ContentsRead)
-            .await?;
-        let merge = contents.git_commit(selection.candidate).await?;
-        let [base, head] = merge.parents.as_slice() else {
-            return Ok(PrRevision::Pending);
-        };
-        if parse_sha(&head.sha)? != selection.head {
-            return Ok(PrRevision::Pending);
-        }
-        let base = parse_sha(&base.sha)?;
-        // A retargeted pull request can briefly keep a merge with its old
-        // base. Only a commit the protected branch contains may be the base.
-        if base != base_tip {
-            let behind: Comparison = contents
-                .get_pr_object(&format!(
-                    "compare/{}...{}",
-                    base.as_str(),
-                    base_tip.as_str()
-                ))
-                .await?;
-            if behind.status != "ahead" {
+            let Some(delay) = delays.next() else {
                 return Ok(PrRevision::Pending);
-            }
-        }
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        };
         Ok(PrRevision::Current(
             NativeRevision {
                 base,
@@ -143,6 +127,46 @@ impl GitHubApp {
             Box::new(details),
         ))
     }
+}
+
+enum Merge {
+    Ready(CommitSha),
+    /// GitHub still reports, or has not yet stored, the merge of an older head.
+    Older,
+    Diverged,
+}
+
+async fn merge_base(
+    contents: &AnnotationSession<'_>,
+    selection: &Selection,
+    base_tip: CommitSha,
+) -> Result<Merge, GitHubAnnotationError> {
+    let merge = match contents.git_commit(selection.candidate).await {
+        Err(GitHubAnnotationError::Rejected(StatusCode::NOT_FOUND)) => return Ok(Merge::Older),
+        merge => merge?,
+    };
+    let [base, head] = merge.parents.as_slice() else {
+        return Ok(Merge::Diverged);
+    };
+    if parse_sha(&head.sha)? != selection.head {
+        return Ok(Merge::Older);
+    }
+    let base = parse_sha(&base.sha)?;
+    // A retargeted pull request can briefly keep a merge with its old
+    // base. Only a commit the protected branch contains may be the base.
+    if base != base_tip {
+        let behind: Comparison = contents
+            .get_pr_object(&format!(
+                "compare/{}...{}",
+                base.as_str(),
+                base_tip.as_str()
+            ))
+            .await?;
+        if behind.status != "ahead" {
+            return Ok(Merge::Diverged);
+        }
+    }
+    Ok(Merge::Ready(base))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

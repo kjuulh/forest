@@ -32,6 +32,16 @@ creates a separate release only while the signed commit is the protected
 branch's tip. A merge never promotes the proposed plan into a deploy. The
 protected-branch release makes its own plan and waits for approval.
 
+After v0.3.25 (server-side) a new preview starts when the pull request is
+opened, reopened, edited, marked ready for review, or gets new commits,
+including an empty commit. If GitHub has not computed the test merge yet,
+Forage waits for it. **Re-run** on the pull request's Forest check (or
+**Re-run all checks**) plans the current head again. A preview plans on a
+copy of the state version it started from. When a merge applies while the
+preview is planning, the preview still finishes, and its log says which
+state version the plan used. Only a real release fails as stale when its
+state moves.
+
 These releases describe themselves with the commit message, author, pull request
 and compare link that GitHub reports, as listed in
 [what a GitHub-produced release records](../reference/configuration-files.md#what-a-github-produced-release-records).

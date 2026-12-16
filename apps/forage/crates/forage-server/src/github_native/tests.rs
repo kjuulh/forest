@@ -613,3 +613,45 @@ fn a_retry_matches_only_the_same_project_repository_branch_sha_source_and_pr() {
     existing.project.as_mut().unwrap().project = "other-project".into();
     assert!(!matches(&existing, sha, Some(712)));
 }
+
+fn rerequested(event: &str) -> Value {
+    let mut body = push();
+    body["action"] = json!("rerequested");
+    body[event] = json!({"head_sha":HEAD,"pull_requests":[{"number":712,
+        "head":{"repo":{"id":87},"sha":HEAD},"base":{"repo":{"id":87},"ref":"releases/current"}}]});
+    body
+}
+
+#[test]
+fn re_running_a_forest_check_requests_a_fresh_preview_of_its_pull_request() {
+    for event in ["check_run", "check_suite"] {
+        let body = rerequested(event);
+        let observation = verified(event, &body).unwrap().expect(event);
+        let Intent::Preview { number, ref head } = observation.intent else {
+            panic!("expected a PR");
+        };
+        assert_eq!(number.get(), 712);
+        assert_eq!(head, HEAD);
+        assert_eq!(observation.branch, "releases/current");
+        assert!(observation.refresh_event.is_some(), "{event}");
+
+        let mut other = body.clone();
+        other["sender"] = json!({"login":"octo-author","id":1001});
+        assert_ne!(
+            verified(event, &other).unwrap().unwrap().refresh_event,
+            observation.refresh_event,
+            "each re-run plans again"
+        );
+
+        for (pointer, value) in [
+            ("/action", json!("completed")),
+            (&*format!("/{event}/pull_requests/0/head/repo/id"), json!(2)),
+            (&*format!("/{event}/pull_requests/0/head/sha"), json!(BASE)),
+            (&*format!("/{event}/pull_requests"), json!([])),
+        ] {
+            let mut body = body.clone();
+            *body.pointer_mut(pointer).unwrap() = value;
+            assert!(verified(event, &body).unwrap().is_none(), "{pointer}");
+        }
+    }
+}

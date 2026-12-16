@@ -843,6 +843,7 @@ fn short_plan_is_inline_with_literal_native_text_and_one_highlight() {
         assert!(after_summary.contains(&inline));
         assert!(!body.contains("resource#") && !body.contains("#logs"));
         assert_eq!(body.matches("<details>").count(), 1);
+        assert!(body.contains("use **Re-run** on the Forest check"));
     }
     let image = view
         .comment_body()

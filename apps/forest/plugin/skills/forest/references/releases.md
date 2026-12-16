@@ -113,6 +113,19 @@ request previews; pass `--include-previews`, or use the page's **Show pull
 request previews** link (`?previews=1`). A preview is still reachable by its
 slug and from its pull request's check and comment.
 
+After v0.3.25 each `project releases` heading reads `Release <short-id> <slug>
+(<created>) · preview · PR #<n> · commit <sha>`; the last three appear when
+the server sends them. Pass the slug or the short ID to `release show`. CLI
+v0.3.21 and older only resolve the slug and print `no release has the slug`
+for a short ID, so update the CLI.
+
+Pull request previews (server after v0.3.25): opening, reopening, editing,
+marking ready, and any new commit (an empty one too) start a fresh preview.
+**Re-run** on the PR's Forest check, or **Re-run all checks**, plans the
+current head again. A merge applied during a preview no longer fails it as
+stale. The preview finishes against the state version it started from, and
+its log names the versions.
+
 After v0.3.21, on CLIs whose `release show --help` has `--page-token`, a slug lists every attempt newest first. Continue with the printed token and the same scope. For plan output or logs, select a full UUID or a unique prefix of at least eight hex digits. With `--follow`, `--logs-only` or `--stage`, a multi-attempt slug needs an interactive pick or an explicit UUID. Without a target or terminal, show lists 20 recent attempts by default. A server without exact lookup uses legacy history; pass `-p` if the UUID is outside the organisation's latest 50. Older CLIs without `--page-token` show one attempt for a slug; prefix support depends on what `release show --help` lists.
 
 A scoped OAuth token needs a server with exact release-intent reads before updating this CLI. On an older server the token gets permission denied, not the unsupported-method response that permits fallback.

@@ -57,7 +57,7 @@ impl ReleasesCommand {
                 &intent.release_intent_id
             };
 
-            eprintln!("Release {id_short} ({})", intent.created_at);
+            eprintln!("{}", release_heading(intent, id_short));
 
             if !intent.stages.is_empty() {
                 for stage in &intent.stages {
@@ -199,5 +199,78 @@ impl ReleasesCommand {
         }
 
         Ok(())
+    }
+}
+
+fn release_heading(intent: &forest_grpc_interface::ReleaseIntentState, id_short: &str) -> String {
+    let mut heading = format!("Release {id_short}");
+    if let Some(slug) = &intent.slug {
+        heading.push_str(&format!(" {slug}"));
+    }
+    heading.push_str(&format!(" ({})", intent.created_at));
+    let mut origin = Vec::new();
+    if intent.preview {
+        origin.push("preview".to_string());
+    }
+    if let Some(number) = intent.pr_number {
+        origin.push(format!("PR #{number}"));
+    }
+    if let Some(sha) = intent
+        .commit_sha
+        .as_deref()
+        .filter(|sha| !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        origin.push(format!("commit {}", &sha[..sha.len().min(12)]));
+    }
+    if !origin.is_empty() {
+        heading.push_str(&format!(" · {}", origin.join(" · ")));
+    }
+    heading
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_heading_maps_the_release_to_its_slug_pull_request_and_commit() {
+        let intent = forest_grpc_interface::ReleaseIntentState {
+            created_at: "2026-12-16T21:53:45Z".into(),
+            slug: Some("queasily-exalting-ocelot".into()),
+            commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            pr_number: Some(3295),
+            preview: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            release_heading(&intent, "c895a568"),
+            "Release c895a568 queasily-exalting-ocelot (2026-12-16T21:53:45Z) \
+             · preview · PR #3295 · commit 0123456789ab"
+        );
+    }
+
+    #[test]
+    fn an_older_server_without_origins_keeps_the_short_heading() {
+        let intent = forest_grpc_interface::ReleaseIntentState {
+            created_at: "2026-12-16T21:53:45Z".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            release_heading(&intent, "c895a568"),
+            "Release c895a568 (2026-12-16T21:53:45Z)"
+        );
+    }
+
+    #[test]
+    fn a_commit_that_is_not_a_hash_is_left_out_of_the_heading() {
+        let intent = forest_grpc_interface::ReleaseIntentState {
+            created_at: "2026-12-16T21:53:45Z".into(),
+            commit_sha: Some("\u{1b}[2Jforged".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            release_heading(&intent, "c895a568"),
+            "Release c895a568 (2026-12-16T21:53:45Z)"
+        );
     }
 }

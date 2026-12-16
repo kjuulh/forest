@@ -437,6 +437,13 @@ project's Releases page shows only real releases too; its **Show pull request
 previews** link opens the previews, and each pull request's check and comment
 link to its own preview.
 
+After v0.3.25, each release heading shows the intent's short ID, the release
+slug, and when the server provides them, `preview`, the pull request number
+and the commit:
+`Release c895a568 queasily-exalting-ocelot (<created>) · preview · PR #3295 · commit 0123456789ab`.
+`forest release show` takes the slug, the full intent UUID, or the short ID
+(at least eight hex digits). CLIs before v0.3.22 only take the slug.
+
 ### `forest project trigger`
 
 Manage release triggers. Subcommands: `create`, `list`, `update`, `delete`.

@@ -2991,6 +2991,16 @@ pub struct ReleaseIntentState {
     pub stages: ::prost::alloc::vec::Vec<PipelineStageState>,
     #[prost(message, repeated, tag="6")]
     pub steps: ::prost::alloc::vec::Vec<ReleaseStepState>,
+    /// The release annotation's slug, as `forest release show` takes it.
+    #[prost(string, optional, tag="7")]
+    pub slug: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="8")]
+    pub commit_sha: ::core::option::Option<::prost::alloc::string::String>,
+    /// The pull request a preview plans, or the one a merge release came from.
+    #[prost(uint64, optional, tag="9")]
+    pub pr_number: ::core::option::Option<u64>,
+    #[prost(bool, tag="10")]
+    pub preview: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PipelineStageState {
