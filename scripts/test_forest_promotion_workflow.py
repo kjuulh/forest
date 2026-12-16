@@ -255,63 +255,45 @@ esac
                 else:
                     self.fail("No hold decision or AWS credential step was reached")
 
-    def test_prod_registration_drops_the_retired_reader_but_keeps_terraform_settings(self):
-        image = f"{IMAGE}@{DIGEST}"
+    def test_registration_pins_the_image_on_the_terraform_base_without_falling_back(self):
         register = step(self.deploy, "Register a task definition pinned to that digest")["run"]
-        script = register.replace("${{ inputs.service }}", "forest").replace("${{ inputs.image }}", image)
-        labels = {"owner": "terraform", "io.understory.forest-promotion": "14.1"}
-        sidecar = {"name": "observer", "image": "observer:configured", "essential": True}
-        settings = {
-            "name": "forest", "image": image, "dockerLabels": labels,
-            "environment": [{"name": "S3_BUCKET", "value": "blobs"}],
-            "secrets": [{"name": "S3_SECRET_KEY", "valueFrom": "/forest/secrets/blob"}],
-            "mountPoints": [{"sourceVolume": "native-tools", "containerPath": "/usr/local/tools"}],
-            "dependsOn": [{"containerName": "observer", "condition": "START"}],
-        }
-        expected = {
-            "family": "forest", "cpu": "1024", "taskRoleArn": "task-role",
-            "volumes": [{"name": "native-tools"}],
-            "containerDefinitions": [settings, sidecar],
-        }
-        legacy_volumes = [
-            {"name": f"native-{name}"}
-            for name in ("providers", "git-modules", "routes", "previews", "reader-reviews", "clearances")
-        ]
-        legacy_server = dict(
-            settings, image=f"{IMAGE}@{RUNTIME}", dockerLabels=dict(labels, **{"io.understory.forest-promotion": "13.2"}),
-            mountPoints=settings["mountPoints"] + [
-                {"sourceVolume": v["name"], "containerPath": f"/legacy/{v['name']}", "readOnly": True}
-                for v in legacy_volumes
-            ],
-            dependsOn=settings["dependsOn"] + [{"containerName": "forest-native-init", "condition": "SUCCESS"}],
-            environment=settings["environment"] + [{"name": "FOREST_NATIVE_ROUTES", "value": "/legacy/catalog.json"}],
-        )
-        init = {"name": "forest-native-init", "environment": [{"name": "NATIVE_WORKER", "value": "combined-routes"}]}
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            aws = root / "aws"
-            aws.write_text(
-                '#!/bin/bash\nset -eu\ncase "$2" in\n'
-                ' describe-task-definition) test "$4" = forest; cat latest.json;;\n'
-                ' register-task-definition) cp "${4#file://}" registered.json; echo candidate;;\n'
-                ' *) exit 99;;\nesac\n'
-            )
-            aws.chmod(0o700)
-            env = dict(os.environ, AWS_REGION="test", GITHUB_OUTPUT=str(root / "outputs"),
-                       PATH=f"{root}:{os.environ['PATH']}", PROMOTION_ORDER="14.1")
-            for case, containers, volumes in (
-                ("overlay", [legacy_server, sidecar, init], expected["volumes"] + legacy_volumes),
-                ("orphaned overlay settings", [legacy_server, sidecar], expected["volumes"] + legacy_volumes),
-                ("ordinary definition", [settings, sidecar], expected["volumes"]),
-            ):
-                with self.subTest(case=case):
-                    (root / "latest.json").write_text(json.dumps(dict(
-                        expected, taskDefinitionArn="previous", revision=42,
-                        containerDefinitions=containers, volumes=volumes,
-                    )))
-                    result = bash(script, env, cwd=root)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(json.loads((root / "registered.json").read_text()), expected)
+        for service, order in (("forest", "14.1"), ("forage", "")):
+            with self.subTest(service=service), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                aws = root / "aws"
+                aws.write_text(
+                    '#!/bin/bash\nset -eu\ncase "$2" in\n'
+                    ' describe-task-definition) test "$4" = "$SERVICE-base"; cat base.json;;\n'
+                    ' register-task-definition) cp "${4#file://}" registered.json; echo candidate;;\n'
+                    ' *) exit 99;;\nesac\n'
+                )
+                aws.chmod(0o700)
+                image = f"ghcr.io/understory-io/{service}@{DIGEST}"
+                env = dict(os.environ, AWS_REGION="test", GITHUB_OUTPUT=str(root / "outputs"),
+                           PATH=f"{root}:{os.environ['PATH']}", PROMOTION_ORDER=order,
+                           SERVICE=service, IMAGE=image)
+                result = bash(register, env, cwd=root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "registered.json").exists())
+                app = {
+                    "name": service, "image": "bootstrap", "dockerLabels": {"owner": "terraform"},
+                    "environment": [{"name": "S3_BUCKET", "value": "blobs"}],
+                    "secrets": [{"name": "S3_SECRET_KEY", "valueFrom": "/forest/secrets/blob"}],
+                    "mountPoints": [{"sourceVolume": "tools", "containerPath": "/usr/local/tools"}],
+                }
+                sidecar = {"name": "observer", "image": "observer:configured", "essential": True}
+                base = {
+                    "family": f"{service}-base", "cpu": "1024", "taskRoleArn": "task-role",
+                    "volumes": [{"name": "tools"}], "containerDefinitions": [app, sidecar],
+                }
+                (root / "base.json").write_text(json.dumps(dict(base, taskDefinitionArn="base-arn", revision=42)))
+                result = bash(register, env, cwd=root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                labels = dict(app["dockerLabels"])
+                if order:
+                    labels["io.understory.forest-promotion"] = order
+                expected = dict(base, family=service, containerDefinitions=[dict(app, image=image, dockerLabels=labels), sidecar])
+                self.assertEqual(json.loads((root / "registered.json").read_text()), expected)
 
     def test_missing_strict_forest_proof_does_not_disable_forage_prod(self):
         verify = step(self.deploy, "Verify exact Forest dev digest and HTTP readiness")

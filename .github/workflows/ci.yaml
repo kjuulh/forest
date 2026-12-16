@@ -60,6 +60,7 @@ jobs:
               - 'apps/forest/crates/forest-manifest/**'
               - 'apps/forest/Cargo.toml'
               - '.github/workflows/ci.yaml'
+              - '.github/workflows/deploy-ecs.yml'
             terraform_provider:
               - 'apps/terraform-provider-forest/**'
               - 'apps/forest/interface/proto/**'
@@ -117,9 +118,9 @@ jobs:
               esac
               if [ "$selected" != "true" ]; then continue; fi
               # Same path sets as the locked guard in deploy-ecs.yml.
-              paths=("apps/$app" .github/workflows/ci.yaml)
+              paths=("apps/$app" .github/workflows/ci.yaml .github/workflows/deploy-ecs.yml)
               if [ "$app" = forest ]; then
-                paths+=(apps/terraform-provider-forest .github/workflows/deploy-ecs.yml scripts/forest_prod_deploy.py)
+                paths+=(apps/terraform-provider-forest scripts/forest_prod_deploy.py)
               fi
               if git diff --quiet "$before" "$sha" -- "${paths[@]}"; then
                 continue

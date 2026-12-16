@@ -87,9 +87,9 @@ jobs:
           SERVICE: ${{ inputs.service }}
         run: |
           set -euo pipefail
-          paths=("apps/$SERVICE" .github/workflows/ci.yaml)
+          paths=("apps/$SERVICE" .github/workflows/ci.yaml .github/workflows/deploy-ecs.yml)
           if [ "$SERVICE" = forest ]; then
-            paths+=(apps/terraform-provider-forest .github/workflows/deploy-ecs.yml scripts/forest_prod_deploy.py)
+            paths+=(apps/terraform-provider-forest scripts/forest_prod_deploy.py)
           fi
           git fetch --quiet origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
@@ -136,47 +136,28 @@ jobs:
         id: taskdef
         env:
           PROMOTION_ORDER: ${{ inputs.environment == 'prod' && inputs.service == 'forest' && format('{0}.{1}', github.run_number, github.run_attempt) || '' }}
+          SERVICE: ${{ inputs.service }}
+          IMAGE: ${{ inputs.image }}
         run: |
-          # Base the new revision on the family's *latest* revision, not on the
-          # one the service happens to be running.
-          #
-          # Terraform owns the base task definition (environment, secrets,
-          # health checks, `essential`, CPU/memory, roles) and registers a
-          # revision when any of it changes. The service is
-          # `ignore_changes = [task_definition]`, so Terraform deliberately does
-          # not roll that revision out; this deploy is what picks it up.
-          #
-          # Basing off the running revision instead would silently discard every
-          # such change. It would have dropped the fungus health-sidecar
-          # `essential = true` fix (DATA-594/DATA-739) on the very next deploy,
-          # re-wedging a service that had never once reached steady state.
-          #
-          # Passing the bare family name returns the latest ACTIVE revision.
-          aws ecs describe-task-definition --task-definition "${{ inputs.service }}" \
-            --region "$AWS_REGION" --query 'taskDefinition' > td.json
+          set -euo pipefail
 
-          # The latest Forest prod definition may still be from a deploy that
-          # installed the retired reader. Strip just that overlay before
-          # swapping the service image; leave Terraform's sidecars intact.
-          jq --arg name "${{ inputs.service }}" --arg image "${{ inputs.image }}" --arg order "$PROMOTION_ORDER" '
-            def retired_volume:
-              IN("native-providers", "native-git-modules", "native-routes",
-                 "native-previews", "native-reader-reviews", "native-clearances");
-            if $order != "" then
-              del(.containerDefinitions[] | select(.name == "forest-native-init"))
-              | del(.volumes[]? | select(.name | retired_volume))
-            else . end
+          # Only Terraform registers in the base family. Copy its current
+          # runtime configuration into the service family with this build's
+          # digest; older app revisions are never a source of configuration.
+          aws ecs describe-task-definition --task-definition "${SERVICE}-base" \
+            --region "$AWS_REGION" --query 'taskDefinition' > td.json
+          base=$(jq -er .taskDefinitionArn td.json)
+
+          jq --arg name "$SERVICE" --arg image "$IMAGE" --arg order "$PROMOTION_ORDER" '
+            if any(.containerDefinitions[]; .name == $name) then .
+            else error("no container named \($name) in \(.taskDefinitionArn)") end
+            | .family = $name
             | .containerDefinitions |= map(
               if .name != $name then .
               else
                 .image = $image
                 | if $order != "" then
                     .dockerLabels["io.understory.forest-promotion"] = $order
-                    | del(
-                        (.mountPoints[]? | select(.sourceVolume | retired_volume)),
-                        (.dependsOn[]? | select(.containerName == "forest-native-init")),
-                        (.environment[]? | select(.name == "FOREST_NATIVE_ROUTES"))
-                      )
                   else . end
               end)
             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
@@ -187,7 +168,7 @@ jobs:
             --cli-input-json file://new-td.json --region "$AWS_REGION" \
             --query 'taskDefinition.taskDefinitionArn' --output text)
           echo "arn=$arn" >> "$GITHUB_OUTPUT"
-          echo "registered $arn"
+          echo "registered $arn from $base"
 
       - name: Wait for idle Forest prod before changing service
         id: forest_idle
