@@ -551,7 +551,6 @@ jobs:
           set -euo pipefail
           run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           bundle="$RUNNER_TEMP/forest-acceptance"
-          mkdir "$bundle"
           while :; do
             # Rerunning only failed jobs can reuse a previous attempt's
             # bundle: the run's checkout SHA is the same across attempts.
@@ -560,7 +559,19 @@ jobs:
               | max_by(.id).name // empty
             ')
             if [[ -n "$artifact" ]]; then
-              gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$bundle"
+              # The artifact is listed before its archive can be downloaded.
+              for attempt in 1 2 3 4 5 6; do
+                rm -rf "$bundle"
+                mkdir "$bundle"
+                if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$bundle"; then
+                  break
+                fi
+                if [[ "$attempt" == 6 ]]; then
+                  echo "::error::Could not download $artifact"
+                  exit 1
+                fi
+                sleep 5
+              done
               tar --zstd -xf "$bundle/forest-acceptance.tar.zst" -C "$bundle"
               break
             fi
