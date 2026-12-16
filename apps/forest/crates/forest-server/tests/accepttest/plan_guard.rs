@@ -5,7 +5,7 @@ use forest_server::services::release_event_store::ReleaseEventStoreState;
 use forest_server::services::supersede::{self, Verdict};
 use uuid::Uuid;
 
-use crate::accepttest::fixtures::{Fixture, fixture};
+use crate::accepttest::fixtures::{Fixture, fixture, isolated_fixture};
 
 fn authed<T>(token: &str, inner: T) -> tonic::Request<T> {
     let mut req = tonic::Request::new(inner);
@@ -57,7 +57,14 @@ impl Scene {
     }
 
     async fn with_type(type_organisation: &str, type_name: &str) -> anyhow::Result<Self> {
-        let f = fixture().await?;
+        Self::in_fixture(fixture().await?, type_organisation, type_name).await
+    }
+
+    async fn in_fixture(
+        f: Fixture,
+        type_organisation: &str,
+        type_name: &str,
+    ) -> anyhow::Result<Self> {
         let suffix = Uuid::now_v7();
         let org = format!("plan-guard-org-{suffix}");
         let environment = format!("plan-guard-env-{suffix}");
@@ -641,8 +648,11 @@ async fn a_held_plan_is_not_superseded_by_the_deploy_it_waits_for() -> anyhow::R
     Ok(())
 }
 
-async fn queued_plans_still_collapse_to_the_newest_plan() -> anyhow::Result<()> {
-    let s = Scene::new().await?;
+#[sqlx::test(migrations = "./migrations")]
+async fn queued_plans_still_collapse_to_the_newest_plan(db: sqlx::PgPool) -> anyhow::Result<()> {
+    // Supersession wakes the scheduler. These synthetic intents have no
+    // annotation to execute, so observe the queue without a live dispatcher.
+    let s = Scene::in_fixture(isolated_fixture(db, None).await?, "forest", "terraform").await?;
     s.enable_supersede_pending().await;
 
     let b = s.intent(stage_states(planning(), "PENDING")).await;
@@ -1826,10 +1836,6 @@ async fn plan_waits_for_outstanding_plan() -> anyhow::Result<()> {
     a_held_plan_is_not_superseded_by_the_deploy_it_waits_for()
         .await
         .context("a held plan is not superseded by the deploy it waits for")?;
-
-    queued_plans_still_collapse_to_the_newest_plan()
-        .await
-        .context("queued plans still collapse to the newest plan")?;
 
     an_earlier_plan_in_flight_holds_a_later_one()
         .await
