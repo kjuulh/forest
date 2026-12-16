@@ -1,4 +1,4 @@
-//! Fetch immutable PR manifests and HubSpot plan inputs. This proves GitHub
+//! Fetch immutable PR manifests and source inputs. This proves GitHub
 //! object identity only, not project binding, consent, code trust or admission.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,7 +10,6 @@ use super::*;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
-pub mod hubspot_plan_source;
 pub(crate) mod native;
 
 pub enum ManifestRead {

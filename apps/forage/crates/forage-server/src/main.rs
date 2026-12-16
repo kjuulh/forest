@@ -8,7 +8,6 @@ mod durable_subscription;
 mod email_consumer;
 mod forest_client;
 mod github_native;
-mod github_pr_preview;
 mod forest_event_sinks;
 mod forest_secrets;
 mod oidc;
@@ -451,40 +450,9 @@ async fn main() -> anyhow::Result<()> {
             integrations.clone(),
             forest_client.clone(),
             db.clone(),
-            config
-                .github_pr_preview
-                .as_ref()
-                .map(github_pr_preview::Scope::repository_id),
         ));
         mad.add(github_native::rollout::RolloutWorker(publisher.clone()));
         state.github_pr_rollout = Some(publisher);
-    }
-
-    if let Some(scope) = config.github_pr_preview {
-        let github = state
-            .github_app
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("FORAGE_GITHUB_PR_PREVIEW requires a configured GitHub App"))?;
-        let integrations = integration_store
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("FORAGE_GITHUB_PR_PREVIEW requires DATABASE_URL"))?;
-        let db = health_db
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("FORAGE_GITHUB_PR_PREVIEW requires DATABASE_URL"))?;
-        let origin = forage_core::integrations::github_pr::ForestOrigin::new(&forage_host)
-            .map_err(|error| {
-                anyhow::anyhow!("FORAGE_HOST is not a valid Forest origin: {error}")
-            })?;
-        let bot = Arc::new(github_pr_preview::Bot::new(
-            scope,
-            origin,
-            github,
-            integrations,
-            forest_client.clone(),
-            db,
-        )?);
-        mad.add(github_pr_preview::PreviewWorker(bot.clone()));
-        state.github_pr_preview = Some(bot);
     }
 
     if let Some(service_token) = forest_client.service_account_key() {

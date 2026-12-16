@@ -1,16 +1,32 @@
+//! Reads one plan → approval → deploy release for a pull request. Forest's
+//! recorded commit and stage states are the only inputs.
+
+use std::collections::HashMap;
+
 use forage_core::integrations::github_pr::{
-    AppliedState, Approval, ApprovalState, MergeState, PipelineStep, RenderedAnnotation,
-    StageActivity, StageProgress,
+    AnnotationView, AppliedState, Approval, ApprovalState, CommitSha, FailureReason, ForestId,
+    ForestOrigin, Label, MergeState, PipelineStep, PlanView, PrTarget, PreviewPlan, PreviewState,
+    ProjectRef, RenderedAnnotation, Rollout, Scope as RenderScope, StageActivity, StageProgress,
+    render,
 };
 use forage_core::platform::{PipelineRunStageState, ReleaseIntentState};
 use forage_grpc::Artifact;
+use forest_plan_summary::{preview::PreviewDiff, read_opaque_worker_summary};
 
-use super::*;
-
-const DEPLOY_STAGE: &str = "deploy-hubspot";
+pub(super) const MARKER_KEY: &str = "forest_pr_preview";
+pub(super) const HEAD_KEY: &str = "forest_pr_head";
+pub(super) const BASE_KEY: &str = "forest_pr_base";
+pub(super) const INSTALLATION_KEY: &str = "forest_pr_installation_id";
+pub(super) const REPOSITORY_KEY: &str = "forest_pr_repository_id";
+pub(super) const NUMBER_KEY: &str = "forest_pr_number";
+pub(super) const TARGET_BRANCH_KEY: &str = "forest_pr_target_branch";
+pub(super) const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
+pub(super) const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
+pub(super) const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
+const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
 
 #[derive(Clone, Copy)]
-pub(crate) struct Lane<'a> {
+pub(super) struct Lane<'a> {
     pub project: &'a str,
     pub environment: &'a str,
     pub destination: &'a str,
@@ -19,126 +35,39 @@ pub(crate) struct Lane<'a> {
     pub deploy_stage: &'a str,
 }
 
-const PILOT: Lane<'static> = Lane {
-    project: PROJECT,
-    environment: ENVIRONMENT,
-    destination: DESTINATION,
-    branch: TARGET_BRANCH,
-    plan_stage: PLAN_STAGE,
-    deploy_stage: DEPLOY_STAGE,
-};
-
-impl Scope {
-    pub(super) fn wants_release(&self, event: &forage_grpc::OrgEvent) -> bool {
-        event.organisation == self.organisation
-            && event.project == PROJECT
-            && matches!(
-                event.resource_type.as_str(),
-                "approval" | "pipeline" | "release"
-            )
+pub(super) fn plan_outcome<'a>(
+    metadata: &HashMap<String, String>,
+    summary: Option<&'a forest_plan_summary::PublicPlanSummary>,
+) -> (PreviewState, PlanView<'a>) {
+    match (metadata.get(PLAN_STATE_KEY).map(String::as_str), summary) {
+        (Some("ready"), Some(summary)) => (PreviewState::Ready, PlanView::Ready(summary)),
+        (Some("ready"), None) => (
+            PreviewState::Failed,
+            PlanView::Failed(FailureReason::UnsupportedSummary),
+        ),
+        (Some("failed"), _) => match metadata.get(PLAN_FAILURE_KEY).map(String::as_str) {
+            Some("unsupported_summary") => (
+                PreviewState::Failed,
+                PlanView::Failed(FailureReason::UnsupportedSummary),
+            ),
+            Some("timed_out") => (
+                PreviewState::Failed,
+                PlanView::Failed(FailureReason::TimedOut),
+            ),
+            Some("stale") => (PreviewState::Stale, PlanView::Stale),
+            Some("unavailable") => (PreviewState::Unavailable, PlanView::Unavailable),
+            _ => (
+                PreviewState::Failed,
+                PlanView::Failed(FailureReason::ExecutionFailed),
+            ),
+        },
+        _ => (PreviewState::Pending, PlanView::Pending),
     }
 }
 
-impl Bot {
-    async fn merge_revision(
-        &self,
-    ) -> Result<Option<(CommitSha, CommitSha)>, GitHubAnnotationError> {
-        self.github
-            .hubspot_merge(&self.scope.repository, self.scope.pull_request.get())
-            .await
-    }
-
-    pub(super) async fn reconcile_merge(&self) -> anyhow::Result<()> {
-        let Some((head, merge)) = self.merge_revision().await? else {
-            return Ok(());
-        };
-        let target = PrTarget::new(
-            self.scope.repository.clone(),
-            self.scope.pull_request.get(),
-            head.as_str().into(),
-            PREVIEW_GENERATION,
-        )?;
-        let org = &self.scope.organisation;
-        // A successful plan step commits after its display. Read the step
-        // first so we cannot seal a terminal check with a pre-plan snapshot.
-        let intents = self
-            .forest
-            .get_release_intent_states_for_notifications(self.token(), org, PROJECT)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        let annotations = self
-            .forest
-            .project_annotations(org, PROJECT)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        // The API returns newest first. A later pending candidate must
-        // not hide the last completed preview of this exact PR head.
-        let mut enrolled = false;
-        let mut preview = None;
-        for a in &annotations {
-            if self.matches_preview(&target, a) {
-                enrolled = true;
-                if a.metadata.get(PLAN_STATE_KEY).is_some_and(|s| s == "ready") {
-                    preview = Some(a);
-                    break;
-                }
-            }
-        }
-        if !enrolled {
-            return Ok(());
-        }
-        let release = merge_annotation(&PILOT, org, merge, &annotations)
-            .and_then(|a| release_status(&PILOT, a, &intents));
-        let rendered = render_merge(
-            &PILOT,
-            &target,
-            &self.origin,
-            &self.scope.organisation,
-            merge,
-            release.as_ref(),
-            preview,
-        )?;
-        let current = || async { Ok(self.merge_revision().await? == Some((head, merge))) };
-        let result = self.publish(&target, &rendered, None, current).await;
-        // A second attempt can arrive between the check PATCH and a failed
-        // comment PATCH. Repair only the typed projection already sealed by
-        // the App on this exact head, never select a later attempt by order.
-        if !result.as_ref().is_err_and(|e| {
-            matches!(
-                e.downcast_ref::<GitHubAnnotationError>(),
-                Some(GitHubAnnotationError::CompletedCheck)
-            )
-        }) {
-            return result;
-        }
-        // An immutable result (including an older renderer's output) is
-        // not retryable. Don't wedge the subscription on its event.
-        if release.is_some() {
-            return Ok(());
-        }
-        let Some(summary) = self.github.completed_rollout_summary(&target).await? else {
-            return result;
-        };
-        if let Some(view) = sealed_view(
-            &PILOT,
-            &target,
-            &self.origin,
-            org,
-            merge,
-            &annotations,
-            &intents,
-            &summary,
-            preview,
-        )? {
-            self.publish(&target, &view, None, current).await?;
-        }
-        Ok(())
-    }
-}
-
-// The private pilot trusts Forest's recorded commit, not a webhook, title,
-// branch tip, PR URL or the speculative test-merge commit. Not build attestation.
-pub(crate) fn merge_annotation<'a>(
+// Trust Forest's recorded commit, not a webhook, title, branch tip, PR URL
+// or the speculative test-merge commit. Not build attestation.
+pub(super) fn merge_annotation<'a>(
     lane: &Lane<'_>,
     org: &str,
     merge: CommitSha,
@@ -171,7 +100,7 @@ fn matches_merge(lane: &Lane<'_>, org: &str, merge: CommitSha, a: &Artifact) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sealed_view<'a>(
+pub(super) fn sealed_view<'a>(
     lane: &Lane<'_>,
     target: &'a PrTarget,
     origin: &ForestOrigin,
@@ -207,7 +136,7 @@ pub(crate) fn sealed_view<'a>(
     Ok(None)
 }
 
-pub(crate) struct Release<'a> {
+pub(super) struct Release<'a> {
     slug: &'a str,
     plan: Option<&'a Artifact>,
     intent: String,
@@ -216,7 +145,7 @@ pub(crate) struct Release<'a> {
     approved: bool,
 }
 
-pub(crate) fn release_status<'a>(
+pub(super) fn release_status<'a>(
     lane: &Lane<'_>,
     annotation: &'a Artifact,
     intents: &[ReleaseIntentState],
@@ -394,7 +323,7 @@ impl Plan {
     }
 }
 
-pub(crate) fn render_merge<'a>(
+pub(super) fn render_merge<'a>(
     lane: &Lane<'_>,
     target: &'a PrTarget,
     origin: &ForestOrigin,

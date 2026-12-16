@@ -2,7 +2,6 @@
 //! trust and disclosure consent before supplying any trusted publication facts.
 
 mod markdown;
-pub mod observation;
 mod pipeline;
 #[cfg(test)]
 mod tests;

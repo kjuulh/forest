@@ -401,7 +401,7 @@ fn pipeline_images_serve_any_configured_destination_but_only_one() {
     assert!(
         ForestOrigin::new("https://forest.example")
             .unwrap()
-            .with_pipeline_images(b"test key", "hubspot")
+            .with_pipeline_images(b"test key", "another")
             .pipeline_svg(image)
             .is_none()
     );

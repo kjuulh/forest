@@ -31,17 +31,11 @@ use crate::views::catalogue::{
 // GitHub's image proxy has no Forest session. The signed path authorizes
 // exactly one immutable, value-free rendering, never a release lookup.
 async fn pipeline_image(State(state): State<AppState>, Path(image): Path<String>) -> Response {
-    let configured = state
+    let Some(svg) = state
         .github_pr_rollout
         .as_ref()
-        .and_then(|publisher| publisher.pipeline_svg(&image));
-    let pilot = || {
-        state
-            .github_pr_preview
-            .as_ref()
-            .and_then(|bot| bot.pipeline_svg(&image))
-    };
-    let Some(svg) = configured.or_else(pilot) else {
+        .and_then(|publisher| publisher.pipeline_svg(&image))
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     (
@@ -881,29 +875,14 @@ async fn github_webhook(
             .get("x-github-delivery")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        // Keep the enrolled pilot independent of destination discovery failures.
-        let pilot = async {
-            match &state.github_pr_preview {
-                Some(bot) => bot.ingest(event, delivery, &body).await,
-                None => Ok(()),
-            }
-        };
-        let configured = async {
-            match &state.github_native {
-                Some(producer) => producer.ingest(event, delivery, &body).await,
-                None => Ok(()),
-            }
-        };
-        let (pilot, configured) = tokio::join!(pilot, configured);
-        use crate::github_pr_preview::IngestError;
-        return match (pilot, configured) {
-            (Err(IngestError::Unavailable), _) | (_, Err(IngestError::Unavailable)) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
-            (Err(IngestError::Invalid), _) | (_, Err(IngestError::Invalid)) => {
-                StatusCode::BAD_REQUEST
-            }
-            (Ok(()), Ok(())) => StatusCode::NO_CONTENT,
+        use crate::github_native::IngestError;
+        return match &state.github_native {
+            None => StatusCode::NO_CONTENT,
+            Some(producer) => match producer.ingest(event, delivery, &body).await {
+                Ok(()) => StatusCode::NO_CONTENT,
+                Err(IngestError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+                Err(IngestError::Invalid) => StatusCode::BAD_REQUEST,
+            },
         }
         .into_response();
     }

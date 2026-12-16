@@ -10,7 +10,6 @@ forest-plan-summary = { path = "../../../forest/crates/forest-plan-summary" }
 forage-db = { path = "../forage-db" }
 forage-grpc = { path = "../forage-grpc", features = ["client", "server"] }
 forage-ui = { path = "../forage-ui" }
-forest-hubspot-pr-source = { path = "../../../forest/crates/forest-hubspot-pr-source" }
 forest-manifest = { path = "../../../forest/crates/forest-manifest" }
 mire.workspace = true
 sedge-rt.workspace = true

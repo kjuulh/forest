@@ -20,16 +20,14 @@ use notmad::{Component, ComponentInfo, MadError};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::release::{
+    BASE_KEY, HEAD_KEY, INSTALLATION_KEY, Lane, MARKER_KEY, NUMBER_KEY, PLAN_DIFF_KEY,
+    PLAN_STATE_KEY, PLAN_SUMMARY_KEY, REPOSITORY_KEY, TARGET_BRANCH_KEY, merge_annotation,
+    plan_outcome, release_status, render_merge, sealed_view,
+};
 use super::route::{DESTINATION, PREVIEW, PUSH, Route};
 use crate::durable_subscription::{DurableSubscription, run_reconnecting};
 use crate::forest_client::GrpcForestClient;
-use crate::github_pr_preview::merged::{
-    Lane, merge_annotation, release_status, render_merge, sealed_view,
-};
-use crate::github_pr_preview::{
-    BASE_KEY, HEAD_KEY, INSTALLATION_KEY, MARKER_KEY, NUMBER_KEY, PLAN_DIFF_KEY, PLAN_STATE_KEY,
-    PLAN_SUMMARY_KEY, REPOSITORY_KEY, TARGET_BRANCH_KEY, plan_outcome,
-};
 use crate::providers::GitHubApp;
 use crate::providers::github_annotations::GitHubAnnotationError;
 use crate::providers::github_annotations::pr_inputs::native::PullState;
@@ -52,7 +50,6 @@ pub(crate) struct Publisher {
     db: sqlx::PgPool,
     merged: Mutex<HashMap<(u64, String), (u64, CommitSha)>>,
     repositories: Mutex<HashMap<String, RepositoryTarget>>,
-    pilot_repository: Option<u64>,
     provider_not_before: Mutex<Option<Instant>>,
     failing: Mutex<HashMap<String, (i64, u32)>>,
 }
@@ -370,7 +367,6 @@ impl Publisher {
         integrations: Arc<dyn IntegrationStore>,
         forest: Arc<GrpcForestClient>,
         db: sqlx::PgPool,
-        pilot_repository: Option<u64>,
     ) -> Self {
         Self {
             origin: origin.with_configured_pipeline_images(github.webhook_secret.as_bytes()),
@@ -380,7 +376,6 @@ impl Publisher {
             db,
             merged: Mutex::default(),
             repositories: Mutex::default(),
-            pilot_repository,
             provider_not_before: Mutex::default(),
             failing: Mutex::default(),
         }
@@ -601,7 +596,6 @@ impl Publisher {
             return Ok(());
         };
         if head.is_some_and(|head| head != proposed.head)
-            || self.pilot_repository == Some(route.repository.repository_id())
             || !self
                 .binding_is_live(route.organisation, &route.repository)
                 .await?
@@ -680,9 +674,7 @@ impl Publisher {
         let Some(repository) = repository else {
             return Ok(());
         };
-        if self.pilot_repository == Some(repository.repository_id())
-            || !self.binding_is_live(organisation, &repository).await?
-        {
+        if !self.binding_is_live(organisation, &repository).await? {
             return Ok(());
         }
         let branch = route.map(Route::branch).or(reference.branch.as_deref());

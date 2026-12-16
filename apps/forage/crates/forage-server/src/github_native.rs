@@ -1,6 +1,7 @@
 //! Produces signed GitHub sources for opted-in Terraform destinations.
 
 mod intake;
+mod release;
 pub(crate) mod rollout;
 mod route;
 #[cfg(test)]
@@ -19,12 +20,16 @@ use notmad::{Component, ComponentInfo, MadError};
 use tokio_util::sync::CancellationToken;
 
 use crate::forest_client::GrpcForestClient;
-use crate::github_pr_preview::IngestError;
 use crate::providers::GitHubApp;
 use crate::providers::github_annotations::GitHubAnnotationError;
 use crate::providers::github_annotations::pr_inputs::native::PrRevision;
 use intake::{Event, Intent, Observation, Receipt};
 use route::Route;
+
+pub(crate) enum IngestError {
+    Invalid,
+    Unavailable,
+}
 
 const SUBSCRIPTION: &str = "forage-github-native-intake-v1";
 const DELIVERY_WINDOW: chrono::Duration = chrono::Duration::minutes(10);

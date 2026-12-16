@@ -4,9 +4,9 @@ Forest since v0.3.20. Background: [Integration Events](../concepts/integration-e
 
 ## GitHub PR rollout status
 
-In the private HubSpot pilot after v0.3.24, the App's original comment and head check switch from the speculative plan to the merged release. This uses Forest release, approval and pipeline events, not an event sink. An infrastructure-only change can therefore appear on the PR without producing a deployment marker.
+After v0.3.25, for a destination with `forest_github_source`, the App's original comment and head check switch from the proposed plan to the merged release. This uses Forest release, approval and pipeline events, not an event sink. An infrastructure-only change can therefore appear on the PR without producing a deployment marker. The pinned HubSpot pilot that first did this, with `FORAGE_GITHUB_PR_PREVIEW`, is removed.
 
-The App matches the GitHub merge commit to the recorded `main` commit in the enrolled project. This is not a build attestation. Missing or ambiguous matches have no release link in the comment. The latest completed preview check shows interim merge progress as neutral. A final deployment result cannot be replaced by a later attempt. The release link opens Forest for review; the App cannot approve the plan. **Deployed** requires a successful deploy stage and matching destination step, not just a successful plan. The status does not establish a state version or apply counts.
+The App matches the GitHub merge commit to the commit recorded on the release. This is not a build attestation. Missing or ambiguous matches have no release link in the comment. The latest completed preview check shows interim merge progress as neutral. A final deployment result cannot be replaced by a later attempt. The release link opens Forest for review; the App cannot approve the plan. **Deployed** requires a successful deploy stage and matching destination step, not just a successful plan. The status does not establish a state version or apply counts.
 
 After v0.3.24, new single-root HubSpot releases retain a separate, redacted plan summary and resource excerpt on the release annotation. It describes the saved plan for that plan step, not the PR preview or the result of applying it. Older releases do not have this excerpt. After v0.3.25, new single-root releases of any destination with `forest_github_source` retain the plan counts the same way. A resource excerpt is kept only when the destination sets [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests).
 
@@ -28,7 +28,7 @@ The repository must belong to the account of the organisation's GitHub installat
 
 ## GitHub PR previews
 
-In the private HubSpot pilot after v0.3.24, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. The preview cannot be applied and does not produce a deployment event.
+With [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests) set on the destination, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics, and the comment shows them under **OpenTofu plan**. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. Without the setting a pull request shows counts only. The preview cannot be applied and does not produce a deployment event.
 
 The App edits one PR comment and mirrors it in the head check. The check finishes when the preview succeeds or fails. Unavailable and stale previews are neutral. Re-running the check reports the current preview on a new check, without applying it. **View in Forest** and the check details open the exact run.
 

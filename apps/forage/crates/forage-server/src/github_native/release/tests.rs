@@ -1,4 +1,22 @@
+use forage_core::integrations::github_pr::RepositoryTarget;
+
 use super::*;
+
+const PROJECT: &str = "infra-ledger";
+const ENVIRONMENT: &str = "staging";
+const DESTINATION: &str = "ledger";
+const PLAN_STAGE: &str = "plan-ledger";
+const DEPLOY_STAGE: &str = "deploy-ledger";
+const TARGET_BRANCH: &str = "main";
+const PREVIEW_GENERATION: u64 = 1;
+const LANE: Lane<'static> = Lane {
+    project: PROJECT,
+    environment: ENVIRONMENT,
+    destination: DESTINATION,
+    branch: TARGET_BRANCH,
+    plan_stage: PLAN_STAGE,
+    deploy_stage: DEPLOY_STAGE,
+};
 use forage_core::integrations::github_pr::{CheckConclusion, CheckState};
 use forage_core::platform::ReleaseStepState;
 
@@ -86,11 +104,11 @@ fn intent(approval: &str, deploy: &str) -> ReleaseIntentState {
 fn exact_merge_only_and_no_arbitrary_attempt_on_ambiguity() {
     let merge = CommitSha::parse(&"b".repeat(40)).unwrap();
     let a = artifact();
-    assert!(merge_annotation(&PILOT, "org", merge, std::slice::from_ref(&a)).is_some());
-    assert!(merge_annotation(&PILOT, "other", merge, std::slice::from_ref(&a)).is_none());
+    assert!(merge_annotation(&LANE, "org", merge, std::slice::from_ref(&a)).is_some());
+    assert!(merge_annotation(&LANE, "other", merge, std::slice::from_ref(&a)).is_none());
     assert!(
         merge_annotation(
-            &PILOT,
+            &LANE,
             "org",
             CommitSha::parse(&"a".repeat(40)).unwrap(),
             std::slice::from_ref(&a)
@@ -102,13 +120,13 @@ fn exact_merge_only_and_no_arbitrary_attempt_on_ambiguity() {
         source_type: Some("github_pr_preview".into()),
         ..Default::default()
     });
-    assert!(merge_annotation(&PILOT, "org", merge, &[preview]).is_none());
-    assert!(merge_annotation(&PILOT, "org", merge, &[a.clone(), a.clone()]).is_none());
+    assert!(merge_annotation(&LANE, "org", merge, &[preview]).is_none());
+    assert!(merge_annotation(&LANE, "org", merge, &[a.clone(), a.clone()]).is_none());
     let mut other = intent("APPROVED", "SUCCEEDED");
     other.artifact_id = "other".into();
-    assert!(release_status(&PILOT, &a, &[other]).is_none());
+    assert!(release_status(&LANE, &a, &[other]).is_none());
     let i = intent("APPROVED", "SUCCEEDED");
-    assert!(release_status(&PILOT, &a, &[i.clone(), i]).is_none());
+    assert!(release_status(&LANE, &a, &[i.clone(), i]).is_none());
 }
 
 #[test]
@@ -127,18 +145,18 @@ fn ambiguous_retry_repairs_only_the_original_completed_projection() {
     let mut later = intent("APPROVED", "FAILED");
     later.release_intent_id = "other".into();
     let sealed = render_merge(
-        &PILOT,
+        &LANE,
         &target,
         &origin,
         "org",
         merge,
-        attempt(&PILOT, &a, &i).as_ref(),
+        attempt(&LANE, &a, &i).as_ref(),
         None,
     )
     .unwrap();
     let repair = |summary| {
         sealed_view(
-            &PILOT,
+            &LANE,
             &target,
             &origin,
             "org",
@@ -161,12 +179,12 @@ fn ambiguous_retry_repairs_only_the_original_completed_projection() {
 fn no_green_from_a_plan_or_another_destination() {
     let mut i = intent("APPROVED", "SUCCEEDED");
     i.steps[0].stage_id = Some(PLAN_STAGE.into());
-    assert!(release_status(&PILOT, &artifact(), std::slice::from_ref(&i)).is_none());
+    assert!(release_status(&LANE, &artifact(), std::slice::from_ref(&i)).is_none());
     i.steps[0].stage_id = Some(DEPLOY_STAGE.into());
     i.steps[0].destination_name = "other".into();
-    assert!(release_status(&PILOT, &artifact(), std::slice::from_ref(&i)).is_none());
+    assert!(release_status(&LANE, &artifact(), std::slice::from_ref(&i)).is_none());
     i.stages.pop();
-    assert!(release_status(&PILOT, &artifact(), &[i]).is_none());
+    assert!(release_status(&LANE, &artifact(), &[i]).is_none());
 }
 
 #[test]
@@ -175,51 +193,25 @@ fn queued_deploy_is_not_running_and_an_unrelated_diagnostic_is_not_staleness() {
     let mut i = intent("APPROVED", "RUNNING");
     i.steps[0].status = "QUEUED".into();
     assert_eq!(
-        release_status(&PILOT, &a, std::slice::from_ref(&i))
+        release_status(&LANE, &a, std::slice::from_ref(&i))
             .unwrap()
             .state,
         MergeState::Approved
     );
     i.steps[0].destination_name = "other".into();
-    assert!(release_status(&PILOT, &a, &[i]).is_none());
+    assert!(release_status(&LANE, &a, &[i]).is_none());
     let mut i = intent("AWAITING_APPROVAL", "PENDING");
     i.stages[1].release_ids.clear();
     i.steps.remove(0);
     i.stages[0].error_message = Some("unrelated diagnostic".into());
     assert_eq!(
-        release_status(&PILOT, &a, std::slice::from_ref(&i))
+        release_status(&LANE, &a, std::slice::from_ref(&i))
             .unwrap()
             .state,
         MergeState::WaitingForApproval
     );
     i.steps[0].destination_name = "other".into();
-    assert!(release_status(&PILOT, &a, &[i]).is_none());
-}
-
-#[test]
-fn release_wakes_repair_the_old_filter_but_cannot_enable_planning() {
-    let scope = parse_scope(r#"{"organisation":"org","installation_id":13,"repository_id":93,"owner":"org","repository":"demo","pull_request":59}"#).unwrap();
-    let mut subscription = forage_grpc::EventSubscription {
-        status: "active".into(),
-        resource_types: vec!["github_pr_observation".into()],
-        ..Default::default()
-    };
-    assert!(!SUBSCRIPTION.is_ours(&subscription));
-    subscription.resource_types = ["approval", "github_pr_observation", "pipeline", "release"]
-        .map(String::from)
-        .into();
-    assert!(SUBSCRIPTION.is_ours(&subscription));
-    for kind in ["release", "approval", "pipeline"] {
-        let mut event = forage_grpc::OrgEvent {
-            organisation: "org".into(),
-            project: PROJECT.into(),
-            resource_type: kind.into(),
-            ..Default::default()
-        };
-        assert!(scope.wants_release(&event) && !scope.wants_event(&event));
-        event.project = "other".into();
-        assert!(!scope.wants_release(&event));
-    }
+    assert!(release_status(&LANE, &a, &[i]).is_none());
 }
 
 #[test]
@@ -228,14 +220,14 @@ fn a_cancelled_step_does_not_seal_the_check_before_the_stage_fails() {
     let mut i = intent("APPROVED", "RUNNING");
     i.steps[0].status = "CANCELLED".into();
     assert_eq!(
-        release_status(&PILOT, &a, std::slice::from_ref(&i))
+        release_status(&LANE, &a, std::slice::from_ref(&i))
             .unwrap()
             .state,
         MergeState::Finalizing
     );
     i.stages[1].status = "FAILED".into();
     assert_eq!(
-        release_status(&PILOT, &a, &[i]).unwrap().state,
+        release_status(&LANE, &a, &[i]).unwrap().state,
         MergeState::Failed
     );
 }
@@ -254,7 +246,7 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
     let merge = CommitSha::parse(&"b".repeat(40)).unwrap();
     let origin = ForestOrigin::new("https://forest.example")
         .unwrap()
-        .with_pipeline_images(b"test key", DESTINATION);
+        .with_configured_pipeline_images(b"test key");
     let mut versions = std::collections::HashSet::new();
     let mut a = artifact();
     let mut preview = artifact();
@@ -282,7 +274,7 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
         ]);
     }
     let waiting =
-        render_merge(&PILOT, &target, &origin, "org", merge, None, Some(&preview)).unwrap();
+        render_merge(&LANE, &target, &origin, "org", merge, None, Some(&preview)).unwrap();
     assert!(waiting.comment_body().contains("Last PR preview"));
     assert!(waiting.comment_body().contains("proposed"));
     for (approval, deploy, title, outcome) in [
@@ -310,9 +302,9 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
             Completed(Cancelled),
         ),
     ] {
-        let release = release_status(&PILOT, &a, &[intent(approval, deploy)]).unwrap();
+        let release = release_status(&LANE, &a, &[intent(approval, deploy)]).unwrap();
         let view = render_merge(
-            &PILOT,
+            &LANE,
             &target,
             &origin,
             "org",
@@ -325,9 +317,7 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
         assert_eq!(view.check_title(), title);
         assert_eq!(
             view.details_url(),
-            Some(
-                "https://forest.example/orgs/org/projects/infrastructure-hubspot/releases/real-release"
-            )
+            Some("https://forest.example/orgs/org/projects/infra-ledger/releases/real-release")
         );
         assert!(view.comment_body().starts_with(&target.comment_marker()));
         let image = view
@@ -341,7 +331,7 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
             .unwrap();
         assert!(versions.insert(image.to_owned()));
         let svg = origin.pipeline_svg(image).unwrap();
-        assert!(svg.contains("+0  ~1  −0") && svg.contains(">hubspot</text>"));
+        assert!(svg.contains("+0  ~1  −0") && svg.contains(">ledger</text>"));
         assert!(svg.contains("Plan: complete"));
         if approval == "AWAITING_APPROVAL" && deploy == "FAILED" {
             assert!(svg.contains("Approval: pending"));
@@ -367,13 +357,15 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
             assert!(!svg.contains(private));
         }
         let sealed =
-            render_merge(&PILOT, &target, &origin, "org", merge, Some(&release), None).unwrap();
+            render_merge(&LANE, &target, &origin, "org", merge, Some(&release), None).unwrap();
         assert_eq!(view.check_summary(), sealed.check_summary());
         assert!(!sealed.comment_body().contains("proposed"));
         let (_, old) = view.comment_body().split_once("Last PR preview").unwrap();
         assert!(old.contains("**1 destroy**") && old.contains("\"proposed\""));
         for output in [view.comment_body(), view.check_summary()] {
-            assert!(output.contains("https://forest.example/orgs/org/projects/infrastructure-hubspot/releases/real-release"));
+            assert!(output.contains(
+                "https://forest.example/orgs/org/projects/infra-ledger/releases/real-release"
+            ));
             assert!(output.contains(merge.as_str()) && output.contains(target.head_sha()));
             assert!(output.contains("exact-intent") && !output.contains("private diagnostic"));
             let current = output
@@ -398,9 +390,9 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
     }
     a.metadata
         .insert(PLAN_STATE_KEY.into(), "release:other-step".into());
-    let other = release_status(&PILOT, &a, &[intent("APPROVED", "SUCCEEDED")]).unwrap();
+    let other = release_status(&LANE, &a, &[intent("APPROVED", "SUCCEEDED")]).unwrap();
     let view = render_merge(
-        &PILOT,
+        &LANE,
         &target,
         &origin,
         "org",
@@ -415,7 +407,7 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
     let mut stale = intent("AWAITING_APPROVAL", "PENDING");
     stale.stages[0].error_message = Some("stale: private".into());
     assert_eq!(
-        release_status(&PILOT, &a, &[stale]).unwrap().state,
+        release_status(&LANE, &a, &[stale]).unwrap().state,
         MergeState::Stale
     );
 }

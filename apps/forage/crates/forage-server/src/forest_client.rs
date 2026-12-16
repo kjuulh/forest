@@ -153,15 +153,6 @@ impl GrpcForestClient {
         forage_grpc::event_service_client::EventServiceClient::new(self.channel.clone())
     }
 
-    pub(crate) fn github_pr_observation_client(
-        &self,
-    ) -> forage_grpc::github_pr_observation_service_client::GithubPrObservationServiceClient<Channel>
-    {
-        forage_grpc::github_pr_observation_service_client::GithubPrObservationServiceClient::new(
-            self.channel.clone(),
-        )
-    }
-
     pub(crate) fn event_subscription_client(
         &self,
     ) -> forage_grpc::event_subscription_service_client::EventSubscriptionServiceClient<Channel>
@@ -232,18 +223,6 @@ impl GrpcForestClient {
         self.service_account_key().ok_or_else(|| anyhow::anyhow!("GitHub source requires a Forest service account"))
     }
 
-    pub(crate) async fn upload_preview_files(
-        &self,
-        files: &[(String, String)],
-    ) -> Result<String, String> {
-        self.upload_deployment_files(files.iter().map(|(name, content)| forage_grpc::UploadArtifactRequest {
-            file_name: name.clone(),
-            file_content: content.clone(),
-            category: "deployment".into(),
-            ..Default::default()
-        }).collect()).await
-    }
-
     pub(crate) async fn upload_deployment_files(
         &self,
         files: Vec<forage_grpc::UploadArtifactRequest>,
@@ -279,63 +258,6 @@ impl GrpcForestClient {
             .map_err(|e| format!("gRPC commit_artifact: {}", e.code()))?
             .into_inner();
         Ok(committed.artifact_id)
-    }
-
-    pub(crate) async fn annotate_preview_release(
-        &self,
-        organisation: &str,
-        project: &str,
-        artifact_id: &str,
-        metadata: std::collections::HashMap<String, String>,
-        title: &str,
-        pr_url: &str,
-        repo_url: &str,
-        head_sha: &str,
-        branch: &str,
-    ) -> Result<(), String> {
-        let token = self
-            .service_account_key()
-            .ok_or_else(|| "preview requires a Forest service account".to_owned())?;
-        let request = service_request(
-            token,
-            forage_grpc::AnnotateReleaseRequest {
-                artifact_id: artifact_id.into(),
-                metadata,
-                source: Some(forage_grpc::Source {
-                    user: None,
-                    email: None,
-                    source_type: Some("github_pr_preview".into()),
-                    run_url: None,
-                    user_id: None,
-                }),
-                context: Some(forage_grpc::ArtifactContext {
-                    title: title.into(),
-                    description: None,
-                    web: Some(pr_url.into()),
-                    pr: Some(pr_url.into()),
-                }),
-                project: Some(forage_grpc::Project {
-                    organisation: organisation.into(),
-                    project: project.into(),
-                    readme: String::new(),
-                    description: String::new(),
-                    metadata: None,
-                }),
-                r#ref: Some(forage_grpc::Ref {
-                    commit_sha: head_sha.into(),
-                    branch: Some(branch.into()),
-                    commit_message: None,
-                    version: None,
-                    repo_url: Some(repo_url.into()),
-                }),
-                annotation_only: false,
-            },
-        )?;
-        self.release_client()
-            .annotate_release(request)
-            .await
-            .map_err(|e| format!("gRPC annotate_release: {}", e.code()))?;
-        Ok(())
     }
 
     fn registry_client(&self) -> RegistryServiceClient<Channel> {
