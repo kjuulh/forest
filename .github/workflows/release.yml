@@ -45,11 +45,14 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
-          # Linux stays on 22.04 so released binaries keep their glibc floor.
+          # Linux links against Ubuntu 22.04's glibc so released binaries
+          # keep their floor on runners with a newer one.
           - target: x86_64-unknown-linux-gnu
-            os: blacksmith-16vcpu-ubuntu-2204
+            os: blacksmith-16vcpu-ubuntu-2404
+            glibc: "2.35"
           - target: aarch64-unknown-linux-gnu
-            os: blacksmith-16vcpu-ubuntu-2204-arm
+            os: blacksmith-16vcpu-ubuntu-2404-arm
+            glibc: "2.35"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -174,11 +177,30 @@ jobs:
         working-directory: ${{ env.CARGO_DIR }}
         run: cargo update -p forest
 
+      - name: Install the linker that targets an older glibc
+        if: matrix.glibc
+        run: pip install cargo-zigbuild==0.24.1 ziglang==0.15.2
+
       - name: Build
         working-directory: ${{ env.CARGO_DIR }}
         env:
           SQLX_OFFLINE: "true"
-        run: cargo build --release --locked --target ${{ matrix.target }} -p forest
+          BUILD: ${{ matrix.glibc && 'zigbuild' || 'build' }}
+          TARGET: ${{ matrix.target }}${{ matrix.glibc && format('.{0}', matrix.glibc) || '' }}
+        run: cargo "$BUILD" --release --locked --target "$TARGET" -p forest
+
+      - name: Check the binary runs on the glibc it targets
+        if: matrix.glibc
+        working-directory: ${{ env.CARGO_DIR }}
+        env:
+          FLOOR: GLIBC_${{ matrix.glibc }}
+        run: |
+          set -euo pipefail
+          needed=$(objdump -T "target/${{ matrix.target }}/release/${BINARY_NAME}" |
+            grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)
+          echo "newest glibc symbol version: $needed"
+          [ "$(printf '%s\n' "$FLOOR" "$needed" | sort -V | tail -n1)" = "$FLOOR" ] \
+            || { echo "::error::The binary needs $needed, newer than $FLOOR." >&2; exit 1; }
 
       - name: Check the binary reports the version being released
         working-directory: ${{ env.CARGO_DIR }}

@@ -203,7 +203,6 @@ esac
 
         forest_jobs = {
             "forest-tests": "FOREST_TESTS",
-            "forest-acceptance": "FOREST_ACCEPTANCE",
             "forest-sqlx": "FOREST_SQLX",
         }
         scenarios = [

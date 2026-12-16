@@ -1,0 +1,12 @@
+# Host ports for the acceptance half's own stack, layered over
+# templates/docker-compose.yaml under a second project name.
+services:
+  postgres:
+    ports: !override
+      - '15432:5432'
+  nats:
+    ports: !override
+      - '14222:4222'
+  minio:
+    ports: !override
+      - '19000:9000'
