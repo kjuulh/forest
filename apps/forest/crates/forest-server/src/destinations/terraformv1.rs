@@ -151,7 +151,7 @@ mod proposed {
             logger: &DestinationLogger,
             release: &ReleaseItem,
             destination: &Destination,
-        ) -> Result<(i64, PreviewReport), PreviewPlanFailure> {
+        ) -> Result<(Option<i64>, PreviewReport), PreviewPlanFailure> {
             let staged = self
                 .stage_source(release, destination, false)
                 .await
@@ -178,12 +178,12 @@ mod proposed {
                     .await
                     .map_err(|_| failure("unavailable", "Terraform state unavailable"))?;
                 drop(conn);
-                let state = state.ok_or_else(|| {
-                    failure(
+                if version.is_some() && state.is_none() {
+                    return Err(failure(
                         "unavailable",
                         "Terraform state exceeds the proposed plan size limit",
-                    )
-                })?;
+                    ));
+                }
                 let dir = &staged.dirs[0];
                 use_disposable_backend(dir).await.map_err(|_| {
                     failure(
@@ -191,7 +191,7 @@ mod proposed {
                         "could not isolate the proposed Terraform backend",
                     )
                 })?;
-                write_snapshot(dir, state.as_bytes()).await.map_err(|_| {
+                stage_snapshot(dir, state.as_deref()).await.map_err(|_| {
                     failure(
                         "unavailable",
                         "could not stage a private Terraform snapshot",
@@ -244,7 +244,7 @@ mod proposed {
         release: &ReleaseItem,
         destination: &Destination,
         content: bool,
-    ) -> anyhow::Result<(i64, Option<String>)> {
+    ) -> anyhow::Result<(Option<i64>, Option<String>)> {
         let project = release.project_id.to_string();
         let state_id = TerraformStateStore::lookup_state_id_on(
             conn,
@@ -279,6 +279,18 @@ mod proposed {
             tokio::fs::create_dir(scratch.join(name)).await?;
         }
         env.scratch = Some(scratch);
+        Ok(())
+    }
+
+    async fn stage_snapshot(dir: &Path, state: Option<&str>) -> anyhow::Result<()> {
+        if let Some(state) = state {
+            write_snapshot(dir, state.as_bytes()).await?;
+        } else {
+            anyhow::ensure!(
+                !tokio::fs::try_exists(dir.join(STATE_FILE)).await?,
+                "the proposed root already contains local state"
+            );
+        }
         Ok(())
     }
 
@@ -516,6 +528,41 @@ mod proposed {
         }
 
         #[tokio::test]
+        async fn an_unseeded_proposed_plan_creates_resources_without_creating_state()
+        -> anyhow::Result<()> {
+            let _exe = TERRAFORM_EXE_LOCK.lock().await;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            tokio::fs::write(
+                dir.join("main.tf"),
+                r#"resource "terraform_data" "first" { input = "new root" }"#,
+            )
+            .await?;
+            tokio::fs::write(dir.join(LOCK_FILE), "# no external providers\n").await?;
+            let mut env = RunEnv::default();
+            private_scratch(dir, &mut env).await?;
+            use_disposable_backend(dir).await?;
+            stage_snapshot(dir, None).await?;
+            let (plan, _) = plan_on_snapshot(
+                &DestinationLogger::detached(),
+                &destination_with(&[]),
+                dir,
+                &env,
+            )
+            .await?;
+            assert_eq!(
+                plan["resource_changes"][0]["address"],
+                "terraform_data.first"
+            );
+            assert_eq!(
+                plan["resource_changes"][0]["change"]["actions"],
+                serde_json::json!(["create"])
+            );
+            assert!(!dir.join(STATE_FILE).exists());
+            Ok(())
+        }
+
+        #[tokio::test]
         async fn a_failed_proposed_plan_reports_opentofus_errors_without_source_or_values()
         -> anyhow::Result<()> {
             let _exe = TERRAFORM_EXE_LOCK.lock().await;
@@ -612,16 +659,17 @@ mod proposed {
                 &destination.environment,
                 &release.project_id.to_string(),
             );
-            assert!(
-                snapshot(&mut conn, &release, &destination, true)
-                    .await
-                    .is_err()
+            let empty = snapshot(&mut conn, &release, &destination, true).await?;
+            assert_eq!(empty, (None, None));
+            assert_eq!(
+                snapshot(&mut conn, &release, &destination, false).await?,
+                empty
             );
             sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (10,$1,'{}'), (11,$1,'{\"serial\":11}')")
                 .bind(&locator).execute(&mut *conn).await?;
             assert_eq!(
                 snapshot(&mut conn, &release, &destination, true).await?,
-                (11, Some("{\"serial\":11}".into()))
+                (Some(11), Some("{\"serial\":11}".into()))
             );
             assert!(
                 !sqlx::query_scalar::<_, bool>(
@@ -636,11 +684,11 @@ mod proposed {
                 .execute(&mut *conn).await?;
             assert_eq!(
                 snapshot(&mut conn, &release, &destination, true).await?,
-                (11, Some("{\"serial\":11}".into()))
+                (Some(11), Some("{\"serial\":11}".into()))
             );
             assert_eq!(
                 snapshot(&mut conn, &release, &destination, false).await?,
-                (11, None)
+                (Some(11), None)
             );
             sqlx::query(
                 "UPDATE terraform_state_bindings SET destination='legacy-owner' WHERE state_id=$1",
@@ -675,7 +723,7 @@ mod proposed {
                 .await?;
             assert_eq!(
                 snapshot(&mut conn, &release, &destination, true).await?,
-                (12, Some("{\"serial\":12}".into()))
+                (Some(12), Some("{\"serial\":12}".into()))
             );
             let mut release = release;
             let destination_id = release.destination_id;

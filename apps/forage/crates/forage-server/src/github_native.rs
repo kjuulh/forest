@@ -157,9 +157,13 @@ impl Producer {
                 .project_annotations(&organisation, &project)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            if let Some(previous) =
-                wire::previous_annotation(&annotations, &routes[0], sha, pull_number)
-            {
+            if let Some(previous) = wire::previous_annotation(
+                &annotations,
+                &routes[0],
+                sha,
+                pull_number,
+                observed.refresh_event.as_deref(),
+            ) {
                 // A previous attempt can have committed the annotation but
                 // not yet started its trigger. Let Forest resume the same upload.
                 self.forest
@@ -168,7 +172,10 @@ impl Producer {
                         previous.artifact_id.clone(),
                         sha,
                         pull_number,
-                        &Default::default(),
+                        &wire::Details {
+                            refresh_event: observed.refresh_event.clone(),
+                            ..Default::default()
+                        },
                     ))
                     .await?;
             } else {
@@ -192,6 +199,7 @@ impl Producer {
             },
             actor: observed.actor.clone(),
             before: observed.before.clone(),
+            refresh_event: observed.refresh_event.clone(),
         };
         let mut packages = BTreeMap::<_, Option<Vec<_>>>::new();
         for routes in &checked {

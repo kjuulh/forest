@@ -133,6 +133,9 @@ impl ReleaseRegistry {
                 kind,
                 &reference,
                 metadata[forest_domain::pr_preview::NUMBER_KEY].as_str(),
+                (kind == "github_pull_request")
+                    .then(|| metadata["forest_pr_event_fingerprint"].as_str())
+                    .flatten(),
             )
             .await?
         {

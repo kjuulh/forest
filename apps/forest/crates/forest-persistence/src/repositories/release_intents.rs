@@ -24,26 +24,31 @@ pub async fn native_lane_blockers(db: &PgPool) -> sqlx::Result<(bool, bool)> {
 
 /// The caller holds the project's row lock across lookup and insert. A
 /// redelivery can change display fields but not the recorded source revision.
+/// PR lifecycle events may request another proposal of the same revision.
 pub async fn previous_revision(
     conn: &mut sqlx::PgConnection,
     project: Uuid,
     source: &str,
     reference: &Value,
     number: Option<&str>,
+    refresh_event: Option<&str>,
 ) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT slug FROM annotations
          WHERE project_id = $1 AND source->>'source_type' = $2
-           AND ref->>'commit_sha' = $3->>'commit_sha'
+           AND ($5::text IS NOT NULL OR ref->>'commit_sha' = $3->>'commit_sha')
            AND ref->>'commit_branch' = $3->>'commit_branch'
            AND lower(ref->>'repo_url') = lower($3->>'repo_url')
            AND metadata->>'forest_pr_number' IS NOT DISTINCT FROM $4
+           AND (CASE WHEN $2 = 'github_pull_request' THEN metadata->>'forest_pr_event_fingerprint' END)
+               IS NOT DISTINCT FROM $5
          ORDER BY created LIMIT 1",
     )
     .bind(project)
     .bind(source)
     .bind(reference)
     .bind(number)
+    .bind(refresh_event)
     .fetch_optional(conn)
     .await
 }

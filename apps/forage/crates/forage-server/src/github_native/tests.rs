@@ -255,6 +255,7 @@ fn a_pull_request_annotates_the_test_merge_and_keeps_friendly_display() {
         pull_request: pull_request(),
         actor: Some("octo-pusher".into()),
         before: Some(BASE.into()),
+        ..Default::default()
     };
     let sha = CommitSha::parse(MERGE).unwrap();
     let bare = wire::annotation(
@@ -340,6 +341,7 @@ fn a_push_records_the_commit_its_author_and_the_pull_request_it_merged() {
         pull_request: pull_request(),
         actor: Some("octo-pusher".into()),
         before: Some(MERGE.into()),
+        ..Default::default()
     });
     let context = request.context.unwrap();
     assert_eq!(context.title, "feat: ledger (#712)");
@@ -513,6 +515,51 @@ fn the_signed_sender_and_previous_tip_are_optional_display_fields() {
 }
 
 #[test]
+fn a_pr_lifecycle_event_requests_a_fresh_plan_for_the_same_head() {
+    let d = destination();
+    let sha = CommitSha::parse(MERGE).unwrap();
+    let mut body = pull();
+    for action in ["reopened", "edited", "ready_for_review"] {
+        body["action"] = json!(action);
+        let observation = verified("pull_request", &body).unwrap().unwrap();
+        let event = observation.refresh_event.as_deref().expect(action);
+        let Intent::Preview { number, ref head } = observation.intent else {
+            panic!("expected a PR");
+        };
+        assert_eq!(head, HEAD);
+        let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
+        let number = Some(number.get());
+        let request = wire::annotation(
+            &route,
+            "artifact".into(),
+            sha,
+            number,
+            &wire::Details {
+                refresh_event: Some(event.into()),
+                ..Default::default()
+            },
+        );
+        let existing = [Artifact {
+            r#ref: request.r#ref,
+            metadata: request.metadata,
+            source: request.source,
+            project: request.project,
+            ..Default::default()
+        }];
+        assert!(wire::previous_annotation(&existing, &route, sha, number, Some(event)).is_some());
+        let next_merge = CommitSha::parse(BASE).unwrap();
+        assert!(
+            wire::previous_annotation(&existing, &route, next_merge, number, Some(event)).is_some()
+        );
+        assert!(
+            wire::previous_annotation(&existing, &route, sha, number, Some("another-event"))
+                .is_none()
+        );
+        assert!(wire::previous_annotation(&existing, &route, sha, number, None).is_none());
+    }
+}
+
+#[test]
 fn a_retry_matches_only_the_same_project_repository_branch_sha_source_and_pr() {
     let d = destination();
     let observation = verified("pull_request", &pull()).unwrap().unwrap();
@@ -533,7 +580,8 @@ fn a_retry_matches_only_the_same_project_repository_branch_sha_source_and_pr() {
         ..Default::default()
     };
     let matches = |artifact: &Artifact, sha, number| {
-        wire::previous_annotation(std::slice::from_ref(artifact), &route, sha, number).is_some()
+        wire::previous_annotation(std::slice::from_ref(artifact), &route, sha, number, None)
+            .is_some()
     };
     assert!(matches(&existing, sha, Some(712)));
     assert!(!matches(&existing, sha, Some(713)));

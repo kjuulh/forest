@@ -166,8 +166,9 @@ An engine version binding by itself does **not** scope a destination.
 
 After v0.3.25, on servers that admit the `forest_github_source` destination
 setting, GitHub pull requests run as proposed releases.
-The root needs a committed `.terraform.lock.hcl` and an existing state version
-in Forest. The state copy limit is 16 MiB and the plan JSON limit is 64 MiB per
+The root needs a committed `.terraform.lock.hcl`. If the destination has no
+state yet, the proposal plans from empty state without creating a backend
+state version. The state copy limit is 16 MiB and the plan JSON limit is 64 MiB per
 root; larger inputs fail the preview rather than truncating it.
 
 Use this only for private repositories whose same-repository authors you trust
@@ -236,9 +237,11 @@ deploy depend on plan. A `github_push` plan waits for manual approval even
 when the pipeline normally auto-approves. Only service-account releases may
 run on a GitHub App destination.
 
-Redelivery resumes the same project, repository, branch, revision, event
-and pull request. If GitHub times out while the tree is being packaged,
-check the project's releases before requesting redelivery.
+Reopening or editing an open pull request, or marking it ready for review,
+starts a fresh proposal for its current head even if the commit has not changed.
+Redelivery of the same event resumes the existing proposal. If GitHub times out
+while the tree is being packaged, check the project's releases before requesting
+redelivery.
 
 The package reads the complete tracked deployment tree from the verified commit,
 including ordinary support files and binary assets. Existing `includes` settings

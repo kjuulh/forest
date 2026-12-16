@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 
 use forage_core::integrations::github_pr::{CommitSha, RepositoryTarget};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Intent {
@@ -19,6 +20,7 @@ pub(super) struct Observation {
     /// The signed body's sender, not the commit author.
     pub actor: Option<String>,
     pub before: Option<String>,
+    pub refresh_event: Option<String>,
 }
 
 /// The HTTP handler authenticates the unmodified bytes first.
@@ -44,6 +46,7 @@ pub(super) fn verified(event: &str, bytes: &[u8]) -> Result<Option<Observation>,
         return Ok(None);
     }
     let pr = &body["pull_request"];
+    let action = body["action"].as_str();
     let before = (event == "push")
         .then(|| sha(&body["before"]).ok())
         .flatten();
@@ -67,7 +70,7 @@ pub(super) fn verified(event: &str, bytes: &[u8]) -> Result<Option<Observation>,
         }
         "pull_request"
             if matches!(
-                body["action"].as_str(),
+                action,
                 Some("opened" | "reopened" | "synchronize" | "edited" | "ready_for_review")
             ) && pr["state"].as_str() == Some("open")
                 && pr["head"]["repo"]["id"].as_u64() == Some(repository)
@@ -94,6 +97,11 @@ pub(super) fn verified(event: &str, bytes: &[u8]) -> Result<Option<Observation>,
         return Ok(None);
     }
     Ok(Some(Observation {
+        // Only the body is signed. A changed delivery header must not make
+        // replaying an otherwise identical notification start a new proposal.
+        refresh_event: (event == "pull_request"
+            && matches!(action, Some("reopened" | "edited" | "ready_for_review")))
+        .then(|| format!("{:x}", Sha256::digest(bytes))),
         installation,
         repository,
         owner,

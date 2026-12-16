@@ -10,12 +10,15 @@ use crate::providers::github_annotations::pr_inputs::native::{Account, CommitDet
 
 use super::route::{PR_NUMBER, PREVIEW, PUSH, Route};
 
+const PR_EVENT: &str = "forest_pr_event_fingerprint";
+
 /// The ordinary project annotation lookup already scopes the result to the project.
 pub(super) fn previous_annotation<'a>(
     annotations: &'a [Artifact],
     route: &Route<'_>,
     sha: CommitSha,
     pull_number: Option<u64>,
+    refresh_event: Option<&str>,
 ) -> Option<&'a Artifact> {
     let source = if pull_number.is_some() { PREVIEW } else { PUSH };
     annotations.iter().find(|annotation| {
@@ -24,9 +27,13 @@ pub(super) fn previous_annotation<'a>(
             .as_ref()
             .and_then(|s| s.source_type.as_deref())
             == Some(source)
-            && matching_ref(route, annotation).is_some_and(|r| r.commit_sha == sha.as_str())
+            && matching_ref(route, annotation)
+                .is_some_and(|r| refresh_event.is_some() || r.commit_sha == sha.as_str())
             && match pull_number {
-                Some(number) => annotation_pr_number(annotation) == Some(number),
+                Some(number) => {
+                    annotation_pr_number(annotation) == Some(number)
+                        && annotation.metadata.get(PR_EVENT).map(String::as_str) == refresh_event
+                }
                 None => true,
             }
     })
@@ -104,6 +111,8 @@ pub(super) struct Details {
     pub pull_request: Option<PrDetails>,
     pub actor: Option<String>,
     pub before: Option<String>,
+    /// Only lifecycle events can request a new plan for the same revision.
+    pub refresh_event: Option<String>,
 }
 
 pub(super) fn annotation(
@@ -124,6 +133,9 @@ pub(super) fn annotation(
     );
     let (source, context, version) = if let Some(number) = pull_number {
         metadata.insert(PR_NUMBER.into(), number.to_string());
+        if let Some(event) = &details.refresh_event {
+            metadata.insert(PR_EVENT.into(), event.clone());
+        }
         let url = format!("{repo_url}/pull/{number}");
         (
             PREVIEW,

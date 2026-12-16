@@ -215,19 +215,19 @@ pub async fn state_head(
     state_id: &str,
     legacy: &str,
     content: bool,
-) -> anyhow::Result<(i64, Option<String>)> {
+) -> anyhow::Result<(Option<i64>, Option<String>)> {
     sqlx::query_as(
-        "SELECT s.id, CASE WHEN $8 AND octet_length(s.content) <= $9 THEN s.content END
-         FROM terraform_states s
-         WHERE s.state_id = $6 AND EXISTS (
-           SELECT 1 FROM destinations d
-           LEFT JOIN terraform_state_bindings b ON b.state_id = $7
-           WHERE d.id = $1 AND d.organisation = $2 AND d.name = $3
-             AND d.environment = $4 AND d.metadata ->> 'forest_release_project_id' = $5
-             AND (b.organisation IS NULL OR b.organisation = d.organisation)
-             AND (($6 = $7) = (b.destination IS NULL OR b.destination = d.name))
-         )
-         ORDER BY s.id DESC LIMIT 1",
+        "SELECT s.id, s.content
+         FROM destinations d
+         LEFT JOIN terraform_state_bindings b ON b.state_id = $7
+         LEFT JOIN LATERAL (
+           SELECT id, CASE WHEN $8 AND octet_length(content) <= $9 THEN content END AS content
+           FROM terraform_states WHERE state_id = $6 ORDER BY id DESC LIMIT 1
+         ) s ON true
+         WHERE d.id = $1 AND d.organisation = $2 AND d.name = $3
+           AND d.environment = $4 AND d.metadata ->> 'forest_release_project_id' = $5
+           AND (b.organisation IS NULL OR b.organisation = d.organisation)
+           AND (($6 = $7) = (b.destination IS NULL OR b.destination = d.name))",
     )
     .bind(destination_id)
     .bind(organisation)

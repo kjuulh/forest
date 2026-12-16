@@ -70,12 +70,35 @@ async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
     let registry = fixture.state.artifact_staging_registry();
     let mut client = fixture.releases();
     let mut uploader = fixture.artifacts();
-    for (revision, branch, title, proposed, start) in [
-        ("a", "feature", "Docs: blocked by policy", false, false),
-        ("b", "main", "Other title", false, false),
-        ("c", "main", "Docs: comment only", true, true),
-        ("d", "release/next", "Docs: merge", false, true),
-        ("e", "main", "Docs: shared pipeline", true, true),
+    for (revision, branch, title, proposed, start, event) in [
+        (
+            "a",
+            "feature",
+            "Docs: blocked by policy",
+            false,
+            false,
+            None,
+        ),
+        ("b", "main", "Other title", false, false, None),
+        ("c", "main", "Docs: comment only", true, true, None),
+        (
+            "c",
+            "main",
+            "Docs: reopened PR",
+            true,
+            true,
+            Some(Uuid::now_v7()),
+        ),
+        (
+            "c",
+            "main",
+            "Docs: edited PR",
+            true,
+            true,
+            Some(Uuid::now_v7()),
+        ),
+        ("d", "release/next", "Docs: merge", false, true, None),
+        ("e", "main", "Docs: shared pipeline", true, true, None),
     ] {
         if revision == "e" {
             sqlx::query("UPDATE release_pipelines SET enabled=false WHERE name='inspect'")
@@ -108,13 +131,16 @@ async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
                 .into_inner()
                 .artifact_id,
         )?;
+        let mut metadata = HashMap::new();
+        if proposed {
+            metadata.insert("forest_pr_number".into(), "7".into());
+        }
+        if let Some(event) = event {
+            metadata.insert("forest_pr_event_fingerprint".into(), event.to_string());
+        }
         let req = AnnotateReleaseRequest {
             artifact_id: artifact.to_string(),
-            metadata: if proposed {
-                HashMap::from([("forest_pr_number".into(), "7".into())])
-            } else {
-                HashMap::new()
-            },
+            metadata,
             project: Some(Project {
                 organisation: "tools".into(),
                 project: "cloud".into(),
@@ -232,8 +258,14 @@ async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
             assert!(states[stage]["approval_status"].is_null());
             if stage == "review" {
                 assert_eq!(status, "SUCCEEDED");
+                let mut replay = req;
+                if event.is_some() {
+                    // The same PR event can be redelivered after GitHub has
+                    // recomputed the test merge; it must not start another run.
+                    replay.r#ref.as_mut().unwrap().commit_sha = "f".repeat(40);
+                }
                 let retry = client
-                    .annotate_release(signed(req))
+                    .annotate_release(signed(replay))
                     .await?
                     .into_inner()
                     .artifact
