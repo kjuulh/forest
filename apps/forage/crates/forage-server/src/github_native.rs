@@ -116,17 +116,6 @@ impl Producer {
             .is_some_and(|(current_org, current_id)| current_org == org && current_id == id))
     }
 
-    async fn dispatch_is_live(&self, route: &Route<'_>, preview: bool) -> anyhow::Result<bool> {
-        let Some((project_id, pipelines)) = self
-            .forest
-            .github_source_dispatch(route.organisation, route.project_name())
-            .await?
-        else {
-            return Ok(false);
-        };
-        Ok(project_id == route.project_id && route.allows(preview, &pipelines))
-    }
-
     async fn produce(
         &self,
         route: Route<'_>,
@@ -136,9 +125,6 @@ impl Producer {
         if !self
             .binding_matches(observed, route.organisation, integration)
             .await?
-            || !self
-                .dispatch_is_live(&route, matches!(observed.intent, Intent::Preview { .. }))
-                .await?
         {
             return Ok(());
         }
@@ -177,7 +163,6 @@ impl Producer {
             .package(
                 sha,
                 preview.as_ref().map(|(_, revision)| *revision),
-                route.includes(),
                 route.exclude(),
             )
             .await?
@@ -223,7 +208,6 @@ impl Producer {
             .iter()
             .filter_map(|d| Route::from_destination(d, route.organisation, observed))
             .any(|r| r.fingerprint == route.fingerprint)
-            || !self.dispatch_is_live(&route, preview.is_some()).await?
             || !self
                 .binding_matches(observed, route.organisation, integration)
                 .await?

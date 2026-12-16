@@ -7,7 +7,6 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use super::*;
 
-const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILES: usize = 512;
 const LOCK: &str = ".terraform.lock.hcl";
@@ -308,7 +307,6 @@ impl NativeContents<'_> {
         &self,
         sha: CommitSha,
         revision: Option<NativeRevision>,
-        includes: &[String],
         exclude: Option<&str>,
     ) -> Result<Option<SourcePackage>, GitHubAnnotationError> {
         let commit = self.0.git_commit(sha).await?;
@@ -322,7 +320,7 @@ impl NativeContents<'_> {
             .0
             .get_pr_object(&format!("git/trees/{}?recursive=1", tree_id.as_str()))
             .await?;
-        let files = select_files(tree, tree_id, includes, exclude)?;
+        let files = select_files(tree, tree_id, exclude)?;
         // A PR may change Terraform but it cannot select new plugin binaries.
         // Keep a changed lock visible as a refused release, not a missing PR.
         let protected_lock = if let Some(revision) = revision {
@@ -346,7 +344,7 @@ impl NativeContents<'_> {
                 let limit = if path.ends_with(".zip") {
                     native_asset::MAX_ZIP_BYTES
                 } else {
-                    MAX_FILE_BYTES
+                    native_asset::MAX_BINARY_BYTES
                 };
                 let bytes = blob.decode_bytes(oid, limit)?;
                 Ok((path, bytes))
@@ -378,7 +376,6 @@ fn configuration(path: &str) -> bool {
 fn select_files(
     tree: Tree,
     id: CommitSha,
-    includes: &[String],
     exclude: Option<&str>,
 ) -> Result<BTreeMap<String, CommitSha>, GitHubAnnotationError> {
     let invalid = GitHubAnnotationError::InvalidResponse;
@@ -406,18 +403,17 @@ fn select_files(
         if entry.kind == "tree" {
             continue;
         }
-        let included = includes.contains(path);
-        if !included
-            && !configuration(path)
-            && !path.ends_with(".tftpl")
-            && path.rsplit('/').next() != Some(LOCK)
-        {
+        if !native_asset::allowed_path(path) {
+            if configuration(path)
+                || path.contains('\\')
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(invalid);
+            }
             continue;
         }
-        if !native_asset::allowed_path(path)
-            || entry.kind != "blob"
-            || !(entry.mode == "100644"
-                || (included && path.ends_with(".sh") && entry.mode == "100755"))
+        if entry.kind != "blob"
+            || !(entry.mode == "100644" || (entry.mode == "100755" && !path.ends_with(".zip")))
             || !aliases.insert(path.to_ascii_lowercase())
         {
             return Err(invalid);
@@ -431,7 +427,6 @@ fn select_files(
         || !files
             .keys()
             .any(|path| !path.contains('/') && configuration(path))
-        || includes.iter().any(|path| !files.contains_key(path))
     {
         return Err(invalid);
     }

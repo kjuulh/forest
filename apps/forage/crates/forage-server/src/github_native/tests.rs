@@ -1,7 +1,4 @@
-use forage_grpc::{
-    DeployStageConfig, Destination, DestinationType, PipelineStage, PlanStageConfig,
-    ReleasePipeline, pipeline_stage::Config,
-};
+use forage_grpc::{Destination, DestinationType};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -102,7 +99,7 @@ fn a_destination_cannot_receive_another_tenants_or_installations_delivery() {
     let d = destination();
     let (_, observed) = verified("push", &push()).unwrap().unwrap();
     let route = Route::from_destination(&d, &d.organisation, &observed).unwrap();
-    assert_eq!(route.project_name(), "different-forest-project");
+    assert_eq!(route.project().project, "different-forest-project");
     assert_eq!(
         route.repository_url(),
         "https://github.com/sample-owner/infra-source"
@@ -134,55 +131,6 @@ fn a_destination_cannot_receive_another_tenants_or_installations_delivery() {
 }
 
 #[test]
-fn only_the_named_plan_only_or_manually_approved_pipeline_is_eligible() {
-    let d = destination();
-    let (_, observation) = verified("push", &push()).unwrap().unwrap();
-    let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
-    for preview in [true, false] {
-        let plan = PipelineStage {
-            id: "plan-testing".into(),
-            config: Some(Config::Plan(PlanStageConfig {
-                environment: "staging".into(),
-                auto_approve: preview,
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        let deploy = PipelineStage {
-            id: "deploy-testing".into(),
-            depends_on: vec![plan.id.clone()],
-            config: Some(Config::Deploy(DeployStageConfig {
-                environment: "staging".into(),
-            })),
-        };
-        let pipeline = ReleasePipeline {
-            name: if preview {
-                "testing-preview"
-            } else {
-                "testing"
-            }
-            .into(),
-            enabled: true,
-            stages: if preview {
-                vec![plan]
-            } else {
-                vec![plan, deploy.clone()]
-            },
-            ..Default::default()
-        };
-        assert!(route.allows(preview, std::slice::from_ref(&pipeline)));
-        assert!(!route.allows(preview, &[pipeline.clone(), pipeline.clone()]));
-        let mut pipeline = pipeline;
-        if preview {
-            pipeline.stages.push(deploy);
-        } else if let Some(Config::Plan(plan)) = &mut pipeline.stages[0].config {
-            plan.auto_approve = true;
-        }
-        assert!(!route.allows(preview, &[pipeline]));
-    }
-}
-
-#[test]
 fn annotation_pins_the_verified_merge_and_raw_destination_config() {
     use crate::providers::github_annotations::pr_inputs::native::NativeRevision;
     let d = destination();
@@ -194,8 +142,28 @@ fn annotation_pins_the_verified_merge_and_raw_destination_config() {
         candidate: CommitSha::parse(MERGE).unwrap(),
     };
     let target = PrTarget::new(route.repository.clone(), 712, HEAD.into(), 1).unwrap();
-    let (files, pins) =
-        wire::encode_package(&route, vec![("asset.zip".into(), vec![0, 0xff])]).unwrap();
+    let (files, pins) = wire::encode_package(
+        &route,
+        vec![
+            ("asset.zip".into(), vec![0, 0xff]),
+            ("images/example.png".into(), vec![0x89, 0, 0xff]),
+        ],
+    )
+    .unwrap();
+    let image = files
+        .iter()
+        .find(|f| f.file_name.ends_with("/images/example.png"))
+        .unwrap();
+    assert_eq!(
+        forest_manifest::native_asset::source_bytes("images/example.png", &image.file_content)
+            .unwrap()
+            .as_ref(),
+        [0x89, 0, 0xff]
+    );
+    assert_eq!(
+        pins["images/example.png"],
+        format!("{:x}", Sha256::digest([0x89, 0, 0xff]))
+    );
     let file = &files[0];
     assert_eq!(
         file.file_name,

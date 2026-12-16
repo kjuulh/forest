@@ -40,19 +40,11 @@ pub(super) fn encode_package(
         .map(|(name, bytes)| {
             let digest = format!("{:x}", Sha256::digest(&bytes));
             let file_name = format!("{root}/{name}");
-            let file_content = if name.ends_with(".zip") {
-                if native_asset::deployment_zip(&file_name).is_none() {
-                    return Err(GitHubAnnotationError::InvalidResponse);
-                }
-                native_asset::encode_zip(&name, &bytes)
-                    .map_err(|_| GitHubAnnotationError::InvalidResponse)?
-            } else {
-                let text =
-                    String::from_utf8(bytes).map_err(|_| GitHubAnnotationError::InvalidResponse)?;
-                native_asset::bytes(&name, &text)
-                    .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
-                text
-            };
+            if name.ends_with(".zip") && native_asset::deployment_zip(&file_name).is_none() {
+                return Err(GitHubAnnotationError::InvalidResponse);
+            }
+            let file_content = native_asset::encode_source(&name, bytes)
+                .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
             pins.insert(name, digest);
             // UploadArtifact stores the coordinates separately; it never derives
             // them from the filename prefix.
@@ -79,6 +71,10 @@ pub(super) fn annotation(
     let repo_url = route.repository_url();
     let mut metadata: HashMap<String, String> = HashMap::from([
         (DESTINATION.into(), route.destination.into()),
+        (
+            forest_manifest::native_asset::SOURCE_CODEC_KEY.into(),
+            forest_manifest::native_asset::SOURCE_CODEC_V1.into(),
+        ),
         (
             "forest_github_source_sha256".into(),
             route.source_sha256.clone(),

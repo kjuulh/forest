@@ -13,6 +13,8 @@ fn tree(extra: &[(&str, &str, &str)]) -> Tree {
             ("excluded/other.tf", "blob", "100644"),
             ("scripts/run.sh", "blob", "100755"),
             ("module/local.tftpl", "blob", "100644"),
+            ("policies/role.json", "blob", "100644"),
+            ("assets/example.png", "blob", "100644"),
             ("private.tfvars", "blob", "100644"),
         ]
         .into_iter()
@@ -40,21 +42,17 @@ fn a_pull_request_cannot_choose_its_own_provider_lock() {
 }
 
 #[test]
-fn packages_only_tracked_configuration_and_reviewed_assets() {
-    let files = select_files(
-        tree(&[]),
-        parse_sha(SHA).unwrap(),
-        &["asset.zip".into(), "scripts/run.sh".into()],
-        Some("excluded"),
-    )
-    .unwrap();
+fn packages_the_complete_safe_tracked_root_without_includes() {
+    let files = select_files(tree(&[]), parse_sha(SHA).unwrap(), Some("excluded")).unwrap();
     assert_eq!(
         files.keys().map(String::as_str).collect::<Vec<_>>(),
         [
             LOCK,
             "asset.zip",
+            "assets/example.png",
             "main.tf",
             "module/local.tftpl",
+            "policies/role.json",
             "scripts/run.sh"
         ]
     );
@@ -71,15 +69,14 @@ fn an_incomplete_or_substituted_source_is_never_packaged() {
         ("../escape.tf", "blob", "100644"),
         ("secrets.tfvars.tf", "blob", "100644"),
     ] {
-        assert!(select_files(tree(&[offending]), id, &[], None).is_err());
+        assert!(select_files(tree(&[offending]), id, None).is_err());
     }
     let mut incomplete = tree(&[]);
     incomplete.truncated = true;
-    assert!(select_files(incomplete, id, &[], None).is_err());
-    assert!(select_files(tree(&[]), id, &["missing.zip".into()], None).is_err());
+    assert!(select_files(incomplete, id, None).is_err());
     let mut without_lock = tree(&[]);
     without_lock.tree.retain(|entry| entry.path != LOCK);
-    assert!(select_files(without_lock, id, &[], None).is_err());
+    assert!(select_files(without_lock, id, None).is_err());
 }
 
 #[test]

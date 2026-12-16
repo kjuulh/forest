@@ -220,7 +220,6 @@ After v0.3.25, on a Forest and Forage deployment with signed-source support, a
 | `repository_id` | Positive GitHub repository ID |
 | `installation_id` | Positive ID of the enabled GitHub App installation connected to this organisation |
 | `branch` | Exact protected branch name, without `refs/heads/` |
-| `includes` | Optional list of exact repository-relative asset paths to add |
 | `exclude` | Optional repository-relative path or directory prefix to omit |
 
 Set `forest_release_project_id` to the UUID of `project`. Removing the source
@@ -234,14 +233,20 @@ and `pull_request` events and has read access to Contents and Pull requests.
 
 Both stages target the destination's environment. Each source needs an enabled
 pipeline trigger matching only that source and protected branch, with exactly
-that environment, no destination override and no force. The legacy enrolled
-preview does not require this metadata.
+that environment, no destination override and no force. Forest checks admission
+and routes the annotation; the GitHub producer does not choose a pipeline.
+The legacy enrolled preview does not require this metadata.
 
-The package reads tracked Terraform/OpenTofu configuration and templates, the
-root `.terraform.lock.hcl`, and the listed assets from the verified commit. It
-does not run repository scripts or use `forest.cue`. The hard limits are 512
-source files, 4 MiB of raw source in total, 256 KiB per text file and 64 KiB per
-ZIP, to bound GitHub reads and artifact transport. ZIP paths retain the
+The package reads the complete tracked deployment tree from the verified commit,
+including ordinary support files and binary assets. Existing `includes` settings
+are ignored. The optional `exclude` still omits an independent subtree.
+Hidden paths (except the provider lock), state, plans, credentials and reserved
+deployment metadata are not packaged from source. Symlinks and submodules at
+eligible source paths fail the package. The producer does not run repository
+scripts or evaluate `forest.cue`. The hard limits are 512 files, 4 MiB of raw
+source in total, 256 KiB per non-ZIP file and 64 KiB per ZIP, to bound GitHub
+reads and artifact transport. Upgrade Forest before enabling a producer that
+sends binary assets. ZIP paths retain the
 existing lower-case environment and destination naming constraint. Forage
 stops retrying a delivery after ten minutes; a push that is no longer the
 protected tip is not backfilled.

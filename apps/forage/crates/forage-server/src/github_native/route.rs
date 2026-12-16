@@ -1,5 +1,5 @@
 use forage_core::integrations::github_pr::{ForestId, RepositoryTarget};
-use forage_grpc::{Destination, Project, ReleasePipeline, pipeline_stage::Config};
+use forage_grpc::{Destination, Project};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -20,8 +20,8 @@ struct GitHubSource {
     repository_id: u64,
     installation_id: i64,
     branch: String,
-    #[serde(default)]
-    includes: Vec<String>,
+    #[serde(default, rename = "includes")]
+    _legacy_includes: Vec<String>,
     exclude: Option<String>,
 }
 
@@ -30,7 +30,6 @@ pub(super) struct Route<'a> {
     pub organisation: &'a str,
     pub destination: &'a str,
     pub environment: &'a str,
-    pub project_id: &'a str,
     pub repository: RepositoryTarget,
     pub fingerprint: String,
     pub source_sha256: String,
@@ -64,14 +63,10 @@ impl<'a> Route<'a> {
         }
         let source: GitHubSource = serde_json::from_str(raw).ok()?;
         ForestId::new(&source.project).ok()?;
-        if !source
-            .includes
-            .iter()
-            .all(|path| forest_manifest::native_asset::allowed_path(path))
-            || source
-                .exclude
-                .as_deref()
-                .is_some_and(|path| !forest_manifest::native_asset::allowed_path(path))
+        if source
+            .exclude
+            .as_deref()
+            .is_some_and(|path| !forest_manifest::native_asset::allowed_path(path))
         {
             return None;
         }
@@ -88,7 +83,6 @@ impl<'a> Route<'a> {
             organisation: &d.organisation,
             environment: &d.environment,
             destination: &d.name,
-            project_id,
             repository,
             fingerprint: format!("{:x}", Sha256::digest(identity)),
             source_sha256: format!("{:x}", Sha256::digest(raw)),
@@ -106,11 +100,9 @@ impl<'a> Route<'a> {
     pub fn project_name(&self) -> &str {
         &self.source.project
     }
+
     pub fn branch(&self) -> &str {
         &self.source.branch
-    }
-    pub fn includes(&self) -> &[String] {
-        &self.source.includes
     }
     pub fn exclude(&self) -> Option<&str> {
         self.source.exclude.as_deref()
@@ -118,28 +110,6 @@ impl<'a> Route<'a> {
 
     pub fn repository_url(&self) -> String {
         format!("https://github.com/{}", self.source.repository)
-    }
-
-    pub fn allows(&self, preview: bool, pipelines: &[ReleasePipeline]) -> bool {
-        let preview_name = preview.then(|| format!("{}-preview", self.destination));
-        let name = preview_name.as_deref().unwrap_or(self.destination);
-        let mut matching = pipelines.iter().filter(|p| p.name == name);
-        let Some(p) = matching.next() else {
-            return false;
-        };
-        if !p.enabled || matching.next().is_some() || p.stages.len() != if preview { 1 } else { 2 }
-        {
-            return false;
-        }
-        let plan_id = format!("plan-{}", self.destination);
-        if !p.stages.iter().any(|s| s.id == plan_id && s.depends_on.is_empty()
-            && matches!(&s.config, Some(Config::Plan(plan)) if plan.environment == self.environment
-                && plan.auto_approve == preview && !plan.destroy)) {
-            return false;
-        }
-        preview || p.stages.iter().any(|s| s.id == format!("deploy-{}", self.destination)
-            && s.depends_on == [plan_id.as_str()]
-            && matches!(&s.config, Some(Config::Deploy(deploy)) if deploy.environment == self.environment))
     }
 }
 

@@ -213,34 +213,6 @@ impl GrpcForestClient {
         }
     }
 
-    pub(crate) async fn github_source_dispatch(
-        &self,
-        organisation: &str,
-        project: &str,
-    ) -> anyhow::Result<Option<(String, Vec<forage_grpc::ReleasePipeline>)>> {
-        let token = self.github_source_token()?;
-        let request = service_request(token, forage_grpc::GetProjectRequest {
-            organisation: organisation.into(),
-            project: project.into(),
-        }).map_err(anyhow::Error::msg)?;
-        let response = match self.release_client().get_project(request).await {
-            Ok(response) => response.into_inner(),
-            Err(status) if matches!(status.code(), tonic::Code::NotFound | tonic::Code::PermissionDenied) => return Ok(None),
-            Err(status) => anyhow::bail!("read GitHub source project: {}", status.code()),
-        };
-        let Some(project) = response.project.filter(|p| p.organisation == organisation && p.project == project) else {
-            return Ok(None);
-        };
-        let request = service_request(token, forage_grpc::ListReleasePipelinesRequest {
-            project: Some(project),
-        }).map_err(anyhow::Error::msg)?;
-        match self.pipeline_client().list_release_pipelines(request).await {
-            Ok(pipelines) => Ok(Some((response.project_id, pipelines.into_inner().pipelines))),
-            Err(status) if matches!(status.code(), tonic::Code::NotFound | tonic::Code::PermissionDenied) => Ok(None),
-            Err(status) => anyhow::bail!("read GitHub source pipelines: {}", status.code()),
-        }
-    }
-
     pub(crate) async fn annotate_github_source(
         &self,
         annotation: forage_grpc::AnnotateReleaseRequest,
