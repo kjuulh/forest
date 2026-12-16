@@ -528,9 +528,9 @@ impl ReleaseService for ReleaseServer {
                                 destinations = created.releases.len(),
                                 "trigger fired successfully"
                             );
-                            if !created.releases.is_empty() {
-                                preview_release_started = true;
-                            }
+                            // Pipeline releases return an intent before the coordinator
+                            // creates per-stage release rows.
+                            preview_release_started = true;
                             self.notify_release_started(&artifact_id, &created).await;
                             if trigger_match.use_pipeline {
                                 let _ = self
