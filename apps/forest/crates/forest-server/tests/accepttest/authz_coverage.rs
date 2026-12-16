@@ -184,9 +184,8 @@ fn exempt_set() -> std::collections::HashSet<(&'static str, &'static str)> {
 }
 
 fn grpc_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("grpc")
+    // Cargo and the CI artifact runner both start the harness in this crate.
+    PathBuf::from("src/grpc")
 }
 
 fn is_service_file(name: &str) -> bool {
@@ -319,11 +318,7 @@ fn feature_entry_is_authorized(body: &str) -> bool {
 }
 
 fn features_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/")
-        .join("forest-features")
-        .join("src")
+    PathBuf::from("../forest-features/src")
 }
 
 fn rust_files(dir: &Path) -> Vec<PathBuf> {

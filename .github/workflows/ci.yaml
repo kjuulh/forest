@@ -367,7 +367,7 @@ jobs:
         run: docker rm -f "$FORAGE_DB_TEST_CONTAINER" >/dev/null 2>&1 || true
 
   forest-tests:
-    name: forest tests
+    name: forest workspace tests
     needs: changes
     if: needs.changes.outputs.forest == 'true'
 
@@ -380,7 +380,7 @@ jobs:
       run:
         working-directory: apps/forest
 
-    env:
+    env: &forest-test-env
       DATABASE_URL: postgresql://devuser:devpassword@localhost:5432/dev
       NATS_URL: nats://localhost:4222
       S3_ENDPOINT: http://localhost:9000
@@ -393,6 +393,7 @@ jobs:
 
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
 
     steps:
       - uses: actions/checkout@v6
@@ -428,21 +429,6 @@ jobs:
         name: Install sqlx-cli
         run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features postgres,rustls
 
-      - name: Start postgres, NATS and minio
-        run: |
-          docker compose -f ./templates/docker-compose.yaml up -d --wait postgres nats minio
-          docker compose -f ./templates/docker-compose.yaml run --rm minio-init
-
-      - &forest-migrate
-        name: Migrate
-        run: cargo sqlx migrate run --source ./crates/forest-server/migrations/
-
-      - name: Install OpenTofu
-        uses: opentofu/setup-opentofu@v1
-        with:
-          tofu_version: 1.12.6
-          tofu_wrapper: false
-
       - name: Restore Forest test workspace objects
         id: workspace_cache
         continue-on-error: true
@@ -452,11 +438,9 @@ jobs:
           profile: test
 
       # A separate -p forest-server build resolves a different feature graph.
-      # Run the fault cases from the same binary as the workspace suite.
-      - name: Compile workspace tests and locate the Forest acceptance binary
-        id: test-build
+      # Hand the acceptance runner the binary from this workspace build.
+      - name: Compile workspace tests and package the acceptance binary
         env:
-          CARGO_INCREMENTAL: 0
           CACHE_DIR: ${{ steps.workspace_cache.outputs.directory }}
           CACHE_KEY: ${{ steps.workspace_cache.outputs.key }}
           CACHE_RESTORED: ${{ steps.workspace_cache.outputs.restored }}
@@ -491,7 +475,11 @@ jobs:
                 and .profile.test and .executable != null) | .executable)
               | if length == 1 then .[0] else error("expected one Forest acceptance test binary") end
             ')
-          printf 'binary=%s\n' "$binary" >> "$GITHUB_OUTPUT"
+          bundle="$RUNNER_TEMP/forest-acceptance"
+          mkdir "$bundle"
+          install "$binary" "$bundle/acceptance"
+          install "$(command -v sqlx)" "$bundle/sqlx"
+          tar -C "$bundle" -I 'zstd -1' -cf "$RUNNER_TEMP/forest-acceptance.tar.zst" acceptance sqlx
           if [[ -n "$CACHE_KEY" && -f "${local_cache:-}/.compiled" ]]; then
             if ! (mkdir -p "$CACHE_DIR" && tar -cf "$CACHE_DIR/sccache.tar" -C "$SCCACHE_DIR" .); then
               rm -f "$CACHE_DIR/sccache.tar"
@@ -499,25 +487,36 @@ jobs:
             fi
           fi
 
-      - name: Test protected Terraform state faults
-        working-directory: apps/forest/crates/forest-server
-        env:
-          FOREST_STATE_TEST_S3_ADDR: 127.0.0.1:9000
-          ACCEPT_BINARY: ${{ steps.test-build.outputs.binary }}
-        run: |
-          set -euo pipefail
-          # libtest succeeds when a filter matches no tests.
-          tests=$("$ACCEPT_BINARY" terraform_state_protected --ignored --list --format terse)
-          if ! grep -E ': test$' <<<"$tests" >/dev/null; then
-            echo "::error::no ignored protected Terraform state tests found"
-            exit 1
-          fi
-          "$ACCEPT_BINARY" terraform_state_protected --ignored
+      - name: Upload the acceptance bundle for this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: forest-acceptance-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/forest-acceptance.tar.zst
+          if-no-files-found: error
+          # This is a handoff, not a long-lived build artifact. After expiry
+          # rerun all jobs to rebuild the bundle.
+          retention-days: 1
+          compression-level: 0
 
-      - name: Test
-        env:
-          CARGO_INCREMENTAL: 0
-        run: cargo test --workspace
+      - &forest-start-services
+        name: Start postgres, NATS and minio
+        run: |
+          docker compose -f ./templates/docker-compose.yaml up -d --wait postgres nats minio
+          docker compose -f ./templates/docker-compose.yaml run --rm minio-init
+
+      - &forest-migrate
+        name: Migrate
+        run: cargo sqlx migrate run --source ./crates/forest-server/migrations/
+
+      - &forest-install-tofu
+        name: Install OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.12.6
+          tofu_wrapper: false
+
+      - name: Test remaining workspace binaries and doctests
+        run: 'cargo test --workspace -- --skip accepttest::'
 
       - name: Publish Forest test workspace objects
         if: steps.workspace_cache.outputs.key != '' && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -527,6 +526,88 @@ jobs:
         with:
           profile: test
           save-key: ${{ steps.workspace_cache.outputs.key }}
+
+  forest-acceptance:
+    name: forest acceptance and faults
+    needs: changes
+    if: needs.changes.outputs.forest == 'true'
+    runs-on:
+      group: rust
+      labels:
+        - linux-8x-amd64-001
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        working-directory: apps/forest
+    env: *forest-test-env
+    steps:
+      - uses: actions/checkout@v6
+      - *forest-mise
+      - *forest-start-services
+      - *forest-install-tofu
+
+      # A job dependency would wait for all the workspace tests, not just
+      # the compile. Wait for the immutable bundle while the two jobs overlap.
+      - name: Download the acceptance bundle from this run
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          bundle="$RUNNER_TEMP/forest-acceptance"
+          mkdir "$bundle"
+          while :; do
+            # Rerunning only failed jobs can reuse a previous attempt's
+            # bundle: the run's checkout SHA is the same across attempts.
+            artifact=$(gh api "$run/artifacts?per_page=100" --jq '
+              [.artifacts[] | select(.expired == false and (.name | test("^forest-acceptance-[0-9]+$")))]
+              | max_by(.id).name // empty
+            ')
+            if [[ -n "$artifact" ]]; then
+              gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$bundle"
+              tar --zstd -xf "$bundle/forest-acceptance.tar.zst" -C "$bundle"
+              break
+            fi
+            producer=$(gh api "$run/jobs?filter=latest&per_page=100" --jq '
+              .jobs[] | select(.name == "forest workspace tests") | .status
+            ')
+            if [[ "$producer" == "completed" ]]; then
+              # The producer could have completed between the two API calls.
+              # Read the artifact list once more before treating it as missing.
+              if gh api "$run/artifacts?per_page=100" --jq '.artifacts[] | select(.expired == false) | .name' |
+                grep -E '^forest-acceptance-[0-9]+$' >/dev/null; then
+                continue
+              fi
+              echo "::error::Workspace job finished without a downloadable acceptance bundle; rerun all jobs if it expired."
+              exit 1
+            fi
+            sleep 5
+          done
+
+      - name: Migrate the acceptance database
+        run: '"$RUNNER_TEMP/forest-acceptance/sqlx" migrate run --source ./crates/forest-server/migrations/'
+
+      - name: Test protected Terraform state faults
+        working-directory: apps/forest/crates/forest-server
+        env:
+          FOREST_STATE_TEST_S3_ADDR: 127.0.0.1:9000
+        run: |
+          set -euo pipefail
+          ACCEPT_BINARY="$RUNNER_TEMP/forest-acceptance/acceptance"
+          # libtest succeeds when a filter matches no tests.
+          tests=$("$ACCEPT_BINARY" terraform_state_protected --ignored --list --format terse)
+          if ! grep -E ': test$' <<<"$tests" >/dev/null; then
+            echo "::error::no ignored protected Terraform state tests found"
+            exit 1
+          fi
+          "$ACCEPT_BINARY" terraform_state_protected --ignored
+
+      - name: Test the Forest acceptance suite
+        working-directory: apps/forest/crates/forest-server
+        run: '"$RUNNER_TEMP/forest-acceptance/acceptance"'
 
   forest-sqlx:
     name: forest sqlx metadata
@@ -835,7 +916,7 @@ jobs:
 
   build-ok:
     name: build ok
-    needs: [changes, build-and-push, forage-tests, forest-tests, forest-sqlx, docs]
+    needs: [changes, build-and-push, forage-tests, forest-tests, forest-acceptance, forest-sqlx, docs]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -845,6 +926,7 @@ jobs:
           BUILDS: ${{ needs['build-and-push'].result }}
           FORAGE_TESTS: ${{ needs['forage-tests'].result }}
           FOREST_TESTS: ${{ needs['forest-tests'].result }}
+          FOREST_ACCEPTANCE: ${{ needs['forest-acceptance'].result }}
           FOREST_SQLX: ${{ needs['forest-sqlx'].result }}
           FOREST_SELECTED: ${{ needs.changes.outputs.forest }}
           DOCS: ${{ needs.docs.result }}
@@ -868,16 +950,14 @@ jobs:
             *) echo "::error::forage tests reported '$FORAGE_TESTS'"; exit 1 ;;
           esac
 
-          case "$FOREST_TESTS" in
-            success|skipped) ;;
-            *) echo "::error::forest tests reported '$FOREST_TESTS'"; exit 1 ;;
-          esac
-
-          if [ "$FOREST_SQLX" != "success" ] &&
-             { [ "$FOREST_SELECTED" = "true" ] || [ "$FOREST_SQLX" != "skipped" ]; }; then
-            echo "::error::forest sqlx metadata reported '$FOREST_SQLX'"
-            exit 1
-          fi
+          for job in FOREST_TESTS FOREST_ACCEPTANCE FOREST_SQLX; do
+            result="${!job}"
+            if [ "$result" != "success" ] &&
+               { [ "$FOREST_SELECTED" != "false" ] || [ "$result" != "skipped" ]; }; then
+              echo "::error::$job reported '$result' (forest selected: '$FOREST_SELECTED')"
+              exit 1
+            fi
+          done
 
           if [ "$DOCS" != "success" ]; then
             echo "::error::docs structure reported '$DOCS'"
@@ -891,17 +971,23 @@ jobs:
 
   resolve-images:
     name: resolve images to deploy
-    needs: [changes, build-and-push, forage-tests, forest-tests, forest-sqlx]
+    needs: [changes, build-and-push, forage-tests, forest-tests, forest-acceptance, forest-sqlx]
     if: >-
       !cancelled()
       && needs.changes.result == 'success'
       && needs.changes.outputs.any == 'true'
       && !contains(fromJSON('["failure", "cancelled"]'), needs['build-and-push'].result)
       && !contains(fromJSON('["failure", "cancelled"]'), needs['forage-tests'].result)
-      && !contains(fromJSON('["failure", "cancelled"]'), needs['forest-tests'].result)
       && (
-        needs['forest-sqlx'].result == 'success'
-        || (needs.changes.outputs.forest != 'true' && needs['forest-sqlx'].result == 'skipped')
+        needs['forest-tests'].result == 'success'
+        && needs['forest-acceptance'].result == 'success'
+        && needs['forest-sqlx'].result == 'success'
+        || (
+          needs.changes.outputs.forest == 'false'
+          && contains(fromJSON('["success", "skipped"]'), needs['forest-tests'].result)
+          && contains(fromJSON('["success", "skipped"]'), needs['forest-acceptance'].result)
+          && contains(fromJSON('["success", "skipped"]'), needs['forest-sqlx'].result)
+        )
       )
       && github.repository == 'understory-io/forest'
       && (

@@ -191,7 +191,7 @@ esac
                 ))
                 self.assertEqual(enabled(check["if"], github=github, steps=steps), expected)
 
-    def test_sqlx_requires_success_to_merge_or_deploy_when_forest_is_selected(self):
+    def test_forest_checks_must_pass_to_merge_or_deploy_when_selected(self):
         merge = self.ci["build-ok"]
         deploy = self.ci["resolve-images"]
         success = SimpleNamespace(result="success")
@@ -201,26 +201,34 @@ esac
         class Needs(dict):
             __getattr__ = dict.__getitem__
 
-        for selected, any_app, result, allowed in [
-            ("true", "true", "success", True),
-            ("true", "true", "failure", False),
-            ("true", "true", "cancelled", False),
-            ("true", "true", "skipped", False),
-            ("false", "true", "skipped", True),
-            ("false", "false", "skipped", True),
-        ]:
-            with self.subTest(selected=selected, any_app=any_app, result=result):
+        forest_jobs = {
+            "forest-tests": "FOREST_TESTS",
+            "forest-acceptance": "FOREST_ACCEPTANCE",
+            "forest-sqlx": "FOREST_SQLX",
+        }
+        scenarios = [
+            ("true", "true", {}, True),
+            ("false", "true", dict.fromkeys(forest_jobs, "skipped"), True),
+            ("false", "false", dict.fromkeys(forest_jobs, "skipped"), True),
+            ("", "true", dict.fromkeys(forest_jobs, "skipped"), False),
+        ]
+        for job, result in itertools.product(forest_jobs, ("failure", "cancelled", "skipped", "")):
+            scenarios.append(("true", "true", {job: result}, False))
+
+        for selected, any_app, overrides, allowed in scenarios:
+            with self.subTest(selected=selected, any_app=any_app, overrides=overrides):
+                results = {job: overrides.get(job, "success") for job in forest_jobs}
                 needs = Needs({
                     "changes": SimpleNamespace(result="success", outputs=SimpleNamespace(
                         forest=selected, any=any_app,
                     )),
-                    "build-and-push": success, "forage-tests": success, "forest-tests": success,
-                    "forest-sqlx": SimpleNamespace(result=result),
+                    "build-and-push": success, "forage-tests": success,
+                    **{job: SimpleNamespace(result=result) for job, result in results.items()},
                 })
                 verdict = bash(merge_gate, {
                     **os.environ, "CHANGES": "success", "BUILDS": "success", "FORAGE_TESTS": "success",
-                    "FOREST_TESTS": "success", "DOCS": "success", "FOREST_SELECTED": selected,
-                    "FOREST_SQLX": result,
+                    "DOCS": "success", "FOREST_SELECTED": selected,
+                    **{var: results[job] for job, var in forest_jobs.items()},
                 })
                 self.assertEqual(verdict.returncode == 0, allowed, verdict.stdout + verdict.stderr)
                 self.assertEqual(enabled(deploy["if"], github=gh, needs=needs), allowed and any_app == "true")
