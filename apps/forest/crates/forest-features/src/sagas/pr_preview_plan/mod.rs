@@ -30,8 +30,13 @@ impl PreviewReport {
         let counts = summary.counts();
         Ok(Self {
             totals: format!(
-                "Proposed plan: {} to add, {} to change, {} to destroy. Replacements: {}. Imports: {}.",
-                counts.added, counts.changed, counts.destroyed, counts.replaced, counts.imported,
+                "Proposed plan: {} to add, {} to change, {} to destroy. Replacements: {}. Imports: {}. Forget (no destruction): {}.",
+                counts.added,
+                counts.changed,
+                counts.destroyed,
+                counts.replaced,
+                counts.imported,
+                counts.forgotten,
             ),
             summary_json: serde_json::to_string(&summary)
                 .map_err(|_| FAILURE_UNSUPPORTED_SUMMARY)?,
@@ -59,10 +64,11 @@ mod tests {
         let report = PreviewReport::from_plan(&plan, &[42; 32], display).unwrap();
         assert_eq!(
             report.totals,
-            "Proposed plan: 0 to add, 1 to change, 0 to destroy. Replacements: 0. Imports: 1."
+            "Proposed plan: 0 to add, 1 to change, 0 to destroy. Replacements: 0. Imports: 1. Forget (no destruction): 0."
         );
         let excerpt = PreviewDiff::read(&report.diff_json).unwrap();
-        assert_eq!(excerpt.text(), report.resources);
+        assert!(excerpt.text().contains(&report.resources));
+        assert!(excerpt.text().contains("  # example.name\n"));
         assert!(excerpt.text().contains("label = \"old\" -> \"new\""));
         assert!(!report.diff_json.contains("SECRET"));
         assert!(!report.summary_json.contains("SECRET"));

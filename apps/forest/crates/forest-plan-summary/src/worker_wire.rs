@@ -77,20 +77,27 @@ pub fn read_opaque_worker_summary(bytes: &[u8]) -> Result<PublicPlanSummary, Sum
 
 fn accounts_for(full: &PlanCounts, visible: &PlanCounts, omitted: usize) -> Option<bool> {
     let replaced = full.replaced.checked_sub(visible.replaced)?;
+    let forgotten_and_created = full
+        .forgotten_and_created
+        .checked_sub(visible.forgotten_and_created)?;
     let added = full
         .added
         .checked_sub(visible.added)?
-        .checked_sub(replaced)?;
+        .checked_sub(replaced)?
+        .checked_sub(forgotten_and_created)?;
     let destroyed = full
         .destroyed
         .checked_sub(visible.destroyed)?
         .checked_sub(replaced)?;
     let changed = full.changed.checked_sub(visible.changed)?;
+    let forgotten = full.forgotten.checked_sub(visible.forgotten)?;
+    forgotten.checked_sub(forgotten_and_created)?;
     let imported = full.imported.checked_sub(visible.imported)?;
     let mutations = replaced
         .checked_add(added)?
         .checked_add(destroyed)?
-        .checked_add(changed)?;
+        .checked_add(changed)?
+        .checked_add(forgotten)?;
     // Every other omitted row is an import-only operation. Imports may
     // also accompany a mutation, but each row accounts for at most one.
     let import_only = omitted.checked_sub(mutations)?;

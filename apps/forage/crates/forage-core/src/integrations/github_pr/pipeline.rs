@@ -34,6 +34,8 @@ struct Row<'a> {
     plan: Node,
     rollout: Option<[Node; 2]>,
     counts: Option<[usize; 5]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forgotten: Option<usize>,
 }
 
 impl ForestOrigin {
@@ -127,14 +129,17 @@ impl ForestOrigin {
             }
             Rollout::Released { .. } | Rollout::ClosedUnmerged => return None,
         };
-        let counts = match plans {
-            [] => None,
+        let (counts, forgotten) = match plans {
+            [] => (None, None),
             [p] if p.scope.destination.0 == destination => match p.plan {
                 PlanView::Ready(summary) => {
                     let c = summary.counts();
-                    Some([c.added, c.changed, c.destroyed, c.replaced, c.imported])
+                    (
+                        Some([c.added, c.changed, c.destroyed, c.replaced, c.imported]),
+                        (c.forgotten > 0).then_some(c.forgotten),
+                    )
                 }
-                _ => None,
+                _ => (None, None),
             },
             _ => return None,
         };
@@ -143,6 +148,7 @@ impl ForestOrigin {
             plan,
             rollout: deploy,
             counts,
+            forgotten,
         };
         // Opaque version changes even for visually similar phases (e.g.
         // deploying → finalizing). Do not put run IDs or revisions in URLs.

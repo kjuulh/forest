@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use hcl_edit::expr::{Expression, TraversalOperator};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,9 +62,9 @@ impl PreviewDiff {
                     return None;
                 }
                 let (resource, action) = (*pending.get(key)?)?;
-                matches_action(block, resource, action).then_some((key, resource))
+                matches_action(block, resource, action).then_some((key, resource, action))
             });
-            let Some((key, resource)) = matched else {
+            let Some((key, resource, action)) = matched else {
                 diff.incomplete = true;
                 continue;
             };
@@ -80,22 +81,47 @@ impl PreviewDiff {
                 block
             };
             log(block);
-            diff.push(block);
+            // Do not republish arbitrary header text (it may contain an import
+            // ID or an old address). Use only the address matched to this row.
+            let address =
+                if address_is_private(key, resource["address"].as_str().unwrap(), &private) {
+                    "(sensitive address hidden)"
+                } else {
+                    key
+                };
+            let note = match action {
+                PlanAction::Forget => {
+                    " will be removed from OpenTofu state without being destroyed"
+                }
+                PlanAction::ForgetThenCreate => {
+                    " will be forgotten and recreated without destroying the old instance"
+                }
+                _ => "",
+            };
+            diff.push(address, note, block);
         }
         diff.incomplete |= !pending.is_empty();
         diff
     }
 
-    fn push(&mut self, block: &str) {
+    fn push(&mut self, address: &str, note: &str, block: &str) {
         let limit = (DESTINATION_BYTES - self.text.len()).min(RESOURCE_BYTES);
-        if block.len() <= limit {
-            self.text.push_str(block);
-            return;
-        }
-        self.truncated = true;
-        if limit > CUT.len() {
-            self.text
-                .push_str(&block[..block.floor_char_boundary(limit - CUT.len())]);
+        let heading = "  # ".len() + address.len() + note.len() + "\n".len();
+        let body_limit = if heading + block.len() <= limit {
+            block.len()
+        } else {
+            self.truncated = true;
+            let Some(remaining) = limit.checked_sub(heading + CUT.len()) else {
+                return;
+            };
+            block.floor_char_boundary(remaining)
+        };
+        self.text.push_str("  # ");
+        self.text.push_str(address);
+        self.text.push_str(note);
+        self.text.push('\n');
+        self.text.push_str(&block[..body_limit]);
+        if body_limit < block.len() {
             self.text.push_str(CUT);
         }
     }
@@ -142,6 +168,30 @@ fn private_strings(changes: &[Value]) -> HashSet<&str> {
     private
 }
 
+fn address_is_private(header: &str, address: &str, private: &HashSet<&str>) -> bool {
+    let contains_private = |s: &str| private.iter().any(|secret| s.contains(secret));
+    if contains_private(header) {
+        return true;
+    }
+    if private.is_empty() || !address.contains("[\"") {
+        return false;
+    }
+    // Parse the address rather than matching encoded text: HCL escapes both
+    // quoted strings and template introducers in module and resource keys.
+    let Ok(Expression::Traversal(traversal)) = address.parse() else {
+        return true;
+    };
+    traversal
+        .operators
+        .iter()
+        .any(|operator| match &**operator {
+            TraversalOperator::Index(Expression::String(key)) => contains_private(key),
+            TraversalOperator::Index(Expression::Number(_)) => false,
+            TraversalOperator::Index(_) => true,
+            _ => false,
+        })
+}
+
 fn repeats_private(change: &Value, private: &HashSet<&str>) -> bool {
     !private.is_empty()
         && SIDES.iter().any(|&(side, mask)| {
@@ -171,8 +221,18 @@ fn strings<'a>(
     }
 }
 
+fn resource_header(line: &str) -> Option<(&str, &str)> {
+    let (prefix, body) = line.split_once("resource ")?;
+    (body.starts_with('"')
+        && matches!(
+            prefix,
+            "    " | "  + " | "  ~ " | "  - " | "-/+ " | "+/- " | "  . " | "  ./+ "
+        ))
+    .then_some((prefix, body))
+}
+
 fn matches_action(block: &str, resource: &Value, action: PlanAction) -> bool {
-    let Some((prefix, body)) = block.split_once("resource ") else {
+    let Some((prefix, body)) = resource_header(block) else {
         return false;
     };
     let action_matches = match action {
@@ -181,12 +241,14 @@ fn matches_action(block: &str, resource: &Value, action: PlanAction) -> bool {
         PlanAction::Create => prefix == "  + ",
         PlanAction::Update => prefix == "  ~ ",
         PlanAction::Delete => prefix == "  - ",
+        PlanAction::Forget => prefix == "  . ",
+        PlanAction::ForgetThenCreate => prefix == "  ./+ ",
     };
     action_matches && body.starts_with(&format!("{} {} {{", resource["type"], resource["name"]))
 }
 
-// Only the action section, never refresh/drift, address or import comments,
-// outputs or diagnostics. Nested blocks are indented beyond the root brace.
+// Only the action section, never refresh/drift, outputs or diagnostics.
+// Nested blocks are indented beyond the root brace.
 fn resources(display: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = display
         .split_once("OpenTofu will perform the following actions:\n")
@@ -204,7 +266,7 @@ fn resources(display: &str) -> impl Iterator<Item = (&str, &str)> {
             {
                 header = Some(address);
             }
-            if line.get(4..).is_some_and(|s| s.starts_with("resource \"")) {
+            if resource_header(line).is_some() {
                 let end = if line.ends_with(" {}") {
                     line.len() + 1
                 } else {

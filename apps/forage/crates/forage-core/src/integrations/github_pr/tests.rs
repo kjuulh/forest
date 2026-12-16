@@ -803,6 +803,62 @@ fn preview_image_is_plan_only_and_cannot_be_retargeted_or_edited() {
 }
 
 #[test]
+fn forget_preview_shows_non_destructive_counts_and_full_addresses() {
+    let address = r#"module.shared["<team>"].terraform_data.detached[1]"#;
+    let json = json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
+        {"address":address, "type":"terraform_data", "name":"detached", "change":{"actions":["forget"]}},
+        {"address":"terraform_data.recreated", "type":"terraform_data", "name":"recreated", "change":{"actions":["forget", "create"]}}
+    ]});
+    let display = format!(
+        "OpenTofu will perform the following actions:\n\n  # {address} will be removed from the OpenTofu state but will not be destroyed\n  . resource \"terraform_data\" \"detached\" {{}}\n\n  # terraform_data.recreated will be replaced, as requested - older instance will not be destroyed (lifecycle.destroy = false)\n  ./+ resource \"terraform_data\" \"recreated\" {{}}\n\nPlan: 1 to add, 0 to change, 0 to destroy, 2 to forget.\n"
+    );
+    let summary = summarize_plan(&json, &[42; 32], &BTreeMap::new()).unwrap();
+    let diff = forest_plan_summary::preview::PreviewDiff::from_masked_plan(&display, &json, |_| {});
+    assert!(!diff.incomplete());
+    let plans = [PreviewPlan {
+        scope: scope(),
+        release: id("forget-run"),
+        plan: PlanView::Ready(&summary),
+        diff: Some(&diff),
+    }];
+    let origin = ForestOrigin::new("https://forest.example")
+        .unwrap()
+        .with_configured_pipeline_images(b"test key");
+    let target = target();
+    let view = render(
+        &target,
+        &AnnotationView::Trusted {
+            origin: &origin,
+            project: project(),
+            route: None,
+            rollout: Rollout::Open {
+                state: PreviewState::Ready,
+                plans: &plans,
+            },
+        },
+    )
+    .unwrap();
+    for body in [view.comment_body(), view.check_summary()] {
+        assert!(body.contains(
+            "1 add · 0 change · 0 destroy · 0 replace · 0 import · 2 forget (no destruction)"
+        ));
+        assert!(body.contains(r#"module.shared["&lt;team&gt;"].terraform_data.detached[1] will be removed from OpenTofu state without being destroyed"#));
+        assert!(body.contains("terraform_data.recreated will be forgotten and recreated without destroying the old instance"));
+        assert!(body.contains("FORGET + CREATE resource#"));
+    }
+    let image = view
+        .comment_body()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .strip_prefix("![Forest pipeline](https://forest.example/github/rollout/v1/")
+        .unwrap()
+        .strip_suffix(')')
+        .unwrap();
+    assert!(origin.pipeline_svg(image).unwrap().contains("2 forget"));
+}
+
+#[test]
 fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces() {
     let json = json!({"format_version":"1.2", "planned_values":{}, "configuration":{}, "resource_changes":[
         {"address":"example.gone", "type":"example", "name":"gone", "change":{"actions":["delete"]}}

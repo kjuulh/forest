@@ -6,12 +6,18 @@ use super::super::*;
 use super::{Link, Markdown, project_url, scope};
 
 const MAX_IDENTITIES: usize = 100;
-const ACTION_GROUPS: [(PlanAction, &str, &str); 5] = [
+const ACTION_GROUPS: [(PlanAction, &str, &str); 7] = [
     (PlanAction::Replace, "Replace", "- REPLACE"),
     (PlanAction::Delete, "Destroy", "- DESTROY"),
     (PlanAction::Import, "Import", "+ IMPORT"),
     (PlanAction::Create, "Create", "+ CREATE"),
     (PlanAction::Update, "Update", "! UPDATE"),
+    (PlanAction::Forget, "Forget (no destruction)", "! FORGET"),
+    (
+        PlanAction::ForgetThenCreate,
+        "Forget and create (no destruction)",
+        "+ FORGET + CREATE",
+    ),
 ];
 
 pub(super) fn render<'a>(
@@ -118,7 +124,11 @@ fn status(out: &mut Markdown, plan: PlanView<'_>) -> fmt::Result {
             } else {
                 out.write_str(" · 0 replace")?;
             }
-            write!(out, " · {} import", c.imported)
+            write!(out, " · {} import", c.imported)?;
+            if c.forgotten > 0 {
+                write!(out, " · {} forget (no destruction)", c.forgotten)?;
+            }
+            Ok(())
         }
         PlanView::Pending => out.write_str("Plan pending"),
         PlanView::Failed(reason) => write!(out, "Plan failed ({reason})"),

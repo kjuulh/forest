@@ -33,26 +33,32 @@ fn import_only_changes_survive_and_imports_can_also_update() {
 }
 
 #[test]
-fn replacements_retain_native_add_destroy_totals_in_both_orders() {
+fn only_destructive_replacements_and_deletes_increase_the_destroy_total() {
     let result = summary(&plan(vec![
         resource("aws_example.first", &["delete", "create"]),
         resource("aws_example.second", &["create", "delete"]),
         resource("aws_example.new", &["create"]),
         resource("aws_example.changed", &["update"]),
         resource("aws_example.removed", &["delete"]),
+        resource("aws_example.detached", &["forget"]),
+        resource("aws_example.recreated", &["forget", "create"]),
     ]));
     assert_eq!(
         result.counts(),
         &PlanCounts {
             imported: 0,
-            added: 3,
+            added: 4,
             changed: 1,
             destroyed: 3,
             replaced: 2,
+            forgotten: 2,
+            forgotten_and_created: 1,
         }
     );
     assert_eq!(result.changes()[0].action, PlanAction::Replace);
     assert_eq!(result.changes()[1].action, PlanAction::Replace);
+    assert_eq!(result.changes()[5].action, PlanAction::Forget);
+    assert_eq!(result.changes()[6].action, PlanAction::ForgetThenCreate);
 }
 
 #[test]
@@ -163,7 +169,7 @@ fn maximum_display_labels_stay_within_the_publication_byte_budget() {
 fn malformed_or_unknown_actions_fail_closed_instead_of_reporting_no_changes() {
     for actions in [
         json!([]),
-        json!(["forget"]),
+        json!(["create", "forget"]),
         json!(["auth_secret"]),
         json!("create"),
     ] {

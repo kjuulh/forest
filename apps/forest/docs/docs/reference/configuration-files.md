@@ -197,9 +197,11 @@ under **OpenTofu plan**. Set the metadata key `forest_pr_plan_excerpt` to
 `false` to show counts only, or to `true` to turn the excerpt on for a
 destination without a GitHub source. Any value other than `true` counts as
 `false`. OpenTofu hides attributes marked sensitive; anything else in a changed
-attribute becomes visible to everyone who can read the repository, so opt out
-for roots whose plans are not safe to show there. Values Forest resolved for
-the run are masked as in the release log. An ordinary release that uses private
+attribute becomes visible to everyone who can read the repository. After
+v0.3.25 the excerpt also includes full resource addresses, which can contain
+instance keys. Opt out for roots whose addresses or attributes are not safe
+to show there. Values Forest resolved for the run are masked as in the release
+log. An ordinary release that uses private
 inputs withholds its raw plan output, so it keeps counts only. The key is a
 runner setting and is not passed to Terraform.
 

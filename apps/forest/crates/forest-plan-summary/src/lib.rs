@@ -27,6 +27,14 @@ pub struct PlanCounts {
     pub changed: usize,
     pub destroyed: usize,
     pub replaced: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub forgotten: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    forgotten_and_created: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Only supported resource mutations reach a public summary. Reads are omitted.
@@ -38,6 +46,8 @@ pub enum PlanAction {
     Update,
     Delete,
     Replace,
+    Forget,
+    ForgetThenCreate,
 }
 
 /// The address is an opaque tenant-keyed fingerprint, optionally prefixed by an
@@ -84,6 +94,12 @@ impl PublicPlanSummary {
             PlanAction::Create => self.counts.added += 1,
             PlanAction::Update => self.counts.changed += 1,
             PlanAction::Delete => self.counts.destroyed += 1,
+            PlanAction::Forget => self.counts.forgotten += 1,
+            PlanAction::ForgetThenCreate => {
+                self.counts.forgotten += 1;
+                self.counts.added += 1;
+                self.counts.forgotten_and_created += 1;
+            }
             PlanAction::Replace => {
                 self.counts.added += 1;
                 self.counts.destroyed += 1;
@@ -234,6 +250,7 @@ fn planned_action(actions: &[Value], importing: bool) -> Result<Option<PlanActio
         [Value::String(action)] => single_action(action, importing),
         [Value::String(a), Value::String(b)] => match (a.as_str(), b.as_str()) {
             ("create", "delete") | ("delete", "create") => Ok(Some(PlanAction::Replace)),
+            ("forget", "create") => Ok(Some(PlanAction::ForgetThenCreate)),
             _ => Err(SummaryError::UnsupportedAction),
         },
         _ => Err(SummaryError::UnsupportedAction),
@@ -248,6 +265,7 @@ fn single_action(action: &str, importing: bool) -> Result<Option<PlanAction>, Su
         "create" => Ok(Some(PlanAction::Create)),
         "update" => Ok(Some(PlanAction::Update)),
         "delete" => Ok(Some(PlanAction::Delete)),
+        "forget" => Ok(Some(PlanAction::Forget)),
         _ => Err(SummaryError::UnsupportedAction),
     }
 }

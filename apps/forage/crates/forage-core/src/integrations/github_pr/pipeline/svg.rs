@@ -12,6 +12,9 @@ pub(super) fn render(row: &Row<'_>) -> String {
         if import != 0 {
             write!(counts, "  {import} import").unwrap();
         }
+        if let Some(forget) = row.forgotten {
+            write!(counts, "  {forget} forget").unwrap();
+        }
     }
     let name_width = 24 + row.destination.len() * 8;
     let end = name_width + if row.rollout.is_some() { 306 } else { 96 };

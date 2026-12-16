@@ -23,20 +23,30 @@ fn row(i: usize, actions: &[&str], importing: bool) -> Value {
 }
 
 #[test]
-fn a_worker_summary_round_trips_truncated_replacements_and_imports_without_raw_values() {
-    let mut rows: Vec<_> = (0..100).map(|i| row(i, &["update"], false)).collect();
+fn a_worker_summary_round_trips_truncated_mixed_actions_without_raw_values() {
+    let mut rows = vec![row(0, &["forget"], false)];
+    rows.extend((1..100).map(|i| row(i, &["update"], false)));
     rows.push(row(100, &["create", "delete"], true));
     rows.push(row(101, &["no-op"], true));
+    rows.push(row(102, &["forget", "create"], false));
     let published = summarize_plan(&plan(rows), &[7; 32], &Default::default()).unwrap();
     let bytes = serde_json::to_vec(&published).unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
     let received = read_opaque_worker_summary(&bytes).unwrap();
     assert_eq!(received, published);
     assert_eq!(received.counts().imported, 2);
-    assert_eq!(received.counts().added, 1);
+    assert_eq!(received.counts().added, 2);
     assert_eq!(received.counts().destroyed, 1);
     assert_eq!(received.counts().replaced, 1);
-    assert_eq!(received.omitted_changes(), 2);
+    assert_eq!(received.counts().forgotten, 2);
+    assert_eq!(received.omitted_changes(), 3);
+
+    let mut invalid = serde_json::to_value(received).unwrap();
+    invalid["counts"]["forgotten"] = json!(1);
+    assert_eq!(
+        read_opaque_worker_summary(&serde_json::to_vec(&invalid).unwrap()),
+        Err(SummaryError::InvalidPlan)
+    );
 }
 
 #[test]

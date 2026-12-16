@@ -21,23 +21,54 @@ fn change(name: &str, action: &str) -> Value {
 }
 
 #[test]
-fn empty_and_nested_blocks_survive_without_addresses_outputs_or_diagnostics() {
+fn full_addresses_stay_with_their_blocks_but_import_comments_and_diagnostics_do_not() {
     let mut update = change("name", "update");
-    update["address"] = json!("example.name[\"KEY_SECRET\"]");
+    let address = r#"module.nested["parent"].example.name["key with spaces"]"#;
+    update["address"] = json!(address);
     let create = "  + resource \"example\" \"empty\" {}\n";
     let block = "  ~ resource \"example\" \"name\" {\n      ~ label = \"old\" -> \"new\"\n      ~ hidden = (sensitive value)\n    }\n";
     let destroy = "  - resource \"example\" \"gone\" {}\n";
     let blocks = format!(
-        "  # example.empty will be created\n{create}\n  # example.name[\"KEY_SECRET\"] will be updated in-place\n  # (imported from \"IMPORT_SECRET\")\n{block}\n  # example.gone will be destroyed\n{destroy}"
+        "  # example.empty will be created\n{create}\n  # {address} will be updated in-place\n  # (imported from \"IMPORT_SECRET\")\n{block}\n  # example.gone will be destroyed\n{destroy}"
     );
     let (diff, log) = project(
         &[change("empty", "create"), update, change("gone", "delete")],
         &blocks,
     );
-    assert_eq!(diff.text(), format!("{create}{block}{destroy}"));
-    assert_eq!(log, diff.text());
+    assert_eq!(
+        diff.text(),
+        format!("  # example.empty\n{create}  # {address}\n{block}  # example.gone\n{destroy}")
+    );
+    assert_eq!(log, format!("{create}{block}{destroy}"));
     assert_eq!(diff.warnings(), 1);
     assert!(!diff.truncated() && !diff.incomplete());
+}
+
+#[test]
+fn escaped_and_literal_keys_cannot_republish_known_sensitive_values() {
+    for (address, secret) in [
+        (r#"example.detached["KEY_SECRET"]"#, "KEY_SECRET"),
+        (r#"example.detached["KEY\"QUOTED"]"#, "KEY\"QUOTED"),
+        (r#"module.shared["$${KEY}"].example.detached"#, "${KEY}"),
+        (
+            r#"module.shared["first\nsecond"].example.detached"#,
+            "first\nsecond",
+        ),
+    ] {
+        let mut resource = change("detached", "forget");
+        resource["address"] = json!(address);
+        resource["change"]["before"] = json!({"key": secret});
+        resource["change"]["before_sensitive"] = json!({"key": true});
+        let (diff, _) = project(
+            &[resource],
+            &format!(
+                "  # {address} will be removed from the OpenTofu state but will not be destroyed\n  . resource \"example\" \"detached\" {{}}\n"
+            ),
+        );
+        assert!(!diff.incomplete());
+        assert!(diff.text().contains("(sensitive address hidden)"));
+        assert!(!diff.text().contains(address));
+    }
 }
 
 #[test]
@@ -77,7 +108,7 @@ fn sensitive_aliases_are_withheld_before_native_quoting_can_change_them() {
             ),
         );
         assert!(diff.text().contains("sensitive attributes hidden"));
-        assert_eq!(log, diff.text());
+        assert!(diff.text().contains(&log));
     }
 }
 
@@ -96,6 +127,10 @@ fn deposed_and_current_instances_use_their_own_masks_in_display_order() {
     let (diff, log) = project(&[old, current, update], blocks);
     assert!(!diff.incomplete());
     assert!(diff.text().contains("name = \"safe\""));
+    assert!(
+        diff.text()
+            .contains("  # example.gone (deposed object d01)\n")
+    );
     assert_eq!(log.matches("sensitive attributes hidden").count(), 2);
 }
 
