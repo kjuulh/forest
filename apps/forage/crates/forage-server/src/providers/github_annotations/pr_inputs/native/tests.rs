@@ -47,6 +47,29 @@ fn packages_the_complete_safe_tracked_root_without_includes() {
 }
 
 #[test]
+fn tracked_text_can_exceed_the_binary_asset_limit() {
+    let oid = parse_sha(SHA).unwrap();
+    let size = native_asset::MAX_BINARY_BYTES + 1;
+    let blob = |bytes: Vec<u8>| Blob {
+        sha: SHA.into(),
+        size: bytes.len(),
+        encoding: "base64".into(),
+        content: STANDARD.encode(bytes),
+    };
+
+    let text = "a".repeat(size);
+    let bytes = decode_source_blob(blob(text.as_bytes().to_vec()), oid, "asset.txt").unwrap();
+    assert_eq!(
+        native_asset::encode_source("asset.txt", bytes).unwrap(),
+        text
+    );
+
+    let opaque = decode_source_blob(blob(vec![0xff; size]), oid, "asset.bin").unwrap();
+    assert!(native_asset::encode_source("asset.bin", opaque).is_err());
+    assert!(decode_source_blob(blob(vec![0; size]), oid, "asset.zip").is_err());
+}
+
+#[test]
 fn an_incomplete_or_substituted_source_is_never_packaged() {
     let id = parse_sha(SHA).unwrap();
     for offending in [

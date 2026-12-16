@@ -379,12 +379,7 @@ impl NativeContents<'_> {
                     .0
                     .get_pr_object(&format!("git/blobs/{}", oid.as_str()))
                     .await?;
-                let limit = if path.ends_with(".zip") {
-                    native_asset::MAX_ZIP_BYTES
-                } else {
-                    native_asset::MAX_BINARY_BYTES
-                };
-                let bytes = blob.decode_bytes(oid, limit)?;
+                let bytes = decode_source_blob(blob, oid, &path)?;
                 Ok((path, bytes))
             })
             .buffer_unordered(8)
@@ -400,6 +395,20 @@ impl NativeContents<'_> {
             .await?;
         Ok(Some(files))
     }
+}
+
+fn decode_source_blob(
+    blob: Blob,
+    oid: CommitSha,
+    path: &str,
+) -> Result<Vec<u8>, GitHubAnnotationError> {
+    let limit = if path.ends_with(".zip") {
+        native_asset::MAX_ZIP_BYTES
+    } else {
+        // The wire codec applies its binary limit after classifying the bytes.
+        MAX_PACKAGE_BYTES
+    };
+    blob.decode_bytes(oid, limit)
 }
 
 fn configuration(path: &str) -> bool {
