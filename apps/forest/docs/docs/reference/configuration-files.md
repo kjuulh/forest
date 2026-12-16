@@ -180,7 +180,9 @@ identity and network access. The phase split controls the credentials Forest
 passes to it, not host isolation.
 
 Only opaque plan results are published. Raw plans, state and command output
-are not attached to the release. A result is refused if Forest observes a
+are not attached to the release. After v0.3.25, a step that fails attaches
+OpenTofu's error diagnostics in [redacted form](release-intent-reads.md#proposed-releases-in-forage).
+A result is refused if Forest observes a
 new state version before publishing it. A protected-branch push gets a new
 release and uses the ordinary saved-plan workflow, with the selected engine
 and provider lock. It cannot apply the proposed plan.

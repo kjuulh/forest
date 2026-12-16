@@ -42,6 +42,33 @@ mod proposed {
 
     const STATE_FILE: &str = "terraform.tfstate";
     const MAX_PLAN_JSON_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_ERROR_LINES: usize = 64;
+    const MAX_ERROR_LINE_BYTES: u64 = 256 * 1024;
+    const ERROR_LINE: &[u8] = br#"{"@level":"error""#;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Output {
+        Errors,
+        Document,
+    }
+
+    #[derive(Debug)]
+    struct StepFailure {
+        step: &'static str,
+        errors: Vec<String>,
+    }
+
+    impl std::fmt::Display for StepFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "proposed Terraform {} failed", self.step)?;
+            if !self.errors.is_empty() {
+                write!(f, "; OpenTofu's errors are in the destination log")?;
+            }
+            Ok(())
+        }
+    }
+
+    impl std::error::Error for StepFailure {}
 
     pub(super) fn enabled(destination: &Destination) -> bool {
         destination.metadata.contains_key("forest_github_source")
@@ -175,9 +202,16 @@ mod proposed {
                     .await
                     .map_err(|error| {
                         if crate::release_drain::interruption(&error).is_some() {
-                            PreviewPlanFailure::new("unavailable", error)
-                        } else {
-                            failure("execution_failed", "proposed Terraform plan failed")
+                            return PreviewPlanFailure::new("unavailable", error);
+                        }
+                        match error.downcast::<StepFailure>() {
+                            Ok(step) => {
+                                for error in &step.errors {
+                                    logger.log_stderr(error);
+                                }
+                                PreviewPlanFailure::new("execution_failed", step)
+                            }
+                            Err(_) => failure("execution_failed", "proposed Terraform plan failed"),
                         }
                     })?;
                 let summary = self.preview_report(destination, &plan, &display)?;
@@ -270,17 +304,17 @@ mod proposed {
             tokio::fs::try_exists(dir.join(LOCK_FILE)).await?,
             "missing provider lock"
         );
-        let (code, _) = proposed_command(
+        let (code, errors) = proposed_command(
             logger,
             destination,
             dir,
             env,
-            &["init", "-input=false", "-lockfile=readonly"],
-            false,
+            &["init", "-input=false", "-lockfile=readonly", "-json"],
+            Output::Errors,
         )
         .await?;
-        anyhow::ensure!(code == 0, "proposed Terraform init failed");
-        let (code, _) = proposed_command(
+        step_succeeded(logger, "init", code == 0, &errors)?;
+        let (code, errors) = proposed_command(
             logger,
             destination,
             dir,
@@ -290,20 +324,21 @@ mod proposed {
                 "-input=false",
                 "-lock=false",
                 "-detailed-exitcode",
+                "-json",
                 "-out",
                 PLAN_FILE,
             ],
-            false,
+            Output::Errors,
         )
         .await?;
-        anyhow::ensure!(matches!(code, 0 | 2), "proposed Terraform plan failed");
+        step_succeeded(logger, "plan", matches!(code, 0 | 2), &errors)?;
         let (code, output) = proposed_command(
             logger,
             destination,
             dir,
             env,
             &["show", "-json", PLAN_FILE],
-            true,
+            Output::Document,
         )
         .await?;
         anyhow::ensure!(code == 0, "proposed Terraform show failed");
@@ -317,11 +352,51 @@ mod proposed {
             dir,
             env,
             &["show", "-no-color", PLAN_FILE],
-            true,
+            Output::Document,
         )
         .await?;
         anyhow::ensure!(code == 0, "proposed Terraform show failed");
         Ok((plan, logger.mask(&String::from_utf8_lossy(&display))))
+    }
+
+    fn step_succeeded(
+        logger: &DestinationLogger,
+        step: &'static str,
+        succeeded: bool,
+        errors: &[u8],
+    ) -> anyhow::Result<()> {
+        if succeeded {
+            return Ok(());
+        }
+        Err(StepFailure {
+            step,
+            errors: forest_domain::terraform_diagnostics::errors(errors, |text| logger.mask(text)),
+        }
+        .into())
+    }
+
+    async fn error_lines(output: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+        let mut output = BufReader::new(output);
+        let mut kept = Vec::new();
+        let mut count = 0;
+        let mut line = Vec::new();
+        let mut overlong = false;
+        loop {
+            line.clear();
+            let read = (&mut output)
+                .take(MAX_ERROR_LINE_BYTES)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if read == 0 {
+                return Ok(kept);
+            }
+            let complete = line.ends_with(b"\n");
+            if complete && !overlong && count < MAX_ERROR_LINES && line.starts_with(ERROR_LINE) {
+                kept.extend_from_slice(&line);
+                count += 1;
+            }
+            overlong = !complete;
+        }
     }
 
     async fn proposed_command(
@@ -330,7 +405,7 @@ mod proposed {
         dir: &Path,
         env: &RunEnv,
         args: &[&str],
-        capture: bool,
+        capture: Output,
     ) -> anyhow::Result<(i32, Vec<u8>)> {
         crate::release_drain::ensure_not_interrupted()?;
         let (mut command, _inputs) =
@@ -338,11 +413,7 @@ mod proposed {
         let mut child = command
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .stdout(if capture {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdout(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0)
             .spawn()?;
@@ -356,15 +427,19 @@ mod proposed {
             },
             async {
                 let mut data = Vec::new();
-                if let Some(output) = output {
-                    output
-                        .take(MAX_PLAN_JSON_BYTES + 1)
-                        .read_to_end(&mut data)
-                        .await?;
-                    anyhow::ensure!(
-                        data.len() as u64 <= MAX_PLAN_JSON_BYTES,
-                        "proposed plan JSON exceeds limit"
-                    );
+                match (output, capture) {
+                    (Some(output), Output::Errors) => data = error_lines(output).await?,
+                    (Some(output), Output::Document) => {
+                        output
+                            .take(MAX_PLAN_JSON_BYTES + 1)
+                            .read_to_end(&mut data)
+                            .await?;
+                        anyhow::ensure!(
+                            data.len() as u64 <= MAX_PLAN_JSON_BYTES,
+                            "proposed plan JSON exceeds limit"
+                        );
+                    }
+                    (None, _) => {}
                 }
                 Ok(data)
             },
@@ -437,6 +512,70 @@ mod proposed {
             assert_eq!(tokio::fs::read(dir.join(STATE_FILE)).await?, before);
             assert_eq!(tokio::fs::read_to_string(dir.join(LOCK_FILE)).await?, lock);
             assert!(write_snapshot(dir, b"cannot overwrite").await.is_err());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_failed_proposed_plan_reports_opentofus_errors_without_source_or_values()
+        -> anyhow::Result<()> {
+            let _exe = TERRAFORM_EXE_LOCK.lock().await;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            tokio::fs::write(
+                dir.join("main.tf"),
+                r#"
+    locals { hidden = "snippet-only-value" }
+    output "policy" { value = file("${path.module}/data/${local.hidden == "" ? "a" : "policy"}.json") }
+    "#,
+            )
+            .await?;
+            tokio::fs::write(dir.join(LOCK_FILE), "# no external providers\n").await?;
+            let mut env = RunEnv::default();
+            private_scratch(dir, &mut env).await?;
+            use_disposable_backend(dir).await?;
+            write_snapshot(dir, br#"{"version":4,"terraform_version":"1.13.11","serial":1,"lineage":"4a379b09-3b16-4291-b89f-8779b3c079d2","outputs":{},"resources":[]}"#).await?;
+            let failure = plan_on_snapshot(
+                &DestinationLogger::detached(),
+                &destination_with(&[]),
+                dir,
+                &env,
+            )
+            .await
+            .unwrap_err()
+            .downcast::<StepFailure>()?;
+            assert_eq!(failure.step, "plan");
+            assert_eq!(
+                failure.to_string(),
+                "proposed Terraform plan failed; OpenTofu's errors are in the destination log"
+            );
+            let [error] = failure.errors.as_slice() else {
+                panic!("{:?}", failure.errors)
+            };
+            assert!(
+                error.starts_with("Error: Invalid function argument (main.tf:3): "),
+                "{error}"
+            );
+            assert!(error.contains("data/policy.json"), "{error}");
+            assert!(!error.contains("snippet-only-value"), "{error}");
+            assert!(!error.contains("local.hidden"), "{error}");
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn only_bounded_error_records_are_kept_from_opentofus_log() -> anyhow::Result<()> {
+            let error = br#"{"@level":"error","@message":"kept"}"#;
+            let mut log = Vec::new();
+            log.extend_from_slice(b"{\"@level\":\"info\",\"@message\":\"dropped\"}\n");
+            log.extend_from_slice(ERROR_LINE);
+            log.resize(log.len() + 2 * MAX_ERROR_LINE_BYTES as usize, b'x');
+            log.push(b'\n');
+            for _ in 0..MAX_ERROR_LINES + 5 {
+                log.extend_from_slice(error);
+                log.push(b'\n');
+            }
+            let kept = error_lines(log.as_slice()).await?;
+            assert_eq!(kept.split(|b| *b == b'\n').count() - 1, MAX_ERROR_LINES);
+            assert!(kept.starts_with(error));
             Ok(())
         }
 

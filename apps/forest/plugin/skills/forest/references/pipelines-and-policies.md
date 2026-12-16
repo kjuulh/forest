@@ -25,6 +25,16 @@ is plan-only. A successful proposed plan has no approval decision. Neither a
 pipeline edit nor a second annotation of its upload can promote it. Use a fresh
 release of the merge commit, never `release approve` on the preview.
 
+A failed proposed plan (server after v0.3.25) reports OpenTofu's own errors.
+The stage error reads `proposed Terraform plan failed; OpenTofu's errors are in
+the destination log` (or `init failed; …`), and `forest release show <slug>`
+lists up to eight distinct errors in that log as `Error: <summary>
+(<file>:<line>) at <address>: <detail>`. Source snippets and evaluated values
+are left out; AWS access key IDs and unbroken runs of 40 or more letters,
+digits, `+`, `/` or `=` are masked. Notifications and the pull request carry
+only the stage error. An older server says only `proposed Terraform plan
+failed`; reproduce such a failure by planning the uploaded files locally.
+
 ## Inspect before changing anything
 
 ```bash

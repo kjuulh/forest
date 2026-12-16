@@ -24,6 +24,7 @@ pub mod release_logs;
 pub mod release_pipelines;
 pub mod release_signals;
 pub mod releases;
+pub mod terraform_diagnostics;
 pub mod terraform_output_values;
 pub mod terraform_state;
 pub mod triggers;

@@ -5,7 +5,7 @@ description: Forest resolves the merge rollout and Forage keeps one GitHub check
 resource: https://github.com/understory-io/forest/tree/main/apps/forage/crates/forage-core/src/integrations
 tags: [github, pull-requests, pipelines, plans, approvals, security]
 status: stable
-generated: { by: claude-code/openai-codex-gpt-6.3-astra, at: 2026-12-16T09:41:00Z }
+generated: { by: claude-code/claude-fable-5-2, at: 2026-12-16T11:55:17Z }
 sources:
   - id: github-checks
     title: GitHub REST check runs
@@ -81,6 +81,8 @@ Create a typed, value-free publication summary in Forest and make it the only pl
 - Address strings are data too: Terraform `for_each` keys and import-derived IDs can contain secrets even when Terraform marks nothing sensitive. Existing policy-plan and change-evidence reducers retain raw addresses and are **not export-safe**. Replace string instance keys with stable opaque digests; if other address segments cannot be established safe, hash or omit them, or publish counts only. Key fingerprints per organisation to resist dictionary disclosure. Never include a raw identifier beside its digest. Import-only no-op actions remain in the summary.
 - Escape all Markdown/HTML and suppress mentions from untrusted names, titles and addresses. Links are built from configured GitHub/Forest origins and typed IDs, never a URL supplied in a plan or PR text. Plan-detail links remain behind Forest auth; approving the App is not permission to publicise a project's data.
 - Enable publication only when the Forest org owner confirms repository readers are permitted to see the summary, route and approver labels. Membership of a GitHub installation is not that consent.
+
+**Failure diagnostics stay in Forest (16 December 2026).** A proposed plan that fails in OpenTofu records the engine's error diagnostics in the destination log of the authenticated release, and nowhere else. Each keeps the summary, file and line, resource address and detail only; the source snippet and evaluated values are dropped, and resolved secret values, AWS access key IDs and long unbroken token-like runs are masked. This does not stop a trusted same-repository author from encoding a value into an error message, the same limit as above. The stage error is a fixed sentence, because release notifications forward it to Slack and webhooks. GitHub still receives only the failure category and the authenticated link.
 
 Publication safety is tested before a byte reaches the outbox, events or GitHub logs. Golden fixtures contain sentinel secret-valued import IDs, sensitive attributes, token-like/string-key addresses, diagnostics, mentions and Markdown injection; assert absence in the complete comment, check payload and stored delivery events. Full plans remain under Forest's authenticated custody and its approved storage/retention policy.
 

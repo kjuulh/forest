@@ -544,6 +544,22 @@ mod terraform {
         secret_access_key: Cow<'a, str>,
     }
 
+    fn input_values(json: &str) -> Vec<Zeroizing<String>> {
+        fn collect(value: &serde_json::Value, out: &mut Vec<Zeroizing<String>>) {
+            match value {
+                serde_json::Value::String(text) => out.push(Zeroizing::new(text.clone())),
+                serde_json::Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+                serde_json::Value::Object(map) => map.values().for_each(|v| collect(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(value) = serde_json::from_str(json) {
+            collect(&value, &mut out);
+        }
+        out
+    }
+
     fn valid_env_value(value: &str) -> bool {
         !value.trim().is_empty() && !value.contains('\0')
     }
@@ -713,7 +729,8 @@ mod terraform {
         resolved.masks = Masks::new(
             env.iter()
                 .map(|(_, value)| value.clone())
-                .chain(module_token.clone()),
+                .chain(module_token.clone())
+                .chain(inputs.iter().flat_map(|inputs| input_values(&inputs.json))),
         );
         env.extend(
             active
@@ -736,6 +753,14 @@ mod terraform {
         use super::*;
 
         const KIND: (&str, &str, usize) = ("forest", "terraform", 1);
+
+        #[test]
+        fn every_private_input_string_becomes_a_mask() {
+            let values = input_values(r#"{"a":"one","b":{"c":["two",3,true]},"d":null}"#);
+            let mut values: Vec<&str> = values.iter().map(|v| v.as_str()).collect();
+            values.sort_unstable();
+            assert_eq!(values, ["one", "two"]);
+        }
 
         #[test]
         fn the_github_modules_secret_needs_phase_credentials_and_a_whole_reference() {
