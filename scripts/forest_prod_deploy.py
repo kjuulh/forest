@@ -212,16 +212,18 @@ INSTALL_COMBINED = [*INSTALL[:2], "115", INSTALL[-1]]
 ROOT = "/usr/local/share/forest"
 MOUNTS = ("providers", "git-modules", "routes", "previews", "reader-reviews", "clearances")
 NEW_CLEARANCES = tuple(f"{r['destination'].upper().replace('-', '_')}_CLEARANCE" for r in NATIVE_ROUTES)
+BOOTSTRAP_MODES = ("bootstrap", "combined-routes")
+NATIVE_MODES = ("native-routes", "combined-routes")
 
 
 def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearance="", iam_core_clearance="",
                    aws_proposal="", iam_core_proposal=""):
-    if task["family"] != "forest" or mode not in ("", "data-dev", "bootstrap", "native-routes"):
+    if task["family"] != "forest" or mode not in ("", "data-dev", *BOOTSTRAP_MODES, *NATIVE_MODES):
         raise DeployError("Invalid Forest prod reader configuration")
     bootstrap = (("AWS", aws_clearance, aws_proposal), ("IAM_CORE", iam_core_clearance, iam_core_proposal))
     for root, intake, proposal in bootstrap:
-        if proposal and (mode != "bootstrap" or intake):
-            raise DeployError(f"{root}_PROPOSAL requires bootstrap mode without {root}_CLEARANCE")
+        if proposal and (mode not in BOOTSTRAP_MODES or intake):
+            raise DeployError(f"{root}_PROPOSAL requires a bootstrap reservation without {root}_CLEARANCE")
     server, = (c for c in task["containerDefinitions"] if c["name"] == "forest")
     # Start from Terraform's shape, even when the latest revision came from CI.
     remove_reader(task, server)
@@ -229,20 +231,26 @@ def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearan
         return
     routes = [DATA_DEV]
     controls = {"DATA_DEV_CLEARANCE": clearance}
-    if mode == "bootstrap":
+    if mode in BOOTSTRAP_MODES:
         routes.extend((AWS, IAM_CORE))
         for root, intake, proposal in bootstrap:
             controls[f"{root}_CLEARANCE"] = intake
             if proposal:
                 controls[f"{root}_PROPOSAL"] = proposal
-    elif mode == "native-routes":
+    if mode in NATIVE_MODES:
         routes.extend(NATIVE_ROUTES)
+        allowed = tuple(name for name in NEW_CLEARANCES
+                        if mode == "native-routes" or name != "CORE_PROD_CLEARANCE")
         native_clearances = native_clearances or {}
-        if any(name not in NEW_CLEARANCES for name in native_clearances):
-            raise DeployError("Unknown native reader evidence binding")
-        controls.update((name, native_clearances.get(name, "")) for name in NEW_CLEARANCES)
-    # The ECS task definition limit also covers the server and sidecar settings.
-    budget_kib = 48 if mode == "native-routes" else 24
+        if any(name not in allowed for name in native_clearances):
+            raise DeployError("Unknown or held native reader evidence binding")
+        controls.update((name, native_clearances.get(name, "")) for name in allowed)
+    for fields in (("destination",), ("destination_id",), ("pipeline_id",), ("repository", "git_ref")):
+        if len({tuple(route[key] for key in fields) for route in routes}) != len(routes):
+            raise DeployError(f"Duplicate native route binding: {', '.join(fields)}")
+    # Keep the legacy evidence budgets. The combined profile shares the exact
+    # rendered task limit with the server, sidecars and both evidence families.
+    budget_kib = {"native-routes": 48, "combined-routes": 64}.get(mode, 24)
     if sum(map(len, controls.values())) > budget_kib * 1024:
         raise DeployError(f"Native evidence exceeds the combined {budget_kib} KiB limit")
     for name, value in controls.items():
@@ -270,7 +278,7 @@ def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearan
     init = {
         "name": READER, "image": server["image"], "essential": False,
         "repositoryCredentials": server["repositoryCredentials"],
-        "entryPoint": INSTALL_COMBINED if mode == "native-routes" else INSTALL,
+        "entryPoint": INSTALL_COMBINED if mode in NATIVE_MODES else INSTALL,
         "user": "0:0", "startTimeout": 120,
         "readonlyRootFilesystem": True, "linuxParameters": {"capabilities": {"drop": ["ALL"]}},
         "secrets": bindings, "mountPoints": [],
@@ -279,7 +287,7 @@ def install_reader(task, mode, clearance, native_clearances=None, *, aws_clearan
             *({"name": name, "value": value} for name, value in controls.items()),
         ],
     }
-    if mode == "native-routes":
+    if mode in NATIVE_MODES:
         init["environment"].append({"name": "NATIVE_WORKER", "value": mode})
     for directory in MOUNTS:
         name = f"native-{directory}"
@@ -468,11 +476,11 @@ def main():
         mode = os.environ.get("NATIVE_WORKER", "")
         options = dict(aws_proposal=os.environ.get("AWS_PROPOSAL", ""),
                        iam_core_proposal=os.environ.get("IAM_CORE_PROPOSAL", ""))
-        if mode == "bootstrap":
+        if mode in BOOTSTRAP_MODES:
             options.update(aws_clearance=os.environ.get("AWS_CLEARANCE", ""),
                            iam_core_clearance=os.environ.get("IAM_CORE_CLEARANCE", ""))
-        elif mode == "native-routes":
-            options["native_clearances"] = {name: os.environ.get(name, "") for name in NEW_CLEARANCES}
+        if mode in NATIVE_MODES:
+            options["native_clearances"] = {name: os.environ[name] for name in NEW_CLEARANCES if os.environ.get(name)}
         install_reader(task, mode, os.environ.get("DATA_DEV_CLEARANCE", ""), **options)
         definition = json.dumps(task, separators=(",", ":"))
         if len(definition) > 65536:

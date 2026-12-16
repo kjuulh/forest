@@ -413,10 +413,13 @@ class NativeReaderTests(unittest.TestCase):
         with self.assertRaises(deploy.DeployError):
             deploy.install_reader(self.task, "data-dev", "")
 
-    def install_catalog(self, mode, *, data_dev="", route_files=None, wrong_pin=False, **clearances):
+    def install_catalog(self, mode, *, data_dev="", route_files=None, wrong_pin=False,
+                        tls_collision=False, wrong_tls_pin=False, reservations=None, **clearances):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             entrypoint, env = self.install_overlay(root, mode, DATA_DEV_CLEARANCE=data_dev, **clearances)
+            if reservations is not None:
+                env["RESERVED_ROUTES"] = json.dumps(reservations)
             for directory in deploy.MOUNTS:
                 (root / directory).mkdir()
             archive = root / "fixture.tar.gz"
@@ -433,30 +436,52 @@ class NativeReaderTests(unittest.TestCase):
                     entry.mode = 0o444
                     entry.size = len(payload)
                     bundle.addfile(entry, BytesIO(payload))
+                if tls_collision:
+                    entry = tarfile.TarInfo("providers/registry.opentofu.org/hashicorp/tls/4.4.2/linux_amd64")
+                    entry.type = tarfile.DIRTYPE
+                    bundle.addfile(entry)
+            bootstrap = root / "bootstrap.tar.gz"
+            with tarfile.open(bootstrap, "w:gz") as bundle:
+                entry = tarfile.TarInfo("providers/registry.opentofu.org/hashicorp/tls/4.4.2/linux_amd64")
+                entry.type = tarfile.DIRTYPE
+                bundle.addfile(entry)
             pin = "0" * 64 if wrong_pin else sha256(archive.read_bytes()).hexdigest()
+            tls_pin = "0" * 64 if wrong_tls_pin else sha256(bootstrap.read_bytes()).hexdigest()
             result = subprocess.run(
                 [*entrypoint[:-1], "bash", "-c", """
                     source "$1"
-                    archive=$2 pin=$3
-                    fetch_mirrors() {
+                    archive=$2 ROUTES_PIN=$3 bootstrap=$4 tls_pin=$5
+                    BOOTSTRAP_PIN=$ROUTES_PIN
+                    if [[ ${NATIVE_WORKER:-} == combined-routes ]]; then
+                        BOOTSTRAP_PIN=$tls_pin
+                    fi
+                    fetch_archive() {
                         printf '%s\\n' "$1"
-                        cp "$archive" routes/package.tgz
-                        unpack_mirrors "$1" "$pin"
+                        if [[ $1 == bootstrap-tls ]]; then
+                            cp "$bootstrap" "routes/$1.tgz"
+                        else
+                            cp "$archive" "routes/$1.tgz"
+                        fi
                     }
                     check_mirrors() { :; }
                     install_reader
-                """, "--", INSTALLER, archive, pin],
+                """, "--", INSTALLER, archive, pin, bootstrap, tls_pin],
                 cwd=root, env={"PATH": os.environ["PATH"], **env}, capture_output=True, text=True, timeout=5,
             )
             catalog_path = root / "routes" / "catalog.json"
-            catalog = json.loads(catalog_path.read_text()) if catalog_path.exists() else []
+            catalog = json.loads(catalog_path.read_text()) if catalog_path.exists() and catalog_path.stat().st_size else []
             documents = {
                 (directory, path.stem): path.read_bytes().decode()
                 for directory in ("previews", "reader-reviews", "clearances")
                 for path in (root / directory).glob("*.json")
             }
-            if result.returncode == 0 or wrong_pin:
-                self.assertFalse((root / "routes" / "route-files").exists())
+            if result.returncode == 0 and mode == "combined-routes":
+                maps = root / "routes/route-files"
+                self.assertEqual({p.stem for p in maps.iterdir()}, set(ROUTE_COMMITS))
+                self.assertTrue(all(not p.stat().st_mode & 0o222 for p in maps.iterdir()))
+                self.assertTrue((root / "providers/registry.opentofu.org/hashicorp/tls/4.4.2/linux_amd64").is_dir())
+            elif result.returncode == 0 or wrong_pin:
+                self.assertFalse((root / "routes/route-files").exists())
             return result, {r["destination"]: r for r in catalog}, documents
 
     def test_data_dev_mode_ignores_new_route_inputs_and_preserves_receipt_bytes(self):
@@ -522,7 +547,7 @@ class NativeReaderTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("combined archive SHA-256 does not match its pin", result.stderr)
-        self.assertEqual(catalog, {})
+        self.assertFalse(any("approved" in route for route in catalog.values()))
         self.assertEqual(files, {})
 
     def test_wrong_and_modified_route_maps_cannot_match_the_approved_sha(self):
@@ -572,6 +597,102 @@ class NativeReaderTests(unittest.TestCase):
                 result, catalog, _ = self.install_catalog("native-routes", FINANCE_CLEARANCE=envelope(documents, end))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(any("approved" in row for row in catalog.values()))
+
+    def test_combined_reserves_all_routes_and_can_activate_four_alongside_bootstrap(self):
+        expected = {r["destination"]: r for r in (deploy.DATA_DEV, deploy.AWS, deploy.IAM_CORE, *deploy.NATIVE_ROUTES)}
+        result, catalog, files = self.install_catalog("combined-routes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), ("combined", "bootstrap-tls"))
+        self.assertEqual(catalog, expected)
+        self.assertEqual(files, {})
+        self.assertTrue(all(m["readOnly"] for m in self.server["mountPoints"]))
+
+        data, end = receipt(deploy.DATA_DEV, "1" * 40, modules=True)
+        intake, end_aws = receipt(deploy.AWS, AWS_COMMIT)
+        iam = proposal()
+        end_iam = int(time.time()) + 600
+        iam["proposal"]["expires_at"] = datetime.fromtimestamp(end_iam, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        controls = {"AWS_CLEARANCE": envelope(intake, end_aws), "IAM_CORE_PROPOSAL": envelope(iam, end_iam)}
+        for route in deploy.NATIVE_ROUTES:
+            name = route["destination"]
+            if name == "core-prod":
+                continue
+            docs, cutoff = receipt(route, ROUTE_COMMITS[name])
+            controls[name.upper().replace("-", "_") + "_CLEARANCE"] = envelope(without_files(docs), cutoff)
+
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                if expired:
+                    controls["FINANCE_CLEARANCE"] = f"{int(time.time())}:YWJj"
+                result, catalog, files = self.install_catalog("combined-routes", data_dev=envelope(data, end), **controls)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                held = {"core-prod", "finance"} if expired else {"core-prod"}
+                self.assertEqual({name for name, row in catalog.items() if "approved" not in row}, held)
+                self.assertEqual(catalog["iam-core"]["approved"]["proposal"], iam["proposal"])
+                self.assertEqual(catalog["aws"]["approved"]["commit"], AWS_COMMIT)
+                for name in set(ROUTE_COMMITS) - held:
+                    self.assertEqual(catalog[name]["approved"]["commit"], ROUTE_COMMITS[name])
+                self.assertEqual(len(files), 3 * (len(expected) - len(held) - 1))
+
+    def test_combined_refuses_held_clearance_and_colliding_routes_or_packages(self):
+        for changed in (
+            deploy.AWS,
+            deploy.NATIVE_ROUTES[0] | {"destination_id": deploy.AWS["destination_id"]},
+            deploy.NATIVE_ROUTES[0] | {"pipeline_id": deploy.AWS["pipeline_id"]},
+            deploy.NATIVE_ROUTES[0] | {key: deploy.AWS[key] for key in ("repository", "git_ref")},
+        ):
+            with self.subTest(changed=changed):
+                routes = (changed, *deploy.NATIVE_ROUTES[1:])
+                with patch.object(deploy, "NATIVE_ROUTES", routes), self.assertRaisesRegex(deploy.DeployError, "Duplicate"):
+                    deploy.install_reader(self.task, "combined-routes", "")
+                result, _, _ = self.install_catalog("combined-routes", reservations=[deploy.AWS, *routes])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+        with self.assertRaisesRegex(deploy.DeployError, "held"):
+            deploy.install_reader(self.task, "combined-routes", "", {"CORE_PROD_CLEARANCE": "1800000000:YWJj"})
+        result, _, _ = self.install_catalog("combined-routes", tls_collision=True)
+        self.assertNotEqual(result.returncode, 0)
+        result, catalog, _ = self.install_catalog("combined-routes", wrong_tls_pin=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bootstrap-tls archive SHA-256 does not match its pin", result.stderr)
+        self.assertFalse(any("approved" in route for route in catalog.values()))
+
+    def test_combined_rejects_foreign_source_owner_and_bad_evidence(self):
+        route = deploy.NATIVE_ROUTES[0]
+        commit = ROUTE_COMMITS["finance"]
+        wrong_owner, cutoff = receipt(route | {"project_id": deploy.CORE[1]}, commit)
+        wrong_source, _ = receipt(route, "f" * 40)
+        for control in (envelope(without_files(wrong_owner), cutoff),
+                        envelope(without_files(wrong_source), cutoff), f"{cutoff}:YWJj"):
+            result, catalog, _ = self.install_catalog("combined-routes", FINANCE_CLEARANCE=control)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(catalog["finance"], route)
+
+    def test_combined_size_limits_do_not_truncate_bindings_or_replace_input_on_error(self):
+        prefix = "1800000000:"
+        largest = prefix + "A" * (24576 - len(prefix))
+        with self.assertRaisesRegex(deploy.DeployError, "Invalid FINANCE_CLEARANCE"):
+            deploy.install_reader(self.task, "combined-routes", "", {"FINANCE_CLEARANCE": largest + "A"})
+        deploy.install_reader(self.task, "combined-routes", "", {"FINANCE_CLEARANCE": largest})
+        self.assertIn(largest, json.dumps(self.task))
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.install_overlay(root, "combined-routes")
+        definition = root / "task.json"
+        size = definition.stat().st_size
+        self.server["dockerLabels"] = {"padding": ""}
+        extra = len(json.dumps(self.task, separators=(",", ":"))) - size
+        self.server["dockerLabels"]["padding"] = "x" * (65536 - size - extra)
+        self.install_overlay(root, "combined-routes")
+        self.assertEqual(definition.stat().st_size, 65536)
+        self.server["dockerLabels"]["padding"] += "x"
+        oversized = json.dumps(self.task)
+        definition.write_text(oversized)
+        result = subprocess.run([sys.executable, deploy.__file__, "install-reader", definition],
+                                env={"NATIVE_WORKER": "combined-routes"}, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("64 KiB limit", result.stderr)
+        self.assertEqual(definition.read_text(), oversized)
 
     def test_combined_worker_rejects_external_locator_and_unknown_route(self):
         for clearances in ({"FINANCE_CLEARANCE": "s3://unreviewed/package"},

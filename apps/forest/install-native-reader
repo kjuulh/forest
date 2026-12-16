@@ -4,37 +4,50 @@
 set -euo pipefail
 export LC_ALL=C
 
-fetch_mirrors() {
+TLS_PROVIDER=providers/registry.opentofu.org/hashicorp/tls/4.4.2/linux_amd64
+BOOTSTRAP_PIN=d82ed3b5b7caad820c8f619c65d5dcf41a68eb3db83c7961665ffa072004d460
+ROUTES_PIN=46f1d7654d3356859117c7b19853a7827f0c4eebbfbacbd23df29418a429bc08
+
+fetch_archive() {
     # Reviewed objects only. No endpoint, path or credentials from the project,
     # command line or clearance. Never follow redirects or log response bodies.
-    local pin=d82ed3b5b7caad820c8f619c65d5dcf41a68eb3db83c7961665ffa072004d460
+    local pin=$BOOTSTRAP_PIN
     local max_time=65 max_size=536870912
     if [[ $1 == combined ]]; then
-        pin=46f1d7654d3356859117c7b19853a7827f0c4eebbfbacbd23df29418a429bc08
+        pin=$ROUTES_PIN
         max_time=82 max_size=805306368
     fi
     printf 'user = "%s:%s"\n' "$S3_ACCESS_KEY" "$S3_SECRET_KEY" |
         env -u S3_ACCESS_KEY -u S3_SECRET_KEY curl -q --config - --fail --silent --show-error \
             --aws-sigv4 aws:amz:eu-west-1:s3 --connect-timeout 5 --max-time "$max_time" \
-            --max-filesize "$max_size" --output routes/package.tgz \
+            --max-filesize "$max_size" --output "routes/$1.tgz" \
             "https://understory-forest-blobs-production.s3.eu-west-1.amazonaws.com/native-operator/sha256/$pin.tar.gz"
-    unset S3_ACCESS_KEY S3_SECRET_KEY
-    unpack_mirrors "$1" "$pin"
 }
 
 unpack_mirrors() {
-    if ! printf '%s  routes/package.tgz\n' "$2" | sha256sum --check --status; then
+    local archive="routes/$1.tgz" pin=$BOOTSTRAP_PIN
+    if [[ $1 == combined ]]; then
+        pin=$ROUTES_PIN
+    fi
+    if ! printf '%s  %s\n' "$pin" "$archive" | sha256sum --check --status; then
         echo "Native reader $1 archive SHA-256 does not match its pin" >&2
         return 1
     fi
     local -a members=(providers git-modules)
-    if [[ $1 == combined ]]; then
-        # The root filesystem is read-only. Stage the maps in the routes
-        # volume in the same tar pass and remove them before the server starts.
-        members+=(-C routes route-files)
-    fi
-    tar --no-same-owner --no-overwrite-dir -xzf routes/package.tgz "${members[@]}"
-    rm routes/package.tgz
+    case $1 in
+        combined) members+=(-C routes route-files) ;;
+        bootstrap-tls)
+            # Reuse the reviewed bootstrap object, but never let it overwrite
+            # a member from the five-route archive.
+            [[ ! -e $TLS_PROVIDER && ! -L $TLS_PROVIDER ]]
+            tar --no-same-owner --keep-old-files \
+                -xzf "$archive" "$TLS_PROVIDER"
+            rm "$archive"
+            return
+            ;;
+    esac
+    tar --no-same-owner --no-overwrite-dir -xzf "$archive" "${members[@]}"
+    rm "$archive"
 }
 
 # Linux amd64 h1 sums from the reviewed lock. These unpacked packages contain
@@ -58,23 +71,55 @@ check_mirrors() {
     check_provider hashicorp/aws/6.74.0 1HuvC1vjUgpx9ofCPtFnlXeYnFbcG0YZyQUEI+0QOgI=
     check_provider hashicorp/random/3.9.1 CEQeHfnUDB3uqAkKoEWfWgbj+kpoQHgcuPbAjPzbh+U=
     check_provider stripe/stripe/0.3.0 DsrJAwXo+L9jSq56d8Bxt4ucj6xLVP/68PvZQrt6uyA=
-    if [[ $1 == combined ]]; then
+    if [[ $1 == combined || $1 == combined-routes ]]; then
         check_provider cloudflare/cloudflare/5.30.0 NxMn7OFjTtzHfywm9ApG7ihXGUWTvHyYUlE7TfSDHbs=
         check_provider hashicorp/aws/6.70.0 YwOjwe/o7JFnVz9H/xyAEEgHMVCYFtuX0/97iYAZmsc=
         check_provider hashicorp/aws/6.75.0 YzLkvWVwgzinzP1JNQbtX53vrwAwPlE1sbkaqBDNJLI=
         check_provider hashicorp/random/3.9.0 8EQU5KSxezcjo/phRSe69rDOI0lk4pSaggj7FsskYp8=
         check_provider k-yomo/algolia/0.7.1 bvefzjZtp3dU4BTD08Ki1CeuA38+tgUs87WftgVi6/0=
         check_provider vercel/vercel/5.27.1 Lk/dZlwhK/tQlmv7qx3tC+KLUANJnAkcKzliXEqUzOo=
-    else
-        # The bootstrap-only provider is not in the combined archive.
+    fi
+    if [[ $1 != combined ]]; then
         check_provider hashicorp/tls/4.4.2 r5T9KTzVJrlZ2eaS25jj1u1uLNxTgHvlhaMZ87jYAcM=
     fi
 }
 
 install_mirrors() {
-    fetch_mirrors "$1"
+    if [[ $1 == combined-routes ]]; then
+        # Both transfers share the init deadline, without stacking their
+        # timeouts. Wait for both, then unpack in a fixed order.
+        local tls_fetch failed=0
+        fetch_archive bootstrap-tls &
+        tls_fetch=$!
+        fetch_archive combined || failed=1
+        wait "$tls_fetch" || failed=1
+        unset S3_ACCESS_KEY S3_SECRET_KEY
+        (( failed == 0 ))
+        unpack_mirrors combined
+        unpack_mirrors bootstrap-tls
+    else
+        fetch_archive "$1"
+        unset S3_ACCESS_KEY S3_SECRET_KEY
+        unpack_mirrors "$1"
+    fi
     chmod -R a-w providers git-modules
     check_mirrors "$1"
+}
+
+valid_envelope() {
+    [[ ${#1} -le 24576 && $1 =~ ^[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}$ ]]
+}
+
+write_reservations() {
+    jq -ce '
+        def unique_by_key(key): length == (unique_by(key) | length);
+        select(type == "array" and length > 0 and all(.[]; has("approved") | not))
+        | select(unique_by_key(.destination) and unique_by_key(.destination_id)
+            and unique_by_key(.pipeline_id) and unique_by_key([.repository, .git_ref]))
+    ' <<< "$RESERVED_ROUTES" > routes/catalog.json || {
+        echo "Invalid or duplicate native route reservations" >&2
+        return 1
+    }
 }
 
 unpack_evidence() {
@@ -86,7 +131,7 @@ install_clearance() {
     local destination=$1 source=$2 envelope=$3 id dir
     [[ -n $envelope ]] || return 0
     local cutoff=${envelope%%:*}
-    [[ $cutoff =~ ^[1-9][0-9]{9}$ ]]
+    valid_envelope "$envelope"
     (( cutoff > EPOCHSECONDS + 120 )) || return 0
     id=$(jq -er --arg dst "$destination" '
         [.[] | select(.destination == $dst)] | select(length == 1) | .[0].destination_id
@@ -148,7 +193,7 @@ install_clearance() {
 
 install_proposal() {
     local destination=$1 envelope=$2 cutoff=${2%%:*}
-    [[ $envelope =~ ^[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}$ ]]
+    valid_envelope "$envelope"
     (( cutoff > EPOCHSECONDS + 120 )) || return 0
     (( cutoff <= EPOCHSECONDS + 86400 ))
 
@@ -210,12 +255,10 @@ install_proposal() {
     mv routes/active.json routes/catalog.json
 }
 
-install_routes() {
+install_bootstrap_evidence() {
     # A missing or expired envelope leaves just that destination reserved.
     [[ -z ${AWS_CLEARANCE:-} || -z ${AWS_PROPOSAL:-} ]]
     [[ -z ${IAM_CORE_CLEARANCE:-} || -z ${IAM_CORE_PROPOSAL:-} ]]
-    printf '%s\n' "$RESERVED_ROUTES" > routes/catalog.json
-    install_clearance data-dev "" "${DATA_DEV_CLEARANCE:-}"
     if [[ -n ${AWS_PROPOSAL:-} ]]; then
         install_proposal aws "$AWS_PROPOSAL"
     else
@@ -228,6 +271,12 @@ install_routes() {
     fi
 }
 
+install_routes() {
+    write_reservations
+    install_clearance data-dev "" "${DATA_DEV_CLEARANCE:-}"
+    install_bootstrap_evidence
+}
+
 install_native_clearance() {
     local destination=$1 commit=$2 envelope=$3 now=$4
     local cutoff=${envelope%%:*} id dir preview review clearance
@@ -236,8 +285,7 @@ install_native_clearance() {
         .[0].destination_id | select(test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"))
     ' routes/catalog.json)
     # Bound the envelope before jq parses it.
-    printf '%s' "${envelope#*:}" | base64 -d | gzip -dc | head -c 131073 > routes/evidence
-    [[ $(stat -c %s routes/evidence) -le 131072 ]]
+    unpack_evidence "$envelope" 2>/dev/null
     # Streaming also rejects duplicate envelope keys that the object parser
     # would silently collapse.
     jq -en --stream-errors '
@@ -312,10 +360,18 @@ install_native_clearance() {
 }
 
 install_native_routes() {
-    local mirror=data-dev now=$EPOCHSECONDS binding destination commit name envelope cutoff
+    local profile=$1 mirror=data-dev now=$EPOCHSECONDS binding destination commit name envelope cutoff
     local -a active=()
-    # Select the one archive before fetching; expired envelopes leave
-    # their routes reserved without requiring the larger combined one.
+    write_reservations
+    # Legacy native-routes needs the large archive only with live evidence.
+    # Combined reservations retain the five maps even with no active lanes.
+    if [[ $profile == combined-routes ]]; then
+        [[ -z ${CORE_PROD_CLEARANCE:-} ]] || {
+            echo "Core prod is reserved without clearance in combined-routes" >&2
+            return 1
+        }
+        mirror=combined-routes
+    fi
     for binding in \
         'finance 985052f9249de3c34b6581cfd0cc2ae58ecfebd5 FINANCE_CLEARANCE' \
         'platform-dev 428662d57d13757d04f7cad51338595d930b1d4a PLATFORM_DEV_CLEARANCE' \
@@ -325,20 +381,24 @@ install_native_routes() {
         read -r destination commit name <<< "$binding"
         envelope=${!name:-}
         [[ -n $envelope ]] || continue
-        if [[ ! $envelope =~ ^[1-9][0-9]{9}:[A-Za-z0-9+/]+={0,2}$ ]]; then
+        if ! valid_envelope "$envelope"; then
             echo "Invalid evidence envelope for $destination" >&2
             return 1
         fi
         cutoff=${envelope%%:*}
         (( cutoff > now + 120 )) || continue
         active+=("$binding")
-        mirror=combined
+        if [[ $profile == native-routes ]]; then
+            mirror=combined
+        fi
     done
     install_mirrors "$mirror"
 
     # Reservations survive absence and expiry of the operator's evidence.
-    printf '%s\n' "$RESERVED_ROUTES" > routes/catalog.json
     install_clearance data-dev "" "${DATA_DEV_CLEARANCE:-}"
+    if [[ $profile == combined-routes ]]; then
+        install_bootstrap_evidence
+    fi
     for binding in "${active[@]}"; do
         read -r destination commit name <<< "$binding"
         install_native_clearance "$destination" "$commit" "${!name}" "$now"
@@ -351,12 +411,17 @@ install_native_routes() {
 
 install_reader() {
     case ${NATIVE_WORKER:-} in
-        native-routes) install_native_routes ;;
+        native-routes|combined-routes) install_native_routes "$NATIVE_WORKER" ;;
         '')
             install_mirrors data-dev
             install_routes ;;
         *) return 1 ;;
     esac
+    jq -e '[.[].approved.artifact_id | select(. != null)] | length == (unique | length)' \
+        routes/catalog.json >/dev/null || {
+        echo "Duplicate approved artifacts in the native route catalog" >&2
+        return 1
+    }
     chmod -R a-w routes previews reader-reviews clearances
 }
 
