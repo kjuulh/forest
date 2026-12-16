@@ -119,6 +119,43 @@ pub async fn annotation_preview_metadata(
         .transpose()
 }
 
+/// The same reserved, ingress-stripped fields as a preview, but bound to
+/// the exact plan step. A retry must not inherit another attempt's display.
+pub struct ReleasePlan {
+    pub step: Uuid,
+    /// None invalidates a previous lease's display even on a same-step retry.
+    pub excerpt: Option<(String, String)>,
+}
+
+pub async fn record_release_plan(
+    conn: &mut PgConnection,
+    intent: Uuid,
+    destination: Uuid,
+    plan: &ReleasePlan,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE annotations a
+         SET metadata = CASE WHEN $4::text IS NULL THEN
+             a.metadata - 'forest_pr_plan_state' - 'forest_pr_plan_summary' - 'forest_pr_plan_diff'
+         ELSE a.metadata || jsonb_build_object(
+             'forest_pr_plan_state', 'release:' || r.release_id::text,
+             'forest_pr_plan_summary', $4::text, 'forest_pr_plan_diff', $5::text) END
+         FROM release_intents i
+         JOIN release_states r ON r.release_intent_id = i.id AND r.project_id = i.project_id
+         WHERE i.id = $1 AND r.destination_id = $2 AND r.release_id = $3 AND r.mode = 'plan'
+           AND a.id = i.annotation_id AND a.project_id = i.project_id AND a.artifact_id = i.artifact
+           AND NOT (a.metadata ? 'forest_pr_preview')",
+    )
+    .bind(intent)
+    .bind(destination)
+    .bind(plan.step)
+    .bind(plan.excerpt.as_ref().map(|(summary, _)| summary))
+    .bind(plan.excerpt.as_ref().map(|(_, diff)| diff))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn set_preview_plan_ready(
     pool: &PgPool,
     annotation_id: Uuid,

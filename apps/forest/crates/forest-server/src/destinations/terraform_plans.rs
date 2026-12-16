@@ -1,4 +1,5 @@
 use anyhow::Context;
+use forest_persistence::repositories::pr_preview::{ReleasePlan, record_release_plan};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -30,7 +31,7 @@ impl TerraformPlanStore {
         destination_id: Uuid,
         plans: &[SavedPlan],
     ) -> anyhow::Result<()> {
-        self.save_fenced(release_intent_id, destination_id, plans, None)
+        self.save_fenced(release_intent_id, destination_id, plans, None, None)
             .await
     }
 
@@ -40,6 +41,7 @@ impl TerraformPlanStore {
         destination_id: Uuid,
         plans: &[SavedPlan],
         job: Option<&JobScope>,
+        display: Option<ReleasePlan>,
     ) -> anyhow::Result<()> {
         let mut tx = self.db.begin().await.context("begin save plans")?;
         if let Some(job) = job {
@@ -82,6 +84,9 @@ impl TerraformPlanStore {
         .await
         .context("prune old plans")?;
 
+        if let Some(display) = display {
+            record_release_plan(&mut tx, release_intent_id, destination_id, &display).await?;
+        }
         tx.commit().await.context("commit save plans")?;
         Ok(())
     }
@@ -291,6 +296,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.load(intent, dest).await.unwrap(), vec![no_op]);
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_plan_step_can_replace_the_release_display() -> anyhow::Result<()> {
+        let store = store().await;
+        let (step, dest, artifact, project) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let intent: Uuid = sqlx::query_scalar(
+            "WITH a AS (
+                INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
+                VALUES($1,$2,'{}','{}','{}',$3,'{}') RETURNING id
+             ), i AS (
+                INSERT INTO release_intents(annotation_id,artifact,project_id)
+                SELECT id,$2,$3 FROM a RETURNING id
+             )
+             INSERT INTO release_states(release_id,release_intent_id,project_id,destination_id,artifact_id,status,mode,stage_id)
+             SELECT $4,id,$3,$5,$2,'RUNNING','plan','plan-hubspot' FROM i RETURNING release_intent_id",
+        )
+        .bind(step.to_string()).bind(artifact).bind(project).bind(step).bind(dest)
+        .fetch_one(&store.db).await?;
+        let report = |step, summary: &str| ReleasePlan {
+            step,
+            excerpt: Some((summary.into(), "redacted".into())),
+        };
+        store
+            .save_fenced(
+                intent,
+                dest,
+                &[plan(".", b"saved")],
+                None,
+                Some(report(step, "counts")),
+            )
+            .await?;
+        let mut tx = store.db.begin().await?;
+        record_release_plan(&mut tx, intent, dest, &report(Uuid::now_v7(), "other")).await?;
+        let metadata: serde_json::Value =
+            sqlx::query_scalar("SELECT metadata FROM annotations WHERE artifact_id = $1")
+                .bind(artifact)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!(metadata["forest_pr_plan_state"], format!("release:{step}"));
+        assert_eq!(metadata["forest_pr_plan_summary"], "counts");
+        assert_eq!(metadata["forest_pr_plan_diff"], "redacted");
+        tx.rollback().await?;
+        store
+            .save_fenced(
+                intent,
+                dest,
+                &[plan(".", b"new")],
+                None,
+                Some(ReleasePlan {
+                    step,
+                    excerpt: None,
+                }),
+            )
+            .await?;
+        assert_eq!(store.load(intent, dest).await?[0].plan, b"new");
+        let metadata: serde_json::Value =
+            sqlx::query_scalar("SELECT metadata FROM annotations WHERE artifact_id = $1")
+                .bind(artifact)
+                .fetch_one(&store.db)
+                .await?;
+        assert_eq!(metadata, serde_json::json!({}));
+        Ok(())
     }
 
     #[tokio::test]

@@ -2373,7 +2373,7 @@ impl ProposalJob<'_> {
             )
             .await?;
         plans
-            .save_fenced(intent, destination, &saved, Some(&self.job))
+            .save_fenced(intent, destination, &saved, Some(&self.job), None)
             .await?;
         Ok(report)
     }
@@ -3414,12 +3414,39 @@ impl TerraformV1Destination {
         )
         .await?;
 
+        // Only the private pilot permits resource attributes on a PR. Read
+        // the saved plan even on exit 0; never infer counts from log text.
+        use forest_domain::pr_preview as pilot;
+        let pilot = !proposed::enabled(destination)
+            && destination.organisation == pilot::ORGANISATION
+            && release.project == pilot::PROJECT
+            && destination.environment == pilot::ENVIRONMENT
+            && destination.name == pilot::DESTINATION;
+        let shown = if pilot && let [dir] = staged.dirs.as_slice() {
+            tokio::time::timeout(POLICY_SHOW_TIMEOUT, show_plan(destination, dir, &env))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let display = pilot.then(
+            || forest_persistence::repositories::pr_preview::ReleasePlan {
+                step: release.id,
+                excerpt: shown.as_ref().and_then(|plan| {
+                    let report = self.preview_report(destination, plan, &outputs[0].1).ok()?;
+                    Some((report.summary_json, report.diff_json))
+                }),
+            },
+        );
+
         self.plans
             .save_fenced(
                 release.release_intent_id,
                 release.destination_id,
                 &saved,
                 release_jobs::current().map(|c| c.job).as_ref(),
+                display,
             )
             .await
             .context("save plans")?;
@@ -3431,6 +3458,7 @@ impl TerraformV1Destination {
             &staged.dirs,
             &saved,
             destroy,
+            shown.as_ref(),
         )
         .await;
 
@@ -3482,6 +3510,7 @@ impl TerraformV1Destination {
         dirs: &[std::path::PathBuf],
         saved: &[SavedPlan],
         destroy: bool,
+        shown: Option<&serde_json::Value>,
     ) {
         let saved_digest = saved_plans_digest(saved);
         let reduced = if destroy {
@@ -3489,7 +3518,7 @@ impl TerraformV1Destination {
         } else {
             match tokio::time::timeout(
                 POLICY_SHOW_TIMEOUT,
-                reduce_saved_roots(destination, env, dirs, saved),
+                reduce_saved_roots(destination, env, dirs, saved, shown),
             )
             .await
             {
@@ -4003,14 +4032,21 @@ async fn reduce_saved_roots(
     env: &RunEnv,
     dirs: &[std::path::PathBuf],
     saved: &[SavedPlan],
+    shown: Option<&serde_json::Value>,
 ) -> anyhow::Result<forest_policy::Plan> {
     let mut plans = Vec::new();
     for (dir, saved) in dirs.iter().zip(saved) {
         if !saved.has_changes {
             continue;
         }
-        let raw = show_plan(destination, dir, env).await?;
-        plans.push(forest_policy::reduce(&raw)?);
+        let raw;
+        let plan = if let Some(plan) = shown {
+            plan
+        } else {
+            raw = show_plan(destination, dir, env).await?;
+            &raw
+        };
+        plans.push(forest_policy::reduce(plan)?);
     }
     Ok(forest_policy::Plan::merge(plans))
 }
@@ -7143,7 +7179,7 @@ resource "terraform_data" "x" {{
         .await
         .expect("plan");
 
-        let plan = reduce_saved_roots(&dest, &RunEnv::default(), &dirs, &saved)
+        let plan = reduce_saved_roots(&dest, &RunEnv::default(), &dirs, &saved, None)
             .await
             .expect("reduce");
 
@@ -7377,6 +7413,16 @@ resource "terraform_data" "probe" {
 
         assert!(outputs[0].1.contains("No changes"), "{}", outputs[0].1);
         assert!(!again[0].has_changes);
+        let json = show_plan(&dest, &again_dirs[0], &RunEnv::default())
+            .await
+            .unwrap();
+        let report = PreviewReport::from_plan(&json, &[1; 32], &outputs[0].1).unwrap();
+        assert!(
+            report
+                .totals
+                .contains("0 to add, 0 to change, 0 to destroy")
+        );
+        assert!(report.resources.is_empty());
     }
 
     #[tokio::test]

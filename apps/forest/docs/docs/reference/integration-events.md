@@ -8,6 +8,8 @@ In the private HubSpot pilot after v0.3.24, the App's original comment and head 
 
 The App matches the GitHub merge commit to the recorded `main` commit in the enrolled project. This is not a build attestation. Missing or ambiguous matches have no release link in the comment. The latest completed preview check shows interim merge progress as neutral. A final deployment result cannot be replaced by a later attempt. The release link opens Forest for review; the App cannot approve the plan. **Deployed** requires a successful deploy stage and matching destination step, not just a successful plan. The status does not establish a state version or apply counts.
 
+After v0.3.24, new single-root HubSpot releases retain a separate, redacted plan summary and resource excerpt on the release annotation. It describes the saved plan for that plan step, not the PR preview or the result of applying it. Older releases do not have this excerpt.
+
 ## GitHub PR previews
 
 In the private HubSpot pilot after v0.3.24, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. The preview cannot be applied and does not produce a deployment event.
