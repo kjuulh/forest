@@ -64,9 +64,10 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   `{access_key_id, secret_access_key}` secrets. The only allowed use policy is
   `destination:<name>` without wildcards. Only the phase's AWS key pair enters
   the provider environment; there is no ambient AWS credential fallback.
-  A GitHub source may use migrated `forest-iac-<destination>-plan` and
-  `forest-iac-<destination>-apply` grants only for the matching AWS phase.
-  Ordinary metadata and provider environment maps cannot use them.
+  Phase keys accept any secret whose only policy is `destination:<name>`,
+  including native-reader names such as `forest-iac-<destination>-plan`;
+  plan, apply and preview must reference different secrets. Ordinary metadata
+  still cannot resolve native-reader names.
 - Optional literal JSON maps `forest_plan_role_arns` / `forest_apply_role_arns`
   supply `TF_VAR_forest_role_arns` for that phase only. Single-account roots
   can set both `aws_plan_role_arn` and `aws_apply_role_arn` instead, with
@@ -74,10 +75,22 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   ARN becomes `TF_VAR_forest_role_arn`; `aws_account_id` may supply a literal
   12-digit root input. The root needs an ephemeral provider-only role input.
   `forest_plan_provider_env` /
-  `forest_apply_provider_env` map supported provider credential environment
-  names to destination-only secret refs; use `#field` to select a JSON string
-  rather than the whole secret. Both phases can use these maps without an
-  AWS pair. See the [provider name list](../../../../docs/docs/reference/organisation-secrets.md#terraform-phase-credentials).
+  `forest_apply_provider_env` map provider environment names to
+  destination-only secret refs (`#field` selects a JSON string), or to a
+  literal for a plain setting
+  (`{"DATADOG_API_KEY":"secret://acme/dd-plan","DD_HOST":"https://api.datadoghq.eu"}`).
+  Forest has no provider list: any `^[A-Z_][A-Z0-9_]*$` name works except the
+  reserved ones (`AWS_*`, `TF_*`, `TOFU_*`, `FOREST_*`, `GITHUB_*`, `GIT_*`,
+  `LD_*`, `DYLD_*`, `XDG_*`, `LC_*`, `SSL_CERT_*`, `PATH`, `HOME`, `SHELL`,
+  `NETRC`, proxies and the rest of the [reserved names](../../../../docs/docs/reference/organisation-secrets.md#terraform-phase-credentials)).
+  A literal under a credential-like name (`*_TOKEN`, `*_KEY`, `*_CERTIFICATE`,
+  …) is refused. That is a name guard only: literals are stored in history and
+  not masked, so anything a provider authenticates with goes in a secret. Each
+  phase needs at least one secret; both phases can use these maps without an
+  AWS pair. Errors: `'<NAME>' is reserved for Forest and cannot be set as
+  provider environment`, `has a name that is not an environment name; …`,
+  `maps '<NAME>' to a literal; a credential needs a secret:// reference, and a
+  plain setting a non-empty value`.
 - On servers that support private inputs, set both `forest_plan_private_inputs_secret`
   and `forest_apply_private_inputs_secret` to distinct whole destination-only refs.
   Each secret is a strict JSON object of root variable names and values. The

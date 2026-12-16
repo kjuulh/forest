@@ -121,13 +121,6 @@ impl<'a> From<&'a reader::Grant> for ReaderPin<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum TerraformGrant {
-    Aws,
-    Provider(&'static str),
-    PrivateInputs,
-}
-
 enum Resolution<'a> {
     Generic {
         name: &'a str,
@@ -136,7 +129,6 @@ enum Resolution<'a> {
     Terraform {
         name: &'a str,
         destination: &'a str,
-        github_phase: Option<(crate::secret_refs::TerraformPhase, TerraformGrant)>,
     },
     Reader(ReaderPin<'a>),
 }
@@ -152,46 +144,7 @@ impl Resolution<'_> {
                         .collect::<Result<Vec<_>, _>>()
                         .is_ok_and(|selectors| used_by.allowed_by(&selectors))
             }
-            Self::Terraform {
-                name,
-                destination,
-                github_phase,
-            } => {
-                if destination.contains('*') || policy != [usage] {
-                    return false;
-                }
-                // Migration does not unreserve native grants for ordinary secret
-                // resolution, a different destination, or a different purpose.
-                !reader::reserved(name)
-                    || github_phase.is_some_and(|(phase, grant)| {
-                        use crate::secret_refs::TerraformPhase;
-                        let suffix = match (phase, grant) {
-                            (
-                                TerraformPhase::Preview,
-                                TerraformGrant::PrivateInputs | TerraformGrant::Provider(_),
-                            ) => "preview",
-                            (TerraformPhase::Preview | TerraformPhase::Plan, _) => "plan",
-                            (TerraformPhase::Apply, _) => "apply",
-                        };
-                        match grant {
-                            TerraformGrant::Aws => {
-                                *name == format!("forest-iac-{destination}-{suffix}")
-                            }
-                            TerraformGrant::PrivateInputs => {
-                                *name == format!("forest-{destination}-inputs-{suffix}")
-                            }
-                            TerraformGrant::Provider(env) => {
-                                let prefix = match env {
-                                    "CLOUDFLARE_API_TOKEN" => "cloudflare",
-                                    "VERCEL_API_TOKEN" => "vercel",
-                                    "ALGOLIA_API_KEY" => "algolia",
-                                    _ => return false,
-                                };
-                                *name == format!("forest-{prefix}-{destination}-{suffix}")
-                            }
-                        }
-                    })
-            }
+            Self::Terraform { destination, .. } => !destination.contains('*') && policy == [usage],
             Self::Reader(_) => unreachable!("reader pins have their own version check"),
         }
     }
@@ -671,16 +624,11 @@ impl SecretStore {
         name: &str,
         purpose: &str,
         destination: &str,
-        github_phase: Option<(crate::secret_refs::TerraformPhase, TerraformGrant)>,
     ) -> Result<ResolvedSecret, SecretError> {
         self.resolve_for(
             organisation,
             purpose,
-            Resolution::Terraform {
-                name,
-                destination,
-                github_phase,
-            },
+            Resolution::Terraform { name, destination },
         )
         .await
     }

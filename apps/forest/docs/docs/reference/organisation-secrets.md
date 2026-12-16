@@ -70,10 +70,33 @@ destination; remote runners do not receive these credentials.
 | `forest_plan_secret`, `forest_apply_secret` | A pair of different, whole `secret://<org>/<name>` references. Each secret is a JSON object with non-empty `access_key_id` and `secret_access_key` strings. They become `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for their phase. `aws_region`, if set, supplies the region. |
 | `forest_plan_role_arns`, `forest_apply_role_arns` | Optional literal JSON maps of account keys to role ARN strings. Each requires that phase's AWS secret. Only the active map becomes `TF_VAR_forest_role_arns`; the OpenTofu root declares that input `ephemeral = true` and uses it only for provider configuration. |
 | `aws_plan_role_arn`, `aws_apply_role_arn` | On a server that supports single-account phase roles, supply both literal IAM role ARNs and the AWS secret pair instead of role maps. Only the active ARN becomes `TF_VAR_forest_role_arn`; declare that input `ephemeral = true` and use it only in provider configuration. `aws_account_id`, if set, supplies the literal 12-digit root input, not a credential. |
-| `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider credential environment names to same-org secret references. These may accompany the AWS pair or supply both phases on their own. Supported names: `ALGOLIA_API_KEY`, `CLOUDFLARE_API_TOKEN`, `HUBSPOT_ACCESS_TOKEN`, `MAILGUN_API_KEY`, `VERCEL_API_TOKEN`. The selected value is a non-empty string without NUL. Use `#field` for a string in a JSON grant (for example `#api_key`). |
+| `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider environment names to values. A credential is a same-org secret reference; use `#field` for a string in a JSON grant (for example `#api_key`). The selected value is a non-empty string without NUL. A plain setting, such as `ALGOLIA_APP_ID`, is a literal string. The maps may accompany the AWS pair or supply both phases on their own; each phase needs at least one secret. |
 | `forest_plan_private_inputs_secret`, `forest_apply_private_inputs_secret` | Optional pair of different whole same-org secret references for destinations that opt in to split credentials or a GitHub source. Each contains a non-empty JSON object keyed by root variable name, with no duplicate members at any level. Set both keys. Declare the bound variables with literal `ephemeral = true` and `sensitive = true` in each root; an override of a bound variable also needs both flags. |
 | `forest_preview_private_inputs_secret` | Separate whole same-org grant for GitHub proposed plans when plan/apply private inputs are configured. Proposed code can read every value in this grant. Use only inputs separately approved for unmerged code. Without it, a proposed plan fails before resolving any phase grants. It is never resolved for main-branch plan or apply. |
-| `forest_preview_provider_env` | For GitHub proposed plans, a matching set of provider environment names with separate grants approved for unmerged code. Required when the normal plan references migrated vendor grants from the reserved namespace. AWS uses the destination's existing read-only plan grant. |
+| `forest_preview_provider_env` | For GitHub proposed plans, the same secret-bound provider environment names as the plan map, each with a separate grant approved for unmerged code. Its plain settings replace the plan map's settings. Required when the normal plan's provider map references a native-reader grant name. AWS uses the destination's existing read-only plan grant. |
+
+Forest has no list of supported providers: a destination names the environment
+its providers read. A name matches `^[A-Z_][A-Z0-9_]*$`, is at most 128
+characters and is not one Forest reserves:
+
+| Reserved | Names |
+|---|---|
+| Prefixes | `AWS_` (the phase AWS secret owns these), `TF_`, `TOFU_`, `FOREST_`, `GITHUB_`, `GIT_`, `LD_`, `DYLD_`, `XDG_`, `LC_`, `SSL_CERT_` |
+| Process | `PATH`, `HOME`, `SHELL`, `USER`, `LOGNAME`, `PWD`, `OLDPWD`, `IFS`, `ENV`, `BASH_ENV`, `_`, `TMPDIR`, `TMP`, `TEMP`, `LANG`, `LANGUAGE`, `TZ`, `TZDIR`, `CI`, `NO_COLOR`, `CHECKPOINT_DISABLE` |
+| Network | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NETRC`, `SSH_AUTH_SOCK`, `SSH_ASKPASS`, `HOSTALIASES`, `LOCALDOMAIN`, `RES_OPTIONS`, `GCONV_PATH` |
+| Go runtime | `GODEBUG`, `GOCOVERDIR`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOTRACEBACK` |
+
+A literal is refused under a name that reads like a credential: `*_TOKEN`,
+`*_KEY`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIALS`, or a word such as
+`CERTIFICATE`, `CERT`, `PEM`, `PFX`, `PRIVATE`, `AUTH`, `BEARER`, `JWT`,
+`SESSION`, `COOKIE`, `SIGNATURE`, `SAS`, `DSN` or `CONNECTION`. This is a guard
+on the name, not a guarantee: Forest cannot tell what a provider treats as
+secret. Literals stay in the destination's history and are not masked in logs,
+so give anything a provider authenticates with a secret reference.
+
+```json
+{"DATADOG_API_KEY": "secret://acme/datadog-plan", "DD_HOST": "https://api.datadoghq.eu"}
+```
 
 Every secret needs exactly one use policy selector, `destination:<destination>`
 without wildcards. The same reference cannot appear in both phases. Remove
@@ -93,13 +116,12 @@ Private inputs do not isolate jobs from each other. Use this feature only
 when all code sharing the executor is trusted with its credentials, including
 unmerged code on a shared proposed-plan worker.
 
-For a GitHub source, the existing reserved `forest-iac-<destination>-plan` and
-`forest-iac-<destination>-apply` grants are accepted only in the matching AWS
-phase for that exact destination. Neither ordinary metadata nor a provider
-environment map can use these AWS grants. GitHub source destinations can also use
-`forest-<destination>-inputs-<phase>` in the matching private-input binding
-and `forest-<provider>-<destination>-<phase>` for matching Cloudflare, Algolia,
-or Vercel environment bindings. Other reserved names remain unavailable.
+Phase keys resolve any secret whose only use policy is
+`destination:<destination>`, whatever its name, so grants issued for the native
+reader (`forest-iac-<destination>-plan`, `forest-<vendor>-<destination>-plan`,
+…) work in whichever phase binding the destination configures. The separation
+is the configuration: plan, apply and preview reference different secrets.
+Ordinary metadata still cannot resolve those native-reader names.
 
 Plan and drift use the plan grants. Deploy uses the apply grants and requires
 the saved plan for that release and destination; it does not fall back to

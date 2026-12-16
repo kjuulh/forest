@@ -18,8 +18,6 @@ mod terraform {
 
     use forest_infrastructure::ports::terraform::{private_input_names, require_ephemeral_inputs};
 
-    use crate::secrets::TerraformGrant;
-
     use super::{
         Arc, HashMap, Masks, Resolved, SecretReference, SecretStore, Zeroizing, resolve_error,
     };
@@ -41,14 +39,6 @@ mod terraform {
     const PREVIEW_INPUTS: &str = "forest_preview_private_inputs_secret";
     const PREVIEW_PROVIDERS: &str = "forest_preview_provider_env";
 
-    const PROVIDER_ENV: &[&str] = &[
-        "ALGOLIA_API_KEY",
-        "CLOUDFLARE_API_TOKEN",
-        "HUBSPOT_ACCESS_TOKEN",
-        "MAILGUN_API_KEY",
-        "VERCEL_API_TOKEN",
-    ];
-
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum TerraformPhase {
         Plan,
@@ -64,17 +54,24 @@ mod terraform {
         inputs: &'static str,
     }
 
-    type ProviderRefs = Vec<(&'static str, SecretReference)>;
+    type ProviderRefs = Vec<(String, SecretReference)>;
+
+    #[derive(Default)]
+    struct ProviderEnv {
+        refs: ProviderRefs,
+        settings: Vec<(String, String)>,
+    }
 
     struct PreviewRefs {
         inputs: Option<SecretReference>,
-        providers: Option<ProviderRefs>,
+        providers: Option<ProviderEnv>,
     }
 
     struct PhaseRefs<'a> {
         keys: &'a PhaseKeys,
         aws: Option<SecretReference>,
         providers: ProviderRefs,
+        settings: Vec<(String, String)>,
         role: Option<(&'static str, &'a str)>,
         inputs: Option<SecretReference>,
     }
@@ -165,22 +162,57 @@ mod terraform {
             .map_err(|_| format!("metadata key '{key}' must be a JSON object with string values"))
     }
 
-    fn provider_refs(organisation: &str, key: &str, value: &str) -> Result<ProviderRefs, String> {
-        string_map(key, value)?
-            .into_iter()
-            .map(|(env, value)| {
-                let env = PROVIDER_ENV
-                    .iter()
-                    .copied()
-                    .find(|name| *name == env)
-                    .ok_or_else(|| {
-                        format!(
-                            "metadata key '{key}' contains an unsupported provider environment name"
-                        )
-                    })?;
-                Ok((env, phase_ref(organisation, key, &value, true)?))
-            })
-            .collect()
+    fn provider_env_name(key: &str, name: &str) -> Result<(), String> {
+        use forest_domain::provider_env::{Refused, validate_name};
+        validate_name(name).map_err(|refused| match refused {
+            Refused::Invalid => format!("metadata key '{key}' has a name that {refused}"),
+            Refused::Reserved => format!("metadata key '{key}': '{name}' {refused}"),
+        })
+    }
+
+    fn credential_name(name: &str) -> bool {
+        const KEY_MATERIAL: &[&str] = &[
+            "AUTH",
+            "BEARER",
+            "CERT",
+            "CERTIFICATE",
+            "CONNECTION",
+            "COOKIE",
+            "DSN",
+            "JWT",
+            "P12",
+            "PEM",
+            "PFX",
+            "PKCS12",
+            "PRIVATE",
+            "SAS",
+            "SESSION",
+            "SIGNATURE",
+        ];
+        forest_models::sensitive_key::looks_sensitive(name)
+            || name.split('_').any(|word| KEY_MATERIAL.contains(&word))
+    }
+
+    fn provider_env(organisation: &str, key: &str, value: &str) -> Result<ProviderEnv, String> {
+        private_input_names(value).map_err(|_| {
+            format!("metadata key '{key}' must be a JSON object without duplicate names")
+        })?;
+        let mut env = ProviderEnv::default();
+        for (name, value) in string_map(key, value)? {
+            provider_env_name(key, &name)?;
+            if SecretReference::is_reference(&value) {
+                env.refs
+                    .push((name, phase_ref(organisation, key, &value, true)?));
+            } else if credential_name(&name) || !valid_env_value(&value) {
+                return Err(format!(
+                    "metadata key '{key}' maps '{name}' to a literal; a credential needs a \
+                     secret:// reference, and a plain setting a non-empty value"
+                ));
+            } else {
+                env.settings.push((name, value));
+            }
+        }
+        Ok(env)
     }
 
     fn parse_phase<'a>(
@@ -196,9 +228,12 @@ mod terraform {
             .get(keys.inputs)
             .map(|value| phase_ref(organisation, keys.inputs, value, false))
             .transpose()?;
-        let providers = metadata
+        let ProviderEnv {
+            refs: providers,
+            settings,
+        } = metadata
             .get(keys.providers)
-            .map(|value| provider_refs(organisation, keys.providers, value))
+            .map(|value| provider_env(organisation, keys.providers, value))
             .transpose()?
             .unwrap_or_default();
         let roles = metadata.get(keys.roles).map(String::as_str);
@@ -239,6 +274,7 @@ mod terraform {
             keys,
             aws,
             providers,
+            settings,
             role,
             inputs,
         })
@@ -306,7 +342,7 @@ mod terraform {
             .transpose()?;
         let providers = metadata
             .get(PREVIEW_PROVIDERS)
-            .map(|value| provider_refs(organisation, PREVIEW_PROVIDERS, value))
+            .map(|value| provider_env(organisation, PREVIEW_PROVIDERS, value))
             .transpose()?;
         if (inputs.is_some() || providers.is_some())
             && !metadata.contains_key(forest_domain::github_source::CONFIG)
@@ -318,6 +354,7 @@ mod terraform {
         }
         if let Some(providers) = &providers
             && !providers
+                .refs
                 .iter()
                 .map(|(k, _)| k)
                 .eq(plan.providers.iter().map(|(k, _)| k))
@@ -328,7 +365,7 @@ mod terraform {
         }
         let preview_refs = inputs
             .iter()
-            .chain(providers.iter().flatten().map(|(_, r)| r));
+            .chain(providers.iter().flat_map(|p| p.refs.iter().map(|(_, r)| r)));
         for reference in preview_refs {
             if plan
                 .refs()
@@ -366,7 +403,7 @@ mod terraform {
 
     pub(super) struct PhaseEnvironment {
         phase: TerraformPhase,
-        env: Vec<(&'static str, Zeroizing<String>)>,
+        env: Vec<(String, Zeroizing<String>)>,
         role: Option<(&'static str, String)>,
         inputs: Option<Arc<PrivateInputs>>,
     }
@@ -409,7 +446,7 @@ mod terraform {
 
     pub(crate) fn set_phase_env(command: &mut tokio::process::Command) {
         let _ = PHASE_ENV.try_with(|phase| {
-            command.envs(phase.env.iter().map(|(key, value)| (*key, value.as_str())));
+            command.envs(phase.env.iter().map(|(key, value)| (key, value.as_str())));
             if let Some((key, value)) = &phase.role {
                 command.env(key, value);
             }
@@ -536,7 +573,8 @@ mod terraform {
             );
             active.inputs = preview.inputs;
             if let Some(providers) = preview.providers {
-                active.providers = providers;
+                active.providers = providers.refs;
+                active.settings = providers.settings;
                 provider_key = PREVIEW_PROVIDERS;
             } else {
                 anyhow::ensure!(
@@ -552,11 +590,9 @@ mod terraform {
             active.keys.inputs
         };
         let mut resolved = Resolved::default();
-        let github = destination
-            .metadata
-            .contains_key(forest_domain::github_source::CONFIG);
-        let mut env =
-            Vec::with_capacity(active.providers.len() + 2 * usize::from(active.aws.is_some()));
+        let mut env = Vec::with_capacity(
+            active.providers.len() + active.settings.len() + 2 * usize::from(active.aws.is_some()),
+        );
         if let Some(reference) = active.aws {
             let secret = store
                 .resolve_for_terraform(
@@ -564,7 +600,6 @@ mod terraform {
                     &reference.name,
                     purpose,
                     &destination.name,
-                    github.then_some((phase, TerraformGrant::Aws)),
                 )
                 .await
                 .map_err(|error| resolve_error(active.keys.aws, &reference, error))?;
@@ -572,11 +607,11 @@ mod terraform {
                 .filter(|aws: &AwsCredentials<'_>| valid_env_value(&aws.access_key_id) && valid_env_value(&aws.secret_access_key))
                 .ok_or_else(|| anyhow::anyhow!("metadata key '{}' requires a JSON object with non-empty access_key_id and secret_access_key strings", active.keys.aws))?;
             env.push((
-                "AWS_ACCESS_KEY_ID",
+                "AWS_ACCESS_KEY_ID".to_owned(),
                 Zeroizing::new(aws.access_key_id.into_owned()),
             ));
             env.push((
-                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SECRET_ACCESS_KEY".to_owned(),
                 Zeroizing::new(aws.secret_access_key.into_owned()),
             ));
             resolved
@@ -590,7 +625,6 @@ mod terraform {
                     &reference.name,
                     purpose,
                     &destination.name,
-                    github.then_some((phase, TerraformGrant::Provider(key))),
                 )
                 .await
                 .map_err(|error| resolve_error(provider_key, &reference, error))?;
@@ -620,7 +654,6 @@ mod terraform {
                     &reference.name,
                     purpose,
                     &destination.name,
-                    github.then_some((phase, TerraformGrant::PrivateInputs)),
                 )
                 .await
                 .map_err(|error| resolve_error(inputs_key, &reference, error))?;
@@ -649,6 +682,12 @@ mod terraform {
             None
         };
         resolved.masks = Masks::new(env.iter().map(|(_, value)| value.clone()));
+        env.extend(
+            active
+                .settings
+                .into_iter()
+                .map(|(key, value)| (key, Zeroizing::new(value))),
+        );
         resolved.phase = Some(PhaseEnvironment {
             phase,
             env,
@@ -705,6 +744,36 @@ mod terraform {
                 (
                     PLAN.providers,
                     r#"{"HUBSPOT_ACCESS_TOKEN":"secret://example/apply"}"#,
+                ),
+                (
+                    PLAN.providers,
+                    r#"{"AWS_ACCESS_KEY_ID":"secret://example/danger"}"#,
+                ),
+                (PLAN.providers, r#"{"TF_CLI_ARGS_PLAN":"-destroy"}"#),
+                (
+                    PLAN.providers,
+                    r#"{"NETRC":"/proc/1/root/home/other/.netrc"}"#,
+                ),
+                (
+                    PLAN.providers,
+                    r#"{"accidentally-pasted-private-value":"secret://example/token"}"#,
+                ),
+                (
+                    PLAN.providers,
+                    r#"{"ACME_API_TOKEN":"accidentally-pasted-private-value"}"#,
+                ),
+                (
+                    PLAN.providers,
+                    r#"{"ARM_CLIENT_CERTIFICATE":"accidentally-pasted-private-value"}"#,
+                ),
+                (
+                    PLAN.providers,
+                    r#"{"ACME_API_TOKEN":"secret://example/accidentally-pasted-private-value!"}"#,
+                ),
+                (PLAN.providers, r#"{"ACME_REGION":" "}"#),
+                (
+                    PLAN.providers,
+                    r#"{"ACME_API_TOKEN":"secret://example/read","ACME_API_TOKEN":"x"}"#,
                 ),
                 ("aws_credentials", "server"),
                 ("aws_access_key_id", "bogus-key"),
@@ -828,6 +897,81 @@ mod terraform {
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
             assert!(validate_phase_metadata("example", KIND, &metadata, &[]).is_ok());
+        }
+
+        fn phase_metadata(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+            [(
+                "forest_release_project_id",
+                "23a6f987-0851-4d1f-be43-d2343a28754c",
+            )]
+            .iter()
+            .chain(pairs)
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+        }
+
+        #[test]
+        fn a_destination_names_its_own_provider_environment() {
+            let metadata = phase_metadata(&[
+                (
+                    PLAN.providers,
+                    r#"{"ACME_API_TOKEN":"secret://example/read#token","ACME_REGION":"eu"}"#,
+                ),
+                (
+                    APPLY.providers,
+                    r#"{"ACME_API_TOKEN":"secret://example/write","ACME_REGION":"eu"}"#,
+                ),
+            ]);
+            let ([plan, apply], _) = parse("example", KIND, &metadata).map_err(drop).unwrap();
+            assert_eq!(plan.providers[0].1.key.as_deref(), Some("token"));
+            for phase in [plan, apply] {
+                assert_eq!(phase.providers.len(), 1);
+                assert_eq!(phase.providers[0].0, "ACME_API_TOKEN");
+                assert_eq!(phase.settings, [("ACME_REGION".into(), "eu".into())]);
+            }
+        }
+
+        #[test]
+        fn plain_settings_alone_are_not_phase_credentials() {
+            let metadata = phase_metadata(&[
+                (PLAN.providers, r#"{"ACME_REGION":"eu"}"#),
+                (APPLY.providers, r#"{"ACME_REGION":"eu"}"#),
+            ]);
+            assert!(validate_phase_metadata("example", KIND, &metadata, &[]).is_err());
+        }
+
+        #[test]
+        fn a_preview_map_binds_the_same_secret_names_and_may_differ_in_settings() {
+            let base = [
+                (
+                    PLAN.providers,
+                    r#"{"ACME_API_TOKEN":"secret://example/read","ACME_REGION":"eu"}"#,
+                ),
+                (
+                    APPLY.providers,
+                    r#"{"ACME_API_TOKEN":"secret://example/write"}"#,
+                ),
+                (forest_domain::github_source::CONFIG, "{}"),
+            ];
+            let with = |preview: &str| {
+                let mut pairs = base.to_vec();
+                pairs.push((PREVIEW_PROVIDERS, preview));
+                parse("example", KIND, &phase_metadata(&pairs)).map(|(_, preview)| preview)
+            };
+            let preview = with(r#"{"ACME_API_TOKEN":"secret://example/preview"}"#)
+                .map_err(drop)
+                .unwrap()
+                .providers
+                .unwrap();
+            assert!(preview.settings.is_empty());
+            for invalid in [
+                r#"{"ACME_REGION":"eu"}"#,
+                r#"{"OTHER_API_TOKEN":"secret://example/preview"}"#,
+                r#"{"ACME_API_TOKEN":"secret://example/read"}"#,
+                r#"{"ACME_API_TOKEN":"secret://example/preview","LD_PRELOAD":"x"}"#,
+            ] {
+                assert!(with(invalid).is_err(), "{invalid}");
+            }
         }
     }
 }

@@ -6204,7 +6204,7 @@ resource "terraform_data" "proof" {
     async fn terraform_phase_credentials_never_resolve_or_forward_the_other_phase(db: PgPool) {
         use crate::{
             secret_refs::{TerraformPhase, require_phase, resolve_for_phase},
-            secrets::{KeyConfig, SecretSettings, SecretStore, TerraformGrant},
+            secrets::{KeyConfig, SecretSettings, SecretStore},
         };
 
         const PLAN_ROLES: &str = r#"{"111111111111":"arn:aws:iam::111111111111:role/Plan"}"#;
@@ -6235,7 +6235,7 @@ resource "terraform_data" "proof" {
             ),
             (
                 "forest_plan_provider_env",
-                r#"{"HUBSPOT_ACCESS_TOKEN":"secret://understory/plan-token"}"#,
+                r#"{"ACME_API_TOKEN":"secret://understory/plan-token","ACME_REGION":"eu"}"#,
             ),
             ("forest_plan_role_arns", PLAN_ROLES),
             ("forest_apply_role_arns", APPLY_ROLES),
@@ -6262,20 +6262,6 @@ resource "terraform_data" "proof" {
         )
         .await
         .unwrap();
-        for wrong in [None, Some((TerraformPhase::Apply, TerraformGrant::Aws))] {
-            assert!(matches!(
-                store
-                    .resolve_for_terraform(
-                        "understory",
-                        "forest-iac-aws-plan",
-                        "wrong phase",
-                        "aws",
-                        wrong
-                    )
-                    .await,
-                Err(crate::secrets::SecretError::Denied { .. })
-            ));
-        }
         assert!(matches!(
             store
                 .resolve(
@@ -6290,7 +6276,15 @@ resource "terraform_data" "proof" {
                 .await,
             Err(crate::secrets::SecretError::Denied { .. })
         ));
-        set("plan-token", "fake-hubspot-token", vec![policy.clone()])
+        for other in ["other", "aws*"] {
+            assert!(matches!(
+                store
+                    .resolve_for_terraform("understory", "forest-iac-aws-plan", "split:other", other)
+                    .await,
+                Err(crate::secrets::SecretError::Denied { .. })
+            ));
+        }
+        set("plan-token", "fake-acme-token", vec![policy.clone()])
             .await
             .unwrap();
 
@@ -6303,7 +6297,7 @@ resource "terraform_data" "proof" {
                 "fake-plan-id",
                 "fake-plan-key",
                 PLAN_ROLES,
-                Some("fake-hubspot-token"),
+                Some("fake-acme-token"),
             ),
             (
                 TerraformPhase::Apply,
@@ -6350,18 +6344,6 @@ resource "terraform_data" "proof" {
                 set("forest-iac-aws-apply", value, vec![policy.clone()])
                     .await
                     .unwrap();
-                assert!(matches!(
-                    store
-                        .resolve_for_terraform(
-                            "understory",
-                            "forest-iac-aws-apply",
-                            "wrong phase",
-                            "aws",
-                            Some((TerraformPhase::Plan, TerraformGrant::Aws))
-                        )
-                        .await,
-                    Err(crate::secrets::SecretError::Denied { .. })
-                ));
                 // Reconciliation or plan refs are no longer usable; deploy must not read them.
                 store
                     .delete("understory", "forest-iac-aws-plan", "test")
@@ -6402,7 +6384,17 @@ resource "terraform_data" "proof" {
                         .collect();
                     assert!(vars.get("AWS_ACCESS_KEY_ID") == Some(&id));
                     assert!(vars.get("AWS_SECRET_ACCESS_KEY") == Some(&key));
-                    assert!(vars.get("HUBSPOT_ACCESS_TOKEN").copied() == token);
+                    assert!(vars.get("ACME_API_TOKEN").copied() == token);
+                    assert_eq!(vars.get("ACME_REGION").copied(), token.map(|_| "eu"));
+                    assert!(
+                        vars.keys()
+                            .filter(|name| !matches!(**name, "ACME_API_TOKEN" | "ACME_REGION"))
+                            .all(|name| forest_domain::provider_env::reserved(
+                                &name.to_ascii_uppercase()
+                            )),
+                        "provider environment could replace a runner variable: {:?}",
+                        vars.keys().collect::<Vec<_>>()
+                    );
                     assert_eq!(vars.get("TF_VAR_forest_role_arns"), Some(&roles));
                     assert_eq!(vars.get("AWS_EC2_METADATA_DISABLED"), Some(&"true"));
                     assert_eq!(vars.get("AWS_SHARED_CREDENTIALS_FILE"), Some(&"/dev/null"));
@@ -6440,7 +6432,7 @@ resource "terraform_data" "proof" {
     ) -> anyhow::Result<()> {
         use crate::{
             secret_refs::{TerraformPhase, resolve_for_phase},
-            secrets::{KeyConfig, SecretSettings, SecretStore, TerraformGrant},
+            secrets::{KeyConfig, SecretSettings, SecretStore},
         };
 
         let _exe = TERRAFORM_EXE_LOCK.lock().await;
@@ -6543,18 +6535,6 @@ resource "terraform_data" "fixture" {
         ] {
             set(grant, json, "destination:core-dev").await?;
         }
-        assert!(matches!(
-            store
-                .resolve_for_terraform(
-                    "understory",
-                    "forest-core-dev-inputs-plan",
-                    "wrong-phase",
-                    "core-dev",
-                    Some((TerraformPhase::Apply, TerraformGrant::PrivateInputs)),
-                )
-                .await,
-            Err(crate::secrets::SecretError::Denied { .. })
-        ));
         let plan = resolve_for_phase(
             &store,
             &mut destination,
