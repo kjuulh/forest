@@ -1,66 +1,98 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use forage_core::integrations::github_pr::{CommitSha, PrTarget};
-use forage_grpc::{AnnotateReleaseRequest, ArtifactContext, Ref, Source, UploadArtifactRequest};
-use sha2::{Digest, Sha256};
-
-use crate::providers::github_annotations::GitHubAnnotationError;
-use crate::providers::github_annotations::pr_inputs::native::{
-    Account, CommitDetails, NativeRevision, PrDetails,
+use forage_core::integrations::github_pr::CommitSha;
+use forage_grpc::{
+    AnnotateReleaseRequest, Artifact, ArtifactContext, Ref, Source, UploadArtifactRequest,
 };
 
-use super::route::{DESTINATION, PREVIEW, PUSH, Route};
+use crate::providers::github_annotations::GitHubAnnotationError;
+use crate::providers::github_annotations::pr_inputs::native::{Account, CommitDetails, PrDetails};
 
-const PR_MARKER: &str = "forest_pr_preview";
-const PR_HEAD: &str = "forest_pr_head";
-const PR_BASE: &str = "forest_pr_base";
-const PR_CANDIDATE: &str = "forest_pr_candidate";
-const PR_BRANCH: &str = "forest_pr_target_branch";
-const PR_INSTALLATION: &str = "forest_pr_installation_id";
-const PR_REPOSITORY: &str = "forest_pr_repository_id";
-const PR_NUMBER: &str = "forest_pr_number";
+use super::route::{PR_NUMBER, PREVIEW, PUSH, Route};
 
-type Package = (Vec<UploadArtifactRequest>, BTreeMap<String, String>);
-
-pub(super) fn encode_package(
+/// The ordinary project annotation lookup already scopes the result to the project.
+pub(super) fn previous_annotation<'a>(
+    annotations: &'a [Artifact],
     route: &Route<'_>,
+    sha: CommitSha,
+    pull_number: Option<u64>,
+) -> Option<&'a Artifact> {
+    let source = if pull_number.is_some() { PREVIEW } else { PUSH };
+    annotations.iter().find(|annotation| {
+        annotation
+            .source
+            .as_ref()
+            .and_then(|s| s.source_type.as_deref())
+            == Some(source)
+            && matching_ref(route, annotation).is_some_and(|r| r.commit_sha == sha.as_str())
+            && match pull_number {
+                Some(number) => annotation_pr_number(annotation) == Some(number),
+                None => true,
+            }
+    })
+}
+
+pub(super) fn annotation_pr_number(annotation: &Artifact) -> Option<u64> {
+    annotation
+        .metadata
+        .get(PR_NUMBER)?
+        .parse::<std::num::NonZeroU64>()
+        .ok()
+        .map(|n| n.get())
+}
+
+pub(super) fn matching_ref<'a>(route: &Route<'_>, annotation: &'a Artifact) -> Option<&'a Ref> {
+    let repo_url = route.repository_url();
+    let reference = annotation.r#ref.as_ref()?;
+    (reference.branch.as_deref() == Some(route.branch())
+        && reference
+            .repo_url
+            .as_ref()
+            .is_some_and(|url| url.eq_ignore_ascii_case(&repo_url))
+        && annotation.project.as_ref().is_some_and(|project| {
+            project.organisation == route.organisation && project.project == route.project_name()
+        }))
+    .then_some(reference)
+}
+
+pub(super) fn encode_source(
     files: Vec<(String, Vec<u8>)>,
-) -> anyhow::Result<Package> {
-    use forest_manifest::native_asset;
+) -> Result<Vec<(String, String)>, GitHubAnnotationError> {
+    files
+        .into_iter()
+        .map(|(name, bytes)| {
+            let wire = forest_manifest::native_asset::encode_source(&name, bytes)
+                .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
+            Ok((name, wire))
+        })
+        .collect()
+}
+
+pub(super) fn package_for(
+    route: &Route<'_>,
+    files: impl IntoIterator<Item = (String, String)>,
+) -> Vec<UploadArtifactRequest> {
     let selector = format!("^{}$", route.destination);
     let root = format!("{}/{selector}/forest/terraform@1", route.environment);
-    let config = serde_json::to_vec(&serde_json::json!({
+    let config = serde_json::json!({
         "env": route.environment,
         "destination": selector,
         "destination_type": "forest/terraform@1",
         "config": null,
-    }))?;
-    let mut pins = BTreeMap::new();
-    let wire = files
+    })
+    .to_string();
+    files
         .into_iter()
         .chain([("forest/config.json".into(), config)])
-        .map(|(name, bytes)| {
-            let digest = format!("{:x}", Sha256::digest(&bytes));
-            let file_name = format!("{root}/{name}");
-            if name.ends_with(".zip") && native_asset::deployment_zip(&file_name).is_none() {
-                return Err(GitHubAnnotationError::InvalidResponse);
-            }
-            let file_content = native_asset::encode_source(&name, bytes)
-                .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
-            pins.insert(name, digest);
-            // UploadArtifact stores the coordinates separately; it never derives
-            // them from the filename prefix.
-            Ok(UploadArtifactRequest {
-                env: route.environment.into(),
-                destination: selector.clone(),
-                file_name,
-                file_content,
-                category: "deployment".into(),
-                ..Default::default()
-            })
+        .map(|(name, file_content)| UploadArtifactRequest {
+            env: route.environment.into(),
+            destination: selector.clone(),
+            file_name: format!("{root}/{name}"),
+            file_content,
+            category: "deployment".into(),
+            ..Default::default()
         })
-        .collect::<Result<_, GitHubAnnotationError>>()?;
-    Ok((wire, pins))
+        .collect()
 }
 
 /// Display metadata from GitHub's API and the signed webhook. Never authority.
@@ -77,48 +109,28 @@ pub(super) struct Details {
 pub(super) fn annotation(
     route: &Route<'_>,
     artifact_id: String,
-    pins: BTreeMap<String, String>,
     sha: CommitSha,
-    preview: Option<&(PrTarget, NativeRevision)>,
+    pull_number: Option<u64>,
     details: &Details,
 ) -> AnnotateReleaseRequest {
     let repo_url = route.repository_url();
     let commit_message = message(&details.commit.message);
     let pull_request = details.pull_request.as_ref();
     let pr_title = pull_request.and_then(|pr| line(pr.title.as_deref()?, TITLE_CHARS));
-    let mut metadata = display_metadata(&repo_url, sha, preview.is_some(), details);
-    metadata.extend([
-        (DESTINATION.into(), route.destination.into()),
-        (
-            forest_manifest::native_asset::SOURCE_CODEC_KEY.into(),
-            forest_manifest::native_asset::SOURCE_CODEC_V1.into(),
-        ),
-        (
-            "forest_github_source_sha256".into(),
-            route.source_sha256.clone(),
-        ),
-        (
-            "forest_native_files".into(),
-            serde_json::to_string(&pins).expect("string map"),
-        ),
-        (
-            "forest_native_repository_id".into(),
-            route.repository.repository_id().to_string(),
-        ),
-        (
-            "forest_native_installation_id".into(),
-            route.repository.installation_id().to_string(),
-        ),
-    ]);
-    let (source, context, version) = if let Some((target, revision)) = preview {
-        metadata.extend(pr_metadata(route, target, *revision));
-        let url = format!("{repo_url}/pull/{}", target.number());
+    let mut metadata = display_metadata(&repo_url, sha, pull_number.is_some(), details);
+    metadata.insert(
+        forest_manifest::native_asset::SOURCE_CODEC_KEY.into(),
+        forest_manifest::native_asset::SOURCE_CODEC_V1.into(),
+    );
+    let (source, context, version) = if let Some(number) = pull_number {
+        metadata.insert(PR_NUMBER.into(), number.to_string());
+        let url = format!("{repo_url}/pull/{number}");
         (
             PREVIEW,
             ArtifactContext {
                 title: match pr_title {
-                    Some(title) => format!("{title} (#{})", target.number()),
-                    None => format!("PR #{}", target.number()),
+                    Some(title) => format!("{title} (#{number})"),
+                    None => format!("PR #{number}"),
                 },
                 web: Some(url.clone()),
                 pr: Some(url),
@@ -291,21 +303,4 @@ fn display_metadata(
         .filter_map(|(key, value)| Some((key.to_owned(), value?))),
     );
     metadata
-}
-
-fn pr_metadata(route: &Route<'_>, target: &PrTarget, r: NativeRevision) -> [(String, String); 8] {
-    [
-        (PR_MARKER, "native".into()),
-        (PR_BRANCH, route.branch().into()),
-        (PR_BASE, r.base.as_str().into()),
-        (PR_HEAD, r.head.as_str().into()),
-        (PR_CANDIDATE, r.candidate.as_str().into()),
-        (PR_NUMBER, target.number().to_string()),
-        (
-            PR_INSTALLATION,
-            route.repository.installation_id().to_string(),
-        ),
-        (PR_REPOSITORY, route.repository.repository_id().to_string()),
-    ]
-    .map(|(k, v)| (k.into(), v))
 }

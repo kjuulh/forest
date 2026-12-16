@@ -38,7 +38,7 @@ commands: sdk.#ForestProjectCommands & {
 
 Check `forest release prepare --help` for `--native` and `--environment`. Local inspection only. A standalone `forest.cue` declares one project and one pinned `forest/deployment` dependency. Each environment has its own exact destination (`^name$`, lowercase slug) of type `forest/terraform@1`. Its only config is `terraform: {root: ".", include: [...], exclude: [...]}`; both lists default to empty. No component or registry import is needed.
 
-For a shared file, select one environment explicitly, for example `-e data` for `^data-prod$`. Forest checks all routes, rejects duplicate destinations and stages only the selected deployment with its own file rules. It never infers an environment from a ref or the order in CUE. This is not permission to release the selected commit.
+After v0.3.25, `release prepare --native` stages all declared environments by default. A multi-environment `manifest.json` lists them in `deployments`. Use `-e data` to inspect just `data`, for example with `^data-prod$`. Older clients require `-e` when more than one environment is declared. Keep the same `forest.cue` on every branch: the hosted release uses the branch matched by the trigger, not the order of the environments in CUE.
 
 For an independent project below this root, set `exclude: ["other/dev"]`. Each entry names a tracked directory containing Terraform configuration, relative to `.` without a trailing slash. The entire subtree, including locks, templates and modules, is omitted; `other/dev-two` is unaffected. Missing, duplicate, overlapping or unsafe directories and includes below excluded paths fail. A child backend is still an error unless excluded. The manifest records `exclude`. Exclude only independent roots: Forest does not evaluate module references. Run backend-free init and validation on the staged tree to catch missing dependencies.
 
@@ -48,7 +48,7 @@ After v0.3.24 (`--native-zip` in `forest release annotate --help`), `include` ca
 
 No globs, symlinks, submodules, imports in overrides or `forest/config.json` collisions. Hidden paths other than locks, recovery tooling, state, plans and tfvars are not inputs. Unexpected Terraform configuration under hidden paths, `secure/` or `restore/` fails preparation rather than being silently dropped. `.terraform/` caches and the specific root recovery files listed under `--adoption` are exceptions. `manifest.json` lists source files with historical imports under `import_files`, never their IDs. File selection does not inspect arbitrary source for embedded secrets.
 
-Use a single empty `backend "http" {}`. A migration override may replace an existing `cloud` or `remote` block in HCL with a literal organisation and workspace selector (`name`, `prefix` for remote, or literal `tags` for cloud). Remove connection settings and use an empty HTTP backend rather than carrying them into the bundle. Local backends, configured HTTP backends, duplicate JSON members and `.tofu` files shadowing `.tf` configuration fail. The CLI does not initialize the backend. See [checking an existing root](../guides/lock-terraform-providers.md#check-an-existing-root-locally).
+After v0.3.25 the runner writes the HTTP backend in its working copy. A committed `forest_override.tf` is no longer needed. Keep any unrelated provider constraints. A proposed plan uses a disposable state copy instead. Local inspection accepts no backend, an empty HTTP backend or a legacy `cloud` or `remote` block with a literal organisation and workspace selector. Local backends, configured HTTP backends, duplicate JSON members and `.tofu` files shadowing `.tf` configuration fail. The CLI does not initialize the backend. See [checking an existing root](../guides/lock-terraform-providers.md#check-an-existing-root-locally).
 
 ### `forest.lock`
 
@@ -165,16 +165,14 @@ An engine version binding by itself does **not** scope a destination.
 ### Proposed Terraform plans
 
 After v0.3.25, on servers that admit the `forest_github_source` destination
-setting, GitHub pull requests use their destination's plan-only pipeline.
+setting, GitHub pull requests run as proposed releases.
 The root needs a committed `.terraform.lock.hcl` and an existing state version
 in Forest. The state copy limit is 16 MiB and the plan JSON limit is 64 MiB per
 root; larger inputs fail the preview rather than truncating it.
 
 Use this only for private repositories whose same-repository authors you trust
-with plan execution. Forks are not eligible. The proposed root must keep the
-provider lock from its protected base commit. A changed lock produces a
-refused proposal, not permission to install different plugins. Review provider
-updates separately before merging them. Use only trusted providers and modules;
+with plan execution. Forks are not eligible. Review changes to the provider
+lock before merging them. Use only trusted providers and modules;
 module calls must be local HCL or supplied by the approved module mirror.
 The embedded worker is not a sandbox: a process runs with the worker's OS
 identity and network access. The phase split controls the credentials Forest
@@ -211,7 +209,7 @@ After v0.3.25, on a Forest and Forage deployment with signed-source support, a
 | `project` | Forest project name in the connected organisation |
 | `repository` | GitHub `owner/name` |
 | `repository_id` | Positive GitHub repository ID |
-| `installation_id` | Positive ID of the enabled GitHub App installation connected to this organisation |
+| `installation_id` | Optional. If provided, must match the enabled GitHub App installation connected to this organisation |
 | `branch` | Exact protected branch name, without `refs/heads/` |
 | `exclude` | Optional repository-relative path or directory prefix to omit |
 
@@ -219,16 +217,24 @@ Set `forest_release_project_id` to the UUID of `project`. Removing the source
 key disables production for that destination. The connected app delivers `push`
 and `pull_request` events and has read access to Contents and Pull requests.
 
-| Annotation source | Exact pipeline | Stages |
-|---|---|---|
-| `github_pr_preview` | `<destination>-preview` | `plan-<destination>`, `auto_approve: true`, no deploy |
-| `github_native_push` | `<destination>` | `plan-<destination>`, `auto_approve: false`; then `deploy-<destination>` depending on the plan |
+Forage uploads the root and calls the same annotation RPC as `forest release
+annotate`. The connected service account supplies `github_pull_request` for a
+PR test merge or `github_push` for a branch push, with the repository URL,
+target branch, commit and, for a PR, its number. Match those source types with
+`use_pipeline: true` triggers for the appropriate environment. Branch, title,
+author and message patterns and branch restrictions work as for CI.
 
-Both stages target the destination's environment. Each source needs an enabled
-pipeline trigger matching only that source and protected branch, with exactly
-that environment, no destination override and no force. Forest checks admission
-and routes the annotation; the GitHub producer does not choose a pipeline.
-The legacy enrolled preview does not require this metadata.
+The pipeline and stage names are arbitrary. A proposed release prefers a
+pipeline that plans the target environment without deploying it. It can also
+use the normal pipeline: deploy and destroy stages are skipped. A proposed
+plan never waits for approval and cannot be promoted. For a merge, make
+deploy depend on plan. A `github_push` plan waits for manual approval even
+when the pipeline normally auto-approves. Only service-account releases may
+run on a GitHub App destination.
+
+Redelivery resumes the same project, repository, branch, revision, event
+and pull request. If GitHub times out while the tree is being packaged,
+check the project's releases before requesting redelivery.
 
 The package reads the complete tracked deployment tree from the verified commit,
 including ordinary support files and binary assets. Existing `includes` settings
@@ -239,10 +245,9 @@ eligible source paths fail the package. The producer does not run repository
 scripts or evaluate `forest.cue`. The hard limits are 512 files, 4 MiB of raw
 source in total, 256 KiB per non-ZIP file and 64 KiB per ZIP, to bound GitHub
 reads and artifact transport. Upgrade Forest before enabling a producer that
-sends binary assets. ZIP paths retain the
-existing lower-case environment and destination naming constraint. Forage
-stops retrying a delivery after ten minutes; a push that is no longer the
-protected tip is not backfilled.
+sends binary assets. ZIP paths retain the existing lower-case environment and
+destination naming constraint. A push that is no longer the protected tip is
+not backfilled.
 
 #### What a GitHub-produced release records
 

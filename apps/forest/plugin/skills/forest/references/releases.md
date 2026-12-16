@@ -4,7 +4,7 @@ Default to the pipeline-first flow in [pipelines-and-policies.md](pipelines-and-
 
 ## Inspect an existing OpenTofu root locally (after v0.3.22)
 
-After v0.3.22, check `forest release prepare --help` for `--native` and `--environment`. Older clients emit only config for a no-component project; do not use them to prepare this source. For a reviewed commit with standalone `forest.cue`, one distinct exact `forest/terraform@1` destination per environment, `project.env.<env>.config.terraform.root: "."`, an empty HTTP backend and a committed provider lock, choose the exact environment name. Omit `-e` only for a single environment. This does not verify branch authority.
+Check `forest release prepare --help` for `--native` and `--environment`. Use one standalone `forest.cue` with a distinct exact `forest/terraform@1` destination per environment, `project.env.<env>.config.terraform.root: "."` and a committed provider lock. After v0.3.25 omitting `-e` stages all environments (see `deployments` in the multi-root manifest). Older clients require `-e` and an empty HTTP backend. The new runner writes its own HTTP override. Hosted triggers select by branch; local inspection does not establish authority.
 
 ```sh
 forest release prepare --native "$(git rev-parse HEAD)" -e dev
@@ -149,7 +149,7 @@ A green release says the destination provider reported success. That is good evi
 ## Terraform destinations
 
 Only enable GitHub sources for trusted same-repository authors. This is not a
-sandbox. A PR must keep its protected base's provider lock, and modules must
+sandbox. Review changes to the provider lock. Modules must
 be local HCL or come from the approved mirror. Inspect the proposed resource
 totals in **View plan**; the merge gets a separate plan.
 

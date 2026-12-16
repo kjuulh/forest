@@ -9,7 +9,7 @@ Forage publishes a release on its pull request for every project of an organisat
 | Release | Published on | Shows |
 |---|---|---|
 | Any release with a recorded commit and `--repo-url` on GitHub, including `forest release annotate` from CI | The one pull request GitHub merged as exactly that commit | One row per pipeline stage (or per destination when there is no pipeline) with its state, and a link to the release |
-| Protected-branch release of a destination with `forest_github_source` | The same pull request | Plan → Approval → Deploy with plan counts and the pipeline image |
+| Protected-branch release of a destination with `forest_github_source` | The same pull request | The actual pipeline stages and approval state, with counts and a plan image for the saved plan |
 | Proposed release of such a destination | The pull request Forest admitted it for, while that head is open and it is the newest proposal | Plan counts and the pipeline image |
 
 The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment shows counts and stage states by default, never diagnostics. A commit GitHub attributes to several pull requests and a direct push stay unlinked. Each project has its own check and comment on the pull request. The check stays open while any stage is running or waiting, then completes with the release's final outcome; a later re-release of the same artifact does not reopen it.

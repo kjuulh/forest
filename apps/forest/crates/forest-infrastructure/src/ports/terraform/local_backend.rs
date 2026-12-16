@@ -1,8 +1,32 @@
-use std::{ops::Range, path::Path};
+use std::{io::ErrorKind, ops::Range, path::Path};
 
 use anyhow::{Context, ensure};
 use hcl::edit::{Span, parser::parse_body};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+
+/// Bind a staged root to Forest state. The runner supplies connection settings
+/// through TF_HTTP_*; no source backend settings reach initialization.
+pub async fn use_forest_backend(root: &Path) -> anyhow::Result<()> {
+    use_disposable_backend(root).await?;
+    // Use the same name when staging the plan and the apply without taking
+    // over a tracked override or letting a .tofu counterpart shadow it.
+    let mut index = 0;
+    loop {
+        let path = root.join(format!("forest_backend_{index}_override.tf"));
+        index += 1;
+        if tokio::fs::try_exists(path.with_extension("tofu")).await? {
+            continue;
+        }
+        let mut file = match tokio::fs::File::create_new(path).await {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            result => result.context("create Forest backend override")?,
+        };
+        file.write_all(b"terraform {\n  backend \"http\" {}\n}\n")
+            .await?;
+        return file.flush().await.context("flush Forest backend override");
+    }
+}
 
 /// Use OpenTofu's implicit local backend in the staged root, including when
 /// the source overrides a legacy remote backend. Keep the rest of the root
@@ -103,6 +127,52 @@ mod tests {
         let overlay = tokio::fs::read_to_string(overlay).await.unwrap();
         assert!(!main.contains("backend") && !overlay.contains("backend"));
         assert!(main.contains("required_providers") && overlay.contains("= 1.13.11"));
+    }
+
+    #[tokio::test]
+    async fn forest_binds_roots_with_or_without_a_tracked_override_to_http() -> anyhow::Result<()> {
+        for (cloud, tracked_override) in [(false, false), (true, false), (true, true)] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let config = root.join("main.tf.json");
+            let expected = serde_json::json!({"terraform":{"required_version":">= 1.0"}});
+            let mut source = expected.clone();
+            if cloud {
+                source["terraform"]["cloud"] = serde_json::json!({"organization":"legacy"});
+            }
+            tokio::fs::write(&config, serde_json::to_vec(&source)?).await?;
+            let tracked = root.join("forest_backend_0_override.tofu");
+            if tracked_override {
+                tokio::fs::write(
+                    &tracked,
+                    "terraform {\n  backend \"http\" {}\n  required_providers {}\n}\n",
+                )
+                .await?;
+            }
+
+            use_forest_backend(root).await?;
+
+            let actual: Value = serde_json::from_slice(&tokio::fs::read(config).await?)?;
+            assert_eq!(actual, expected);
+            if tracked_override {
+                let text = tokio::fs::read_to_string(tracked).await?;
+                assert!(text.contains("required_providers {}"));
+                assert!(backend_spans(&text)?.is_empty());
+            }
+            let mut http = 0;
+            let mut entries = tokio::fs::read_dir(root).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let name = entry.file_name();
+                let name = name.to_str().unwrap();
+                if name.starts_with("forest_backend_") && name.ends_with("_override.tf") {
+                    let text = tokio::fs::read_to_string(entry.path()).await?;
+                    assert_eq!(text, "terraform {\n  backend \"http\" {}\n}\n");
+                    http += 1;
+                }
+            }
+            assert_eq!(http, 1);
+        }
+        Ok(())
     }
 
     #[test]

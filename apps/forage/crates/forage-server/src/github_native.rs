@@ -1,4 +1,4 @@
-//! Produces signed GitHub sources for opted-in Terraform destinations.
+//! Packages opted-in GitHub sources for ordinary Forest release annotation.
 
 mod intake;
 mod release;
@@ -8,22 +8,18 @@ mod route;
 mod tests;
 mod wire;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use forage_core::integrations::github_pr::{CommitSha, PrTarget};
 use forage_core::integrations::{IntegrationConfig, IntegrationError, IntegrationStore};
-use mire::{
-    CommandError, EventHandler, EventStore, EventStoreError, HandledEvent, ProjectionRunner,
-};
-use notmad::{Component, ComponentInfo, MadError};
-use tokio_util::sync::CancellationToken;
+use forage_grpc::Destination;
 
 use crate::forest_client::GrpcForestClient;
 use crate::providers::GitHubApp;
 use crate::providers::github_annotations::GitHubAnnotationError;
 use crate::providers::github_annotations::pr_inputs::native::PrRevision;
-use intake::{Event, Intent, Observation, Receipt};
+use intake::{Intent, Observation};
 use route::Route;
 
 pub(crate) enum IngestError {
@@ -31,58 +27,59 @@ pub(crate) enum IngestError {
     Unavailable,
 }
 
-const SUBSCRIPTION: &str = "forage-github-native-intake-v1";
-const DELIVERY_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
+type ProjectRoutes<'a> = BTreeMap<String, Vec<Route<'a>>>;
+
+fn project_routes<'a>(
+    destinations: &'a [Destination],
+    organisation: &str,
+    observed: &Observation,
+) -> ProjectRoutes<'a> {
+    let mut projects = BTreeMap::<_, Vec<_>>::new();
+    for route in destinations
+        .iter()
+        .filter_map(|d| Route::from_destination(d, organisation, observed))
+    {
+        let routes = projects.entry(route.project_name().to_owned()).or_default();
+        routes.push(route);
+    }
+    projects
+}
 
 pub(crate) struct Producer {
     pub(crate) github: Arc<GitHubApp>,
     pub(crate) integrations: Arc<dyn IntegrationStore>,
     pub(crate) forest: Arc<GrpcForestClient>,
-    pub(crate) events: EventStore,
 }
 
 impl Producer {
     pub(crate) async fn ingest(
-        &self,
+        self: &Arc<Self>,
         event: &str,
-        delivery: &str,
         body: &[u8],
     ) -> Result<(), IngestError> {
-        let Some((id, observation)) =
-            intake::verified(event, delivery, body).map_err(|()| IngestError::Invalid)?
+        let Some(observed) = intake::verified(event, body).map_err(|()| IngestError::Invalid)?
         else {
             return Ok(());
         };
-        let Some((organisation, integration)) = self
-            .live_binding(&observation)
-            .await
-            .map_err(|_| IngestError::Unavailable)?
-        else {
-            return Ok(());
-        };
-        let destinations = self
-            .forest
-            .github_source_destinations(&organisation)
-            .await
-            .map_err(|_| IngestError::Unavailable)?;
-        let routes = destinations
-            .iter()
-            .filter_map(|d| Route::from_destination(d, &organisation, &observation))
-            .map(|r| r.fingerprint)
-            .collect();
-        // Record even a no-match receipt: adding opt-in later cannot retarget this delivery.
-        record(
-            &self.events,
-            &id,
-            Event::Received {
-                observation,
-                organisation,
-                integration,
-                routes,
-            },
-        )
-        .await
-        .map_err(|_| IngestError::Unavailable)
+        // GitHub closes webhook requests after ten seconds. Keep packaging a
+        // large root even if the request ends before the annotation is ready.
+        let producer = self.clone();
+        let task = tokio::spawn(async move {
+            match producer.produce(&observed).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.downcast_ref().is_some_and(permanent_github_refusal) => {
+                    tracing::warn!(%error, "signed GitHub source refused");
+                    Ok(())
+                }
+                Err(error) => {
+                    tracing::warn!(%error, repository = %observed.name, "GitHub source failed; redeliver the webhook");
+                    Err(IngestError::Unavailable)
+                }
+            }
+        });
+        // Never acknowledge an unfinished delivery. On a disconnected
+        // request the task keeps running; redelivery reuses the annotation.
+        task.await.map_err(|_| IngestError::Unavailable)?
     }
 
     async fn live_binding(
@@ -108,39 +105,28 @@ impl Producer {
             .then_some((org, id)))
     }
 
-    async fn binding_matches(
-        &self,
-        observed: &Observation,
-        org: &str,
-        id: &str,
-    ) -> anyhow::Result<bool> {
-        Ok(self
-            .live_binding(observed)
-            .await
-            .map_err(|_| anyhow::anyhow!("read GitHub source binding"))?
-            .is_some_and(|(current_org, current_id)| current_org == org && current_id == id))
-    }
-
-    async fn produce(
-        &self,
-        route: Route<'_>,
-        observed: &Observation,
-        integration: &str,
-    ) -> anyhow::Result<()> {
-        if !self
-            .binding_matches(observed, route.organisation, integration)
-            .await?
-        {
+    async fn produce(&self, observed: &Observation) -> anyhow::Result<()> {
+        let Some((organisation, integration)) = self.live_binding(observed).await? else {
             return Ok(());
-        }
+        };
+        let destinations = self
+            .forest
+            .github_source_destinations(&organisation)
+            .await?;
+        let projects = project_routes(&destinations, &organisation, observed);
+        let Some(route) = projects.values().next().and_then(|routes| routes.first()) else {
+            return Ok(());
+        };
+        let repository = route.repository.clone();
+        let branch = &observed.branch;
         let Some(contents) = self
             .github
-            .native_contents(&route.repository, observed.owner)
+            .native_contents(&repository, observed.owner)
             .await?
         else {
             return Ok(());
         };
-        let Some(tip) = contents.protected_tip(route.branch()).await? else {
+        let Some(tip) = contents.protected_tip(branch).await? else {
             return Ok(());
         };
         let (sha, preview, pull_request) = match &observed.intent {
@@ -151,13 +137,8 @@ impl Producer {
                 (sha, None, None)
             }
             Intent::Preview { number, head } => {
-                let target =
-                    PrTarget::new(route.repository.clone(), number.get(), head.clone(), 1)?;
-                match self
-                    .github
-                    .native_pr_revision(&target, route.branch(), tip)
-                    .await?
-                {
+                let target = PrTarget::new(repository.clone(), number.get(), head.clone(), 1)?;
+                match self.github.native_pr_revision(&target, branch, tip).await? {
                     PrRevision::Current(revision, pull_request) => (
                         revision.candidate,
                         Some((target, revision)),
@@ -168,84 +149,123 @@ impl Producer {
                 }
             }
         };
-        let Some(package) = contents
-            .package(
-                sha,
-                preview.as_ref().map(|(_, revision)| *revision),
-                route.exclude(),
-            )
-            .await?
-        else {
-            anyhow::bail!("GitHub test merge parents are stale");
-        };
-        let described = preview.as_ref().map_or(sha, |(_, revision)| revision.head);
+        let pull_number = preview.as_ref().map(|(target, _)| target.number());
+        let mut checked = Vec::new();
+        for (project, routes) in projects {
+            let annotations = self
+                .forest
+                .project_annotations(&organisation, &project)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            if let Some(previous) =
+                wire::previous_annotation(&annotations, &routes[0], sha, pull_number)
+            {
+                // A previous attempt can have committed the annotation but
+                // not yet started its trigger. Let Forest resume the same upload.
+                self.forest
+                    .annotate_github_source(wire::annotation(
+                        &routes[0],
+                        previous.artifact_id.clone(),
+                        sha,
+                        pull_number,
+                        &Default::default(),
+                    ))
+                    .await?;
+            } else {
+                checked.push(routes);
+            }
+        }
+        if checked.is_empty() {
+            return Ok(());
+        }
         let details = wire::Details {
-            commit: contents.commit_details(described).await?,
+            commit: contents
+                .commit_details(preview.as_ref().map_or(sha, |(_, revision)| revision.head))
+                .await?,
             pull_request: match pull_request {
                 Some(pull_request) => Some(pull_request),
                 None => {
                     self.github
-                        .native_merged_pull_request(&route.repository, route.branch(), sha)
+                        .native_merged_pull_request(&repository, branch, sha)
                         .await?
                 }
             },
-            actor: observed.actor.as_ref().map(|actor| actor.login.clone()),
+            actor: observed.actor.clone(),
             before: observed.before.clone(),
         };
-        let (files, pins) = wire::encode_package(&route, package.files)?;
-        let artifact_id = self
-            .forest
-            .upload_deployment_files(files)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        // Upload is not authority: verify the exact repository and revision again before submitting.
-        if !contents
-            .repository_matches(&route.repository, observed.owner)
-            .await?
-        {
-            return Ok(());
-        }
-        let Some(tip) = contents.protected_tip(route.branch()).await? else {
-            return Ok(());
-        };
-        if let Some((target, revision)) = &preview {
-            match self
-                .github
-                .native_pr_revision(target, route.branch(), tip)
-                .await?
-            {
-                PrRevision::Current(now, _) if now == *revision => {}
-                PrRevision::Ineligible => return Ok(()),
-                PrRevision::Current(..) | PrRevision::Pending => {
-                    anyhow::bail!("GitHub test merge changed after upload")
+        let mut packages = BTreeMap::<_, Option<Vec<_>>>::new();
+        for routes in &checked {
+            let mut files = Vec::new();
+            for route in routes {
+                let package = match packages.entry(route.exclude()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let packaged = contents
+                            .package(
+                                sha,
+                                preview.as_ref().map(|(_, revision)| *revision),
+                                route.exclude(),
+                            )
+                            .await;
+                        let encoded = match packaged {
+                            Ok(Some(source)) => wire::encode_source(source),
+                            Ok(None) => anyhow::bail!("GitHub test merge parents are stale"),
+                            Err(error) => Err(error),
+                        };
+                        entry.insert(match encoded {
+                            Ok(encoded) => Some(encoded),
+                            Err(error) if permanent_github_refusal(&error) => {
+                                tracing::warn!(%error, "GitHub source package refused");
+                                None
+                            }
+                            Err(error) => return Err(error.into()),
+                        })
+                    }
+                };
+                if let Some(package) = package {
+                    files.extend(wire::package_for(route, package.iter().cloned()));
                 }
             }
-        } else if current_push_revision(sha, tip).is_none() {
-            return Ok(());
-        }
-        let live = self
-            .forest
-            .github_source_destinations(route.organisation)
-            .await?;
-        if !live
-            .iter()
-            .filter_map(|d| Route::from_destination(d, route.organisation, observed))
-            .any(|r| r.fingerprint == route.fingerprint)
-            || !self
-                .binding_matches(observed, route.organisation, integration)
+            if files.is_empty() {
+                continue;
+            }
+            let artifact_id = self
+                .forest
+                .upload_deployment_files(files)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let Some(tip) = contents.protected_tip(branch).await? else {
+                return Ok(());
+            };
+            if let Some((target, revision)) = &preview {
+                match self.github.native_pr_revision(target, branch, tip).await? {
+                    PrRevision::Current(now, _) if now == *revision => {}
+                    PrRevision::Ineligible => return Ok(()),
+                    PrRevision::Current(..) | PrRevision::Pending => {
+                        anyhow::bail!("GitHub test merge changed after upload")
+                    }
+                }
+            } else if current_push_revision(sha, tip).is_none() {
+                return Ok(());
+            }
+            if !self
+                .live_binding(observed)
                 .await?
-        {
-            return Ok(());
+                .is_some_and(|(org, id)| org == organisation && id == integration)
+            {
+                return Ok(());
+            }
+            self.forest
+                .annotate_github_source(wire::annotation(
+                    &routes[0],
+                    artifact_id,
+                    sha,
+                    pull_number,
+                    &details,
+                ))
+                .await?;
         }
-        let mut annotation =
-            wire::annotation(&route, artifact_id, pins, sha, preview.as_ref(), &details);
-        if preview.is_some() {
-            annotation.metadata.insert(
-                "forest_github_protected_lock".into(),
-                package.protected_lock.to_string(),
-            );
-        }
-        self.forest.annotate_github_source(annotation).await
+        Ok(())
     }
 }
 
@@ -253,108 +273,10 @@ fn current_push_revision(signed: CommitSha, tip: CommitSha) -> Option<CommitSha>
     (signed == tip).then_some(signed)
 }
 
-async fn record(events: &EventStore, id: &str, event: Event) -> anyhow::Result<()> {
-    match events.repository::<Receipt>().send(id, event).await {
-        // This stream has exactly one possible write. A racing append is a receipt, not a lost write.
-        Ok(_)
-        | Err(CommandError::Store(EventStoreError::ConcurrencyConflict {
-            expected: 0,
-            actual: 1,
-            ..
-        })) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-struct IntakeHandler(Arc<Producer>);
-
-impl EventHandler for IntakeHandler {
-    type Aggregate = Receipt;
-
-    async fn handle(&self, event: HandledEvent<Event>) -> anyhow::Result<()> {
-        if chrono::Utc::now() - event.created_at() >= DELIVERY_WINDOW {
-            tracing::warn!("signed GitHub source delivery expired");
-            return Ok(());
-        }
-        let Event::Received {
-            observation,
-            organisation,
-            integration,
-            routes,
-        } = event.event;
-        if routes.is_empty()
-            || !self
-                .0
-                .binding_matches(&observation, &organisation, &integration)
-                .await?
-        {
-            return Ok(());
-        }
-        let destinations = self
-            .0
-            .forest
-            .github_source_destinations(&organisation)
-            .await?;
-        for route in destinations
-            .iter()
-            .filter_map(|d| Route::from_destination(d, &organisation, &observation))
-        {
-            if !routes.contains(&route.fingerprint) {
-                continue;
-            }
-            match self.0.produce(route, &observation, &integration).await {
-                Err(error) if permanent_github_refusal(&error) => {
-                    tracing::warn!("signed GitHub source refused")
-                }
-                result => result?,
-            }
-        }
-        Ok(())
-    }
-}
-
-fn permanent_github_refusal(error: &anyhow::Error) -> bool {
-    match error.downcast_ref::<GitHubAnnotationError>() {
-        Some(GitHubAnnotationError::InvalidResponse | GitHubAnnotationError::PermissionDenied) => {
-            true
-        }
-        Some(GitHubAnnotationError::Rejected(status)) => status.is_client_error(),
+fn permanent_github_refusal(error: &GitHubAnnotationError) -> bool {
+    match error {
+        GitHubAnnotationError::InvalidResponse | GitHubAnnotationError::PermissionDenied => true,
+        GitHubAnnotationError::Rejected(status) => status.is_client_error(),
         _ => false,
-    }
-}
-
-pub(crate) struct Worker(pub Arc<Producer>);
-
-impl Component for Worker {
-    fn info(&self) -> ComponentInfo {
-        "forage/github-native-source".into()
-    }
-
-    async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
-        while !cancel.is_cancelled() {
-            let runner = ProjectionRunner::builder(self.0.events.clone())
-                .idle_backstop_interval(Duration::from_secs(2))
-                .max_attempts(1)
-                .subscribe(SUBSCRIPTION, IntakeHandler(self.0.clone()))
-                .build();
-            let mut delay = 15 + rand::random_range(0..10);
-            if let Err(error) = runner.run(cancel.clone()).await {
-                tracing::warn!("signed GitHub source delivery deferred");
-                if let Some(GitHubAnnotationError::RateLimited(limit)) = error.downcast_ref() {
-                    let now = chrono::Utc::now().timestamp().max(0) as u64;
-                    delay = limit
-                        .reset_unix_seconds
-                        .unwrap_or_default()
-                        .saturating_sub(now)
-                        .max(limit.retry_after_seconds.unwrap_or_default())
-                        .clamp(60, 86400);
-                }
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-            }
-        }
-        Ok(())
     }
 }

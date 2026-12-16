@@ -57,7 +57,7 @@ Every pattern is a **regular expression, tested unanchored**: `--branch main` ma
 | `--use-pipeline` | start the project's pipeline instead |
 | `--force` | cancel queued releases for the same destinations; it does **not** bypass policies |
 
-**With `--use-pipeline` the trigger's own `--env`/`--dest` are ignored, and the whole pipeline runs**, including any prod stages. The trigger list still shows `environments: dev` for it. Read the pipeline, not the trigger's name, to know where a trigger can deploy.
+After v0.3.25, `--use-pipeline` selects an enabled pipeline that covers every environment named by the trigger. A normal release prefers a pipeline with a deploy in a target environment. A proposed release prefers one that only plans there. Within a group Forest uses the first by name. With no environment specified, normal releases use the project's first enabled pipeline. **The selected pipeline can still have other environments.** Its stages and the artifact's declared selectors determine the destinations. Check the whole graph and each environment's branch policies.
 
 ## Examples
 

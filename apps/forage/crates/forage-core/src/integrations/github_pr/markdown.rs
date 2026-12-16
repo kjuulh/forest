@@ -329,8 +329,15 @@ fn answer(
             project,
             release,
             stages,
+            plans,
             ..
-        } => progress::released(out, origin, *project, *release, stages).map_err(|_| None),
+        } => {
+            progress::released(out, origin, *project, *release, stages)?;
+            if !plans.is_empty() {
+                out.write_str("\nRelease plan\n\n")?;
+            }
+            plans::render(out, origin, plans, false).map_err(Some)
+        }
         _ => {
             writeln!(out, " · [View in Forest]({})", project_url(origin, project))?;
             Ok(())

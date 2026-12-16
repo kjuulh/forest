@@ -120,6 +120,11 @@ impl ForestOrigin {
                 let run = stages.first().map_or(merge_sha.as_str(), |s| s.intent.0);
                 (plan, Some([approval, deploy]), *plans, run)
             }
+            // A saved plan is one completed step, not evidence that an
+            // arbitrary pipeline contains a deploy or that it succeeded.
+            Rollout::Released { plans, release, .. } if !plans.is_empty() => {
+                (Node::Done, None, *plans, release.0)
+            }
             Rollout::Released { .. } | Rollout::ClosedUnmerged => return None,
         };
         let counts = match plans {
@@ -168,14 +173,14 @@ fn drawable(destination: &str) -> bool {
 
 fn single_destination<'a>(rollout: &Rollout<'a>) -> Option<&'a str> {
     let (plans, stages, preview) = match rollout {
-        Rollout::Open { plans, .. } => (*plans, &[][..], None),
+        Rollout::Open { plans, .. } | Rollout::Released { plans, .. } => (*plans, &[][..], None),
         Rollout::Merged {
             stages,
             plans,
             preview,
             ..
         } => (*plans, *stages, preview.as_ref()),
-        Rollout::Released { .. } | Rollout::ClosedUnmerged => return None,
+        Rollout::ClosedUnmerged => return None,
     };
     let mut names = plans
         .iter()

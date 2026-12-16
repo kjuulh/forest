@@ -40,7 +40,7 @@ fn slug(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn routing(doc: &Value, environment: Option<&str>) -> Result<(DeploymentItem, Config)> {
+fn routing(doc: &Value, environment: Option<&str>) -> Result<Vec<(DeploymentItem, Config)>> {
     let project = &doc["project"];
     ensure!(
         doc.as_object().is_some_and(|o| o.len() == 2)
@@ -79,9 +79,11 @@ fn routing(doc: &Value, environment: Option<&str>) -> Result<(DeploymentItem, Co
         "every native environment requires a destination"
     );
     match environment {
-        Some(name) => routes.remove(name).context("unknown native environment"),
-        None if routes.len() == 1 => Ok(routes.pop_first().unwrap().1),
-        None => anyhow::bail!("multiple native environments: select one with --environment"),
+        Some(name) => Ok(vec![
+            routes.remove(name).context("unknown native environment")?,
+        ]),
+        // Release triggers select from the packaged environments on the server.
+        None => Ok(routes.into_values().collect()),
     }
 }
 
@@ -191,12 +193,64 @@ pub(super) async fn prepare(
         "cannot export standalone forest.cue with the registry disabled"
     );
     let doc: Value = serde_json::from_slice(&output.stdout)?;
-    let (item, config) = routing(&doc, environment)?;
+    let routes = routing(&doc, environment)?;
+    let mut deployments = Vec::with_capacity(routes.len());
+    let mut file_count = 0;
+    let mut has_imports = false;
+    for (item, config) in routes {
+        let deployment = stage_root(stage.path(), &tree, item, config, overlay.as_deref()).await?;
+        file_count += deployment.files.len();
+        has_imports |= !deployment.import_files.is_empty();
+        deployments.push(deployment);
+    }
+    let mut manifest = if deployments.len() == 1 {
+        serde_json::to_value(deployments.pop().unwrap())?
+    } else {
+        json!({"deployments": deployments})
+    };
+    manifest["commit"] = json!(commit);
+    manifest["adoption"] = json!(adoption.is_some());
+    manifest["project"] = doc["project"]["name"].clone();
+    manifest["organisation"] = doc["project"]["organisation"].clone();
+    manifest["cue_sha256"] = json!(digest(&cue));
+    fs::write(
+        stage.path().join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    eprintln!(
+        "Local source only: {file_count} files. No plan, upload or apply. Remove the directory after review."
+    );
+    if has_imports {
+        eprintln!(
+            "Review historical imports listed under import_files in manifest.json before planning."
+        );
+    }
+    println!("{}", stage.keep().display());
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct PreparedRoot {
+    deployment: DeploymentItem,
+    root: String,
+    files: BTreeMap<String, Value>,
+    import_files: Vec<String>,
+    exclude: Vec<String>,
+    config_sha256: String,
+}
+
+async fn stage_root(
+    stage: &Path,
+    tree: &source::Tree,
+    item: DeploymentItem,
+    config: Config,
+    overlay: Option<&str>,
+) -> Result<PreparedRoot> {
     let relative = format!(
         "deployment/{}/{}/{}",
         item.env, item.destination, item.destination_type
     );
-    let root = stage.path().join(&relative);
+    let root = stage.join(&relative);
     let mut files = BTreeMap::new();
     let mut backends = backend::Backends::default();
     let mut write = |path: &str, bytes: &[u8]| -> Result<()> {
@@ -204,34 +258,21 @@ pub(super) async fn prepare(
         files.insert(path.to_owned(), pin);
         Ok(())
     };
-    tree.stage(&config, adoption.is_some(), &mut write)?;
+    tree.stage(&config, overlay.is_some(), &mut write)
+        .with_context(|| format!("staging source for native environment {}", item.env))?;
     if let Some(text) = overlay {
         write(OVERRIDE, text.as_bytes())?;
     }
-    backends.require_http()?;
+    backends.finish()?;
     write_forest_config(&root, &item).await?;
-    let manifest = json!({
-        "commit": commit, "adoption": adoption.is_some(), "project": doc["project"]["name"],
-        "organisation": doc["project"]["organisation"], "deployment": item, "root": relative,
-        "cue_sha256": digest(&cue), "files": files, "import_files": backends.import_files,
-        "exclude": config.exclude,
-        "config_sha256": digest(fs::read(root.join("forest/config.json"))?),
-    });
-    fs::write(
-        stage.path().join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
-    eprintln!(
-        "Local source only: {} files. No plan, upload or apply. Remove the directory after review.",
-        files.len()
-    );
-    if !backends.import_files.is_empty() {
-        eprintln!(
-            "Review historical imports listed under import_files in manifest.json before planning."
-        );
-    }
-    println!("{}", stage.keep().display());
-    Ok(())
+    Ok(PreparedRoot {
+        deployment: item,
+        root: relative,
+        files,
+        import_files: backends.import_files,
+        exclude: config.exclude,
+        config_sha256: digest(fs::read(root.join("forest/config.json"))?),
+    })
 }
 
 #[cfg(test)]
@@ -261,7 +302,10 @@ mod tests {
             "config":{"terraform":{"root":"."}}, "destinations":[{"type":"forest/terraform@1","destination":"^core-dev$"}]
         }}},"dependencies":{"forest/deployment":{"version":"0.3.0"}}});
         doc["project"]["env"]["dev"]["config"]["terraform"]["exclude"] = json!(["other/dev"]);
-        let (item, config) = routing(&doc, None).unwrap();
+        let routes = routing(&doc, None).unwrap();
+        let [(item, config)] = routes.as_slice() else {
+            panic!("expected one native root");
+        };
         assert!(item.config.is_none());
         assert_eq!(config.exclude, ["other/dev"]);
         for selector in ["^.*$", "core-dev", "^dev/prod$", "^dev|prod$"] {
@@ -271,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_roots_require_one_explicit_route_and_keep_its_own_file_policy() {
+    fn shared_roots_package_every_route_or_one_explicit_offline_environment() {
         let env = |name: &str| {
             json!({
                 "config":{"terraform":{"root":".","include":[format!("{name}.sh")]}},
@@ -280,26 +324,34 @@ mod tests {
         };
         let mut doc = json!({
             "project":{"organisation":"org","name":"infra","env":{
-                "data-dev":env("data-dev"), "data":env("data-prod")
+                "dev":env("core-dev"), "prod":env("core-prod")
             }},
             "dependencies":{"forest/deployment":{"version":"0.3.0"}}
         });
-        for invalid in [None, Some("data-prod"), Some(""), Some(".*")] {
-            assert!(routing(&doc, invalid).is_err());
+        for invalid in ["core-prod", "", ".*"] {
+            assert!(routing(&doc, Some(invalid)).is_err());
         }
-        for (name, destination) in [("data-dev", "data-dev"), ("data", "data-prod")] {
-            let (item, config) = routing(&doc, Some(name)).unwrap();
+        let all = routing(&doc, None).unwrap();
+        assert_eq!(all.len(), 2);
+        for ((item, config), (name, destination)) in
+            all.iter().zip([("dev", "core-dev"), ("prod", "core-prod")])
+        {
             assert_eq!(item.env, name);
             assert_eq!(item.destination, format!("^{destination}$"));
             assert_eq!(config.include, [format!("{destination}.sh")]);
+            let selected = routing(&doc, Some(name)).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].0.destination, item.destination);
+            assert_eq!(selected[0].1.include, config.include);
         }
-        let mut sibling = env("data-dev");
+        let mut sibling = env("core-dev");
         for invalid in [sibling.clone(), json!({}), env(".*")] {
-            doc["project"]["env"]["data"] = invalid;
-            assert!(routing(&doc, Some("data-dev")).is_err());
+            doc["project"]["env"]["prod"] = invalid;
+            assert!(routing(&doc, None).is_err());
+            assert!(routing(&doc, Some("dev")).is_err());
         }
         sibling["destinations"] = json!([env("a")["destinations"][0], env("b")["destinations"][0]]);
-        doc["project"]["env"]["data"] = sibling;
-        assert!(routing(&doc, Some("data-dev")).is_err());
+        doc["project"]["env"]["prod"] = sibling;
+        assert!(routing(&doc, Some("dev")).is_err());
     }
 }

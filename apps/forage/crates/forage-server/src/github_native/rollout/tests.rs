@@ -4,6 +4,8 @@ use forage_core::platform::{PipelineRunStageState, ReleaseStepState};
 use forage_grpc::{Destination, DestinationType, Project, Ref, Source};
 use serde_json::json;
 
+use super::super::release::PLAN_STATE_KEY;
+use super::super::route::{PR_NUMBER, PUSH};
 use super::*;
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -25,7 +27,7 @@ fn destination() -> Destination {
             (
                 "forest_github_source".into(),
                 json!({"project":"infra-ledger","repository":"owner/infra-ledger",
-                    "repository_id":87,"installation_id":47,"branch":"main"})
+                    "repository_id":87,"branch":"main"})
                 .to_string(),
             ),
             (
@@ -64,34 +66,25 @@ fn annotation(id: &str, source: &str, sha: &str) -> Artifact {
         r#ref: Some(Ref {
             commit_sha: sha.into(),
             branch: Some("main".into()),
+            repo_url: Some("https://github.com/owner/infra-ledger".into()),
             ..Default::default()
         }),
-        metadata: [
-            ("forest_native_destination", "ledger"),
-            ("forest_native_repository_id", "87"),
-            ("forest_native_installation_id", "47"),
-        ]
-        .map(|(k, v)| (k.into(), v.into()))
-        .into(),
         ..Default::default()
     }
 }
 
-fn proposed(id: &str, number: u64, head: &str) -> Artifact {
-    let mut a = annotation(id, PREVIEW, MERGE);
-    a.metadata.extend(
-        [
-            (MARKER_KEY, "native".to_owned()),
-            (TARGET_BRANCH_KEY, "main".into()),
-            (BASE_KEY, BASE.into()),
-            (HEAD_KEY, head.into()),
-            (NUMBER_KEY, number.to_string()),
-            (INSTALLATION_KEY, "47".into()),
-            (REPOSITORY_KEY, "87".into()),
-        ]
-        .map(|(k, v)| (k.to_owned(), v)),
-    );
+fn proposed(id: &str, number: u64, candidate: &str) -> Artifact {
+    let mut a = annotation(id, PREVIEW, candidate);
+    a.metadata.insert(MARKER_KEY.into(), "proposed".into());
+    a.metadata.insert(PR_NUMBER.into(), number.to_string());
     a
+}
+
+fn configured(destination: &Destination) -> Route<'_> {
+    Route::configured(destination, "tenant", |owner, installation| {
+        (owner == "owner" && installation.is_none()).then_some(47)
+    })
+    .unwrap()
 }
 
 fn target(route: &Route<'_>, number: u64) -> PrTarget {
@@ -145,7 +138,7 @@ fn forest_events_name_a_release_never_a_repository() {
         wake(&event("approval", "approved", "approval-9", &[])),
         None
     );
-    let plan = [("head_sha", HEAD), ("destination", "ledger")];
+    let plan = [("environment", "staging"), ("destination", "ledger")];
     assert_eq!(
         wake(&event(
             "github_pr_observation",
@@ -155,7 +148,7 @@ fn forest_events_name_a_release_never_a_repository() {
         )),
         Some(Wake::Preview {
             number: 712,
-            head: HEAD,
+            environment: "staging",
             destination: "ledger"
         })
     );
@@ -176,10 +169,10 @@ fn forest_events_name_a_release_never_a_repository() {
 #[test]
 fn only_an_admitted_proposal_of_this_source_selects_a_pull_request() {
     let destination = destination();
-    let route = Route::configured(&destination, "tenant").unwrap();
-    let ours = proposed("a", 712, HEAD);
+    let route = configured(&destination);
+    let ours = proposed("a", 712, MERGE);
     let found = proposal(&route, &ours).unwrap();
-    assert_eq!((found.number, found.head), (712, HEAD));
+    assert_eq!((found.number, found.candidate.as_str()), (712, MERGE));
 
     let altered = |key: &str, value: Option<&str>| {
         let mut a = ours.clone();
@@ -192,12 +185,8 @@ fn only_an_admitted_proposal_of_this_source_selects_a_pull_request() {
     for other in [
         altered(MARKER_KEY, Some("hubspot")),
         altered(MARKER_KEY, None),
-        altered(DESTINATION, Some("other")),
-        altered(TARGET_BRANCH_KEY, Some("release")),
-        altered(REPOSITORY_KEY, Some("88")),
-        altered(INSTALLATION_KEY, Some("48")),
-        altered(NUMBER_KEY, Some("0")),
-        altered(HEAD_KEY, None),
+        altered(PR_NUMBER, Some("0")),
+        altered(PR_NUMBER, None),
         Artifact {
             source: Some(Source {
                 source_type: Some("cli".into()),
@@ -208,37 +197,39 @@ fn only_an_admitted_proposal_of_this_source_selects_a_pull_request() {
     ] {
         assert!(proposal(&route, &other).is_none());
     }
-    assert!(!is_push(&route, &ours));
-
-    let pushed = annotation("p", PUSH, MERGE);
-    assert!(is_push(&route, &pushed));
-    assert!(proposal(&route, &pushed).is_none());
-    let mut foreign = pushed.clone();
-    foreign
-        .metadata
-        .insert("forest_native_repository_id".into(), "88".into());
-    assert!(!is_push(&route, &foreign));
-    assert!(!is_push(&route, &annotation("c", "cli", MERGE)));
+    assert!(proposal(&route, &annotation("p", PUSH, MERGE)).is_none());
+    let mut foreign = ours.clone();
+    foreign.r#ref.as_mut().unwrap().repo_url = Some("https://github.com/other/infra-ledger".into());
+    assert!(proposal(&route, &foreign).is_none());
+    let mut other_branch = ours.clone();
+    other_branch.r#ref.as_mut().unwrap().branch = Some("release".into());
+    assert!(proposal(&route, &other_branch).is_none());
+    let mut invalid_sha = ours;
+    invalid_sha.r#ref.as_mut().unwrap().commit_sha = "not-a-commit".into();
+    assert!(proposal(&route, &invalid_sha).is_none());
 }
 
 #[test]
-fn a_late_result_for_an_older_head_cannot_replace_the_newest_proposal() {
+fn a_late_result_for_an_older_candidate_cannot_replace_the_newest_proposal() {
     let destination = destination();
-    let route = Route::configured(&destination, "tenant").unwrap();
+    let route = configured(&destination);
     let newest_first = [
-        proposed("other-pr", 713, HEAD),
-        proposed("new", 712, HEAD),
+        proposed("other-pr", 713, MERGE),
+        proposed("new", 712, MERGE),
         proposed("old", 712, BASE),
     ];
     let newest = newest_proposal(&route, &newest_first, 712).unwrap();
-    assert_eq!((newest.annotation.id.as_str(), newest.head), ("new", HEAD));
+    assert_eq!(
+        (newest.annotation.id.as_str(), newest.candidate.as_str()),
+        ("new", MERGE)
+    );
     assert!(newest_proposal(&route, &newest_first, 714).is_none());
 }
 
 #[test]
 fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
     let destination = destination();
-    let route = Route::configured(&destination, "tenant").unwrap();
+    let route = configured(&destination);
     let target = target(&route, 712);
     let mut a = proposed("a", 712, HEAD);
 
@@ -260,9 +251,6 @@ fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
     let body = ready.comment_body();
     assert!(body.contains("0 add · 1 change · 0 destroy"));
     assert!(body.contains("![Forest pipeline](https://forest.example/github/rollout/v1/"));
-    assert!(!body.contains("details unavailable"));
-    assert!(body.contains("Pipeline: <code>ledger</code>"));
-    assert!(!body.contains("No trigger matches"));
     assert!(!body.contains("example.one"));
     assert!(body.len() < 4096);
 
@@ -278,106 +266,12 @@ fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
     );
     assert!(!failed.comment_body().contains("policy.json"));
     assert!(!failed.check_summary().contains("policy.json"));
-
-    a.metadata.remove(BASE_KEY);
-    assert!(render_proposal(&origin(), &route, &target, &a).is_err());
-}
-
-#[test]
-fn a_merged_release_is_read_against_the_configured_destination() {
-    let destination = destination();
-    let route = Route::configured(&destination, "tenant").unwrap();
-    let names = Names::new(&route);
-    let lane = names.lane(&route);
-    let merge = CommitSha::parse(MERGE).unwrap();
-    let target = target(&route, 712);
-    let mut preview = proposed("preview", 712, HEAD);
-    preview
-        .metadata
-        .insert(PLAN_STATE_KEY.into(), "ready".into());
-    preview
-        .metadata
-        .insert(PLAN_SUMMARY_KEY.into(), counts("update"));
-    let mut pushed = annotation("push", PUSH, MERGE);
-    pushed
-        .metadata
-        .insert(PLAN_STATE_KEY.into(), "release:plan-step".into());
-    pushed
-        .metadata
-        .insert(PLAN_SUMMARY_KEY.into(), counts("create"));
-    let annotations = [pushed, preview];
-
-    let stage = |id: &str, kind: &str, status: &str| PipelineRunStageState {
-        stage_id: id.into(),
-        stage_type: kind.into(),
-        environment: Some("staging".into()),
-        status: status.into(),
-        ..Default::default()
-    };
-    let step = |id: &str, stage: &str| ReleaseStepState {
-        release_id: id.into(),
-        stage_id: Some(stage.into()),
-        destination_name: "ledger".into(),
-        environment: "staging".into(),
-        status: "SUCCEEDED".into(),
-        queued_at: None,
-        assigned_at: None,
-        started_at: None,
-        completed_at: None,
-        error_message: None,
-    };
-    let intent = ReleaseIntentState {
-        project: "infra-ledger".into(),
-        artifact_id: "upload-push".into(),
-        release_intent_id: "intent-1".into(),
-        created_at: String::new(),
-        stages: vec![
-            PipelineRunStageState {
-                auto_approve: Some(false),
-                release_ids: vec!["plan-step".into()],
-                approval_status: Some("AWAITING_APPROVAL".into()),
-                ..stage("plan-ledger", "plan", "RUNNING")
-            },
-            PipelineRunStageState {
-                depends_on: vec!["plan-ledger".into()],
-                ..stage("deploy-ledger", "deploy", "PENDING")
-            },
-        ],
-        steps: vec![step("plan-step", "plan-ledger")],
-    };
-
-    let release = merge_annotation(&lane, "tenant", merge, &annotations)
-        .and_then(|a| release_status(&lane, a, std::slice::from_ref(&intent)))
-        .unwrap();
-    let view = render_merge(
-        &lane,
-        &target,
-        &origin(),
-        "tenant",
-        merge,
-        Some(&release),
-        Some(&annotations[1]),
-    )
-    .unwrap();
-    assert_eq!(view.check_title(), "Waiting for approval");
-    let body = view.comment_body();
-    assert!(body.contains("1 add · 0 change · 0 destroy"));
-    assert!(body.contains("Last PR preview"));
-    assert!(body.contains("/projects/infra-ledger/releases/slug-push"));
-    assert!(body.contains("![Forest pipeline]("));
-
-    let hubspot = Lane {
-        plan_stage: "plan-hubspot",
-        ..lane
-    };
-    assert!(release_status(&hubspot, &annotations[0], &[intent]).is_none());
-    assert!(merge_annotation(&lane, "other", merge, &annotations).is_none());
 }
 
 #[test]
 fn pipeline_images_serve_any_configured_destination_but_only_one() {
     let destination = destination();
-    let route = Route::configured(&destination, "tenant").unwrap();
+    let route = configured(&destination);
     let target = target(&route, 712);
     let a = proposed("a", 712, HEAD);
     let body = render_proposal(&origin(), &route, &target, &a)
@@ -401,7 +295,7 @@ fn pipeline_images_serve_any_configured_destination_but_only_one() {
     assert!(
         ForestOrigin::new("https://forest.example")
             .unwrap()
-            .with_pipeline_images(b"test key", "another")
+            .with_pipeline_images(b"test key", "hubspot")
             .pipeline_svg(image)
             .is_none()
     );
@@ -510,10 +404,10 @@ fn pipeline(stages: &[(&str, &str, &str, Option<&str>)]) -> ReleaseIntentState {
 #[test]
 fn any_pipeline_reports_its_own_stages_and_never_a_diagnostic() {
     let destination = destination();
-    let route = Route::configured(&destination, "tenant").unwrap();
+    let route = configured(&destination);
     let target = target(&route, 712);
     let merge = CommitSha::parse(MERGE).unwrap();
-    let released = annotation("ci", "ci", MERGE);
+    let released = annotation("ci", PUSH, MERGE);
     let render = |intent: &ReleaseIntentState| {
         render_released(
             &origin(),
@@ -625,6 +519,59 @@ fn any_pipeline_reports_its_own_stages_and_never_a_diagnostic() {
 }
 
 #[test]
+fn arbitrary_stage_names_show_only_the_current_successful_plan() {
+    let destination = destination();
+    let route = configured(&destination);
+    let target = target(&route, 712);
+    let mut released = annotation("ci", PUSH, MERGE);
+    released
+        .metadata
+        .insert(PLAN_SUMMARY_KEY.into(), counts("update"));
+    released
+        .metadata
+        .insert(PLAN_STATE_KEY.into(), "release:step".into());
+    let mut intent = pipeline(&[
+        ("inspect", "plan", "RUNNING", Some("AWAITING_APPROVAL")),
+        ("publish", "deploy", "PENDING", None),
+    ]);
+    intent.stages[0].release_ids.push("step".into());
+    intent.steps.push(ReleaseStepState {
+        release_id: "step".into(),
+        stage_id: Some("inspect".into()),
+        destination_name: "ledger".into(),
+        environment: "staging".into(),
+        status: "SUCCEEDED".into(),
+        queued_at: None,
+        assigned_at: None,
+        started_at: None,
+        completed_at: None,
+        error_message: None,
+    });
+    let view = |intent: &ReleaseIntentState| {
+        render_released(
+            &origin(),
+            "tenant",
+            &target,
+            CommitSha::parse(MERGE).unwrap(),
+            &released,
+            std::slice::from_ref(intent),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let waiting = view(&intent);
+    assert_eq!(waiting.check_title(), "Waiting for approval");
+    assert!(waiting.comment_body().contains("![Forest pipeline]"));
+    assert!(
+        waiting
+            .comment_body()
+            .contains("0 add · 1 change · 0 destroy")
+    );
+    intent.stages[0].release_ids = vec!["retry".into()];
+    assert!(!view(&intent).comment_body().contains("1 change"));
+}
+
+#[test]
 fn a_running_stage_keeps_the_check_open_after_another_failed() {
     use StageStatus::*;
     for (stages, state) in [
@@ -645,11 +592,11 @@ fn a_running_stage_keeps_the_check_open_after_another_failed() {
 #[test]
 fn projects_released_from_one_pull_request_keep_separate_checks_and_comments() {
     let destination = destination();
-    let route = Route::configured(&destination, "tenant").unwrap();
-    let shared = PrTarget::new(route.repository.clone(), 712, HEAD.into(), GENERATION).unwrap();
-    let ledger = shared.clone().for_project("infra-ledger").unwrap();
-    let billing = shared.clone().for_project("infra-billing").unwrap();
-    for other in [&shared, &billing] {
+    let route = configured(&destination);
+    let pilot = PrTarget::new(route.repository.clone(), 712, HEAD.into(), GENERATION).unwrap();
+    let ledger = target(&route, 712);
+    let billing = pilot.clone().for_project("infra-billing").unwrap();
+    for other in [&pilot, &billing] {
         assert_ne!(ledger.check_name(), other.check_name());
         assert_ne!(ledger.comment_marker(), other.comment_marker());
         assert!(
@@ -660,7 +607,7 @@ fn projects_released_from_one_pull_request_keep_separate_checks_and_comments() {
         assert!(!other.comment_marker().contains(&ledger.comment_marker()));
         assert!(!ledger.comment_marker().contains(&other.comment_marker()));
     }
-    assert!(ledger.external_id().starts_with(&shared.external_id()));
+    assert!(ledger.external_id().starts_with(&pilot.external_id()));
     assert_eq!(ledger.check_name(), "Forest / infra-ledger PR #712 rollout");
-    assert!(shared.for_project("../escape").is_err());
+    assert!(pilot.for_project("../escape").is_err());
 }

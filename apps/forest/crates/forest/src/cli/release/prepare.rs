@@ -23,7 +23,7 @@ pub struct PrepareCommand {
     #[arg(long, value_name = "FULL_SHA", conflicts_with = "overrides")]
     pub(super) native: Option<String>,
 
-    /// Select one native environment by name. Required for a shared forest.cue.
+    /// Prepare just this native environment. By default, prepare every environment.
     #[arg(long, short = 'e', alias = "env", requires = "native")]
     pub(super) environment: Option<String>,
 

@@ -370,7 +370,7 @@ mod terraform {
         sensitive_keys: &[String],
     ) -> Result<(), String> {
         if has_phase_credentials(metadata)
-            || metadata.contains_key(forest_domain::github_source::CONFIG)
+            || metadata.contains_key(forest_domain::pr_preview::GITHUB_SOURCE)
         {
             if !metadata.contains_key(crate::services::destination_selector::RELEASE_PROJECT) {
                 return Err("Terraform phase credentials require forest_release_project_id".into());

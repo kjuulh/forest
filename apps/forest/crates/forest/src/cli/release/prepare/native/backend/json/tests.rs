@@ -26,7 +26,7 @@ fn distinct_objects_can_reuse_keys_without_hiding_the_http_backend() {
     }"#,
     )
     .unwrap();
-    b.require_http().unwrap();
+    b.finish().unwrap();
     let err = b
         .inspect(
             "child/main.tofu.json",

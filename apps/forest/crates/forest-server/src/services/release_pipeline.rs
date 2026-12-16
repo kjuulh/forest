@@ -1,5 +1,5 @@
 use anyhow::Context;
-use forest_domain::release_pipelines::{PipelineStages, validate_pipeline};
+use forest_domain::release_pipelines::{PipelineStages, StageConfig, validate_pipeline};
 use forest_persistence::repositories::release_pipelines::{self, PipelineRecord};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -103,6 +103,102 @@ impl ReleasePipelineRegistry {
         .context("get enabled pipeline")?;
 
         Ok(rec)
+    }
+
+    /// `use_pipeline` is a boolean, not a pipeline name. Prefer a pipeline
+    /// for the matched environments and purpose, preserving the project's
+    /// normal ordering among equally eligible pipelines.
+    pub(crate) async fn for_release(
+        &self,
+        project_id: &Uuid,
+        environments: &[String],
+        proposed: bool,
+    ) -> anyhow::Result<PipelineStages> {
+        if environments.is_empty() && !proposed {
+            let pipeline = self
+                .get_enabled_for_project(project_id)
+                .await?
+                .context("no enabled release pipeline found for this project")?;
+            return serde_json::from_value(pipeline.stages).context("parse pipeline stages");
+        }
+        let mut fallback = None;
+        for pipeline in self
+            .list(project_id)
+            .await?
+            .into_iter()
+            .filter(|p| p.enabled)
+        {
+            let stages: PipelineStages =
+                serde_json::from_value(pipeline.stages).context("parse pipeline stages")?;
+            let covers = |target: &str| {
+                stages.values().any(|stage| match &stage.config {
+                    StageConfig::Plan {
+                        environment,
+                        destroy,
+                        ..
+                    } => environment == target && (!proposed || !destroy),
+                    StageConfig::Deploy { environment } => !proposed && environment == target,
+                    _ => false,
+                })
+            };
+            if environments.is_empty() {
+                if !stages
+                    .values()
+                    .any(|s| matches!(s.config, StageConfig::Plan { destroy: false, .. }))
+                {
+                    continue;
+                }
+            } else if !environments.iter().all(|env| covers(env)) {
+                continue;
+            }
+            let deploys = stages.values().any(|s| matches!(&s.config,
+                StageConfig::Deploy { environment } if environments.is_empty() || environments.contains(environment)
+            ));
+            if deploys != proposed {
+                return Ok(stages);
+            }
+            fallback.get_or_insert(stages);
+        }
+        fallback.context("no enabled release pipeline targets the requested environments")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_trigger_requires_coverage_of_every_target_environment(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        let project = Uuid::now_v7();
+        sqlx::query("INSERT INTO organisations(id,name) VALUES(gen_random_uuid(),'test')")
+            .execute(&db)
+            .await?;
+        sqlx::query("INSERT INTO projects(id,organisation,project) VALUES($1,'test','cloud')")
+            .bind(project)
+            .execute(&db)
+            .await?;
+        let registry = ReleasePipelineRegistry { db };
+        let environments = ["dev".to_owned(), "prod".to_owned()];
+        let mut stages = serde_json::json!({"preview":{"type":"plan","environment":"dev"}});
+        for name in ["partial", "whole"] {
+            registry
+                .create(CreatePipelineParams {
+                    project_id: project,
+                    name: name.into(),
+                    stages: serde_json::from_value(stages.clone())?,
+                })
+                .await?;
+            let result = registry.for_release(&project, &environments, true).await;
+            if name == "partial" {
+                assert!(result.is_err());
+                stages["inspect"] = serde_json::json!({"type":"plan","environment":"prod"});
+            } else {
+                assert!(result?.contains_key("inspect"));
+            }
+        }
+        Ok(())
     }
 }
 

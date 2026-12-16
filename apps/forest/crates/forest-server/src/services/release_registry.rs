@@ -4,13 +4,12 @@ use crate::repositories::error::DbError;
 use anyhow::Context;
 use forest_domain::{
     direct_route::{ReleaseRefused, TERRAFORM},
-    github_source::{DESTINATION_ID, PREVIEW, PUSH, TARGET},
     pr_preview::MARKER_KEY,
     projects::{ProjectMetadata, ProjectRecord},
     release_pipelines::{PipelineStages, StageType, init_stage_states},
 };
 use forest_models::{Destination, OrganisationName, ProjectName, ReleaseStatus};
-use forest_persistence::repositories::{github_source, pr_preview, release_intents};
+use forest_persistence::repositories::{pr_preview, release_intents};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -36,11 +35,6 @@ pub struct ReleaseRegistry {
 pub enum Routing {
     Explicit(bool),
     Trigger(bool),
-}
-
-enum PipelineSelection<'a> {
-    GitHub(&'a str),
-    Ordinary(PipelineStages),
 }
 
 // A second annotation can target a different project. Serialize insertion
@@ -83,18 +77,8 @@ impl ReleaseRegistry {
     ) -> anyhow::Result<ReleaseAnnotation> {
         let mut metadata = metadata.clone();
         forest_domain::pr_preview::strip_plan_results(&mut metadata);
-        let trusted = metadata.contains_key(TARGET);
         let proposed = metadata.contains_key(MARKER_KEY);
-        let source_type = source.source_type.as_deref();
-        if trusted != matches!(source_type, Some(PUSH | PREVIEW))
-            || proposed != (source_type == Some(PREVIEW))
-            || metadata.contains_key(DESTINATION_ID)
-            || (trusted
-                && !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil()))
-        {
-            return Err(ReleaseRefused("invalid GitHub producer or reserved metadata").into());
-        }
-        let mut metadata = serde_json::to_value(metadata)?;
+        let metadata = serde_json::to_value(metadata)?;
         let deployment_items = serde_json::to_value(deployment_items)?;
         let source = serde_json::to_value(source)?;
         let context = serde_json::to_value(context)?;
@@ -142,29 +126,21 @@ impl ReleaseRegistry {
             }
         };
 
-        if trusted {
-            // The producer names the destination. Pin its server-owned ID
-            // before accepting the revision, including interrupted deliveries.
-            let id = sqlx::query_scalar!(
-                "SELECT id FROM destinations WHERE organisation=$1 AND name=$2 FOR SHARE",
-                organisation,
-                metadata[TARGET]
-                    .as_str()
-                    .context("missing GitHub destination")?
+        if let Some(kind @ ("github_push" | "github_pull_request")) = source["source_type"].as_str()
+            && let Some(previous) = release_intents::previous_revision(
+                &mut tx,
+                project_id,
+                kind,
+                &reference,
+                metadata[forest_domain::pr_preview::NUMBER_KEY].as_str(),
             )
-            .fetch_optional(&mut *tx)
             .await?
-            .ok_or(ReleaseRefused("missing GitHub destination"))?;
-            metadata[DESTINATION_ID] = serde_json::json!(id);
-            if let Some(previous) =
-                github_source::previous(&mut tx, project_id, &metadata, &source, &reference).await?
-            {
-                tx.commit().await?;
-                return self.get_release_annotation_by_slug(&previous).await;
-            }
+        {
+            tx.commit().await?;
+            return self.get_release_annotation_by_slug(&previous).await;
         }
         lock_for_annotation(&mut tx, *artifact_id).await?;
-        pr_preview::check_annotation(&mut tx, *artifact_id, trusted).await?;
+        pr_preview::check_annotation(&mut tx, *artifact_id, proposed).await?;
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
@@ -211,9 +187,6 @@ impl ReleaseRegistry {
         .await
         .context("annotate (db)")?;
 
-        if trusted {
-            github_source::load(&mut tx, project_id, *artifact_id, annotation_rec.id).await?;
-        }
         tx.commit().await.context("annotate (db/tx)")?;
 
         Ok(ReleaseAnnotation {
@@ -294,7 +267,7 @@ impl ReleaseRegistry {
         pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
         validation_only: bool,
     ) -> anyhow::Result<CreatedReleaseIntent> {
-        let (annotation_id, project_id, metadata) =
+        let (annotation_id, project_id, metadata, source) =
             release_intents::annotation(&self.db, *artifact_id).await?;
         let (organisation, project) = self.get_project_context(&project_id).await?;
         if validation_only && (!matches!(routing, Routing::Explicit(false)) || force) {
@@ -303,19 +276,31 @@ impl ReleaseRegistry {
             )
             .into());
         }
-        if metadata.get(DESTINATION_ID).is_some() {
-            let [environment] = environments.as_slice() else {
-                return Err(ReleaseRefused("expected one GitHub environment").into());
+        let proposed = metadata.get(MARKER_KEY).is_some();
+        if proposed && !matches!(routing, Routing::Trigger(true)) {
+            return Err(ReleaseRefused("proposed releases require a pipeline trigger").into());
+        }
+
+        if matches!(routing, Routing::Explicit(true) | Routing::Trigger(true)) {
+            let targets = match routing {
+                Routing::Trigger(_) => environments.as_slice(),
+                Routing::Explicit(_) => &[],
             };
-            if validation_only
-                || force
-                || !destinations.is_empty()
-                || !matches!(routing, Routing::Trigger(true))
-                || !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil())
-            {
-                return Err(
-                    ReleaseRefused("GitHub releases require a signed pipeline trigger").into(),
-                );
+            let mut stages = pipeline_registry
+                .for_release(&project_id, targets, proposed)
+                .await?;
+            // A protected push always needs a fresh manual decision. Snapshot
+            // that setting on the ordinary plan stages, not on the pipeline.
+            if source.as_deref() == Some("github_push") {
+                for stage in stages.values_mut() {
+                    if let forest_domain::release_pipelines::StageConfig::Plan {
+                        auto_approve,
+                        ..
+                    } = &mut stage.config
+                    {
+                        *auto_approve = false;
+                    }
+                }
             }
             return self
                 .release_with_pipeline(
@@ -326,34 +311,8 @@ impl ReleaseRegistry {
                     &project,
                     actor,
                     event_store,
-                    PipelineSelection::GitHub(environment),
-                )
-                .await;
-        }
-        if metadata.get(MARKER_KEY).is_some() {
-            return Err(
-                ReleaseRefused("pull request previews require a signed pipeline trigger").into(),
-            );
-        }
-
-        if matches!(routing, Routing::Explicit(true) | Routing::Trigger(true)) {
-            let pipeline = pipeline_registry
-                .get_enabled_for_project(&project_id)
-                .await
-                .context("check for pipeline")?
-                .context("no enabled release pipeline found for this project")?;
-            let stages: PipelineStages =
-                serde_json::from_value(pipeline.stages).context("parse pipeline stages")?;
-            return self
-                .release_with_pipeline(
-                    artifact_id,
-                    &annotation_id,
-                    &project_id,
-                    &organisation,
-                    &project,
-                    actor,
-                    event_store,
-                    PipelineSelection::Ordinary(stages),
+                    stages,
+                    matches!(routing, Routing::Trigger(_)),
                 )
                 .await;
         }
@@ -505,29 +464,11 @@ impl ReleaseRegistry {
     pub(crate) async fn dispatch_authority(
         &self,
         release: &crate::services::release_event_store::ReleaseState,
-        dest: Option<&Destination>,
     ) -> anyhow::Result<(Option<String>, bool)> {
         release_intents::require_replayable(&self.db, release.artifact_id).await?;
-        if let Some(bound) =
-            github_source::execution(&self.db, release.release_id, release.artifact_id).await?
-        {
-            if !dest.is_some_and(|d| {
-                d.metadata == bound.inputs
-                    && d.name == bound.deployment.destination
-                    && d.environment == bound.deployment.environment
-                    && d.destination_type.qualified() == TERRAFORM
-            }) {
-                return Err(ReleaseRefused("GitHub destination changed before dispatch").into());
-            }
-            return Ok((Some(bound.deployment.branch), bound.deployment.proposed));
-        }
-        let branch = release_intents::ordinary_execution_branch(
-            &self.db,
-            release.release_id,
-            release.artifact_id,
-        )
-        .await?;
-        Ok((branch, false))
+        let job =
+            release_intents::execution(&self.db, release.release_id, release.artifact_id).await?;
+        Ok((job.branch, job.proposed))
     }
 
     async fn destination_candidates(
@@ -614,7 +555,7 @@ impl ReleaseRegistry {
         event_store: &crate::services::release_event_store::ReleaseEventStore,
         error_message: &str,
     ) -> anyhow::Result<CreatedReleaseIntent> {
-        let (annotation_id, project_id, metadata) =
+        let (annotation_id, project_id, metadata, _) =
             release_intents::annotation(&self.db, *artifact_id).await?;
         let (organisation, project) = self.get_project_context(&project_id).await?;
         if metadata.get(MARKER_KEY).is_some() {
@@ -732,42 +673,32 @@ impl ReleaseRegistry {
         project: &str,
         actor: &Actor,
         event_store: &crate::services::release_event_store::ReleaseEventStore,
-        selection: PipelineSelection<'_>,
+        stages: PipelineStages,
+        triggered: bool,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         let mut scope = event_store.events.begin_transaction().await?;
-        let is_github = matches!(selection, PipelineSelection::GitHub(_));
-        let (stages_json, stage_states) = match selection {
-            PipelineSelection::GitHub(environment) => {
-                // Serialize duplicate delivery and admission with annotation.
-                sqlx::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
-                    .bind(project_id)
-                    .fetch_one(&mut **scope.tx())
-                    .await?;
-                let bound =
-                    github_source::load(scope.tx(), *project_id, *artifact_id, *annotation_id)
-                        .await?;
-                if bound.deployment.environment != environment
-                    || github_source::started(scope.tx(), *annotation_id).await?
-                {
-                    return Err(
-                        ReleaseRefused("wrong GitHub environment or duplicate revision").into(),
-                    );
-                }
-                let stages = PipelineStages::deserialize(&bound.snapshot)?;
-                (bound.snapshot, init_stage_states(&stages))
-            }
-            PipelineSelection::Ordinary(stages) => {
-                (serde_json::to_value(&stages)?, init_stage_states(&stages))
-            }
-        };
-        let stage_states_json = serde_json::to_value(&stage_states)?;
+        pr_preview::lock_upload(scope.tx(), *artifact_id).await?;
+        release_intents::require_replayable(&mut **scope.tx(), *artifact_id).await?;
+        reject_proposal_alias(scope.tx(), *artifact_id, *annotation_id).await?;
+        if triggered
+            && let Some(id) =
+                release_intents::triggered_pipeline(scope.tx(), *annotation_id).await?
+        {
+            scope.commit().await?;
+            return Ok(CreatedReleaseIntent {
+                release_intent_id: id,
+                releases: Vec::new(),
+                organisation: organisation.into(),
+                project: project.into(),
+                activated_stages: Vec::new(),
+            });
+        }
+        let stages_json = serde_json::to_value(&stages)?;
+        let stage_states_json = serde_json::to_value(init_stage_states(&stages))?;
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
 
-        pr_preview::lock_upload(scope.tx(), *artifact_id).await?;
-        release_intents::require_replayable(&mut **scope.tx(), *artifact_id).await?;
-        reject_proposal_alias(scope.tx(), *artifact_id, *annotation_id).await?;
         let release_intent = sqlx::query!(
             "INSERT INTO release_intents (
                 artifact, annotation_id, project_id,
@@ -787,23 +718,6 @@ impl ReleaseRegistry {
         .fetch_one(&mut **scope.tx())
         .await
         .context("create pipeline release_intent")?;
-        if is_github {
-            let same: bool = sqlx::query_scalar(
-                "SELECT annotation_id = $2 AND project_id = $3 AND stages = $4
-                 FROM release_intents WHERE id = $1",
-            )
-            .bind(release_intent.id)
-            .bind(annotation_id)
-            .bind(project_id)
-            .bind(&stages_json)
-            .fetch_one(&mut **scope.tx())
-            .await?;
-            if !same {
-                return Err(
-                    ReleaseRefused("another active intent has a different GitHub binding").into(),
-                );
-            }
-        }
         crate::persistence::repositories::release_intent_display_capture::capture(
             &mut scope,
             &[release_intent.id],

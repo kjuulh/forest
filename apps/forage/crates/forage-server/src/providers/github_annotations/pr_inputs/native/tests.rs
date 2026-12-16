@@ -30,18 +30,6 @@ fn tree(extra: &[(&str, &str, &str)]) -> Tree {
 }
 
 #[test]
-fn a_pull_request_cannot_choose_its_own_provider_lock() {
-    let id = parse_sha(SHA).unwrap();
-    let mut base = tree(&[]);
-    assert!(matches_protected_lock(&base, id, id).unwrap());
-    let other = parse_sha(&"e".repeat(40)).unwrap();
-    assert!(!matches_protected_lock(&base, id, other).unwrap());
-    assert!(matches_protected_lock(&base, other, id).is_err());
-    base.tree.retain(|entry| entry.path != LOCK);
-    assert!(!matches_protected_lock(&base, id, id).unwrap());
-}
-
-#[test]
 fn packages_the_complete_safe_tracked_root_without_includes() {
     let files = select_files(tree(&[]), parse_sha(SHA).unwrap(), Some("excluded")).unwrap();
     assert_eq!(

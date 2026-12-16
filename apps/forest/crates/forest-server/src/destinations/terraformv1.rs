@@ -48,29 +48,6 @@ mod proposed {
     }
 
     impl TerraformV1Destination {
-        pub(super) async fn github_execution(
-            &self,
-            release: &ReleaseItem,
-            destination: &Destination,
-        ) -> anyhow::Result<bool> {
-            if !enabled(destination) {
-                return Ok(false);
-            }
-            // Only trusted admission freezes this destination on the release.
-            let bound = forest_persistence::repositories::github_source::execution(
-                &self.tf_state.db,
-                release.id,
-                release.artifact,
-            )
-            .await?
-            .context("missing admitted GitHub Terraform release")?;
-            anyhow::ensure!(
-                bound.destination_id == release.destination_id,
-                "wrong GitHub destination"
-            );
-            Ok(true)
-        }
-
         pub(super) async fn refuse_proposed_apply(
             &self,
             release: &ReleaseItem,
@@ -148,9 +125,12 @@ mod proposed {
             release: &ReleaseItem,
             destination: &Destination,
         ) -> Result<(i64, PreviewReport), PreviewPlanFailure> {
-            let staged = self.stage(release, destination).await.map_err(|_| {
-                failure("unavailable", "could not stage the proposed Terraform root")
-            })?;
+            let staged = self
+                .stage_source(release, destination, false)
+                .await
+                .map_err(|_| {
+                    failure("unavailable", "could not stage the proposed Terraform root")
+                })?;
             // Staging is shared with saved plan/apply and module materialization.
             // Seal its directory before placing a state copy or credentials in it.
             let mut env = self
@@ -239,7 +219,7 @@ mod proposed {
             &project,
             &destination.name,
         );
-        forest_persistence::repositories::github_source::state_head(
+        forest_persistence::repositories::pr_preview::state_head(
             conn,
             release.destination_id,
             &destination.organisation,
@@ -1773,7 +1753,6 @@ fn staged_bytes<'a>(
     path: &std::path::Path,
     content: &'a str,
     decode_zip: bool,
-    require_zip_encoding: bool,
     source_codec: bool,
 ) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
     if source_codec && forest_manifest::native_asset::is_encoded_binary(content) {
@@ -1782,9 +1761,9 @@ fn staged_bytes<'a>(
             .and_then(forest_manifest::native_asset::deployment_source)
             .context("invalid binary source path")?;
         forest_manifest::native_asset::source_bytes(name, content).map_err(anyhow::Error::msg)
-    } else if decode_zip
+    } else if (decode_zip || source_codec)
         && path.extension().is_some_and(|ext| ext == "zip")
-        && (require_zip_encoding || forest_manifest::native_asset::is_encoded_zip(content))
+        && (source_codec || forest_manifest::native_asset::is_encoded_zip(content))
     {
         let name = path
             .to_str()
@@ -1963,8 +1942,13 @@ impl TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Staged> {
-        self.stage_with_native_zip(release, destination, false)
-            .await
+        let staged = self.stage_source(release, destination, false).await?;
+        for dir in &staged.dirs {
+            forest_infrastructure::ports::terraform::use_forest_backend(dir)
+                .await
+                .context("stage Forest Terraform backend")?;
+        }
+        Ok(staged)
     }
 
     async fn stage_for_validation(
@@ -1972,10 +1956,10 @@ impl TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
     ) -> anyhow::Result<Staged> {
-        self.stage_with_native_zip(release, destination, true).await
+        self.stage_source(release, destination, true).await
     }
 
-    async fn stage_with_native_zip(
+    async fn stage_source(
         &self,
         release: &ReleaseItem,
         destination: &Destination,
@@ -1983,38 +1967,19 @@ impl TerraformV1Destination {
     ) -> anyhow::Result<Staged> {
         let temp = self.temp.create_emphemeral_temp().await?;
         let root: std::path::PathBuf = (*temp).clone();
-        let (files, native) = self
+        let (files, source_codec) = self
             .artifact_files
             .execution_deployment(release.id, release.artifact, &destination.environment)
             .await
             .context("get files for release")?;
 
-        if proposed::enabled(destination) && !decode_zip {
-            anyhow::ensure!(native, "missing verified GitHub deployment files");
-            anyhow::ensure!(
-                files.iter().all(|(path, _)| path
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))),
-                "invalid GitHub deployment file path"
-            );
-        }
-
-        use forest_manifest::native_asset::{SOURCE_CODEC_KEY, SOURCE_CODEC_V1, is_encoded_binary};
-        let source_codec = if files.iter().any(|(_, content)| is_encoded_binary(content)) {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM release_states r JOIN release_intents i ON i.id=r.release_intent_id \
-                  JOIN annotations a ON a.id=i.annotation_id WHERE r.release_id=$1 AND a.metadata->>($2::text)=$3)",
-            )
-            .bind(release.id)
-            .bind(SOURCE_CODEC_KEY)
-            .bind(SOURCE_CODEC_V1)
-            .fetch_one(&self.tf_state.db)
-            .await?
-        } else {
-            false
-        };
         for (path, content) in &files {
-            let bytes = staged_bytes(path, content, native || decode_zip, native, source_codec)?;
+            anyhow::ensure!(
+                path.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "invalid deployment file path"
+            );
+            let bytes = staged_bytes(path, content, decode_zip, source_codec)?;
             let path = root.join(path);
             tracing::debug!("placing files in: {}", path.display());
 
@@ -3496,7 +3461,7 @@ async fn command(
             && k != NORMAL_MODULE_MIRROR_KEY
             && (!split
                 || (!crate::secret_refs::phase_metadata_key(k)
-                    && k != forest_domain::github_source::CONFIG))
+                    && k != forest_domain::pr_preview::GITHUB_SOURCE))
         {
             cmd.env(format!("TF_VAR_{k}"), v);
         }
@@ -3769,7 +3734,7 @@ impl DestinationEdge for TerraformV1Destination {
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Apply,
         )?;
-        let github = self.github_execution(release, destination).await?;
+        let github = proposed::enabled(destination);
         if github {
             self.refuse_proposed_apply(release).await?;
         }
@@ -3804,7 +3769,7 @@ impl DestinationEdge for TerraformV1Destination {
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Apply,
         )?;
-        let github = self.github_execution(release, destination).await?;
+        let github = proposed::enabled(destination);
         if github {
             self.refuse_proposed_apply(release).await?;
         }
@@ -3857,7 +3822,7 @@ impl DestinationEdge for TerraformV1Destination {
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Plan,
         )?;
-        if self.github_execution(release, destination).await? {
+        if proposed::enabled(destination) {
             self.refuse_proposed_apply(release).await?;
         }
         let destroy = self.plans.intent_destroys(intent, dest).await?;
@@ -3902,12 +3867,8 @@ impl DestinationEdge for TerraformV1Destination {
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Plan,
         )?;
-        let github = self.github_execution(release, destination).await?;
+        let github = proposed::enabled(destination);
         if let Some((annotation_id, preview)) = self.preview_metadata(release).await? {
-            anyhow::ensure!(
-                github,
-                "a proposed Terraform plan requires an admitted GitHub release"
-            );
             return self
                 .run_proposed_plan(logger, release, destination, annotation_id, &preview)
                 .await
@@ -4660,20 +4621,22 @@ resource "terraform_data" "fixture" {
             forest_manifest::native_asset::encode_zip("asset.zip", raw).expect("encode asset");
         let path = std::path::Path::new("shared/^shared$/forest/terraform@1/asset.zip");
         assert_eq!(
-            staged_bytes(path, &wire, true, false, false)
-                .unwrap()
-                .as_ref(),
+            staged_bytes(path, &wire, true, false).unwrap().as_ref(),
             raw.as_slice()
         );
         assert_eq!(
-            staged_bytes(path, "raw text", true, false, false)
+            staged_bytes(path, "raw text", true, false)
                 .unwrap()
                 .as_ref(),
             b"raw text".as_slice()
         );
-        assert!(staged_bytes(path, "raw text", true, true, false).is_err());
+        assert!(staged_bytes(path, "raw text", false, true).is_err());
         assert_eq!(
-            staged_bytes(path, "raw text", false, false, false)
+            staged_bytes(path, &wire, false, true).unwrap().as_ref(),
+            raw
+        );
+        assert_eq!(
+            staged_bytes(path, "raw text", false, false)
                 .unwrap()
                 .as_ref(),
             b"raw text".as_slice()
@@ -4681,35 +4644,28 @@ resource "terraform_data" "fixture" {
     }
 
     #[test]
-    fn normal_and_verified_deployments_materialize_the_same_opaque_source_bytes() {
+    fn validation_and_release_materialize_the_same_opaque_source_bytes() {
         let path = std::path::Path::new("prod/^example$/forest/terraform@1/assets/icon.png");
         let bytes = [0x89, b'P', b'N', b'G', 0x00, 0xff];
         let wire = forest_manifest::native_asset::encode_source("assets/icon.png", bytes.to_vec())
             .unwrap();
         assert_eq!(
-            staged_bytes(path, &wire, true, true, true)
-                .unwrap()
-                .as_ref(),
+            staged_bytes(path, &wire, true, true).unwrap().as_ref(),
             bytes
         );
         assert_eq!(
-            staged_bytes(path, &wire, false, false, true)
-                .unwrap()
-                .as_ref(),
+            staged_bytes(path, &wire, false, true).unwrap().as_ref(),
             bytes
         );
         let literal = "forest-source-binary-v1:4142";
         assert_eq!(
-            staged_bytes(path, literal, false, false, false)
-                .unwrap()
-                .as_ref(),
+            staged_bytes(path, literal, false, false).unwrap().as_ref(),
             literal.as_bytes()
         );
         assert!(
             staged_bytes(
                 std::path::Path::new("prod/^example$/forest/terraform@1/../bad"),
                 &wire,
-                true,
                 true,
                 true
             )

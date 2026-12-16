@@ -11,7 +11,6 @@
 
 pub mod approvers;
 pub mod direct_route;
-pub mod github_source;
 pub mod identity;
 pub mod org_presets;
 pub mod pipeline_graph;

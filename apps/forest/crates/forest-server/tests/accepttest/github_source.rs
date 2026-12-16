@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use forest_grpc_interface::{
     AnnotateReleaseRequest, ArtifactContext, BeginUploadArtifactRequest, CommitArtifactRequest,
@@ -8,7 +8,6 @@ use forest_server::{
     intent_coordinator, services::artifact_staging_registry::ArtifactStagingRegistryState,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::fixtures::{RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, isolated_fixture};
@@ -25,100 +24,82 @@ fn signed<T>(body: T) -> tonic::Request<T> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn github_source_deliveries_select_exactly_one_pipeline_and_cannot_replay(
+async fn github_annotations_follow_trigger_patterns_and_park_only_the_merge(
     db: sqlx::PgPool,
 ) -> anyhow::Result<()> {
-    verify_github_source_delivery(db, false).await
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn github_push_and_preview_accept_private_input_only_destinations(
-    db: sqlx::PgPool,
-) -> anyhow::Result<()> {
-    verify_github_source_delivery(db, true).await
-}
-
-async fn verify_github_source_delivery(db: sqlx::PgPool, private_only: bool) -> anyhow::Result<()> {
     let fixture =
         isolated_fixture(db.clone(), Some(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY)).await?;
     let project = Uuid::now_v7();
-    let source = json!({"project":"infrastructure-aws","repository":"tools/cloud","repository_id":792,"installation_id":35,"branch":"main"}).to_string();
-    let pinned = Uuid::now_v7();
     let env = Uuid::now_v7();
-    sqlx::query("INSERT INTO organisations(id,name) VALUES(gen_random_uuid(),'understory')")
+    let destination = Uuid::now_v7();
+    sqlx::query("INSERT INTO organisations(id,name) VALUES(gen_random_uuid(),'tools')")
         .execute(&db)
         .await?;
-    sqlx::query("INSERT INTO projects(id,organisation,project) VALUES($1,'understory','infrastructure-aws')").bind(project).execute(&db).await?;
-    sqlx::query("INSERT INTO environments(id,organisation,name) VALUES($1,'understory','aws')")
+    sqlx::query("INSERT INTO projects(id,organisation,project) VALUES($1,'tools','cloud')")
+        .bind(project)
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO environments(id,organisation,name) VALUES($1,'tools','live')")
         .bind(env)
         .execute(&db)
         .await?;
-    let mut inputs = json!({"forest_release_project_id":project,"terraform_lock_file":"require","forest_github_source":source,
-        "forest_native_preview":"required",
-        "forest_opentofu_versions":json!([{"project_id":project,"environment":"aws","version":"1.13.11"}]).to_string()});
-    if private_only {
-        inputs["forest_plan_private_inputs_secret"] =
-            json!("secret://understory/forest-aws-inputs-plan");
-        inputs["forest_apply_private_inputs_secret"] =
-            json!("secret://understory/forest-aws-inputs-apply");
-        inputs["forest_preview_private_inputs_secret"] =
-            json!("secret://understory/forest-aws-inputs-preview");
-    } else {
-        inputs["forest_plan_secret"] = json!("secret://understory/plan");
-        inputs["forest_apply_secret"] = json!("secret://understory/apply");
-    }
-    sqlx::query("INSERT INTO destinations(id,name,organisation,environment,environment_id,type_organisation,type_name,type_version,metadata) VALUES($3,'aws','understory','aws',$1,'forest','terraform',1,$2)")
-        .bind(env).bind(&inputs).bind(pinned).execute(&db).await?;
-    sqlx::query("INSERT INTO policies(project_id,name,policy_type,config) VALUES($1,'native-aws-branch','branch_restriction',$2),($1,'deny','branch_restriction',$3)")
-        .bind(project).bind(json!({"target_environment":"aws","branch_pattern":"^main$"})).bind(json!({"target_environment":"aws","branch_pattern":"^dev$"})).execute(&db).await?;
-    for (name, kind, stages) in [
+    // Admission does not need to understand the runner's credentials or engine settings.
+    sqlx::query("INSERT INTO destinations(id,name,organisation,environment,environment_id,type_organisation,type_name,type_version,metadata) VALUES($1,'edge','tools','live',$2,'forest','terraform',1,'{\"forest_github_source\":\"{}\"}')")
+        .bind(destination).bind(env).execute(&db).await?;
+    sqlx::query("INSERT INTO policies(project_id,name,policy_type,config) VALUES($1,'branches','branch_restriction',$2)")
+        .bind(project).bind(json!({"target_environment":"live","branch_pattern":"^(main|release/.*)$"})).execute(&db).await?;
+    sqlx::query("INSERT INTO triggers(project_id,name,branch_pattern,title_pattern,source_type_pattern,target_environments,use_pipeline) VALUES($1,'publish','.*','^Docs:', '^github_(push|pull_request)$', ARRAY['live'],true)")
+        .bind(project).execute(&db).await?;
+    for (name, stages) in [
         (
-            "aws-preview",
-            "github_pr_preview",
-            json!({"plan-aws":{"type":"plan","environment":"aws","auto_approve":true}}),
+            "a different environment",
+            json!({"other":{"type":"plan","environment":"dev"}}),
         ),
         (
-            "aws",
-            "github_native_push",
-            json!({"plan-aws":{"type":"plan","environment":"aws"},"deploy-aws":{"type":"deploy","environment":"aws","depends_on":["plan-aws"]}}),
+            "inspect",
+            json!({"review":{"type":"plan","environment":"live"}}),
+        ),
+        (
+            "ship",
+            json!({"check":{"type":"plan","environment":"live","auto_approve":true},"pause":{"type":"wait","duration_seconds":1,"depends_on":["check"]},"publish":{"type":"deploy","environment":"live","depends_on":["pause"]}}),
         ),
     ] {
-        sqlx::query("INSERT INTO release_pipelines(id,project_id,name,stages) VALUES(gen_random_uuid(),$1,$2,$3)").bind(project).bind(name).bind(stages).execute(&db).await?;
-        sqlx::query("INSERT INTO triggers(project_id,name,branch_pattern,source_type_pattern,target_environments,use_pipeline) VALUES($1,$2,'^main$',$3,ARRAY['aws'],true)").bind(project).bind(name).bind(format!("^{kind}$")).execute(&db).await?;
+        sqlx::query("INSERT INTO release_pipelines(id,project_id,name,stages) VALUES(gen_random_uuid(),$1,$2,$3)")
+            .bind(project).bind(name).bind(stages).execute(&db).await?;
     }
     let registry = fixture.state.artifact_staging_registry();
     let mut client = fixture.releases();
     let mut uploader = fixture.artifacts();
-    for (preview, protected_lock, revision) in
-        [(false, true, "a"), (true, true, "b"), (true, false, "e")]
-    {
+    for (revision, branch, title, proposed, start) in [
+        ("a", "feature", "Docs: blocked by policy", false, false),
+        ("b", "main", "Other title", false, false),
+        ("c", "main", "Docs: comment only", true, true),
+        ("d", "release/next", "Docs: merge", false, true),
+        ("e", "main", "Docs: shared pipeline", true, true),
+    ] {
+        if revision == "e" {
+            sqlx::query("UPDATE release_pipelines SET enabled=false WHERE name='inspect'")
+                .execute(&db)
+                .await?;
+        }
         let upload_id = uploader
             .begin_upload_artifact(signed(BeginUploadArtifactRequest {}))
             .await?
             .into_inner()
             .upload_id;
-        let mut uploads = Vec::new();
-        let mut files = BTreeMap::new();
-        for (name, body) in [
-            (".terraform.lock.hcl", "# pinned"),
-            ("main.tf", "terraform {}"),
-            (
-                "forest/config.json",
-                r#"{"config":null,"destination":"^aws$","destination_type":"forest/terraform@1","env":"aws"}"#,
-            ),
-        ] {
-            uploads.push(UploadArtifactRequest {
-                upload_id: upload_id.clone(),
-                file_name: format!("aws/^aws$/forest/terraform@1/{name}"),
-                file_content: body.into(),
-                env: "aws".into(),
-                destination: "^aws$".into(),
-                category: "deployment".into(),
-            });
-            files.insert(name, format!("{:x}", Sha256::digest(body)));
-        }
+        let files = [
+            ("main.tf", "# comment only"),
+            ("forest/config.json", r#"{"config":null,"destination":"^edge$","destination_type":"forest/terraform@1","env":"live"}"#),
+        ].map(|(name, body)| UploadArtifactRequest {
+            upload_id: upload_id.clone(),
+            file_name: format!("live/^edge$/forest/terraform@1/{name}"),
+            file_content: body.into(),
+            env: "live".into(),
+            destination: "^edge$".into(),
+            category: "deployment".into(),
+        });
         uploader
-            .upload_artifact(signed(tokio_stream::iter(uploads)))
+            .upload_artifact(signed(tokio_stream::iter(files)))
             .await?;
         let artifact = Uuid::parse_str(
             &uploader
@@ -127,205 +108,115 @@ async fn verify_github_source_delivery(db: sqlx::PgPool, private_only: bool) -> 
                 .into_inner()
                 .artifact_id,
         )?;
-        let mut metadata: HashMap<String, String> = HashMap::from([
-            ("forest_native_files".into(), serde_json::to_string(&files)?),
-            ("forest_native_destination".into(), "aws".into()),
-            ("forest_native_repository_id".into(), "792".into()),
-            ("forest_native_installation_id".into(), "35".into()),
-            (
-                "forest_github_source_sha256".into(),
-                format!("{:x}", Sha256::digest(&source)),
-            ),
-        ]);
-        let sha = revision.repeat(40);
-        if preview {
-            metadata.insert(
-                "forest_github_protected_lock".into(),
-                protected_lock.to_string(),
-            );
-            for (key, value) in [
-                ("preview", "native".to_owned()),
-                ("head", "c".repeat(40)),
-                ("base", "d".repeat(40)),
-                ("candidate", sha.clone()),
-                ("repository_id", "792".into()),
-                ("installation_id", "35".into()),
-                ("number", "7".into()),
-                ("target_branch", "main".into()),
-            ] {
-                metadata.insert(format!("forest_pr_{key}"), value);
-            }
-        }
         let req = AnnotateReleaseRequest {
             artifact_id: artifact.to_string(),
-            metadata,
+            metadata: if proposed {
+                HashMap::from([("forest_pr_number".into(), "7".into())])
+            } else {
+                HashMap::new()
+            },
             project: Some(Project {
-                organisation: "understory".into(),
-                project: "infrastructure-aws".into(),
+                organisation: "tools".into(),
+                project: "cloud".into(),
                 ..Default::default()
             }),
             source: Some(Source {
                 source_type: Some(
-                    if preview {
-                        "github_pr_preview"
+                    if proposed {
+                        "github_pull_request"
                     } else {
-                        "github_native_push"
+                        "github_push"
                     }
                     .into(),
                 ),
                 ..Default::default()
             }),
             context: Some(ArtifactContext {
-                title: "signed revision".into(),
+                title: title.into(),
                 ..Default::default()
             }),
             r#ref: Some(Ref {
-                commit_sha: sha,
-                branch: Some("main".into()),
+                commit_sha: revision.repeat(40),
+                branch: Some(branch.into()),
                 repo_url: Some("https://github.com/tools/cloud".into()),
                 ..Default::default()
             }),
             annotation_only: false,
         };
-        if !preview {
-            let unsigned = client.annotate_release(req.clone()).await.unwrap_err();
-            assert_eq!(unsigned.code(), tonic::Code::Unauthenticated);
-            let mut wrong = req.clone();
-            wrong.r#ref.as_mut().unwrap().branch = Some("feature/main".into());
-            let rejected = client.annotate_release(signed(wrong)).await.unwrap_err();
-            assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
-            let blocked = client
-                .annotate_release(signed(req.clone()))
+        assert_eq!(
+            client
+                .annotate_release(req.clone())
                 .await
-                .unwrap_err();
-            assert_eq!(blocked.code(), tonic::Code::FailedPrecondition);
-            assert_eq!(
-                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM release_intents")
-                    .fetch_one(&db)
-                    .await?,
-                0
-            );
-            sqlx::query("UPDATE policies SET enabled=false WHERE name='deny'")
-                .execute(&db)
-                .await?;
-            sqlx::query("UPDATE triggers SET branch_pattern='.*' WHERE name='aws'")
-                .execute(&db)
-                .await?;
-            let broad = client
-                .annotate_release(signed(req.clone()))
-                .await
-                .unwrap_err();
-            assert_eq!(broad.code(), tonic::Code::FailedPrecondition);
-            sqlx::query("UPDATE triggers SET branch_pattern='^main$' WHERE name='aws'")
-                .execute(&db)
-                .await?;
-            let mut other = req.clone();
-            other.r#ref.as_mut().unwrap().branch = Some("feature/main".into());
-            let denied = client.annotate_release(signed(other)).await.unwrap_err();
-            assert_eq!(denied.code(), tonic::Code::FailedPrecondition);
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        if revision == "d" {
+            // Recover an annotation committed before trigger evaluation.
+            let mut first = req.clone();
+            first.annotation_only = true;
+            client.annotate_release(signed(first)).await?;
         }
-        if private_only && protected_lock {
-            sqlx::query("UPDATE destinations SET metadata=metadata-'forest_apply_private_inputs_secret' WHERE id=$1")
-                .bind(pinned)
-                .execute(&db)
-                .await?;
-            let denied = client
-                .annotate_release(signed(req.clone()))
-                .await
-                .unwrap_err();
-            assert_eq!(denied.code(), tonic::Code::FailedPrecondition);
-            sqlx::query("UPDATE destinations SET metadata=$2 WHERE id=$1")
-                .bind(pinned)
-                .bind(&inputs)
-                .execute(&db)
-                .await?;
-        }
-        let first = client
-            .annotate_release(signed(req.clone()))
-            .await?
-            .into_inner()
-            .artifact
-            .unwrap();
-        let mut described = req;
-        described
-            .metadata
-            .insert("forest.pr.title".into(), "Renamed since".into());
-        described.context.as_mut().unwrap().title = "Renamed since".into();
-        described.r#ref.as_mut().unwrap().commit_message = Some("looked up on retry".into());
-        let retry = client
-            .annotate_release(signed(described))
-            .await?
-            .into_inner()
-            .artifact
-            .unwrap();
-        assert_eq!(first.slug, retry.slug);
+        let mut other = fixture.releases();
+        let (one, two) = tokio::join!(
+            client.annotate_release(signed(req.clone())),
+            other.annotate_release(signed(req.clone())),
+        );
+        let annotation = one?.into_inner().artifact.unwrap();
+        assert_eq!(two?.into_inner().artifact.unwrap().id, annotation.id);
+        assert_eq!(
+            annotation.metadata.contains_key("forest_pr_preview"),
+            proposed
+        );
+        assert!(
+            annotation
+                .metadata
+                .keys()
+                .all(|key| !key.starts_with("forest_native_")
+                    && !key.contains("sha256")
+                    && !key.starts_with("forest_github_"))
+        );
         let rows: Vec<(Uuid, Value)> =
             sqlx::query_as("SELECT id,stages FROM release_intents WHERE artifact=$1")
                 .bind(artifact)
                 .fetch_all(&db)
                 .await?;
-        let [(intent, stages)] = rows.as_slice() else {
-            anyhow::bail!("expected one intent")
-        };
-        assert_eq!(stages["plan-aws"]["auto_approve"], preview);
-        assert_eq!(
-            stages["plan-aws"]["forest_github_destination"],
-            json!(pinned)
-        );
-        assert_eq!(stages.get("deploy-aws").is_some(), !preview);
-        intent_coordinator::evaluate(&fixture.state, *intent).await?;
-        let release: Uuid = sqlx::query_scalar(
-            "SELECT release_id FROM release_states WHERE release_intent_id=$1 AND mode='plan'",
-        )
-        .bind(intent)
-        .fetch_one(&db)
-        .await?;
-        if !protected_lock {
-            let refusal = registry
-                .execution_files(release, artifact, "aws")
-                .await
-                .unwrap_err();
-            assert!(
-                refusal
-                    .to_string()
-                    .contains("protected branch provider lock"),
-                "{refusal}"
-            );
+        if !start {
+            assert!(rows.is_empty());
             continue;
         }
-        let verified = registry.execution_files(release, artifact, "aws").await?;
+        let [(intent, stages)] = rows.as_slice() else {
+            anyhow::bail!("expected one intent for {title}")
+        };
+        let stage = if revision == "c" { "review" } else { "check" };
+        assert_eq!(stages[stage]["environment"], "live");
+        intent_coordinator::evaluate(&fixture.state, *intent).await?;
+        let release: Uuid = sqlx::query_scalar("SELECT release_id FROM release_states WHERE release_intent_id=$1 AND destination_id=$2 AND mode='plan'")
+            .bind(intent).bind(destination).fetch_one(&db).await?;
+        let files = registry.execution_files(release, artifact, "live").await?;
         assert!(
-            verified
+            files
                 .iter()
-                .any(|(path, content)| path.ends_with("main.tf") && content == "terraform {}")
+                .any(|(path, content)| path.ends_with("main.tf") && content == "# comment only")
         );
-        sqlx::query("UPDATE destinations SET metadata=metadata-'forest_github_source' WHERE environment_id=$1").bind(env).execute(&db).await?;
-        assert!(
-            registry
-                .execution_files(release, artifact, "aws")
-                .await
-                .is_err()
-        );
-        sqlx::query("UPDATE destinations SET metadata=$2 WHERE environment_id=$1")
-            .bind(env)
-            .bind(&inputs)
-            .execute(&db)
-            .await?;
-        sqlx::query("UPDATE policies SET enabled=true WHERE name='deny'")
-            .execute(&db)
-            .await?;
-        assert!(
-            registry
-                .execution_files(release, artifact, "aws")
-                .await
-                .is_err()
-        );
-        sqlx::query("UPDATE policies SET enabled=false WHERE name='deny'")
-            .execute(&db)
-            .await?;
-
-        // Drive the coordinator from the successful plan result, without
-        // ever starting an infrastructure worker in the admission fixture.
+        if revision == "d" {
+            // Neither the branch text nor a trusted caller releasing a member's
+            // annotation is sufficient to use the destination's credentials.
+            sqlx::query("UPDATE annotations SET actor_type='user' WHERE artifact_id=$1")
+                .bind(artifact)
+                .execute(&db)
+                .await?;
+            assert!(
+                registry
+                    .execution_files(release, artifact, "live")
+                    .await
+                    .is_err()
+            );
+            sqlx::query("UPDATE annotations SET actor_type='service_account' WHERE artifact_id=$1")
+                .bind(artifact)
+                .execute(&db)
+                .await?;
+        }
         sqlx::query("UPDATE release_states SET status='SUCCEEDED' WHERE release_id=$1")
             .bind(release)
             .execute(&db)
@@ -336,21 +227,42 @@ async fn verify_github_source_delivery(db: sqlx::PgPool, private_only: bool) -> 
                 .bind(intent)
                 .fetch_one(&db)
                 .await?;
-        if preview {
-            assert_eq!(status, "SUCCEEDED");
-            assert!(states["plan-aws"]["approval_status"].is_null());
+        if proposed {
+            assert_eq!(states[stage]["status"], "SUCCEEDED");
+            assert!(states[stage]["approval_status"].is_null());
+            if stage == "review" {
+                assert_eq!(status, "SUCCEEDED");
+                let retry = client
+                    .annotate_release(signed(req))
+                    .await?
+                    .into_inner()
+                    .artifact
+                    .unwrap();
+                assert_eq!(retry.id, annotation.id);
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM release_intents WHERE artifact=$1"
+                    )
+                    .bind(artifact)
+                    .fetch_one(&db)
+                    .await?,
+                    1
+                );
+            }
         } else {
             assert_eq!(status, "ACTIVE");
-            assert_eq!(states["plan-aws"]["approval_status"], "AWAITING_APPROVAL");
-            assert_eq!(states["deploy-aws"]["status"], "PENDING");
+            assert_eq!(states[stage]["approval_status"], "AWAITING_APPROVAL");
+            assert_eq!(states["publish"]["status"], "PENDING");
         }
-        let deploys: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM release_states WHERE release_intent_id=$1 AND mode='deploy'",
-        )
-        .bind(intent)
-        .fetch_one(&db)
-        .await?;
-        assert_eq!(deploys, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM release_states WHERE release_intent_id=$1 AND mode='deploy'"
+            )
+            .bind(intent)
+            .fetch_one(&db)
+            .await?,
+            0
+        );
     }
     Ok(())
 }

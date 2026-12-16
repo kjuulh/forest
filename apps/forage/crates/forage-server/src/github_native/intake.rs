@@ -1,26 +1,14 @@
-use std::convert::Infallible;
 use std::num::NonZeroU64;
 
 use forage_core::integrations::github_pr::{CommitSha, RepositoryTarget};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "lane", rename_all = "snake_case")]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Intent {
     Push { sha: String },
     Preview { number: NonZeroU64, head: String },
 }
 
-/// The signed body's `sender`: who caused the delivery, not who wrote the commit.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Actor {
-    pub login: String,
-    pub id: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub(super) struct Observation {
     pub installation: i64,
     pub repository: u64,
@@ -28,58 +16,13 @@ pub(super) struct Observation {
     pub name: String,
     pub branch: String,
     pub intent: Intent,
-    // Absent from receipts stored before these fields existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<Actor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The signed body's sender, not the commit author.
+    pub actor: Option<String>,
     pub before: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, mire::EventData)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[mire(entity = "forage-github-native-intake")]
-pub(super) enum Event {
-    Received {
-        observation: Observation,
-        organisation: String,
-        integration: String,
-        routes: Vec<String>,
-    },
-}
-
-/// One event per signed body; redelivery needs neither a snapshot nor a new event.
-#[derive(Default)]
-pub(super) struct Receipt(bool);
-
-impl mire::Aggregate for Receipt {
-    type Event = Event;
-
-    fn stream_category() -> &'static str {
-        "forage-github-native-intake"
-    }
-
-    fn apply(&mut self, _: &Event) {
-        self.0 = true;
-    }
-}
-
-impl mire::Command for Event {
-    type Aggregate = Receipt;
-    type Error = Infallible;
-    type Events = Option<Event>;
-
-    fn handle(self, state: &Receipt) -> Result<Option<Event>, Infallible> {
-        Ok((!state.0).then_some(self))
-    }
-}
-
-/// The HTTP handler authenticates the unmodified bytes first. The signature
-/// does not cover the delivery header, so use the signed body for replay identity.
-pub(super) fn verified(
-    event: &str,
-    delivery: &str,
-    bytes: &[u8],
-) -> Result<Option<(String, Observation)>, ()> {
+/// The HTTP handler authenticates the unmodified bytes first.
+pub(super) fn verified(event: &str, bytes: &[u8]) -> Result<Option<Observation>, ()> {
     if !matches!(event, "push" | "pull_request") {
         return Ok(None);
     }
@@ -150,23 +93,16 @@ pub(super) fn verified(
     if !valid_branch(branch) {
         return Ok(None);
     }
-    Uuid::try_parse(delivery)
-        .ok()
-        .filter(|id| !id.is_nil())
-        .ok_or(())?;
-    Ok(Some((
-        format!("{installation}/{:x}", Sha256::digest(bytes)),
-        Observation {
-            installation,
-            repository,
-            owner,
-            name: name.into(),
-            branch: branch.into(),
-            intent,
-            actor: actor(&body["sender"]),
-            before,
-        },
-    )))
+    Ok(Some(Observation {
+        installation,
+        repository,
+        owner,
+        name: name.into(),
+        branch: branch.into(),
+        intent,
+        actor: actor(&body["sender"]),
+        before,
+    }))
 }
 
 pub(super) fn repository_target(
@@ -191,15 +127,12 @@ pub(super) fn valid_branch(branch: &str) -> bool {
         && !branch.contains(['~', '^', ':', '?', '*', '[', '\\'])
 }
 
-fn actor(sender: &serde_json::Value) -> Option<Actor> {
+fn actor(sender: &serde_json::Value) -> Option<String> {
     let login = sender["login"]
         .as_str()
         .filter(|login| valid_login(login))?;
-    let id = sender["id"].as_u64().filter(|id| *id > 0)?;
-    Some(Actor {
-        login: login.into(),
-        id,
-    })
+    sender["id"].as_u64().filter(|id| *id > 0)?;
+    Some(login.into())
 }
 
 /// Bot logins end in `[bot]`.

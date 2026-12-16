@@ -59,29 +59,7 @@ impl Branch {
 
 pub(crate) struct NativeContents<'a>(AnnotationSession<'a>);
 
-pub(crate) struct SourcePackage {
-    pub files: Vec<(String, Vec<u8>)>,
-    pub protected_lock: bool,
-}
-
-fn matches_protected_lock(
-    tree: &Tree,
-    id: CommitSha,
-    candidate: CommitSha,
-) -> Result<bool, GitHubAnnotationError> {
-    check_sha(&tree.sha, id)?;
-    if tree.truncated {
-        return Err(GitHubAnnotationError::InvalidResponse);
-    }
-    let mut entries = tree.tree.iter().filter(|entry| entry.path == LOCK);
-    let Some(entry) = entries.next() else {
-        return Ok(false);
-    };
-    Ok(entries.next().is_none()
-        && entry.kind == "blob"
-        && entry.mode == "100644"
-        && parse_sha(&entry.sha)? == candidate)
-}
+type SourceFiles = Vec<(String, Vec<u8>)>;
 
 impl GitHubApp {
     pub(crate) async fn native_contents(
@@ -108,17 +86,26 @@ impl GitHubApp {
         let session = self
             .repository_session(target.repository(), Permission::PullRequestsRead)
             .await?;
-        let pr: PullRequest = session
-            .get_pr_object(&format!("pulls/{}", target.number()))
-            .await?;
-        if pr.base.git_ref != branch {
-            return Ok(PrRevision::Ineligible);
-        }
-        let details = pr.details();
-        let selection = match pr.select(target)? {
-            Ok(selection) => selection,
-            Err(ManifestUnavailable::MergePending) => return Ok(PrRevision::Pending),
-            Err(_) => return Ok(PrRevision::Ineligible),
+        // `opened` can arrive before GitHub has computed the test merge.
+        // Reuse the read session and wait only for that transient state.
+        let path = format!("pulls/{}", target.number());
+        let mut delays = [1, 2, 4, 8, 16].into_iter();
+        let (selection, details) = loop {
+            let pr: PullRequest = session.get_pr_object(&path).await?;
+            if pr.base.git_ref != branch {
+                return Ok(PrRevision::Ineligible);
+            }
+            let details = pr.details();
+            match pr.select(target)? {
+                Ok(selection) => break (selection, details),
+                Err(ManifestUnavailable::MergePending) => {
+                    let Some(delay) = delays.next() else {
+                        return Ok(PrRevision::Pending);
+                    };
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                }
+                Err(_) => return Ok(PrRevision::Ineligible),
+            }
         };
         // GitHub keeps a test merge on the base it was made from when the
         // branch moves on. Plan that merge; its own first parent is the base.
@@ -203,12 +190,13 @@ impl PullRequest {
 }
 
 impl GitHubApp {
-    pub(crate) async fn native_pull_state(
+    pub(crate) async fn native_preview_head(
         &self,
         repository: &RepositoryTarget,
         number: u64,
         branch: &str,
-    ) -> Result<PullState, GitHubAnnotationError> {
+        candidate: CommitSha,
+    ) -> Result<Option<CommitSha>, GitHubAnnotationError> {
         let session = self
             .repository_session(repository, Permission::PullRequestsRead)
             .await?;
@@ -216,7 +204,28 @@ impl GitHubApp {
         if pr.number != number {
             return Err(GitHubAnnotationError::InvalidResponse);
         }
-        pr.state_on(repository.repository_id(), Some(branch))
+        let PullState::Open { head } = pr.state_on(repository.repository_id(), Some(branch))?
+        else {
+            return Ok(None);
+        };
+        Ok((pr.merge_commit_sha.as_deref() == Some(candidate.as_str())).then_some(head))
+    }
+
+    /// GitHub may briefly report a previous test merge alongside a new PR head.
+    pub(crate) async fn native_preview_has_head(
+        &self,
+        repository: &RepositoryTarget,
+        candidate: CommitSha,
+        head: CommitSha,
+    ) -> Result<bool, GitHubAnnotationError> {
+        let session = self
+            .repository_session(repository, Permission::ContentsRead)
+            .await?;
+        let commit = session.git_commit(candidate).await?;
+        let [_, second] = commit.parents.as_slice() else {
+            return Ok(false);
+        };
+        Ok(parse_sha(&second.sha)? == head)
     }
 
     /// The one pull request GitHub merged as exactly this commit. A commit
@@ -350,7 +359,7 @@ impl NativeContents<'_> {
         sha: CommitSha,
         revision: Option<NativeRevision>,
         exclude: Option<&str>,
-    ) -> Result<Option<SourcePackage>, GitHubAnnotationError> {
+    ) -> Result<Option<SourceFiles>, GitHubAnnotationError> {
         let commit = self.0.git_commit(sha).await?;
         if let Some(revision) = revision
             && (revision.candidate != sha || !commit.has_parents(revision.base, revision.head)?)
@@ -363,19 +372,6 @@ impl NativeContents<'_> {
             .get_pr_object(&format!("git/trees/{}?recursive=1", tree_id.as_str()))
             .await?;
         let files = select_files(tree, tree_id, exclude)?;
-        // A PR may change Terraform but it cannot select new plugin binaries.
-        // Keep a changed lock visible as a refused release, not a missing PR.
-        let protected_lock = if let Some(revision) = revision {
-            let base = self.0.git_commit(revision.base).await?;
-            let base_id = parse_sha(&base.tree.sha)?;
-            let tree = self
-                .0
-                .get_pr_object(&format!("git/trees/{}", base_id.as_str()))
-                .await?;
-            matches_protected_lock(&tree, base_id, files[LOCK])?
-        } else {
-            true
-        };
         let mut total = 0;
         let files = stream::iter(files)
             .map(|(path, oid)| async move {
@@ -402,10 +398,7 @@ impl NativeContents<'_> {
             })
             .try_collect()
             .await?;
-        Ok(Some(SourcePackage {
-            files,
-            protected_lock,
-        }))
+        Ok(Some(files))
     }
 }
 

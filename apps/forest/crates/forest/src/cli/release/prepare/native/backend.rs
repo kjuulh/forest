@@ -90,10 +90,10 @@ impl Backends {
         Ok(())
     }
 
-    pub(super) fn require_http(&self) -> Result<()> {
+    pub(super) fn finish(&self) -> Result<()> {
         ensure!(
-            self.http && (!self.legacy || self.override_http),
-            "replace cloud/remote with a single empty HTTP backend, directly or in an override"
+            !self.legacy || !self.http || self.override_http,
+            "remove the HTTP backend or move it to an override when using cloud/remote"
         );
         Ok(())
     }

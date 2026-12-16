@@ -194,65 +194,26 @@ impl ReleaseService for ReleaseServer {
             }
         }
 
-        if source.source_type.as_deref() == Some("github_pr_preview")
-            && !req
-                .metadata
-                .contains_key(forest_domain::pr_preview::MARKER_KEY)
+        use forest_domain::pr_preview::{MARKER_KEY, MARKER_VALUE, PullRequestPreview};
+        let kind = source.source_type.as_deref();
+        if matches!(kind, Some("github_push" | "github_pull_request"))
+            && !matches!(actor, Actor::ServiceAccount { .. })
         {
-            return Err(tonic::Status::invalid_argument(
-                "github_pr_preview requires a proposed release",
+            return Err(tonic::Status::permission_denied(
+                "GitHub annotations require a service account",
             ));
         }
-        let preview = if req
-            .metadata
-            .contains_key(forest_domain::pr_preview::MARKER_KEY)
-        {
-            if !matches!(actor, Actor::ServiceAccount { .. }) {
-                return Err(tonic::Status::permission_denied(
-                    "pull request preview annotations require the service account",
-                ));
-            }
-            if source.source_type.as_deref() != Some("github_pr_preview") {
-                return Err(tonic::Status::invalid_argument(
-                    "pull request preview annotations require the github_pr_preview source type",
-                ));
-            }
-            if req.annotation_only {
-                return Err(tonic::Status::invalid_argument(
-                    "pull request preview annotations cannot be annotation-only",
-                ));
-            }
-            forest_domain::pr_preview::PullRequestPreview::from_metadata(&req.metadata).map_err(
-                |error| {
-                    tonic::Status::invalid_argument(format!(
-                        "invalid pull request preview metadata: {error}"
-                    ))
-                },
-            )?
-        } else {
-            None
-        };
-
-        let github = req
-            .metadata
-            .contains_key(forest_domain::github_source::TARGET);
-        if github
-            || source.source_type.as_deref() == Some(forest_domain::github_source::PUSH)
-            || preview.is_some()
-        {
-            if !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil())
-            {
-                return Err(tonic::Status::permission_denied(
-                    "GitHub annotations require the trusted producer",
-                ));
-            }
-            if !github || req.annotation_only {
-                return Err(tonic::Status::invalid_argument(
-                    "GitHub releases require a destination and trigger",
-                ));
-            }
+        // Persist the proposal before evaluating triggers: even an unmatched
+        // or blocked annotation must never become an ordinary upload.
+        if kind == Some("github_pull_request") {
+            req.metadata.insert(MARKER_KEY.into(), MARKER_VALUE.into());
+            PullRequestPreview::from_metadata(&req.metadata)
+                .map_err(tonic::Status::invalid_argument)?;
+        } else if req.metadata.contains_key(MARKER_KEY) {
+            return Err(tonic::Status::invalid_argument(
+                "reserved pull request marker",
+            ));
         }
-
         release_author::strip_server_owned(&mut req.metadata);
 
         match release_author::DetectedAuthor::from_metadata(&req.metadata) {
@@ -308,14 +269,6 @@ impl ReleaseService for ReleaseServer {
             .map(|r| r.into())
             .context("ref is required")
             .to_internal_error()?;
-        if let Some(preview) = &preview
-            && (reference.commit_sha != preview.candidate
-                || reference.commit_branch.as_deref() != Some(&preview.target_branch))
-        {
-            return Err(tonic::Status::invalid_argument(
-                "preview annotation must reference the test-merge commit on its target branch",
-            ));
-        }
 
         let deployment_files = self
             .state
@@ -352,7 +305,6 @@ impl ReleaseService for ReleaseServer {
             .await
             .map_err(|error| {
                 match error.downcast_ref::<forest_domain::direct_route::ReleaseRefused>() {
-                    Some(reason) if github => tonic::Status::failed_precondition(reason.0),
                     Some(reason) => tonic::Status::invalid_argument(reason.0),
                     None => {
                         tracing::error!(%error, "annotation could not be recorded");
@@ -361,84 +313,89 @@ impl ReleaseService for ReleaseServer {
                 }
             })?;
         let artifact_id = artifact.artifact_id;
+        let replay = slug != artifact.slug;
         let slug = &artifact.slug;
-        if github
-            && forest_persistence::repositories::github_source::started(
+        if replay
+            && forest_persistence::repositories::release_intents::triggered_pipeline(
                 &mut *self
                     .state
                     .db
                     .acquire()
                     .await
-                    .context("acquire for GitHub replay")
+                    .context("acquire for trigger replay")
                     .to_internal_error()?,
                 artifact.id,
             )
             .await
-            .context("check GitHub replay")
+            .context("read previous pipeline")
             .to_internal_error()?
+            .is_some()
         {
             return Ok(Response::new(AnnotateReleaseResponse {
                 artifact: Some(artifact.into()),
             }));
         }
 
-        if let Err(e) = self
-            .state
-            .notification_registry()
-            .create_notification(
-                "RELEASE_ANNOTATED",
-                &format!("Release pending: {}/{}", &proj.organisation, &proj.project),
-                &format!(
-                    "Artifact {} annotated in {}/{} — awaiting release",
-                    slug, &proj.organisation, &proj.project
-                ),
-                &proj.organisation,
-                &proj.project,
-                &NotifReleaseContext {
-                    slug: Some(slug.clone()),
-                    artifact_id: Some(artifact_id.to_string()),
-                    source_username: source.username.clone(),
-                    source_email: source.email.clone(),
-                    source_user_id: release_owner::personal_recipient_id(
-                        &req.metadata,
-                        source.user_id.as_deref(),
-                        Some(actor.actor_type()),
+        if !replay
+            && let Err(e) = self
+                .state
+                .notification_registry()
+                .create_notification(
+                    "RELEASE_ANNOTATED",
+                    &format!("Release pending: {}/{}", &proj.organisation, &proj.project),
+                    &format!(
+                        "Artifact {} annotated in {}/{} — awaiting release",
+                        slug, &proj.organisation, &proj.project
                     ),
-                    source_attribution: release_owner::personal_recipient_attribution(
-                        &req.metadata,
-                        source.user_id.as_deref(),
-                        Some(actor.actor_type()),
-                    ),
-                    source_type: source.source_type.clone(),
-                    run_url: source.run_url.clone(),
-                    commit_sha: Some(reference.commit_sha.clone()),
-                    commit_branch: reference.commit_branch.clone(),
-                    commit_message: reference.commit_message.clone(),
-                    version: reference.version.clone(),
-                    repo_url: reference.repo_url.clone(),
-                    context_title: Some(art_context.title.clone()),
-                    context_description: art_context.description.clone(),
-                    context_web: art_context.web.clone(),
-                    context_pr: art_context.pr.clone(),
-                    ..Default::default()
-                },
-            )
-            .await
+                    &proj.organisation,
+                    &proj.project,
+                    &NotifReleaseContext {
+                        slug: Some(slug.clone()),
+                        artifact_id: Some(artifact_id.to_string()),
+                        source_username: source.username.clone(),
+                        source_email: source.email.clone(),
+                        source_user_id: release_owner::personal_recipient_id(
+                            &req.metadata,
+                            source.user_id.as_deref(),
+                            Some(actor.actor_type()),
+                        ),
+                        source_attribution: release_owner::personal_recipient_attribution(
+                            &req.metadata,
+                            source.user_id.as_deref(),
+                            Some(actor.actor_type()),
+                        ),
+                        source_type: source.source_type.clone(),
+                        run_url: source.run_url.clone(),
+                        commit_sha: Some(reference.commit_sha.clone()),
+                        commit_branch: reference.commit_branch.clone(),
+                        commit_message: reference.commit_message.clone(),
+                        version: reference.version.clone(),
+                        repo_url: reference.repo_url.clone(),
+                        context_title: Some(art_context.title.clone()),
+                        context_description: art_context.description.clone(),
+                        context_web: art_context.web.clone(),
+                        context_pr: art_context.pr.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
         {
             tracing::warn!("failed to create annotation notification: {e:#}");
         }
 
-        self.state
-            .event_bus()
-            .emit(EventPayload {
-                organisation: proj.organisation.clone(),
-                project: proj.project.clone(),
-                resource_type: "artifact",
-                action: "created",
-                resource_id: artifact_id.to_string(),
-                metadata: [("slug".into(), slug.clone())].into(),
-            })
-            .await;
+        if !replay {
+            self.state
+                .event_bus()
+                .emit(EventPayload {
+                    organisation: proj.organisation.clone(),
+                    project: proj.project.clone(),
+                    resource_type: "artifact",
+                    action: "created",
+                    resource_id: artifact_id.to_string(),
+                    metadata: [("slug".into(), slug.clone())].into(),
+                })
+                .await;
+        }
 
         if req.annotation_only {
             tracing::debug!("annotation_only=true, skipping trigger evaluation");
@@ -455,20 +412,18 @@ impl ReleaseService for ReleaseServer {
                 "skipping trigger evaluation, the caller may not release this artifact: {}",
                 refused.message()
             );
-            if github {
-                return Err(refused);
-            }
             return Ok(Response::new(AnnotateReleaseResponse {
                 artifact: Some(artifact.into()),
             }));
         }
 
+        let reference = &artifact.reference;
         let match_data = AnnotationMatchData {
             branch: reference.commit_branch.clone(),
-            title: art_context.title.clone(),
-            author: source.username.clone(),
+            title: artifact.context.title.clone(),
+            author: artifact.source.username.clone(),
             commit_message: reference.commit_message.clone(),
-            source_type: source.source_type.clone(),
+            source_type: artifact.source.source_type.clone(),
         };
 
         tracing::debug!(
@@ -487,18 +442,12 @@ impl ReleaseService for ReleaseServer {
             Ok(id) => id,
             Err(e) => {
                 tracing::warn!("failed to resolve project for trigger evaluation: {e:#}");
-                if github {
-                    return Err(tonic::Status::failed_precondition(
-                        "GitHub project is unavailable",
-                    ));
-                }
-                return Ok(Response::new(AnnotateReleaseResponse {
-                    artifact: Some(artifact.into()),
-                }));
+                return Err(tonic::Status::unavailable(
+                    "project lookup failed; retry annotation",
+                ));
             }
         };
 
-        let mut trigger_started = false;
         match self
             .features
             .evaluate
@@ -524,8 +473,9 @@ impl ReleaseService for ReleaseServer {
                                     env = %env,
                                     "trigger blocked, policies could not be evaluated: {e:#}"
                                 );
-                                blocked = true;
-                                break;
+                                return Err(tonic::Status::unavailable(
+                                    "policy lookup failed; retry annotation",
+                                ));
                             }
                         };
                         for eval in &evals {
@@ -578,9 +528,6 @@ impl ReleaseService for ReleaseServer {
                                 destinations = created.releases.len(),
                                 "trigger fired successfully"
                             );
-                            // Pipeline releases return an intent before the coordinator
-                            // creates per-stage release rows.
-                            trigger_started = true;
                             self.notify_release_started(&artifact_id, &created).await;
                             if trigger_match.use_pipeline {
                                 let _ = self
@@ -598,33 +545,21 @@ impl ReleaseService for ReleaseServer {
                                 trigger = %trigger_match.trigger_name,
                                 "trigger release failed: {e:#}"
                             );
+                            if e.downcast_ref::<sqlx::Error>().is_some() {
+                                return Err(tonic::Status::unavailable(
+                                    "trigger release failed; retry annotation",
+                                ));
+                            }
                         }
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!("failed to evaluate triggers: {e:#}");
+                return Err(tonic::Status::unavailable(
+                    "trigger evaluation failed; retry annotation",
+                ));
             }
-        }
-        if github
-            && !trigger_started
-            && !forest_persistence::repositories::github_source::started(
-                &mut *self
-                    .state
-                    .db
-                    .acquire()
-                    .await
-                    .context("acquire for GitHub admission")
-                    .to_internal_error()?,
-                artifact.id,
-            )
-            .await
-            .context("check GitHub admission")
-            .to_internal_error()?
-        {
-            return Err(tonic::Status::failed_precondition(
-                "no eligible GitHub trigger started this release",
-            ));
         }
         Ok(Response::new(AnnotateReleaseResponse {
             artifact: Some(artifact.into()),
@@ -2020,16 +1955,6 @@ impl ReleaseService for ReleaseServer {
             ));
         }
 
-        if by.user_id.is_none()
-            && forest_persistence::repositories::github_source::requires_person(tx, intent_id)
-                .await
-                .context("check approval authority")
-                .to_internal_error()?
-        {
-            return Err(tonic::Status::permission_denied(
-                "GitHub plans require a user approval",
-            ));
-        }
         if forest_persistence::repositories::pr_preview::proposed(tx, intent_id)
             .await
             .map_err(|_| tonic::Status::internal("could not check release proposal"))?

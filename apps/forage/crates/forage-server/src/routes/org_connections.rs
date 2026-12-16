@@ -871,14 +871,10 @@ async fn github_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     if event != "installation" {
-        let delivery = headers
-            .get("x-github-delivery")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
         use crate::github_native::IngestError;
         return match &state.github_native {
             None => StatusCode::NO_CONTENT,
-            Some(producer) => match producer.ingest(event, delivery, &body).await {
+            Some(producer) => match producer.ingest(event, &body).await {
                 Ok(()) => StatusCode::NO_CONTENT,
                 Err(IngestError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
                 Err(IngestError::Invalid) => StatusCode::BAD_REQUEST,

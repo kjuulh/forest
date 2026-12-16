@@ -187,6 +187,48 @@ async fn a_refused_pull_request_lookup_names_nobody_and_only_a_retryable_failure
 }
 
 #[tokio::test]
+async fn a_webhook_can_arrive_before_github_computes_the_test_merge() {
+    let fake = FakeGitHub::start(|_| {
+        let read = |mergeable: Option<bool>| {
+            Step::json(
+                Method::GET,
+                "/repos/acme/demo/pulls/42",
+                StatusCode::OK,
+                json!({
+                    "number":42, "state":"open", "mergeable":mergeable,
+                    "merge_commit_sha":mergeable.map(|_| MERGE),
+                    "base":{"ref":"main","sha":PARENT,"repo":{"id":93}},
+                    "head":{"ref":"feature/ledger","sha":SHA,"repo":{"id":93}}
+                }),
+            )
+            .bearer(PR_READ_TOKEN)
+        };
+        vec![
+            mint_scoped("pull_requests", "read"),
+            read(None),
+            read(Some(true)),
+            mint_scoped("contents", "read"),
+            Step::json(
+                Method::GET,
+                format!("/repos/acme/demo/git/commits/{MERGE}"),
+                StatusCode::OK,
+                json!({"sha":MERGE,"tree":{"sha":TREE},
+                    "parents":[{"sha":PARENT},{"sha":SHA}]}),
+            )
+            .bearer(CONTENTS_TOKEN),
+        ]
+    })
+    .await;
+    let result = fake
+        .app
+        .native_pr_revision(&target(), "main", sha(PARENT))
+        .await
+        .unwrap();
+    assert!(matches!(result, PrRevision::Current(revision, _) if revision.candidate == sha(MERGE)));
+    fake.finished();
+}
+
+#[tokio::test]
 async fn a_preview_revision_keeps_githubs_merge_on_an_earlier_commit_of_the_branch_and_its_details()
 {
     for (user, author, ancestry) in [

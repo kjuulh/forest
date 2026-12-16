@@ -209,7 +209,7 @@ struct IdentityBudget {
 pub(super) fn details(out: &mut Markdown, rollout: &Rollout<'_>) -> fmt::Result {
     let mut budget = IdentityBudget::default();
     match rollout {
-        Rollout::Open { plans, .. } => {
+        Rollout::Open { plans, .. } | Rollout::Released { plans, .. } => {
             for plan in *plans {
                 if let PlanView::Ready(summary) = plan.plan {
                     budget.plan(out, plan.scope, None, summary)?;
@@ -228,7 +228,7 @@ pub(super) fn details(out: &mut Markdown, rollout: &Rollout<'_>) -> fmt::Result 
                 }
             }
         }
-        Rollout::Released { .. } | Rollout::ClosedUnmerged => {}
+        Rollout::ClosedUnmerged => {}
     }
     if budget.omitted {
         out.write_str(

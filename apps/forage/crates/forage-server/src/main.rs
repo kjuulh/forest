@@ -429,17 +429,11 @@ async fn main() -> anyhow::Result<()> {
         &health_db,
         forest_client.service_account_key(),
     ) && !github.webhook_secret.is_empty() {
-        let events = forage_db::event_store(db)
-            .await
-            .map_err(|_| anyhow::anyhow!("migrate the GitHub source intake event store"))?;
-        let producer = Arc::new(github_native::Producer {
+        state.github_native = Some(Arc::new(github_native::Producer {
             github: github.clone(),
             integrations: integrations.clone(),
             forest: forest_client.clone(),
-            events,
-        });
-        mad.add(github_native::Worker(producer.clone()));
-        state.github_native = Some(producer);
+        }));
         let origin = forage_core::integrations::github_pr::ForestOrigin::new(&forage_host)
             .map_err(|error| {
                 anyhow::anyhow!("FORAGE_HOST is not a valid Forest origin: {error}")

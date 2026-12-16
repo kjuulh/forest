@@ -1244,9 +1244,6 @@ async fn github_source_intake_rejects_unsigned_and_tampered_deliveries_before_pa
     let integrations = Arc::new(InMemoryIntegrationStore::new());
     let forest = crate::forest_client::GrpcForestClient::connect_lazy("http://127.0.0.1:1")
         .unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgresql://127.0.0.1:1/unused")
-        .unwrap();
     let mut state = crate::state::AppState::new(
         make_templates(),
         Arc::new(MockForestClient::new()),
@@ -1258,7 +1255,6 @@ async fn github_source_intake_rejects_unsigned_and_tampered_deliveries_before_pa
         github,
         integrations,
         forest: Arc::new(forest),
-        events: mire::EventStore::new(pool),
     }));
     let app = crate::build_router(state);
     let mut unsigned = github_hook("push", "bad JSON", HOOK);

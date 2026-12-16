@@ -1,16 +1,13 @@
 use forage_core::integrations::github_pr::{ForestId, RepositoryTarget};
 use forage_grpc::{Destination, Project};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use super::intake::{Observation, repository_target};
 
-pub(super) const PUSH: &str = "github_native_push";
-pub(super) const PREVIEW: &str = "github_pr_preview";
-pub(super) const DESTINATION: &str = "forest_native_destination";
+pub(super) const PUSH: &str = "github_push";
+pub(super) const PREVIEW: &str = "github_pull_request";
+pub(super) const PR_NUMBER: &str = "forest_pr_number";
 const SOURCE: &str = "forest_github_source";
-const PROJECT_ID: &str = "forest_release_project_id";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +15,7 @@ struct GitHubSource {
     project: String,
     repository: String,
     repository_id: u64,
-    installation_id: i64,
+    installation_id: Option<i64>,
     branch: String,
     #[serde(default, rename = "includes")]
     _legacy_includes: Vec<String>,
@@ -31,21 +28,27 @@ pub(super) struct Route<'a> {
     pub destination: &'a str,
     pub environment: &'a str,
     pub repository: RepositoryTarget,
-    pub fingerprint: String,
-    pub source_sha256: String,
 }
 
 impl<'a> Route<'a> {
     pub fn from_destination(d: &'a Destination, org: &str, observed: &Observation) -> Option<Self> {
-        Self::configured(d, org).filter(|route| {
-            route.source.installation_id == observed.installation
-                && route.source.repository_id == observed.repository
+        Self::configured(d, org, |_, configured| {
+            configured
+                .is_none_or(|id| id == observed.installation)
+                .then_some(observed.installation)
+        })
+        .filter(|route| {
+            route.source.repository_id == observed.repository
                 && route.source.repository.eq_ignore_ascii_case(&observed.name)
                 && route.source.branch == observed.branch
         })
     }
 
-    pub fn configured(d: &'a Destination, org: &str) -> Option<Self> {
+    pub fn configured(
+        d: &'a Destination,
+        org: &str,
+        bound_installation: impl FnOnce(&str, Option<i64>) -> Option<i64>,
+    ) -> Option<Self> {
         if d.organisation != org
             || !slug(&d.name)
             || !slug(&d.environment)
@@ -55,13 +58,7 @@ impl<'a> Route<'a> {
         {
             return None;
         }
-        let raw = d.metadata.get(SOURCE)?;
-        let project_id = d.metadata.get(PROJECT_ID)?;
-        let id = Uuid::try_parse(project_id).ok()?;
-        if id.is_nil() || id.to_string() != *project_id {
-            return None;
-        }
-        let source: GitHubSource = serde_json::from_str(raw).ok()?;
+        let source: GitHubSource = serde_json::from_str(d.metadata.get(SOURCE)?).ok()?;
         ForestId::new(&source.project).ok()?;
         if source
             .exclude
@@ -70,23 +67,20 @@ impl<'a> Route<'a> {
         {
             return None;
         }
-        let repository = repository_target(
-            source.installation_id,
-            source.repository_id,
-            &source.repository,
-        )?;
-        let identity =
-            serde_json::to_vec(&(&d.organisation, &d.environment, &d.name, project_id, raw))
-                .ok()?;
+        let (owner, _) = source.repository.split_once('/')?;
+        let installation = bound_installation(owner, source.installation_id)?;
+        let repository = repository_target(installation, source.repository_id, &source.repository)?;
         Some(Self {
             source,
             organisation: &d.organisation,
             environment: &d.environment,
             destination: &d.name,
             repository,
-            fingerprint: format!("{:x}", Sha256::digest(identity)),
-            source_sha256: format!("{:x}", Sha256::digest(raw)),
         })
+    }
+
+    pub fn project_name(&self) -> &str {
+        &self.source.project
     }
 
     pub fn project(&self) -> Project {
@@ -95,10 +89,6 @@ impl<'a> Route<'a> {
             project: self.source.project.clone(),
             ..Default::default()
         }
-    }
-
-    pub fn project_name(&self) -> &str {
-        &self.source.project
     }
 
     pub fn branch(&self) -> &str {

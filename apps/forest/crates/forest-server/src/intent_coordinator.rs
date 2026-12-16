@@ -479,12 +479,18 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             continue;
         };
 
-        if proposed && !matches!(stage_def.config, StageConfig::Plan { destroy: false, .. }) {
+        // A PR can use the same graph as a push. Never schedule a deploy
+        // or a destroy plan; ordinary dependency propagation skips descendants.
+        if proposed
+            && matches!(
+                stage_def.config,
+                StageConfig::Deploy { .. } | StageConfig::Plan { destroy: true, .. }
+            )
+        {
             stage_states.insert(
                 stage_id.clone(),
                 StageState {
-                    status: StageStatus::Failed,
-                    error_message: Some("proposed releases can only plan".into()),
+                    status: StageStatus::Skipped,
                     completed_at: Some(now_str.clone()),
                     ..StageState::pending()
                 },

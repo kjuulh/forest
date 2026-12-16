@@ -176,7 +176,7 @@ forest release prepare --native FULL_SHA [-e ENV] [--adoption DIRECTORY]
 |--------|-------------|
 | `--set` | Override config values. Format: `org/component.key=value`. Repeatable. |
 | `--native` | After v0.3.22. Full local Git commit ID, not a branch or tag. Incompatible with `--set`. Prints a new temporary directory containing `forest.cue`, `manifest.json` and `deployment/`. Does not use `.forest/deployment`, invoke hooks, run OpenTofu or upload. |
-| `-e`, `--environment` | With `--native` only. Exact environment name, not a destination. Required if more than one environment is declared. Only its deployment is staged. No branch inference. |
+| `-e`, `--environment` | With `--native` only. Stage just this environment, not a destination. After v0.3.25, omitting it stages all environments; older clients require it for multi-environment roots. Hosted triggers, not the local checkout, select the environment by branch. |
 | `--adoption` | With `--native` only. Read a reviewed `forest.cue` and `forest_override.tf` from this directory for a commit without either file. Omit the recovery tool's `restore/testdata/` fixtures and root `restore_backend_override.tf`, `restore_override.tf` and `restore_imports*` configurations. Separate `restore_opentofu_override.tf` and `restore_lifecycle_override.tf` files stay intact. No automatic merging of provider constraints or lifecycle rules. |
 
 Use a full lowercase commit ID in the repository's storage format and a case- and Unicode-normalization-sensitive filesystem for `TMPDIR`. Adoption requires Unix. Use a directory path without symlinks or `..`. Both files must be regular files, not symlinks. Review both independently of the commit.

@@ -1,13 +1,9 @@
-use forage_grpc::{Destination, DestinationType};
+use forage_grpc::{Artifact, DestinationType};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use super::*;
 use crate::providers::github_annotations::pr_inputs::native::{Account, CommitDetails, PrDetails};
 
-const DELIVERY: &str = "d5735667-5e85-491c-b0ba-da3a5012d180";
-const REDELIVERY: &str = "769fac90-ac62-467d-932d-be90aa1aa25b";
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const BASE: &str = "1123456789abcdef0123456789abcdef01234567";
 const MERGE: &str = "2123456789abcdef0123456789abcdef01234567";
@@ -26,8 +22,8 @@ fn pull() -> Value {
     body
 }
 
-fn verified(event: &str, body: &Value) -> Result<Option<(String, Observation)>, ()> {
-    intake::verified(event, DELIVERY, &serde_json::to_vec(body).unwrap())
+fn verified(event: &str, body: &Value) -> Result<Option<Observation>, ()> {
+    intake::verified(event, &serde_json::to_vec(body).unwrap())
 }
 
 fn destination() -> Destination {
@@ -37,7 +33,6 @@ fn destination() -> Destination {
         metadata: [
             ("forest_github_source".into(), json!({"project":"different-forest-project","repository":"sample-owner/infra-source",
                 "repository_id":87,"installation_id":47,"branch":"releases/current","includes":["asset.zip"],"exclude":"unused"}).to_string()),
-            ("forest_release_project_id".into(), "72805b3c-bb64-44da-a897-d3e1ef2eef98".into()),
         ].into(),
         ..Default::default()
     }
@@ -45,7 +40,7 @@ fn destination() -> Destination {
 
 #[test]
 fn a_push_can_submit_only_its_signed_sha_while_it_is_the_protected_tip() {
-    let (_, observation) = verified("push", &push()).unwrap().unwrap();
+    let observation = verified("push", &push()).unwrap().unwrap();
     let Intent::Push { sha } = observation.intent else {
         panic!("expected a push")
     };
@@ -74,7 +69,7 @@ fn a_push_can_submit_only_its_signed_sha_while_it_is_the_protected_tip() {
 
 #[test]
 fn the_preview_requires_an_open_same_repository_pr_and_ignores_the_hinted_merge() {
-    let (_, observation) = verified("pull_request", &pull()).unwrap().unwrap();
+    let observation = verified("pull_request", &pull()).unwrap().unwrap();
     let Intent::Preview { number, head } = observation.intent else {
         panic!("expected a PR")
     };
@@ -98,7 +93,7 @@ fn the_preview_requires_an_open_same_repository_pr_and_ignores_the_hinted_merge(
 #[test]
 fn a_destination_cannot_receive_another_tenants_or_installations_delivery() {
     let d = destination();
-    let (_, observed) = verified("push", &push()).unwrap().unwrap();
+    let observed = verified("push", &push()).unwrap().unwrap();
     let route = Route::from_destination(&d, &d.organisation, &observed).unwrap();
     assert_eq!(route.project().project, "different-forest-project");
     assert_eq!(
@@ -114,21 +109,29 @@ fn a_destination_cannot_receive_another_tenants_or_installations_delivery() {
     ] {
         let mut body = push();
         *body.pointer_mut(field).unwrap() = value;
-        let (_, other) = verified("push", &body).unwrap().unwrap();
+        let other = verified("push", &body).unwrap().unwrap();
         assert!(Route::from_destination(&d, &d.organisation, &other).is_none());
     }
-    let mut changed = d.clone();
-    changed
-        .metadata
-        .get_mut("forest_github_source")
-        .unwrap()
-        .push(' ');
-    let changed = Route::from_destination(&changed, &d.organisation, &observed).unwrap();
-    assert_ne!(route.fingerprint, changed.fingerprint);
-    assert_ne!(route.source_sha256, changed.source_sha256);
     let mut unconfigured = d.clone();
     unconfigured.metadata.remove("forest_github_source");
     assert!(Route::from_destination(&unconfigured, &d.organisation, &observed).is_none());
+}
+
+#[test]
+fn an_omitted_installation_uses_the_bound_delivery_and_an_explicit_mismatch_does_not() {
+    let observation = verified("push", &push()).unwrap().unwrap();
+    let mut d = destination();
+    let configured = d.metadata.get_mut("forest_github_source").unwrap();
+    let mut source: Value = serde_json::from_str(configured).unwrap();
+    source.as_object_mut().unwrap().remove("installation_id");
+    *configured = source.to_string();
+    let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
+    assert_eq!(route.repository.installation_id(), 47);
+
+    source["installation_id"] = json!(48);
+    d.metadata
+        .insert("forest_github_source".into(), source.to_string());
+    assert!(Route::from_destination(&d, &d.organisation, &observation).is_none());
 }
 
 fn account(login: &str, id: u64) -> Option<Account> {
@@ -164,12 +167,11 @@ fn pull_request() -> Option<PrDetails> {
 
 fn annotate_push(details: &wire::Details) -> forage_grpc::AnnotateReleaseRequest {
     let d = destination();
-    let (_, observation) = verified("push", &push()).unwrap().unwrap();
+    let observation = verified("push", &push()).unwrap().unwrap();
     let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
     wire::annotation(
         &route,
         "artifact".into(),
-        Default::default(),
         CommitSha::parse(HEAD).unwrap(),
         None,
         details,
@@ -179,25 +181,57 @@ fn annotate_push(details: &wire::Details) -> forage_grpc::AnnotateReleaseRequest
 const REPO: &str = "https://github.com/sample-owner/infra-source";
 
 #[test]
-fn annotation_pins_the_verified_merge_and_raw_destination_config() {
-    use crate::providers::github_annotations::pr_inputs::native::NativeRevision;
+fn one_project_packages_all_its_matching_destinations_with_normal_selectors() {
     let d = destination();
-    let (_, observation) = verified("pull_request", &pull()).unwrap().unwrap();
-    let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
-    let revision = NativeRevision {
-        base: CommitSha::parse(BASE).unwrap(),
-        head: CommitSha::parse(HEAD).unwrap(),
-        candidate: CommitSha::parse(MERGE).unwrap(),
-    };
-    let target = PrTarget::new(route.repository.clone(), 712, HEAD.into(), 1).unwrap();
-    let (files, pins) = wire::encode_package(
-        &route,
-        vec![
-            ("asset.zip".into(), vec![0, 0xff]),
-            ("images/example.png".into(), vec![0x89, 0, 0xff]),
-        ],
-    )
+    let mut second = d.clone();
+    second.name = "reporting".into();
+    second.environment = "shared".into();
+    let mut other_project = d.clone();
+    let source = other_project
+        .metadata
+        .get_mut("forest_github_source")
+        .unwrap();
+    *source = source.replace("different-forest-project", "another-project");
+    let destinations = [d, second, other_project];
+    let observation = verified("pull_request", &pull()).unwrap().unwrap();
+    let projects = project_routes(&destinations, "sample-tenant", &observation);
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects["another-project"].len(), 1);
+    let source = wire::encode_source(vec![
+        ("asset.zip".into(), vec![0, 0xff]),
+        ("images/example.png".into(), vec![0x89, 0, 0xff]),
+    ])
     .unwrap();
+    let files: Vec<_> = projects["different-forest-project"]
+        .iter()
+        .flat_map(|route| wire::package_for(route, source.iter().cloned()))
+        .collect();
+    let configs: Vec<_> = files
+        .iter()
+        .filter(|file| file.file_name.ends_with("/forest/config.json"))
+        .map(|file| {
+            (
+                file.env.as_str(),
+                file.destination.as_str(),
+                file.file_name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        configs,
+        [
+            (
+                "staging",
+                "^testing$",
+                "staging/^testing$/forest/terraform@1/forest/config.json"
+            ),
+            (
+                "shared",
+                "^reporting$",
+                "shared/^reporting$/forest/terraform@1/forest/config.json"
+            ),
+        ]
+    );
     let image = files
         .iter()
         .find(|f| f.file_name.ends_with("/images/example.png"))
@@ -208,51 +242,39 @@ fn annotation_pins_the_verified_merge_and_raw_destination_config() {
             .as_ref(),
         [0x89, 0, 0xff]
     );
-    assert_eq!(
-        pins["images/example.png"],
-        format!("{:x}", Sha256::digest([0x89, 0, 0xff]))
-    );
-    let file = &files[0];
-    assert_eq!(
-        file.file_name,
-        "staging/^testing$/forest/terraform@1/asset.zip"
-    );
-    assert_eq!(file.file_content, "forest-native-zip-v1:00ff");
+    assert_eq!(files[0].file_content, "forest-native-zip-v1:00ff");
+}
+
+#[test]
+fn a_pull_request_annotates_the_test_merge_and_keeps_friendly_display() {
+    let d = destination();
+    let observation = verified("pull_request", &pull()).unwrap().unwrap();
+    let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
     let details = wire::Details {
         commit: commit("feat: ledger\n\nLonger body"),
         pull_request: pull_request(),
         actor: Some("octo-pusher".into()),
         before: Some(BASE.into()),
     };
-    let preview = (target, revision);
+    let sha = CommitSha::parse(MERGE).unwrap();
     let bare = wire::annotation(
         &route,
         "artifact".into(),
-        pins.clone(),
-        revision.candidate,
-        Some(&preview),
+        sha,
+        Some(712),
         &Default::default(),
     );
-    let request = wire::annotation(
-        &route,
-        "artifact".into(),
-        pins,
-        revision.candidate,
-        Some(&preview),
-        &details,
+    let request = wire::annotation(&route, "artifact".into(), sha, Some(712), &details);
+    assert_eq!(
+        request.source.unwrap().source_type.as_deref(),
+        Some("github_pull_request")
     );
-    for (key, value) in &bare.metadata {
-        assert_eq!(request.metadata.get(key), Some(value), "{key}");
-    }
-    assert!(bare.metadata.keys().all(|key| key.starts_with("forest_")));
-    assert!(
-        request
-            .metadata
-            .keys()
-            .all(|key| bare.metadata.contains_key(key) || key.starts_with("forest."))
-    );
-    assert_eq!(request.source, bare.source);
-    assert_eq!(request.project, bare.project);
+    assert!(!request.annotation_only);
+    assert!(request.metadata.keys().all(|key| {
+        key == "forest_pr_number"
+            || key == "forest_source_asset_codec"
+            || key.starts_with("forest.")
+    }));
     let reference = request.r#ref.unwrap();
     assert_eq!(reference.commit_sha, MERGE);
     assert_eq!(reference.branch.as_deref(), Some("releases/current"));
@@ -262,17 +284,7 @@ fn annotation_pins_the_verified_merge_and_raw_destination_config() {
         Some("feat: ledger\n\nLonger body")
     );
     assert_eq!(reference.version, None);
-    assert_eq!(request.metadata["forest_pr_preview"], "native");
-    assert_eq!(request.metadata["forest_native_repository_id"], "87");
     assert_eq!(request.metadata["forest_pr_number"], "712");
-    assert_eq!(
-        request.metadata["forest_github_source_sha256"],
-        format!("{:x}", Sha256::digest(&d.metadata["forest_github_source"]))
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&request.metadata["forest_native_files"]).unwrap()["asset.zip"],
-        format!("{:x}", Sha256::digest([0, 0xff]))
-    );
 
     let context = request.context.unwrap();
     assert_eq!(context.title, "Move the ledger (#712)");
@@ -304,33 +316,16 @@ fn annotation_pins_the_verified_merge_and_raw_destination_config() {
 #[test]
 fn a_preview_takes_the_git_identity_only_from_a_head_commit_by_the_pull_request_author() {
     let d = destination();
-    let (_, observation) = verified("pull_request", &pull()).unwrap().unwrap();
+    let observation = verified("pull_request", &pull()).unwrap().unwrap();
     let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
     let head = CommitSha::parse(HEAD).unwrap();
-    let revision = crate::providers::github_annotations::pr_inputs::native::NativeRevision {
-        base: head,
-        head,
-        candidate: head,
-    };
-    let preview = (
-        PrTarget::new(route.repository.clone(), 712, HEAD.into(), 1).unwrap(),
-        revision,
-    );
     let mut details = wire::Details {
         commit: commit("pushed by somebody else"),
         pull_request: pull_request(),
         ..Default::default()
     };
     details.commit.author.account = account("another-pusher", 2002);
-    let metadata = wire::annotation(
-        &route,
-        "artifact".into(),
-        Default::default(),
-        head,
-        Some(&preview),
-        &details,
-    )
-    .metadata;
+    let metadata = wire::annotation(&route, "artifact".into(), head, Some(712), &details).metadata;
     assert_eq!(metadata["forest.author.github_login"], "octo-author");
     assert_eq!(metadata["forest.author.github_user_id"], "1001");
     assert!(!metadata.contains_key("forest.author.name"));
@@ -362,7 +357,7 @@ fn a_push_records_the_commit_its_author_and_the_pull_request_it_merged() {
     );
     assert_eq!(
         request.source.unwrap().source_type.as_deref(),
-        Some("github_native_push")
+        Some("github_push")
     );
     for (key, value) in [
         ("forest.author.origin", "github-api"),
@@ -386,6 +381,10 @@ fn a_push_records_the_commit_its_author_and_the_pull_request_it_merged() {
         format!("{REPO}/compare/{MERGE}...{HEAD}")
     );
     assert!(!request.metadata.contains_key("forest_pr_preview"));
+    assert!(
+        !request.metadata.contains_key("forest_pr_number"),
+        "display-only merged PR is not PR source identity"
+    );
 }
 
 #[test]
@@ -473,48 +472,18 @@ fn display_text_loses_control_characters_and_is_bounded_on_character_boundaries(
 }
 
 #[test]
-fn a_receipt_stored_before_the_display_fields_still_deserializes() {
-    let stored = json!({
-        "type":"received",
-        "observation":{"installation":47,"repository":87,"owner":66,"name":"sample-owner/infra-source",
-            "branch":"releases/current","intent":{"lane":"push","sha":HEAD}},
-        "organisation":"test-tenant","integration":"test-binding","routes":["fingerprint"]
-    });
-    let Event::Received { observation, .. } = serde_json::from_value(stored.clone()).unwrap();
-    assert_eq!(observation.actor, None);
-    assert_eq!(observation.before, None);
-    assert_eq!(observation.intent, Intent::Push { sha: HEAD.into() });
-    let (_, unsigned) = verified("push", &push()).unwrap().unwrap();
-    assert_eq!(
-        serde_json::to_value(&unsigned).unwrap(),
-        stored["observation"]
-    );
-}
-
-#[test]
-fn the_signed_sender_and_previous_tip_are_optional_and_never_change_the_receipt() {
+fn the_signed_sender_and_previous_tip_are_optional_display_fields() {
     let mut body = push();
     body["sender"] = json!({"login":"octo-pusher","id":3003});
     body["before"] = json!(BASE);
     let bytes = serde_json::to_vec(&body).unwrap();
-    let (id, observation) = intake::verified("push", DELIVERY, &bytes).unwrap().unwrap();
-    assert_eq!(id, format!("47/{:x}", Sha256::digest(&bytes)));
-    assert_eq!(
-        observation.actor,
-        Some(intake::Actor {
-            login: "octo-pusher".into(),
-            id: 3003
-        })
-    );
+    let observation = intake::verified("push", &bytes).unwrap().unwrap();
+    assert_eq!(observation.actor.as_deref(), Some("octo-pusher"));
     assert_eq!(observation.before.as_deref(), Some(BASE));
-    let stored = serde_json::to_value(&observation).unwrap();
-    let restored: Observation = serde_json::from_value(stored).unwrap();
-    assert_eq!(restored.actor, observation.actor);
-    assert_eq!(restored.before, observation.before);
 
     body["sender"]["login"] = json!("dependabot[bot]");
-    let (_, bot) = verified("push", &body).unwrap().unwrap();
-    assert_eq!(bot.actor.unwrap().login, "dependabot[bot]");
+    let bot = verified("push", &body).unwrap().unwrap();
+    assert_eq!(bot.actor.as_deref(), Some("dependabot[bot]"));
 
     for sender in [
         json!({"login":"has space","id":3003}),
@@ -526,60 +495,73 @@ fn the_signed_sender_and_previous_tip_are_optional_and_never_change_the_receipt(
         json!("octo-pusher"),
     ] {
         body["sender"] = sender;
-        let (_, observation) = verified("push", &body).unwrap().unwrap();
+        let observation = verified("push", &body).unwrap().unwrap();
         assert_eq!(observation.actor, None);
     }
     for before in [json!("0".repeat(40)), json!(BASE.to_uppercase()), json!(7)] {
         body["before"] = before;
-        let (_, observation) = verified("push", &body).unwrap().unwrap();
+        let observation = verified("push", &body).unwrap().unwrap();
         assert_eq!(observation.before, None);
     }
 
     let mut body = pull();
     body["sender"] = json!({"login":"octo-author","id":1001});
     body["before"] = json!(BASE);
-    let (_, preview) = verified("pull_request", &body).unwrap().unwrap();
-    assert_eq!(preview.actor.unwrap().login, "octo-author");
+    let preview = verified("pull_request", &body).unwrap().unwrap();
+    assert_eq!(preview.actor.as_deref(), Some("octo-author"));
     assert_eq!(preview.before, None);
 }
 
 #[test]
-fn changing_the_unverified_delivery_header_cannot_bypass_replay_identity() {
-    let body = serde_json::to_vec(&push()).unwrap();
-    let (first, _) = intake::verified("push", DELIVERY, &body).unwrap().unwrap();
-    let (second, _) = intake::verified("push", REDELIVERY, &body)
-        .unwrap()
-        .unwrap();
-    assert_eq!(first, second);
-    let mut newer = push();
-    newer["after"] = json!(BASE);
-    assert_ne!(first, verified("push", &newer).unwrap().unwrap().0);
-}
-
-#[tokio::test]
-async fn replay_keeps_one_durable_receipt_across_concurrent_writers() {
-    let Ok(url) = std::env::var("FORAGE_TEST_DATABASE_URL") else {
-        return;
-    };
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
-    let events = forage_db::event_store(&pool).await.unwrap();
-    let (_, observation) = verified("push", &push()).unwrap().unwrap();
-    let id = Uuid::new_v4().to_string();
-    let event = Event::Received {
-        observation,
-        organisation: "test-tenant".into(),
-        integration: "test-binding".into(),
-        routes: vec![],
-    };
-    let (a, b) = tokio::join!(
-        record(&events, &id, event.clone()),
-        record(&events, &id, event.clone())
+fn a_retry_matches_only_the_same_project_repository_branch_sha_source_and_pr() {
+    let d = destination();
+    let observation = verified("pull_request", &pull()).unwrap().unwrap();
+    let route = Route::from_destination(&d, &d.organisation, &observation).unwrap();
+    let sha = CommitSha::parse(MERGE).unwrap();
+    let request = wire::annotation(
+        &route,
+        "artifact".into(),
+        sha,
+        Some(712),
+        &Default::default(),
     );
-    a.unwrap();
-    b.unwrap();
-    record(&events, &id, event).await.unwrap();
-    assert_eq!(
-        events.load::<Receipt>(&id).await.unwrap().unwrap().version,
-        1
-    );
+    let mut existing = Artifact {
+        r#ref: request.r#ref,
+        metadata: request.metadata,
+        source: request.source,
+        project: request.project,
+        ..Default::default()
+    };
+    let matches = |artifact: &Artifact, sha, number| {
+        wire::previous_annotation(std::slice::from_ref(artifact), &route, sha, number).is_some()
+    };
+    assert!(matches(&existing, sha, Some(712)));
+    assert!(!matches(&existing, sha, Some(713)));
+    assert!(!matches(&existing, sha, None));
+    assert!(!matches(
+        &existing,
+        CommitSha::parse(HEAD).unwrap(),
+        Some(712)
+    ));
+    for reference in [
+        forage_grpc::Ref {
+            repo_url: Some("https://github.com/sample-owner/foreign".into()),
+            ..existing.r#ref.clone().unwrap()
+        },
+        forage_grpc::Ref {
+            branch: Some("other".into()),
+            ..existing.r#ref.clone().unwrap()
+        },
+    ] {
+        assert!(!matches(
+            &Artifact {
+                r#ref: Some(reference),
+                ..existing.clone()
+            },
+            sha,
+            Some(712)
+        ));
+    }
+    existing.project.as_mut().unwrap().project = "other-project".into();
+    assert!(!matches(&existing, sha, Some(712)));
 }

@@ -513,13 +513,14 @@ pub enum Rollout<'a> {
         plans: &'a [PreviewPlan<'a>],
         preview: Option<PreviewPlan<'a>>,
     },
-    /// A merged release on any pipeline: stage states only, no plan.
+    /// An ordinary release, including a saved plan when Forest published one.
     Released {
         merge_sha: CommitSha,
         state: MergeState,
         project: ProjectRef<'a>,
         release: ForestId<'a>,
         stages: &'a [ReleaseStage<'a>],
+        plans: &'a [PreviewPlan<'a>],
     },
     ClosedUnmerged,
 }

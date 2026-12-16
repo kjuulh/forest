@@ -20,7 +20,7 @@ Version boundary: v0.3.16 and older have the old `create` behaviour; the new rou
 - Existing CLI limitation: `release release --pipeline` still selects or prompts for an environment before starting the pipeline, even though the pipeline ignores that filter. Pass `-e <env>` in noninteractive use; it avoids the prompt, not prod stages.
 - **Don't do both.** Annotating in CI (which fires the trigger) *and* passing an `environment` to the release action double-fires or races.
 
-**Proposed releases (server after v0.3.24).** A `github_pr_preview` annotation
+**Proposed releases (server after v0.3.25).** A `github_pull_request` annotation
 is plan-only. A successful proposed plan has no approval decision. Neither a
 pipeline edit nor a second annotation of its upload can promote it. Use a fresh
 release of the merge commit, never `release approve` on the preview.
@@ -36,7 +36,7 @@ forest project policy evaluate -o <org> -p <project> --target-environment prod -
 
 Read what they actually do, not their names:
 
-- **A trigger with `--use-pipeline` ignores its own `--env`/`--dest` and runs every stage of the pipeline.** `trigger list` still shows `environments: dev`. A trigger named `deploy-dev` therefore reaches prod if the pipeline has a prod stage. This was reproduced: it ran `deploy-dev`, parked `plan-prod`, and deployed prod after approval.
+- **`--use-pipeline` selects a pipeline, not a subset of its stages.** After v0.3.25 the trigger's environments guide the choice among enabled pipelines. A pipeline selected for dev can still deploy to prod. Inspect the graph and branch policies before releasing.
 - **A destroy plan stage** prints as `plan(<env>, destroy)` in `pipeline list` after v0.3.21. Older CLIs print it as plain `plan(<env>)`, so on those read `destroy` from the stages JSON (or the Terraform that made the pipeline) before releasing.
 - **Every regex is unanchored.** Trigger patterns (`--branch`, `--title`, `--author`, `--commit-message`, `--source-type`) and policy `--branch-pattern` are tested with "contains". `--branch main` fires for `feature/maintenance`; write `^main$`. A trigger pattern whose field is missing on the annotation does not match.
 - **`policy evaluate` is a partial diagnostic, not release approval.** It has no artifact selector: soak describes the latest successful deploy of **any artifact**, not the artifact you intend to release. A PASS does not prove that artifact has soaked, and an unrelated newer deploy can produce a FAIL. It also exits 0 with `[FAIL]` lines, so neither its exit status nor a PASS is an automation gate. The server evaluates the actual artifact when releasing it.
@@ -87,39 +87,39 @@ forest project trigger create -o <org> -p <project> --name deploy-main-via-pipel
   --branch '^main$' --source-type '^ci$' --use-pipeline
 ```
 
-Flags: `--name`, `--branch`, `--title`, `--author`, `--commit-message`, `--source-type` (all regexes, ANDed), `-e/--env` and `-d/--dest` (repeatable; ignored with `--use-pipeline`), `--force` (cancel queued releases; it does not bypass policies), and `--use-pipeline`. Older docs show `--target-environment`, `--target-destination` and `--force-release`; those flags don't exist. Triggers fire only on `release annotate` without `--annotation-only`.
+Flags: `--name`, `--branch`, `--title`, `--author`, `--commit-message`, `--source-type` (all regexes, ANDed), `-e/--env` and `-d/--dest` (repeatable; after v0.3.25 the environment also selects the pipeline), `--force` (cancel queued releases; it does not bypass policies), and `--use-pipeline`. Older docs show `--target-environment`, `--target-destination` and `--force-release`; those flags don't exist. Triggers fire only on `release annotate` without `--annotation-only`.
 
 ### Signed GitHub App sources for Terraform (after v0.3.24)
 
 This requires the matching Forest and Forage builds, not a CLI flag. Detect
 activation in the Terraform destination's metadata: look for `forest_github_source`
 and `forest_release_project_id`. The source value is a JSON object with `project`
-(Forest project name), `repository` (`owner/name`), positive `repository_id`
-and `installation_id`, exact protected `branch`, optional `includes` (exact
-asset paths) and optional `exclude` (path or directory prefix). The project UUID
-must match `forest_release_project_id`; an enabled GitHub App connection supplies
-the organisation. No separate per-repository producer setting is required.
+(Forest project name), `repository` (`owner/name`), positive `repository_id`,
+exact protected `branch` and optional `exclude` (path or directory prefix).
+The project UUID must match `forest_release_project_id`. The enabled GitHub
+App connection supplies the installation; optional `installation_id` must
+match it. No separate per-repository producer setting is required.
 
-- `github_pr_preview` uses `<destination>-preview` with only `plan-<destination>`
-  (`auto_approve: true`). Forage submits the live same-repository PR test merge as
-  a proposed release. It cannot be approved or deployed.
-- `github_native_push` uses `<destination>` with `plan-<destination>`
-  (`auto_approve: false`) followed by `deploy-<destination>` depending on that
-  plan. Forage submits only the signed SHA while it is the live protected tip.
-- Both sources require an enabled trigger with anchored exact branch and source,
-  this destination's environment as its only target, no destination overrides,
-  `use_pipeline: true` and no force. Stage environments match that destination.
-  The existing enrolled PR preview is unchanged.
-- After v0.3.25 (detect: the release has `forest.commit.*` metadata, or its title
-  is no longer `Push to <branch>` / `PR #<n>`): GitHub-produced releases carry the
-  commit message, author, committer, merged or previewed pull request, compare
-  link and pushing account, read from GitHub's API and the signed webhook. The
-  title is the commit subject (push) or `<PR title> (#<n>)` (preview), so a
-  trigger's `--title`, `--author` or `--commit-message` regex sees those values.
+After v0.3.25, look for `github_pull_request` and `github_push` on the
+annotation. Forage calls the normal annotate RPC as a service account. Match
+the branch and source with `use_pipeline: true` and target the environment.
+Use any pipeline and stage names. A PR prefers a pipeline with a plan and no
+deploy in that environment; a push prefers one with a deploy. Ties use name
+order. A shared pipeline works: the PR skips deploy and destroy stages and
+never acquires an approval. Make deploy depend on plan. A push waits for
+manual approval even if that pipeline normally auto-approves. The selected
+pipeline must cover all trigger environments; Forest runs the full graph.
 
 A merge gets a separate normal release and its own plan; never approve or apply
 the preview. Keep source paths and the lock file committed. Forage uses the
 verified GitHub tree, not the repository's `forest.cue` or CI claims.
+
+After v0.3.25 (detect: the release has `forest.commit.*` metadata, or its title
+is no longer `Push to <branch>` / `PR #<n>`), GitHub-produced releases carry the
+commit message, author, committer, merged or previewed pull request, compare
+link and pushing account from the API and signed webhook. The title is the
+commit subject (push) or `<PR title> (#<n>)` (preview), so a trigger's
+`--title`, `--author` or `--commit-message` regex sees those values.
 
 ## Policies
 

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::Context;
 use forest_domain::direct_route::ReleaseRefused;
-use forest_persistence::repositories::{github_source, release_intents};
+use forest_persistence::repositories::release_intents;
 use sqlx::PgPool;
 
 use crate::{actor::Actor, state::State};
@@ -124,8 +124,6 @@ impl ArtifactStagingRegistry {
         Ok(())
     }
 
-    /// Verify the actual in-memory bytes before the first file is returned to either
-    /// executor. A staging object may have changed since scheduler admission.
     pub async fn execution_files(
         &self,
         release: uuid::Uuid,
@@ -135,7 +133,7 @@ impl ArtifactStagingRegistry {
         Ok(self.execution_deployment(release, artifact, env).await?.0)
     }
 
-    /// Opaque inputs require a verified deployment inventory.
+    /// Interpret opaque source bytes only when the annotation declares their codec.
     pub(crate) async fn execution_deployment(
         &self,
         release: uuid::Uuid,
@@ -143,33 +141,12 @@ impl ArtifactStagingRegistry {
         env: &str,
     ) -> anyhow::Result<(Vec<(PathBuf, String)>, bool)> {
         release_intents::require_replayable(&self.db, artifact).await?;
-        if let Some(bound) = github_source::execution(&self.db, release, artifact).await? {
-            anyhow::ensure!(
-                env == bound.deployment.environment,
-                "wrong GitHub deployment environment"
-            );
-            let files = self
-                .read_artifact_files(&artifact, Some("deployment"), true)
-                .await?;
-            bound.deployment.verify_files(files.iter().map(|f| {
-                (
-                    f.file_name.as_str(),
-                    f.env.as_str(),
-                    f.destination.as_str(),
-                    f.content.as_str(),
-                )
-            }))?;
-            return Ok((
-                files
-                    .into_iter()
-                    .map(|f| (PathBuf::from(f.file_name), f.content))
-                    .collect(),
-                true,
-            ));
-        }
-        release_intents::ordinary_execution_branch(&self.db, release, artifact).await?;
+        let job = release_intents::execution(&self.db, release, artifact).await?;
         let files = self.get_files_for_release(&artifact, env).await?;
-        Ok((files, false))
+        Ok((
+            files,
+            job.source_codec.as_deref() == Some(forest_manifest::native_asset::SOURCE_CODEC_V1),
+        ))
     }
 
     pub async fn get_files_for_release(

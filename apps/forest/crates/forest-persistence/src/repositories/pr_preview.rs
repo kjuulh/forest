@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use anyhow::Context;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -67,14 +68,14 @@ pub async fn check_annotation(
         return Ok(());
     };
 
-    let conflict = sqlx::query_scalar!(
-        r#"SELECT EXISTS (
+    let conflict: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
             SELECT FROM artifacts ar JOIN annotations a ON a.artifact_id = ar.id
-            WHERE ar.artifact_id = $1 AND ($2 OR a.metadata ? 'forest_pr_preview' OR a.metadata ? 'forest_github_destination')
-        ) AS "conflict!""#,
-        upload,
-        proposed
+            WHERE ar.artifact_id = $1 AND ($2 OR a.metadata ? 'forest_pr_preview')
+        )",
     )
+    .bind(upload)
+    .bind(proposed)
     .fetch_one(conn)
     .await?;
     anyhow::ensure!(!conflict, "a proposed upload cannot be reannotated");
@@ -200,4 +201,45 @@ pub async fn record_preview_failure_if_pending<'a>(
     .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// A project binding chooses either the legacy locator or the scoped one.
+/// Neither a binding nor a state head is created for proposed releases.
+pub async fn state_head(
+    conn: &mut PgConnection,
+    destination_id: Uuid,
+    organisation: &str,
+    name: &str,
+    environment: &str,
+    project: &str,
+    legacy: &str,
+    scoped: &str,
+    content: bool,
+) -> anyhow::Result<(i64, Option<String>)> {
+    sqlx::query_as(
+        "WITH scope AS MATERIALIZED (
+           SELECT CASE WHEN b.destination = d.name THEN $4 ELSE $5 END AS state_id
+           FROM destinations d JOIN terraform_state_bindings b ON b.state_id = $4
+           WHERE d.id = $1 AND d.organisation = $2 AND d.name = $3
+             AND d.organisation = b.organisation AND d.environment = $6
+             AND d.metadata ->> 'forest_release_project_id' = $7
+         )
+         SELECT s.id, CASE WHEN $8 AND octet_length(s.content) <= $9 THEN s.content END
+         FROM scope CROSS JOIN LATERAL (
+           SELECT id, content FROM terraform_states WHERE state_id = scope.state_id
+           ORDER BY id DESC LIMIT 1
+         ) s",
+    )
+    .bind(destination_id)
+    .bind(organisation)
+    .bind(name)
+    .bind(legacy)
+    .bind(scoped)
+    .bind(environment)
+    .bind(project)
+    .bind(content)
+    .bind(16 * 1024 * 1024)
+    .fetch_one(conn)
+    .await
+    .context("read the proposed plan's plaintext state head")
 }

@@ -3,8 +3,11 @@ use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
-pub async fn annotation(db: &PgPool, artifact: Uuid) -> anyhow::Result<(Uuid, Uuid, Value)> {
-    sqlx::query_as("SELECT id, project_id, metadata FROM annotations WHERE artifact_id = $1")
+pub async fn annotation(
+    db: &PgPool,
+    artifact: Uuid,
+) -> anyhow::Result<(Uuid, Uuid, Value, Option<String>)> {
+    sqlx::query_as("SELECT id, project_id, metadata, source->>'source_type' FROM annotations WHERE artifact_id = $1")
         .bind(artifact)
         .fetch_optional(db)
         .await?
@@ -17,6 +20,46 @@ pub async fn native_lane_blockers(db: &PgPool) -> sqlx::Result<(bool, bool)> {
     sqlx::query_as(include_str!("retired_terraform_lane.sql"))
         .fetch_one(db)
         .await
+}
+
+/// The caller holds the project's row lock across lookup and insert. A
+/// redelivery can change display fields but not the recorded source revision.
+pub async fn previous_revision(
+    conn: &mut sqlx::PgConnection,
+    project: Uuid,
+    source: &str,
+    reference: &Value,
+    number: Option<&str>,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT slug FROM annotations
+         WHERE project_id = $1 AND source->>'source_type' = $2
+           AND ref->>'commit_sha' = $3->>'commit_sha'
+           AND ref->>'commit_branch' = $3->>'commit_branch'
+           AND lower(ref->>'repo_url') = lower($3->>'repo_url')
+           AND metadata->>'forest_pr_number' IS NOT DISTINCT FROM $4
+         ORDER BY created LIMIT 1",
+    )
+    .bind(project)
+    .bind(source)
+    .bind(reference)
+    .bind(number)
+    .fetch_optional(conn)
+    .await
+}
+
+/// A retried trigger can race the first request or arrive after completion.
+/// Call under the same upload lock used to create the intent.
+pub async fn triggered_pipeline(
+    conn: &mut sqlx::PgConnection,
+    annotation: Uuid,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM release_intents WHERE annotation_id = $1 AND stages IS NOT NULL LIMIT 1",
+    )
+    .bind(annotation)
+    .fetch_optional(conn)
+    .await
 }
 
 /// Retired lane uploads remain non-promotable after their intents end. Public
@@ -45,33 +88,41 @@ pub async fn require_replayable<'e>(db: impl PgExecutor<'e>, artifact: Uuid) -> 
     Ok(())
 }
 
-/// Read the frozen annotation for a job without GitHub authority. A proposal
-/// (including a historical preview marker) cannot become ordinary work.
-pub async fn ordinary_execution_branch(
-    db: &PgPool,
-    release: Uuid,
-    artifact: Uuid,
-) -> anyhow::Result<Option<String>> {
-    let (branch, proposed): (Option<String>, bool) = sqlx::query_as(
-        "SELECT a.ref->>'commit_branch', (a.metadata ? 'forest_pr_preview') OR EXISTS (
-             SELECT FROM artifacts original JOIN artifacts sibling USING (artifact_id)
-             JOIN annotations other ON other.artifact_id = sibling.id
-             WHERE original.id = i.artifact AND other.metadata ? 'forest_pr_preview'
-         )
+#[derive(sqlx::FromRow)]
+pub struct Execution {
+    pub branch: Option<String>,
+    pub proposed: bool,
+    pub source_codec: Option<String>,
+}
+
+/// Dispatch and staging read the same frozen annotation. A different annotation
+/// of a proposed upload cannot turn it into ordinary work.
+pub async fn execution(db: &PgPool, release: Uuid, artifact: Uuid) -> anyhow::Result<Execution> {
+    let execution = sqlx::query_as(
+        "SELECT a.ref->>'commit_branch' AS branch, a.metadata ? 'forest_pr_preview' AS proposed,
+                a.metadata->>'forest_source_asset_codec' AS source_codec
          FROM release_states r
          JOIN release_intents i ON i.id = r.release_intent_id
          JOIN annotations a ON a.id = i.annotation_id
+         JOIN destinations d ON d.id = r.destination_id
          WHERE r.release_id = $1 AND r.artifact_id = $2 AND i.artifact = $2
-           AND r.project_id = i.project_id",
+           AND (NOT (d.metadata ? 'forest_github_source') OR
+                (a.actor_type = 'service_account' AND i.actor_type = 'service_account'))
+           AND r.project_id = i.project_id AND a.project_id = i.project_id
+           AND a.artifact_id = i.artifact
+           AND (NOT (a.metadata ? 'forest_pr_preview') OR r.mode = 'plan')
+           AND NOT EXISTS (
+             SELECT FROM artifacts original JOIN artifacts sibling USING (artifact_id)
+             JOIN annotations other ON other.artifact_id = sibling.id
+             WHERE original.id = i.artifact AND other.id <> a.id
+               AND other.metadata ? 'forest_pr_preview'
+         )",
     )
     .bind(release)
     .bind(artifact)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?;
-    if proposed {
-        return Err(ReleaseRefused("pull request preview has no GitHub release authority").into());
-    }
-    Ok(branch)
+    execution.ok_or_else(|| ReleaseRefused("release cannot execute this annotation").into())
 }
 
 pub async fn policy_inputs(

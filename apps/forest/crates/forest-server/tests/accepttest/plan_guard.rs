@@ -732,7 +732,7 @@ async fn proposed_plans_never_approve_or_deploy_even_with_a_deploy_stage() -> an
     .bind(intent)
     .fetch_one(&s.f.db)
     .await?;
-    assert_eq!(deploy, "FAILED");
+    assert_eq!(deploy, "SKIPPED");
     s.cleanup().await;
     Ok(())
 }

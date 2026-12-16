@@ -8,25 +8,22 @@ fn a_labelled_terraform_block_cannot_supply_the_http_backend() {
     let mut backends = Backends::default();
     let labelled = "terraform \"named\" {\n backend \"http\" {}\n}";
     assert!(backends.inspect("main.tf", labelled).is_err());
-    assert!(backends.require_http().is_err());
-    backends.inspect("backend.tf", HTTP).unwrap();
-    backends.require_http().unwrap();
 }
 
 #[test]
-fn legacy_backends_require_a_real_override_not_a_second_base_file() {
+fn the_runner_can_supply_http_but_a_tracked_http_backend_must_override_legacy() {
     let mut b = Backends::default();
     b.inspect("main.tf", "terraform {\n cloud {}\n}").unwrap();
-    assert!(b.require_http().is_err());
+    b.finish().unwrap();
     b.inspect("forest_override.tf", HTTP).unwrap();
-    b.require_http().unwrap();
+    b.finish().unwrap();
     assert!(b.inspect("another_override.tf.json", JSON_HTTP).is_err());
 
     let mut b = Backends::default();
     b.inspect("main.tf", "terraform {\n backend \"remote\" {}\n}")
         .unwrap();
     b.inspect("extra.tf", HTTP).unwrap();
-    assert!(b.require_http().is_err());
+    assert!(b.finish().is_err());
 }
 
 #[test]
@@ -52,7 +49,7 @@ fn different_formats_and_module_directories_are_not_shadow_pairs() {
     b.inspect("main.tf", HTTP).unwrap();
     b.inspect("main.tofu.json", "{}").unwrap();
     b.inspect("child/main.tofu", "").unwrap();
-    b.require_http().unwrap();
+    b.finish().unwrap();
 }
 
 #[test]
@@ -69,7 +66,7 @@ fn an_override_can_replace_a_literal_remote_or_cloud_workspace() {
         let mut b = Backends::default();
         b.inspect("main.tf", &text).unwrap();
         b.inspect("forest_override.tf", HTTP).unwrap();
-        b.require_http().unwrap();
+        b.finish().unwrap();
     }
 }
 

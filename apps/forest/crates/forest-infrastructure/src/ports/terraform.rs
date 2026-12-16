@@ -14,7 +14,7 @@ use uuid::Uuid;
 mod local_backend;
 mod module_mirror;
 mod private_inputs;
-pub use local_backend::use_disposable_backend;
+pub use local_backend::{use_disposable_backend, use_forest_backend};
 pub use module_mirror::{NORMAL_MODULE_CATALOG, NORMAL_MODULE_MIRROR_KEY, stage_normal_modules};
 pub use private_inputs::{private_input_names, require_ephemeral_inputs};
 

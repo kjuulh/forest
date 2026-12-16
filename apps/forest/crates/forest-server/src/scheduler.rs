@@ -170,15 +170,14 @@ impl SchedulerInner {
         &self,
         release: &crate::services::release_event_store::ReleaseState,
     ) -> anyhow::Result<Option<DispatchTarget>> {
-        let target = self
+        // A missing destination is a lookup error, not an authorization
+        // refusal. Do not retire queued work before its target resolves.
+        let mut destination = self
             .destination_registry
             .get(&release.destination_id)
-            .await?;
-        let (branch, preview) = match self
-            .release_registry
-            .dispatch_authority(release, target.as_ref())
-            .await
-        {
+            .await?
+            .context("failed to find a destination")?;
+        let (branch, preview) = match self.release_registry.dispatch_authority(release).await {
             Ok(authority) => authority,
             Err(error) => {
                 let reason = error.downcast::<forest_domain::direct_route::ReleaseRefused>()?;
@@ -187,7 +186,6 @@ impl SchedulerInner {
                 return Ok(None);
             }
         };
-        let mut destination = target.context("failed to find a destination")?;
         if let Err(reason) = crate::services::destination_selector::scope_for_execution(
             &mut destination,
             release.project_id,
