@@ -824,25 +824,7 @@ impl ReleaseService for ReleaseServer {
             .context("release")
             .to_internal_error()?;
 
-        let dest_names: Vec<String> = created
-            .releases
-            .iter()
-            .map(|r| r.destination.clone())
-            .collect();
-
         self.notify_release_started(&artifact_id, &created).await;
-
-        self.state
-            .event_bus()
-            .emit(EventPayload {
-                organisation: created.organisation.clone(),
-                project: created.project.clone(),
-                resource_type: "release",
-                action: "created",
-                resource_id: created.release_intent_id.to_string(),
-                metadata: [("destinations".into(), dest_names.join(","))].into(),
-            })
-            .await;
 
         if !created.activated_stages.is_empty() || req.use_pipeline {
             let _ = self
@@ -2688,6 +2670,18 @@ impl ReleaseServer {
         {
             tracing::warn!("failed to create release started notification: {e:#}");
         }
+
+        self.state
+            .event_bus()
+            .emit(EventPayload {
+                organisation: created.organisation.clone(),
+                project: created.project.clone(),
+                resource_type: "release",
+                action: "created",
+                resource_id: created.release_intent_id.to_string(),
+                metadata: [("destinations".into(), dest_names.join(","))].into(),
+            })
+            .await;
     }
 }
 

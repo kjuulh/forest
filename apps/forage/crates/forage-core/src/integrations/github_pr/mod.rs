@@ -697,6 +697,14 @@ pub fn render_release_check(
     markdown::release_check(origin, project, release, state, stages)
 }
 
+pub fn release_link(
+    origin: &ForestOrigin,
+    project: ProjectRef<'_>,
+    release: ForestId<'_>,
+) -> String {
+    markdown::release_link(origin, project, release)
+}
+
 pub fn render<'target>(
     target: &'target PrTarget,
     view: &AnnotationView<'_>,

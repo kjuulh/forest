@@ -22,10 +22,10 @@ After v0.3.25, every release whose recorded commit is in a repository of the org
 
 | GitHub | One per | Shows |
 |---|---|---|
-| Check run `Forest / <environment>` (`Forest / <project> / <environment>` when the project is not named after the repository) | Environment of the release | `queued` until a stage starts, `in_progress` while one runs, `action_required` while a plan waits for approval, then `success`, `failure` or `cancelled`. **Details** opens the release in Forest; approval happens there. |
+| Check runs `Forest / <destination> plan` and `Forest / <destination> deploy` (`Forest / <project> / <destination> …` when the project is not named after the repository) | Destination and stage: a plan check for each plan stage, a deploy check for each deploy stage, or a deploy check alone without a pipeline | `queued` until the stage starts, `in_progress` while it runs, `action_required` while the plan waits for approval, then `success`, `failure` or `cancelled`. The summary is the plan's change line (`Plan: 0 to add, 1 to change, 0 to destroy; …`) once the plan has run. **Details** opens the release in Forest; approval happens there. |
 | Deployment and its statuses | Environment and project | `queued`, `in_progress`, `pending` while waiting for approval, `success`, `failure`, or `inactive` when cancelled or superseded. The environment and log links open the release. |
 
-Both follow the newest run of the release. GitHub does not reopen a completed check, so a release that continues after approval gets a new run with the same name; GitHub shows the latest. The summary lists the environment's stages with their states and nothing else: no logs or diagnostics. A deployment creates the GitHub environment of that name if the repository has none. Deployments need the GitHub App's **Deployments: read and write** repository permission; an installation without it gets the checks only.
+Both follow the newest run of the release. GitHub does not reopen a completed check, so a release that continues after approval gets a new run with the same name; GitHub shows the latest. Checks carry no logs or diagnostics. Forest announces a release when it is created, including releases its triggers create on a push or merge, and each stage when it starts and ends, so the checks appear as soon as the release exists. A deployment creates the GitHub environment of that name if the repository has none. Deployments need the GitHub App's **Deployments: read and write** repository permission; an installation without it gets the checks only.
 
 ## Event schema
 

@@ -310,12 +310,20 @@ pub(super) fn release_check(
         state: check,
         waiting_for_approval: state == MergeState::WaitingForApproval,
         summary: out.text,
-        details_url: Link {
-            release: Some(release.0),
-            ..project_url(origin, project)
-        }
-        .to_string(),
+        details_url: release_link(origin, project, release),
     })
+}
+
+pub(super) fn release_link(
+    origin: &ForestOrigin,
+    project: ProjectRef<'_>,
+    release: ForestId<'_>,
+) -> String {
+    Link {
+        release: Some(release.0),
+        ..project_url(origin, project)
+    }
+    .to_string()
 }
 
 fn merged_outcome(state: MergeState) -> (&'static str, CheckState) {

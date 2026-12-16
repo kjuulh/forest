@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use forage_core::integrations::github_pr::{
     AnnotationView, CheckConclusion, CheckState, CommitSha, ForestId, ForestOrigin, Label,
     MergeState, PlanView, PrTarget, PreviewPlan, ProjectRef, ReleaseCheck, ReleaseStage,
-    RenderError, RenderedAnnotation, RepositoryTarget, Rollout, Scope, StageStatus, render,
-    render_release_check,
+    RenderError, RenderedAnnotation, RepositoryTarget, Rollout, Scope, StageStatus, release_link,
+    render, render_release_check,
 };
 use forage_core::integrations::{IntegrationConfig, IntegrationStore, IntegrationType};
 use forage_core::platform::ReleaseIntentState;
@@ -180,11 +180,7 @@ fn commit_stages<'a>(
     released: &Artifact,
     intents: &'a [ReleaseIntentState],
 ) -> anyhow::Result<Vec<(&'a str, ReleaseStage<'a>)>> {
-    let Some(intent) = intents
-        .iter()
-        .filter(|i| i.project == project && i.artifact_id == released.artifact_id)
-        .max_by(|a, b| a.created_at.cmp(&b.created_at))
-    else {
+    let Some(intent) = newest_run(project, released, intents) else {
         return Ok(Vec::new());
     };
     let id = Label::new(&intent.release_intent_id)?;
@@ -223,6 +219,136 @@ fn commit_stages<'a>(
         }
     }
     Ok(stages)
+}
+
+fn newest_run<'a>(
+    project: &str,
+    released: &Artifact,
+    intents: &'a [ReleaseIntentState],
+) -> Option<&'a ReleaseIntentState> {
+    intents
+        .iter()
+        .filter(|i| i.project == project && i.artifact_id == released.artifact_id)
+        .max_by(|a, b| a.created_at.cmp(&b.created_at))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Plan,
+    Deploy,
+}
+
+impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Phase::Plan => "plan",
+            Phase::Deploy => "deploy",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PhaseCheck<'a> {
+    destination: &'a str,
+    phase: Phase,
+    status: StageStatus,
+}
+
+/// A stage that has not started has no steps yet, so it borrows the
+/// destinations of its environment's other stages.
+fn phase_checks<'a>(
+    project: &str,
+    released: &Artifact,
+    intents: &'a [ReleaseIntentState],
+) -> Vec<PhaseCheck<'a>> {
+    let Some(intent) = newest_run(project, released, intents) else {
+        return Vec::new();
+    };
+    let mut checks = Vec::new();
+    if intent.stages.is_empty() {
+        for step in &intent.steps {
+            checks.push(PhaseCheck {
+                destination: &step.destination_name,
+                phase: Phase::Deploy,
+                status: stage_status(&step.status, None),
+            });
+        }
+        return checks;
+    }
+    for stage in &intent.stages {
+        let phase = match stage.stage_type.as_str() {
+            "plan" => Phase::Plan,
+            "deploy" => Phase::Deploy,
+            _ => continue,
+        };
+        let approval = stage.approval_status.as_deref();
+        let decided = stage_status(&stage.status, approval);
+        let own: Vec<_> = intent
+            .steps
+            .iter()
+            .filter(|step| step.stage_id.as_ref() == Some(&stage.stage_id))
+            .collect();
+        if own.is_empty() {
+            let Some(environment) = stage.environment.as_deref() else {
+                continue;
+            };
+            let mut destinations: Vec<&str> = intent
+                .steps
+                .iter()
+                .filter(|step| step.environment == environment)
+                .map(|step| step.destination_name.as_str())
+                .collect();
+            destinations.sort_unstable();
+            destinations.dedup();
+            checks.extend(destinations.into_iter().map(|destination| PhaseCheck {
+                destination,
+                phase,
+                status: decided,
+            }));
+            continue;
+        }
+        for step in own {
+            let status = match (decided, stage_status(&step.status, None)) {
+                (
+                    StageStatus::WaitingForApproval
+                    | StageStatus::Rejected
+                    | StageStatus::Superseded,
+                    _,
+                ) => decided,
+                (StageStatus::Running, StageStatus::Pending) => StageStatus::Running,
+                (_, step) => step,
+            };
+            checks.push(PhaseCheck {
+                destination: &step.destination_name,
+                phase,
+                status,
+            });
+        }
+    }
+    checks
+}
+
+fn phase_status(
+    phase: Phase,
+    status: StageStatus,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    use StageStatus::*;
+    let plan = phase == Phase::Plan;
+    match status {
+        Pending if plan => ("Plan queued", "queued", None),
+        Pending => ("Deploy queued", "queued", None),
+        Running if plan => ("Planning", "in_progress", None),
+        Running => ("Deploying", "in_progress", None),
+        WaitingForApproval => ("Waiting for approval", "completed", Some("action_required")),
+        Succeeded if plan => ("Planned", "completed", Some("success")),
+        Succeeded => ("Deployed", "completed", Some("success")),
+        Skipped => ("Skipped", "completed", Some("neutral")),
+        Failed if plan => ("Plan failed", "completed", Some("failure")),
+        Failed => ("Deploy failed", "completed", Some("failure")),
+        Rejected => ("Plan rejected", "completed", Some("failure")),
+        Cancelled => ("Cancelled", "completed", Some("cancelled")),
+        Superseded => ("Superseded", "completed", Some("cancelled")),
+    }
 }
 
 /// A check run's status and conclusion and a deployment's state for one
@@ -783,8 +909,9 @@ impl Publisher {
         }
     }
 
-    /// One check per environment on the released commit itself, and a GitHub
-    /// deployment for it, whether or not a pull request produced the commit.
+    /// A plan and a deploy check per destination on the released commit
+    /// itself, and a GitHub deployment per environment, whether or not a pull
+    /// request produced the commit.
     async fn publish_on_commit(
         &self,
         organisation: &str,
@@ -801,7 +928,8 @@ impl Publisher {
             return Ok(());
         };
         let stages = commit_stages(&project.project, released, intents)?;
-        if stages.is_empty() {
+        let checks = phase_checks(&project.project, released, intents);
+        if stages.is_empty() && checks.is_empty() {
             return Ok(());
         }
         let Some(repository) = self.named_repository(organisation, url).await? else {
@@ -826,6 +954,49 @@ impl Publisher {
                 sha.as_str()
             ))
             .await?;
+        let details_url = release_link(&self.origin, forest_project, release);
+        let planned = newest_run(&project.project, released, intents).and_then(|intent| {
+            let step = saved_step(released, intent)?;
+            let summary =
+                read_opaque_worker_summary(released.metadata.get(PLAN_SUMMARY_KEY)?.as_bytes())
+                    .ok()?;
+            Some((step.destination_name.as_str(), summary.counts().to_string()))
+        });
+        for check in &checks {
+            let (title, status, conclusion) = phase_status(check.phase, check.status);
+            let phase = check.phase.name();
+            let destination = check.destination;
+            let name = if repository.name() == project.project {
+                format!("Forest / {destination} {phase}")
+            } else {
+                format!("Forest / {} / {destination} {phase}", project.project)
+            };
+            let external_id = format!(
+                "forest/release-check/v2/{}/{}/{destination}/{phase}/{}",
+                repository.repository_id(),
+                project.project,
+                sha.as_str()
+            );
+            let summary = match planned {
+                Some((planned, ref line)) if planned == destination => line.as_str(),
+                _ => title,
+            };
+            self.github
+                .upsert_commit_check(
+                    &repository,
+                    sha,
+                    &CommitCheck {
+                        name: &name,
+                        external_id: &external_id,
+                        status,
+                        conclusion,
+                        title,
+                        summary,
+                        details_url: &details_url,
+                    },
+                )
+                .await?;
+        }
         for environment in environments {
             let group: Vec<ReleaseStage<'_>> = stages
                 .iter()
@@ -840,33 +1011,7 @@ impl Publisher {
                 release_state(&statuses),
                 &group,
             )?;
-            let (status, conclusion, deployment) = commit_status(&check, &statuses);
-            let name = if repository.name() == project.project {
-                format!("Forest / {environment}")
-            } else {
-                format!("Forest / {} / {environment}", project.project)
-            };
-            let external_id = format!(
-                "forest/release-check/v1/{}/{}/{environment}/{}",
-                repository.repository_id(),
-                project.project,
-                sha.as_str()
-            );
-            self.github
-                .upsert_commit_check(
-                    &repository,
-                    sha,
-                    &CommitCheck {
-                        name: &name,
-                        external_id: &external_id,
-                        status,
-                        conclusion,
-                        title: check.title,
-                        summary: &check.summary,
-                        details_url: &check.details_url,
-                    },
-                )
-                .await?;
+            let (_, _, deployment) = commit_status(&check, &statuses);
             let task = format!("deploy:{}", project.project);
             self.publish_deployment(
                 &repository,

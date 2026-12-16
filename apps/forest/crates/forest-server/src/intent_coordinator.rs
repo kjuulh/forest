@@ -935,16 +935,20 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             let Some(state_entry) = stage_states.get(stage_id) else {
                 continue;
             };
-            if state_entry.completed_at.as_deref() != Some(&now_str) {
-                continue;
-            }
+            let now = Some(now_str.as_str());
             let status_str = match state_entry.status {
+                _ if state_entry.completed_at.as_deref() != now
+                    && state_entry.started_at.as_deref() != now =>
+                {
+                    continue;
+                }
+                StageStatus::Active => "RUNNING",
                 StageStatus::Succeeded => "SUCCEEDED",
                 StageStatus::Failed => "FAILED",
                 StageStatus::Cancelled => "CANCELLED",
                 StageStatus::Superseded => "SUPERSEDED",
                 StageStatus::Skipped => "SKIPPED",
-                _ => continue,
+                StageStatus::Pending => continue,
             };
             let mut meta = BTreeMap::new();
             meta.insert("intent_id".into(), intent_id.to_string());

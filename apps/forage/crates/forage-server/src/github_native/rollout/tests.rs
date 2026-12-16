@@ -780,3 +780,98 @@ fn a_commit_status_follows_the_release_from_queued_to_its_outcome() {
         ("completed", Some("cancelled"), "inactive")
     );
 }
+
+#[test]
+fn a_released_commit_gets_a_plan_and_a_deploy_check_per_destination() {
+    let step = |id: &str, stage: &str, destination: &str, status: &str| ReleaseStepState {
+        release_id: id.into(),
+        stage_id: Some(stage.into()),
+        destination_name: destination.into(),
+        environment: "staging".into(),
+        status: status.into(),
+        queued_at: None,
+        assigned_at: None,
+        started_at: None,
+        completed_at: None,
+        error_message: None,
+    };
+    let released = annotation("ci", PUSH, MERGE);
+    let checks = |intent: ReleaseIntentState| {
+        let runs = [intent];
+        phase_checks("infra-ledger", &released, &runs)
+            .into_iter()
+            .map(|c| (c.destination.to_owned(), c.phase, c.status))
+            .collect::<Vec<_>>()
+    };
+    use Phase::*;
+    use StageStatus::*;
+
+    let mut planning = pipeline(&[
+        ("plan", "plan", "RUNNING", None),
+        ("deploy", "deploy", "PENDING", None),
+    ]);
+    planning.steps = vec![
+        step("a", "plan", "ledger-a", "RUNNING"),
+        step("b", "plan", "ledger-b", "SUCCEEDED"),
+    ];
+    assert_eq!(
+        checks(planning),
+        [
+            ("ledger-a".into(), Plan, Running),
+            ("ledger-b".into(), Plan, Succeeded),
+            ("ledger-a".into(), Deploy, Pending),
+            ("ledger-b".into(), Deploy, Pending),
+        ]
+    );
+
+    let mut waiting = pipeline(&[
+        ("plan", "plan", "RUNNING", Some("AWAITING_APPROVAL")),
+        ("wait", "wait", "PENDING", None),
+        ("deploy", "deploy", "PENDING", None),
+    ]);
+    waiting.steps = vec![step("a", "plan", "ledger-a", "SUCCEEDED")];
+    assert_eq!(
+        checks(waiting),
+        [
+            ("ledger-a".into(), Plan, WaitingForApproval),
+            ("ledger-a".into(), Deploy, Pending),
+        ]
+    );
+
+    let mut retired = pipeline(&[
+        ("plan", "plan", "SUPERSEDED", None),
+        ("deploy", "deploy", "RUNNING", None),
+    ]);
+    retired.steps = vec![
+        step("a", "plan", "ledger-a", "SUCCEEDED"),
+        step("b", "deploy", "ledger-a", "QUEUED"),
+    ];
+    assert_eq!(
+        checks(retired),
+        [
+            ("ledger-a".into(), Plan, Superseded),
+            ("ledger-a".into(), Deploy, Running),
+        ]
+    );
+
+    let mut direct = pipeline(&[]);
+    direct.steps = vec![ReleaseStepState {
+        stage_id: None,
+        ..step("a", "", "ledger-a", "FAILED")
+    }];
+    assert_eq!(checks(direct), [("ledger-a".into(), Deploy, Failed)]);
+
+    assert_eq!(phase_status(Plan, Pending), ("Plan queued", "queued", None));
+    assert_eq!(
+        phase_status(Plan, Running),
+        ("Planning", "in_progress", None)
+    );
+    assert_eq!(
+        phase_status(Deploy, Succeeded),
+        ("Deployed", "completed", Some("success"))
+    );
+    assert_eq!(
+        phase_status(Plan, WaitingForApproval).2,
+        Some("action_required")
+    );
+}
