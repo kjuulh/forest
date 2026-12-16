@@ -1,7 +1,7 @@
 use std::fmt::{self, Write};
 
 use super::super::*;
-use super::{Markdown, labels, plans, project_url, release_url, scope};
+use super::{Link, Markdown, labels, plans, project_url, release_url, scope};
 
 pub(super) fn link(
     out: &mut Markdown,
@@ -28,6 +28,62 @@ pub(super) fn link(
         |stage| release_url(origin, stage),
     );
     writeln!(out, " · [View in Forest]({url})\n")
+}
+
+pub(super) fn released(
+    out: &mut Markdown,
+    origin: &ForestOrigin,
+    project: ProjectRef<'_>,
+    release: ForestId<'_>,
+    stages: &[ReleaseStage<'_>],
+) -> fmt::Result {
+    let url = Link {
+        release: Some(release.0),
+        ..project_url(origin, project)
+    };
+    let waiting = stages
+        .iter()
+        .any(|stage| stage.status == StageStatus::WaitingForApproval);
+    writeln!(
+        out,
+        " · [{} in Forest]({url})\n",
+        if waiting { "Review" } else { "View" }
+    )?;
+    for stage in stages {
+        out.block(|out| {
+            write!(out, "- {}", stage.name)?;
+            if let Some(environment) = stage.environment {
+                write!(out, " · {environment}")?;
+            }
+            writeln!(
+                out,
+                " · {}",
+                match stage.status {
+                    StageStatus::Pending => "Pending",
+                    StageStatus::Running => "Running",
+                    StageStatus::WaitingForApproval => "**Waiting for approval**",
+                    StageStatus::Succeeded => "Succeeded",
+                    StageStatus::Skipped => "Skipped",
+                    StageStatus::Failed => "**Failed**",
+                    StageStatus::Rejected => "**Rejected**",
+                    StageStatus::Cancelled => "Cancelled",
+                    StageStatus::Superseded => "Superseded",
+                }
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn released_details(out: &mut Markdown, stages: &[ReleaseStage<'_>]) -> fmt::Result {
+    let mut last = None;
+    for stage in stages {
+        if last != Some(stage.intent.0) {
+            last = Some(stage.intent.0);
+            out.block(|out| writeln!(out, "Intent: {}", stage.intent))?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn details(out: &mut Markdown, stages: &[StageProgress<'_>]) -> fmt::Result {

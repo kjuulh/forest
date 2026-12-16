@@ -1,7 +1,7 @@
 //! The enrolled PR follows its preview, then its merged release. Events
 //! invalidate reads; GitHub owns the revision and Forest the release status.
 
-mod merged;
+pub(crate) mod merged;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -46,18 +46,18 @@ const DESTINATION: &str = "hubspot";
 const PIPELINE: &str = "hubspot-preview";
 const PLAN_STAGE: &str = "plan-hubspot";
 const TARGET_BRANCH: &str = "main";
-const MARKER_KEY: &str = "forest_pr_preview";
+pub(crate) const MARKER_KEY: &str = "forest_pr_preview";
 const MARKER_VALUE: &str = "hubspot";
-const HEAD_KEY: &str = "forest_pr_head";
-const BASE_KEY: &str = "forest_pr_base";
+pub(crate) const HEAD_KEY: &str = "forest_pr_head";
+pub(crate) const BASE_KEY: &str = "forest_pr_base";
 const CANDIDATE_KEY: &str = "forest_pr_candidate";
-const INSTALLATION_KEY: &str = "forest_pr_installation_id";
-const REPOSITORY_KEY: &str = "forest_pr_repository_id";
-const NUMBER_KEY: &str = "forest_pr_number";
-const TARGET_BRANCH_KEY: &str = "forest_pr_target_branch";
-const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
-const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
-const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
+pub(crate) const INSTALLATION_KEY: &str = "forest_pr_installation_id";
+pub(crate) const REPOSITORY_KEY: &str = "forest_pr_repository_id";
+pub(crate) const NUMBER_KEY: &str = "forest_pr_number";
+pub(crate) const TARGET_BRANCH_KEY: &str = "forest_pr_target_branch";
+pub(crate) const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
+pub(crate) const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
+pub(crate) const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
 const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
 
 #[derive(Clone)]
@@ -107,6 +107,10 @@ pub(crate) fn parse_scope(value: &str) -> Result<Scope, String> {
 }
 
 impl Scope {
+    pub(crate) fn repository_id(&self) -> u64 {
+        self.repository.repository_id()
+    }
+
     fn wants_event(&self, event: &forage_grpc::OrgEvent) -> bool {
         event.organisation == self.organisation
             && event.resource_type == "github_pr_observation"
@@ -654,33 +658,7 @@ impl Bot {
         let (rollout_state, plan_view) = if revision.is_none() {
             (PreviewState::Stale, PlanView::Stale)
         } else {
-            match (
-                metadata.get(PLAN_STATE_KEY).map(String::as_str),
-                summary.as_ref(),
-            ) {
-                (Some("ready"), Some(summary)) => (PreviewState::Ready, PlanView::Ready(summary)),
-                (Some("ready"), None) => (
-                    PreviewState::Failed,
-                    PlanView::Failed(FailureReason::UnsupportedSummary),
-                ),
-                (Some("failed"), _) => match metadata.get(PLAN_FAILURE_KEY).map(String::as_str) {
-                    Some("unsupported_summary") => (
-                        PreviewState::Failed,
-                        PlanView::Failed(FailureReason::UnsupportedSummary),
-                    ),
-                    Some("timed_out") => (
-                        PreviewState::Failed,
-                        PlanView::Failed(FailureReason::TimedOut),
-                    ),
-                    Some("stale") => (PreviewState::Stale, PlanView::Stale),
-                    Some("unavailable") => (PreviewState::Unavailable, PlanView::Unavailable),
-                    _ => (
-                        PreviewState::Failed,
-                        PlanView::Failed(FailureReason::ExecutionFailed),
-                    ),
-                },
-                _ => (PreviewState::Pending, PlanView::Pending),
-            }
+            plan_outcome(metadata, summary.as_ref())
         };
         let organisation = ForestId::new(&self.scope.organisation)?;
         let project = ForestId::new(PROJECT)?;
@@ -769,6 +747,36 @@ impl Bot {
             tracing::warn!("failed to check GitHub preview integration consent");
             GitHubAnnotationError::StalePublication
         })
+    }
+}
+
+pub(crate) fn plan_outcome<'a>(
+    metadata: &HashMap<String, String>,
+    summary: Option<&'a forest_plan_summary::PublicPlanSummary>,
+) -> (PreviewState, PlanView<'a>) {
+    match (metadata.get(PLAN_STATE_KEY).map(String::as_str), summary) {
+        (Some("ready"), Some(summary)) => (PreviewState::Ready, PlanView::Ready(summary)),
+        (Some("ready"), None) => (
+            PreviewState::Failed,
+            PlanView::Failed(FailureReason::UnsupportedSummary),
+        ),
+        (Some("failed"), _) => match metadata.get(PLAN_FAILURE_KEY).map(String::as_str) {
+            Some("unsupported_summary") => (
+                PreviewState::Failed,
+                PlanView::Failed(FailureReason::UnsupportedSummary),
+            ),
+            Some("timed_out") => (
+                PreviewState::Failed,
+                PlanView::Failed(FailureReason::TimedOut),
+            ),
+            Some("stale") => (PreviewState::Stale, PlanView::Stale),
+            Some("unavailable") => (PreviewState::Unavailable, PlanView::Unavailable),
+            _ => (
+                PreviewState::Failed,
+                PlanView::Failed(FailureReason::ExecutionFailed),
+            ),
+        },
+        _ => (PreviewState::Pending, PlanView::Pending),
     }
 }
 

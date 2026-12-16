@@ -228,7 +228,7 @@ pub(super) fn details(out: &mut Markdown, rollout: &Rollout<'_>) -> fmt::Result 
                 }
             }
         }
-        Rollout::ClosedUnmerged => {}
+        Rollout::Released { .. } | Rollout::ClosedUnmerged => {}
     }
     if budget.omitted {
         out.write_str(

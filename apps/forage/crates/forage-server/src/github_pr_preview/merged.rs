@@ -9,6 +9,25 @@ use super::*;
 
 const DEPLOY_STAGE: &str = "deploy-hubspot";
 
+#[derive(Clone, Copy)]
+pub(crate) struct Lane<'a> {
+    pub project: &'a str,
+    pub environment: &'a str,
+    pub destination: &'a str,
+    pub branch: &'a str,
+    pub plan_stage: &'a str,
+    pub deploy_stage: &'a str,
+}
+
+const PILOT: Lane<'static> = Lane {
+    project: PROJECT,
+    environment: ENVIRONMENT,
+    destination: DESTINATION,
+    branch: TARGET_BRANCH,
+    plan_stage: PLAN_STAGE,
+    deploy_stage: DEPLOY_STAGE,
+};
+
 impl Scope {
     pub(super) fn wants_release(&self, event: &forage_grpc::OrgEvent) -> bool {
         event.organisation == self.organisation
@@ -68,9 +87,10 @@ impl Bot {
         if !enrolled {
             return Ok(());
         }
-        let release =
-            merge_annotation(org, merge, &annotations).and_then(|a| release_status(a, &intents));
+        let release = merge_annotation(&PILOT, org, merge, &annotations)
+            .and_then(|a| release_status(&PILOT, a, &intents));
         let rendered = render_merge(
+            &PILOT,
             &target,
             &self.origin,
             &self.scope.organisation,
@@ -100,6 +120,7 @@ impl Bot {
             return result;
         };
         if let Some(view) = sealed_view(
+            &PILOT,
             &target,
             &self.origin,
             org,
@@ -117,12 +138,15 @@ impl Bot {
 
 // The private pilot trusts Forest's recorded commit, not a webhook, title,
 // branch tip, PR URL or the speculative test-merge commit. Not build attestation.
-fn merge_annotation<'a>(
+pub(crate) fn merge_annotation<'a>(
+    lane: &Lane<'_>,
     org: &str,
     merge: CommitSha,
     annotations: &'a [Artifact],
 ) -> Option<&'a Artifact> {
-    let mut matching = annotations.iter().filter(|a| matches_merge(org, merge, a));
+    let mut matching = annotations
+        .iter()
+        .filter(|a| matches_merge(lane, org, merge, a));
     let annotation = matching.next()?;
     if matching.next().is_some()
         || annotation.artifact_id.is_empty()
@@ -135,18 +159,20 @@ fn merge_annotation<'a>(
     Some(annotation)
 }
 
-fn matches_merge(org: &str, merge: CommitSha, a: &Artifact) -> bool {
+fn matches_merge(lane: &Lane<'_>, org: &str, merge: CommitSha, a: &Artifact) -> bool {
     a.project
         .as_ref()
-        .is_some_and(|p| p.organisation == org && p.project == PROJECT)
+        .is_some_and(|p| p.organisation == org && p.project == lane.project)
         && a.r#ref.as_ref().is_some_and(|r| {
-            r.commit_sha == merge.as_str() && r.branch.as_deref() == Some(TARGET_BRANCH)
+            r.commit_sha == merge.as_str() && r.branch.as_deref() == Some(lane.branch)
         })
         && a.source.as_ref().and_then(|s| s.source_type.as_deref()) != Some("github_pr_preview")
         && !a.metadata.contains_key(MARKER_KEY)
 }
 
-fn sealed_view<'a>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sealed_view<'a>(
+    lane: &Lane<'_>,
     target: &'a PrTarget,
     origin: &ForestOrigin,
     org: &str,
@@ -158,16 +184,16 @@ fn sealed_view<'a>(
 ) -> anyhow::Result<Option<RenderedAnnotation<'a>>> {
     for a in annotations
         .iter()
-        .filter(|a| !a.artifact_id.is_empty() && matches_merge(org, merge, a))
+        .filter(|a| !a.artifact_id.is_empty() && matches_merge(lane, org, merge, a))
     {
         for intent in intents
             .iter()
-            .filter(|i| i.project == PROJECT && i.artifact_id == a.artifact_id)
+            .filter(|i| i.project == lane.project && i.artifact_id == a.artifact_id)
         {
-            let Some(release) = attempt(a, intent) else {
+            let Some(release) = attempt(lane, a, intent) else {
                 continue;
             };
-            let view = render_merge(target, origin, org, merge, Some(&release), preview)?;
+            let view = render_merge(lane, target, origin, org, merge, Some(&release), preview)?;
             if view.check_summary() == summary
                 && matches!(
                     view.check_state(),
@@ -181,7 +207,7 @@ fn sealed_view<'a>(
     Ok(None)
 }
 
-struct Release<'a> {
+pub(crate) struct Release<'a> {
     slug: &'a str,
     plan: Option<&'a Artifact>,
     intent: String,
@@ -190,21 +216,26 @@ struct Release<'a> {
     approved: bool,
 }
 
-fn release_status<'a>(
+pub(crate) fn release_status<'a>(
+    lane: &Lane<'_>,
     annotation: &'a Artifact,
     intents: &[ReleaseIntentState],
 ) -> Option<Release<'a>> {
     let mut matching = intents
         .iter()
-        .filter(|i| i.project == PROJECT && i.artifact_id == annotation.artifact_id);
+        .filter(|i| i.project == lane.project && i.artifact_id == annotation.artifact_id);
     let intent = matching.next()?;
     if matching.next().is_some() {
         return None;
     }
-    attempt(annotation, intent)
+    attempt(lane, annotation, intent)
 }
 
-fn attempt<'a>(annotation: &'a Artifact, intent: &ReleaseIntentState) -> Option<Release<'a>> {
+fn attempt<'a>(
+    lane: &Lane<'_>,
+    annotation: &'a Artifact,
+    intent: &ReleaseIntentState,
+) -> Option<Release<'a>> {
     if intent.stages.len() != 2 {
         return None;
     }
@@ -212,19 +243,19 @@ fn attempt<'a>(annotation: &'a Artifact, intent: &ReleaseIntentState) -> Option<
         intent.stages.iter().find(|s| {
             s.stage_id == id
                 && s.stage_type == kind
-                && s.environment.as_deref() == Some(ENVIRONMENT)
+                && s.environment.as_deref() == Some(lane.environment)
         })
     };
-    let plan = stage(PLAN_STAGE, "plan")?;
-    let deploy = stage(DEPLOY_STAGE, "deploy")?;
+    let plan = stage(lane.plan_stage, "plan")?;
+    let deploy = stage(lane.deploy_stage, "deploy")?;
     if plan.auto_approve != Some(false)
         || !plan.depends_on.is_empty()
-        || deploy.depends_on != [PLAN_STAGE]
+        || deploy.depends_on != [lane.plan_stage]
     {
         return None;
     }
-    let plan_step = step_status(plan, intent)?;
-    let deploy_step = step_status(deploy, intent)?;
+    let plan_step = step_status(lane, plan, intent)?;
+    let deploy_step = step_status(lane, deploy, intent)?;
     if plan.approval_status.is_some() && plan_step != Some("SUCCEEDED") {
         return None;
     }
@@ -259,8 +290,9 @@ fn attempt<'a>(annotation: &'a Artifact, intent: &ReleaseIntentState) -> Option<
 }
 
 // No step yet is valid for a pending or refused stage. Once dispatched,
-// only the exact, single HubSpot step may supply progress for that stage.
+// only the exact, single destination step may supply progress for that stage.
 fn step_status<'a>(
+    lane: &Lane<'_>,
     stage: &PipelineRunStageState,
     intent: &'a ReleaseIntentState,
 ) -> Option<Option<&'a str>> {
@@ -273,8 +305,8 @@ fn step_status<'a>(
         ([id], Some(step))
             if steps.next().is_none()
                 && step.release_id == *id
-                && step.destination_name == DESTINATION
-                && step.environment == ENVIRONMENT =>
+                && step.destination_name == lane.destination
+                && step.environment == lane.environment =>
         {
             Some(Some(&step.status))
         }
@@ -362,7 +394,8 @@ impl Plan {
     }
 }
 
-fn render_merge<'a>(
+pub(crate) fn render_merge<'a>(
+    lane: &Lane<'_>,
     target: &'a PrTarget,
     origin: &ForestOrigin,
     org: &str,
@@ -372,13 +405,13 @@ fn render_merge<'a>(
 ) -> anyhow::Result<RenderedAnnotation<'a>> {
     let project = ProjectRef {
         organisation: ForestId::new(org)?,
-        project: ForestId::new(PROJECT)?,
+        project: ForestId::new(lane.project)?,
     };
     let state = release.map_or(MergeState::AwaitingRelease, |r| r.state);
     let scope = RenderScope {
         project,
-        environment: Label::new(ENVIRONMENT)?,
-        destination: Label::new(DESTINATION)?,
+        environment: Label::new(lane.environment)?,
+        destination: Label::new(lane.destination)?,
         root: Some(Label::new(".")?),
     };
     let previous = preview.and_then(|a| Some((Plan::read(a)?, ForestId::new(&a.slug).ok()?)));
@@ -400,14 +433,14 @@ fn render_merge<'a>(
             scope,
             release: slug,
             intent: Label::new(&release.intent)?,
-            stage: ForestId::new(PLAN_STAGE)?,
+            stage: ForestId::new(lane.plan_stage)?,
             approval: None,
             activity: StageActivity::Pending,
         };
         if release.approved {
             stage.activity = StageActivity::Approved;
             stages.push(stage);
-            stage.stage = ForestId::new(DEPLOY_STAGE)?;
+            stage.stage = ForestId::new(lane.deploy_stage)?;
         }
         stage.activity = match state {
             MergeState::WaitingForApproval => {

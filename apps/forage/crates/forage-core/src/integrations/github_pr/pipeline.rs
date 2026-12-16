@@ -14,7 +14,8 @@ type Mac256 = Hmac<Sha256>;
 
 pub(super) struct Images {
     key: Mac256,
-    destination: &'static str,
+    /// `None` signs any single destination that Forest configured for a rollout.
+    destination: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -38,13 +39,22 @@ struct Row<'a> {
 impl ForestOrigin {
     /// Use a domain-separated key, never a GitHub signature. Only enabled
     /// for the operator-approved single-destination preview + release route.
-    pub fn with_pipeline_images(mut self, secret: &[u8], destination: &'static str) -> Self {
-        if !secret.is_empty()
-            && (1..=48).contains(&destination.len())
-            && destination
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
+    pub fn with_pipeline_images(self, secret: &[u8], destination: &'static str) -> Self {
+        if drawable(destination) {
+            self.with_images(secret, Some(destination))
+        } else {
+            self
+        }
+    }
+
+    /// For rollouts whose destination comes from Forest's own GitHub source
+    /// configuration. A rollout with several destinations gets no image.
+    pub fn with_configured_pipeline_images(self, secret: &[u8]) -> Self {
+        self.with_images(secret, None)
+    }
+
+    fn with_images(mut self, secret: &[u8], destination: Option<&'static str>) -> Self {
+        if !secret.is_empty() {
             let mut derive = Mac256::new_from_slice(secret).expect("HMAC key");
             derive.update(b"forest/github-pr/pipeline-image/v1");
             self.images = Some(Images {
@@ -67,7 +77,11 @@ impl ForestOrigin {
         let (_, encoded) = payload.split_once('.')?;
         let bytes = B64.decode(encoded).ok()?;
         let row: Row<'_> = serde_json::from_slice(&bytes).ok()?;
-        (row.destination == images.destination).then(|| svg::render(&row))
+        (drawable(row.destination)
+            && images
+                .destination
+                .is_none_or(|only| only == row.destination))
+        .then(|| svg::render(&row))
     }
 
     pub(super) fn pipeline_image(
@@ -77,6 +91,10 @@ impl ForestOrigin {
         title: &str,
     ) -> Option<String> {
         let images = self.images.as_ref()?;
+        let destination = match images.destination {
+            Some(only) => only,
+            None => single_destination(rollout)?,
+        };
         let (plan, deploy, plans, run) = match rollout {
             Rollout::Open { state, plans } => {
                 let node = match state {
@@ -102,11 +120,11 @@ impl ForestOrigin {
                 let run = stages.first().map_or(merge_sha.as_str(), |s| s.intent.0);
                 (plan, Some([approval, deploy]), *plans, run)
             }
-            Rollout::ClosedUnmerged => return None,
+            Rollout::Released { .. } | Rollout::ClosedUnmerged => return None,
         };
         let counts = match plans {
             [] => None,
-            [p] if p.scope.destination.0 == images.destination => match p.plan {
+            [p] if p.scope.destination.0 == destination => match p.plan {
                 PlanView::Ready(summary) => {
                     let c = summary.counts();
                     Some([c.added, c.changed, c.destroyed, c.replaced, c.imported])
@@ -116,7 +134,7 @@ impl ForestOrigin {
             _ => return None,
         };
         let row = Row {
-            destination: images.destination,
+            destination,
             plan,
             rollout: deploy,
             counts,
@@ -139,6 +157,33 @@ impl ForestOrigin {
             self.url
         ))
     }
+}
+
+fn drawable(destination: &str) -> bool {
+    (1..=48).contains(&destination.len())
+        && destination
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn single_destination<'a>(rollout: &Rollout<'a>) -> Option<&'a str> {
+    let (plans, stages, preview) = match rollout {
+        Rollout::Open { plans, .. } => (*plans, &[][..], None),
+        Rollout::Merged {
+            stages,
+            plans,
+            preview,
+            ..
+        } => (*plans, *stages, preview.as_ref()),
+        Rollout::Released { .. } | Rollout::ClosedUnmerged => return None,
+    };
+    let mut names = plans
+        .iter()
+        .chain(preview)
+        .map(|p| p.scope.destination.0)
+        .chain(stages.iter().map(|s| s.scope.destination.0));
+    let first = names.next()?;
+    (names.all(|name| name == first) && drawable(first)).then_some(first)
 }
 
 fn nodes(state: MergeState, step: PipelineStep, approved: bool) -> [Node; 3] {

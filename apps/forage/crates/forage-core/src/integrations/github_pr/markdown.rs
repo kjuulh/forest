@@ -254,6 +254,18 @@ fn check_link(origin: &ForestOrigin, rollout: &Rollout<'_>) -> (CheckPhase, Opti
                 .first()
                 .map(|stage| release_url(origin, stage).to_string()),
         ),
+        Rollout::Released {
+            project, release, ..
+        } => (
+            CheckPhase::Merged,
+            Some(
+                Link {
+                    release: Some(release.0),
+                    ..project_url(origin, *project)
+                }
+                .to_string(),
+            ),
+        ),
         Rollout::ClosedUnmerged => (CheckPhase::Other, None),
     }
 }
@@ -270,7 +282,7 @@ fn check_outcome(rollout: &Rollout<'_>) -> (&'static str, CheckState) {
             }
             PreviewState::Stale => ("Preview stale", Completed(CheckConclusion::Neutral)),
         },
-        Rollout::Merged { state, .. } => match state {
+        Rollout::Merged { state, .. } | Rollout::Released { state, .. } => match state {
             MergeState::AwaitingRelease => ("Waiting for the merge release", InProgress),
             MergeState::Planning => ("Planning rollout", InProgress),
             MergeState::WaitingForApproval => ("Waiting for approval", InProgress),
@@ -313,6 +325,12 @@ fn answer(
             }
             plans::render(out, origin, plans, false).map_err(Some)
         }
+        Rollout::Released {
+            project,
+            release,
+            stages,
+            ..
+        } => progress::released(out, origin, *project, *release, stages).map_err(|_| None),
         _ => {
             writeln!(out, " · [View in Forest]({})", project_url(origin, project))?;
             Ok(())
@@ -348,6 +366,13 @@ fn debug(
     {
         writeln!(out, "Merge commit: {}\n", Label(merge_sha.as_str()))?;
         progress::details(out, stages)?;
+    }
+    if let Rollout::Released {
+        merge_sha, stages, ..
+    } = rollout
+    {
+        writeln!(out, "Merge commit: {}\n", Label(merge_sha.as_str()))?;
+        progress::released_details(out, stages)?;
     }
     if let Some(route) = route {
         routes::comparison(out, target, route)?;

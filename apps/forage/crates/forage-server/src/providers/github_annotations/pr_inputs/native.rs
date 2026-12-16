@@ -117,6 +117,156 @@ impl GitHubApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PullState {
+    Open {
+        head: CommitSha,
+    },
+    Merged {
+        head: CommitSha,
+        merge: CommitSha,
+    },
+    /// Closed without merging, another base branch, or a foreign head.
+    Other,
+}
+
+impl PullRequest {
+    fn state_on(
+        &self,
+        repository: u64,
+        branch: Option<&str>,
+    ) -> Result<PullState, GitHubAnnotationError> {
+        if !has_repo(&self.base, repository) {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        if branch.is_some_and(|branch| self.base.git_ref != branch)
+            || !has_repo(&self.head, repository)
+        {
+            return Ok(PullState::Other);
+        }
+        let head = parse_sha(&self.head.sha)?;
+        Ok(match (self.state.as_str(), self.merged) {
+            ("open", _) => PullState::Open { head },
+            ("closed", Some(true)) => PullState::Merged {
+                head,
+                merge: parse_sha(
+                    self.merge_commit_sha
+                        .as_deref()
+                        .ok_or(GitHubAnnotationError::InvalidResponse)?,
+                )?,
+            },
+            ("closed", _) => PullState::Other,
+            _ => return Err(GitHubAnnotationError::InvalidResponse),
+        })
+    }
+}
+
+impl GitHubApp {
+    pub(crate) async fn native_pull_state(
+        &self,
+        repository: &RepositoryTarget,
+        number: u64,
+        branch: &str,
+    ) -> Result<PullState, GitHubAnnotationError> {
+        let session = self
+            .repository_session(repository, Permission::PullRequestsRead)
+            .await?;
+        let pr: PullRequest = session.get_pr_object(&format!("pulls/{number}")).await?;
+        if pr.number != number {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        pr.state_on(repository.repository_id(), Some(branch))
+    }
+
+    /// The one pull request GitHub merged as exactly this commit. A commit
+    /// that several pull requests claim stays unlinked.
+    pub(crate) async fn native_merged_pull(
+        &self,
+        repository: &RepositoryTarget,
+        merge: CommitSha,
+        branch: Option<&str>,
+    ) -> Result<Option<(u64, CommitSha)>, GitHubAnnotationError> {
+        let session = self
+            .repository_session(repository, Permission::PullRequestsRead)
+            .await?;
+        let listed: Vec<PullRequest> = session
+            .get_pr_object(&format!("commits/{}/pulls?per_page=100", merge.as_str()))
+            .await?;
+        let mut claimed = listed.iter().filter(|pr| {
+            pr.state == "closed"
+                && pr
+                    .merge_commit_sha
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(merge.as_str()))
+        });
+        let (Some(candidate), None) = (claimed.next(), claimed.next()) else {
+            return Ok(None);
+        };
+        let number = candidate.number;
+        let pr: PullRequest = session.get_pr_object(&format!("pulls/{number}")).await?;
+        if pr.number != number {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        Ok(match pr.state_on(repository.repository_id(), branch)? {
+            PullState::Merged {
+                head,
+                merge: confirmed,
+            } if confirmed == merge => Some((number, head)),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct MetadataToken {
+    token: String,
+}
+
+impl GitHubApp {
+    /// A repository of this installation by name. `None` when the installation
+    /// cannot see it or it now belongs to another owner.
+    pub(crate) async fn installation_repository(
+        &self,
+        installation_id: u64,
+        owner: &str,
+        name: &str,
+    ) -> Result<Option<RepositoryTarget>, GitHubAnnotationError> {
+        let Ok(named) = RepositoryTarget::new(installation_id, 1, owner.into(), name.into()) else {
+            return Ok(None);
+        };
+        let client = client_for(&self.api_base)?;
+        let request = github_headers(client.post(format!(
+            "{}/app/installations/{installation_id}/access_tokens",
+            self.api_base
+        )))
+        .bearer_auth(self.app_jwt())
+        .json(&serde_json::json!({"permissions": {"metadata": "read"}}));
+        let token: MetadataToken = read_bounded_json(
+            read_response(request, StatusCode::CREATED).await?,
+            MAX_RECORD_BYTES,
+        )
+        .await?;
+        let request = github_headers(client.get(format!(
+            "{}/repos/{}/{}",
+            self.api_base,
+            urlencoding::encode(named.owner()),
+            urlencoding::encode(named.name())
+        )))
+        .bearer_auth(token.token);
+        let live: LiveRepository = match read_response(request, StatusCode::OK).await {
+            Err(GitHubAnnotationError::Rejected(StatusCode::NOT_FOUND)) => return Ok(None),
+            response => read_bounded_json(response?, MAX_RECORD_BYTES).await?,
+        };
+        if !live
+            .full_name
+            .eq_ignore_ascii_case(&format!("{}/{}", named.owner(), named.name()))
+        {
+            return Ok(None);
+        }
+        Ok(RepositoryTarget::new(installation_id, live.id, owner.into(), name.into()).ok())
+    }
+}
+
 impl NativeContents<'_> {
     pub(crate) async fn repository_matches(
         &self,

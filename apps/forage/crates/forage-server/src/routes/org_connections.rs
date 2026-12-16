@@ -31,11 +31,17 @@ use crate::views::catalogue::{
 // GitHub's image proxy has no Forest session. The signed path authorizes
 // exactly one immutable, value-free rendering, never a release lookup.
 async fn pipeline_image(State(state): State<AppState>, Path(image): Path<String>) -> Response {
-    let Some(svg) = state
-        .github_pr_preview
+    let configured = state
+        .github_pr_rollout
         .as_ref()
-        .and_then(|bot| bot.pipeline_svg(&image))
-    else {
+        .and_then(|publisher| publisher.pipeline_svg(&image));
+    let pilot = || {
+        state
+            .github_pr_preview
+            .as_ref()
+            .and_then(|bot| bot.pipeline_svg(&image))
+    };
+    let Some(svg) = configured.or_else(pilot) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     (

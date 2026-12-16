@@ -493,7 +493,36 @@ pub enum Rollout<'a> {
         plans: &'a [PreviewPlan<'a>],
         preview: Option<PreviewPlan<'a>>,
     },
+    /// A merged release on any pipeline: stage states only, no plan.
+    Released {
+        merge_sha: CommitSha,
+        state: MergeState,
+        project: ProjectRef<'a>,
+        release: ForestId<'a>,
+        stages: &'a [ReleaseStage<'a>],
+    },
     ClosedUnmerged,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReleaseStage<'a> {
+    pub name: Label<'a>,
+    pub environment: Option<Label<'a>>,
+    pub status: StageStatus,
+    pub intent: Label<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageStatus {
+    Pending,
+    Running,
+    WaitingForApproval,
+    Succeeded,
+    Skipped,
+    Failed,
+    Rejected,
+    Cancelled,
+    Superseded,
 }
 
 #[derive(Clone, Copy)]

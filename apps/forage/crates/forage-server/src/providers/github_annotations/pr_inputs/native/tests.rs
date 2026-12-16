@@ -118,3 +118,47 @@ fn protected_branch_and_merge_parent_checks_refuse_stale_revisions() {
             .is_some_and(|sha| sha == live)
     );
 }
+
+#[test]
+fn only_github_confirms_that_a_pull_request_merged_into_the_source_branch() {
+    let head = parse_sha(SHA).unwrap();
+    let merge = parse_sha(&"e".repeat(40)).unwrap();
+    let pull = |state: &str, merged: Option<bool>| -> PullRequest {
+        serde_json::from_value(serde_json::json!({
+            "number": 712, "state": state, "merged": merged, "merge_commit_sha": "e".repeat(40),
+            "head": {"sha": SHA, "ref": "feature", "repo": {"id": 87}},
+            "base": {"sha": "c".repeat(40), "ref": "main", "repo": {"id": 87}}
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        pull("open", None).state_on(87, Some("main")).unwrap(),
+        PullState::Open { head }
+    );
+    assert_eq!(
+        pull("closed", Some(true))
+            .state_on(87, Some("main"))
+            .unwrap(),
+        PullState::Merged { head, merge }
+    );
+    for merged in [Some(false), None] {
+        assert_eq!(
+            pull("closed", merged).state_on(87, Some("main")).unwrap(),
+            PullState::Other
+        );
+    }
+    assert_eq!(
+        pull("closed", Some(true))
+            .state_on(87, Some("release"))
+            .unwrap(),
+        PullState::Other
+    );
+    let mut fork = pull("open", None);
+    fork.head.repo = None;
+    assert_eq!(fork.state_on(87, Some("main")).unwrap(), PullState::Other);
+    assert!(pull("open", None).state_on(88, Some("main")).is_err());
+    assert!(pull("draft", None).state_on(87, Some("main")).is_err());
+    let mut unknown = pull("closed", Some(true));
+    unknown.merge_commit_sha = None;
+    assert!(unknown.state_on(87, Some("main")).is_err());
+}

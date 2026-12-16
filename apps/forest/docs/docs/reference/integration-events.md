@@ -14,6 +14,18 @@ After v0.3.24, new single-root HubSpot releases retain a separate, redacted plan
 
 The image above the comment shows the preview alone before merge, then **Plan → Approval → Deploy**. `+`, `~` and `−` are planned additions, changes and destroys, not apply results. Each state has a new signed image URL. Anyone with that URL can see the destination, stage indicators and counts, but not the diff or release identifiers. If images are blocked, the status and plan remain in the text.
 
+## GitHub PR status for every project
+
+After v0.3.25, Forage publishes a release on its pull request for every project of an organisation with a connected GitHub installation. No repository or pull request is configured. Forest's release, approval and pipeline events select what to publish, and a pull request with no Forest release gets no check and no comment.
+
+| Release | Published on | Shows |
+|---|---|---|
+| Any release with a recorded commit and `--repo-url` on GitHub, including `forest release annotate` from CI | The one pull request GitHub merged as exactly that commit | One row per pipeline stage (or per destination when there is no pipeline) with its state, and a link to the release |
+| Protected-branch release of a destination with `forest_github_source` | The same pull request | Plan → Approval → Deploy with plan counts and the pipeline image |
+| Proposed release of such a destination | The pull request Forest admitted it for, while that head is open and it is the newest proposal | Plan counts and the pipeline image |
+
+The repository must belong to the account of the organisation's GitHub installation and be visible to it. The comment never contains resource attributes, addresses, logs or diagnostics: a failed stage says only that it failed. A commit GitHub attributes to several pull requests and a direct push stay unlinked. The check completes with the release's first final outcome; a later re-release of the same artifact does not reopen it. Releases created before the Forage rollout are not published afterwards, and re-running the check does not start anything.
+
 ## GitHub PR previews
 
 In the private HubSpot pilot after v0.3.24, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. The preview cannot be applied and does not produce a deployment event.

@@ -1,6 +1,7 @@
 //! Produces signed GitHub sources for opted-in Terraform destinations.
 
 mod intake;
+pub(crate) mod rollout;
 mod route;
 #[cfg(test)]
 mod tests;

@@ -38,6 +38,15 @@ pub(super) struct Route<'a> {
 
 impl<'a> Route<'a> {
     pub fn from_destination(d: &'a Destination, org: &str, observed: &Observation) -> Option<Self> {
+        Self::configured(d, org).filter(|route| {
+            route.source.installation_id == observed.installation
+                && route.source.repository_id == observed.repository
+                && route.source.repository.eq_ignore_ascii_case(&observed.name)
+                && route.source.branch == observed.branch
+        })
+    }
+
+    pub fn configured(d: &'a Destination, org: &str) -> Option<Self> {
         if d.organisation != org
             || !slug(&d.name)
             || !slug(&d.environment)
@@ -55,14 +64,10 @@ impl<'a> Route<'a> {
         }
         let source: GitHubSource = serde_json::from_str(raw).ok()?;
         ForestId::new(&source.project).ok()?;
-        if source.installation_id != observed.installation
-            || source.repository_id != observed.repository
-            || !source.repository.eq_ignore_ascii_case(&observed.name)
-            || source.branch != observed.branch
-            || !source
-                .includes
-                .iter()
-                .all(|path| forest_manifest::native_asset::allowed_path(path))
+        if !source
+            .includes
+            .iter()
+            .all(|path| forest_manifest::native_asset::allowed_path(path))
             || source
                 .exclude
                 .as_deref()

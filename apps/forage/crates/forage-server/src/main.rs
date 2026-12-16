@@ -441,6 +441,23 @@ async fn main() -> anyhow::Result<()> {
         });
         mad.add(github_native::Worker(producer.clone()));
         state.github_native = Some(producer);
+        let origin = forage_core::integrations::github_pr::ForestOrigin::new(&forage_host)
+            .map_err(|error| {
+                anyhow::anyhow!("FORAGE_HOST is not a valid Forest origin: {error}")
+            })?;
+        let publisher = Arc::new(github_native::rollout::Publisher::new(
+            origin,
+            github.clone(),
+            integrations.clone(),
+            forest_client.clone(),
+            db.clone(),
+            config
+                .github_pr_preview
+                .as_ref()
+                .map(github_pr_preview::Scope::repository_id),
+        ));
+        mad.add(github_native::rollout::RolloutWorker(publisher.clone()));
+        state.github_pr_rollout = Some(publisher);
     }
 
     if let Some(scope) = config.github_pr_preview {
