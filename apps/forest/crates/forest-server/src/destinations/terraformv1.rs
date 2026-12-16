@@ -3979,6 +3979,7 @@ impl DestinationEdge for TerraformV1Destination {
         );
         self.refuse_without_approved_plan(release).await?;
 
+        let _slot = terraform_slot(logger).await?;
         self.run_unplanned(logger, release, destination, Mode::Prepare)
             .await
             .context("terraform plan failed")?;
@@ -4001,6 +4002,7 @@ impl DestinationEdge for TerraformV1Destination {
             self.refuse_proposed_apply(release).await?;
         }
         let (intent, dest) = (release.release_intent_id, release.destination_id);
+        let _slot = terraform_slot(logger).await?;
         let saved = self.plans.load(intent, dest).await?;
 
         if saved.is_empty() {
@@ -4053,6 +4055,7 @@ impl DestinationEdge for TerraformV1Destination {
             self.refuse_proposed_apply(release).await?;
         }
         let destroy = self.plans.intent_destroys(intent, dest).await?;
+        let _slot = terraform_slot(logger).await?;
         let env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
             .await?;
@@ -4095,6 +4098,7 @@ impl DestinationEdge for TerraformV1Destination {
             crate::secret_refs::TerraformPhase::Plan,
         )?;
         let github = proposed::enabled(destination);
+        let _slot = terraform_slot(logger).await?;
         if let Some((annotation_id, preview)) = self.preview_metadata(release).await? {
             return self
                 .run_proposed_plan(logger, release, destination, annotation_id, &preview)
@@ -4123,11 +4127,48 @@ impl DestinationEdge for TerraformV1Destination {
             &destination.metadata,
             crate::secret_refs::TerraformPhase::Plan,
         )?;
+        let _slot = terraform_slot(logger).await?;
         let env = self.backend_env(deployed, destination).await?;
         let staged = self.stage(deployed, destination).await?;
         let reports = drift_roots(logger, destination, &env, &staged.root, &staged.dirs).await?;
         Ok(Some(reports))
     }
+}
+
+/// Every Terraform run on this process holds a slot, so a burst of releases
+/// queues instead of starving each other's providers of CPU and memory. The
+/// wait counts toward the release's run cap and ends on interruption.
+async fn terraform_slot(
+    logger: &DestinationLogger,
+) -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let slots = SLOTS.get_or_init(|| {
+        tokio::sync::Semaphore::new(
+            std::env::var("FOREST_TERRAFORM_MAX_CONCURRENT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|slots: &usize| *slots > 0)
+                .unwrap_or(2)
+                .min(tokio::sync::Semaphore::MAX_PERMITS),
+        )
+    });
+    crate::release_drain::ensure_not_interrupted()?;
+    if let Ok(permit) = slots.try_acquire() {
+        return Ok(permit);
+    }
+    logger.log_stdout("forest: waiting for another Terraform run on this worker to finish");
+    let permit = match crate::release_drain::interrupt_signal() {
+        Some(interrupt) => tokio::select! {
+            biased;
+            _ = interrupt.cancelled() => None,
+            permit = slots.acquire() => Some(permit),
+        },
+        None => Some(slots.acquire().await),
+    };
+    crate::release_drain::ensure_not_interrupted()?;
+    Ok(permit
+        .context("interrupted while waiting for a Terraform slot")?
+        .expect("the Terraform slots are never closed"))
 }
 
 enum Mode {
