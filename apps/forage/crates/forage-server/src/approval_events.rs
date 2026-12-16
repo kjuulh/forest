@@ -23,7 +23,7 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) const APPROVAL_DURABLE_SUBSCRIPTION: DurableSubscription = DurableSubscription {
     name: APPROVAL_SUBSCRIPTION,
-    resource_type: APPROVAL_RESOURCE_TYPE,
+    resource_types: &[APPROVAL_RESOURCE_TYPE],
     from_latest: true,
 };
 

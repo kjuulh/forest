@@ -480,6 +480,7 @@ pub enum MergeState {
     Superseded,
     Stale,
     Applying,
+    Finalizing,
     Succeeded,
     Failed,
     NoRollout,

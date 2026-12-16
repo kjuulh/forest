@@ -128,6 +128,36 @@ impl GitHubApp {
             .await
     }
 
+    /// A completed check is the durable selection for this generation. Its
+    /// output is only a comparison key, never input to a comment body.
+    pub(crate) async fn completed_rollout_summary(
+        &self,
+        target: &PrTarget,
+    ) -> Result<Option<String>, GitHubAnnotationError> {
+        let session = self
+            .repository_session(target.repository(), Permission::ChecksRead)
+            .await?;
+        let found = session
+            .find_check(target.head_sha(), &target.external_id())
+            .await?;
+        Ok(found
+            .filter(|run| run.status == "completed")
+            .and_then(|run| run.output?.summary))
+    }
+
+    pub(crate) async fn publish_rollout<F: Future<Output = Result<bool, GitHubAnnotationError>>>(
+        &self,
+        target: &PrTarget,
+        rendered: &RenderedAnnotation<'_>,
+        guard: impl Fn() -> F,
+    ) -> Result<(), GitHubAnnotationError> {
+        self.upsert_guarded_pr_check(target, rendered, async || guard().await)
+            .await?;
+        self.upsert_guarded_pr_comment(target, rendered, async || guard().await)
+            .await?;
+        Ok(())
+    }
+
     /// Check consent and the target after all provider lookups, just before
     /// writing the sticky issue comment. GitHub has no atomic head precondition.
     pub async fn upsert_guarded_pr_comment(

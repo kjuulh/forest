@@ -474,6 +474,98 @@ fn closed_annotation(target: &PrTarget) -> RenderedAnnotation<'_> {
 }
 
 #[tokio::test]
+async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
+    use forage_core::integrations::github_pr::MergeState;
+    let target = target();
+    let view = |state| {
+        render(
+            &target,
+            &AnnotationView::Trusted {
+                origin: &ForestOrigin::new("https://forest.example").unwrap(),
+                project: ProjectRef {
+                    organisation: ForestId::new("org").unwrap(),
+                    project: ForestId::new("project").unwrap(),
+                },
+                route: None,
+                rollout: Rollout::Merged {
+                    merge_sha: CommitSha::parse(&"b".repeat(40)).unwrap(),
+                    state,
+                    stages: &[],
+                },
+            },
+        )
+        .unwrap()
+    };
+    let deployed = view(MergeState::Succeeded);
+    let ambiguous = view(MergeState::AwaitingRelease);
+    let external = target.external_id();
+    let complete = with_output(
+        check(55, APP_ID, SHA, &external, Some("success")),
+        &deployed,
+    );
+    let fake = FakeGitHub::start(|base| {
+        let preview = comment(
+            base,
+            42,
+            4,
+            Some(APP_ID),
+            &format!("{}\npreview", target.comment_marker()),
+        );
+        let path = "/repos/acme/demo/issues/comments/4";
+        vec![
+            mint("checks"),
+            list_checks(json!([check(55, APP_ID, SHA, &external, None)])),
+            Step::json(
+                Method::PATCH,
+                format!("{CHECKS}/55"),
+                StatusCode::OK,
+                complete.clone(),
+            ),
+            mint("pull_requests"),
+            list_comments(1, json!([preview])),
+            Step::json(Method::PATCH, path, StatusCode::BAD_GATEWAY, json!({})),
+            mint("checks"),
+            list_checks(json!([complete])),
+            mint_scoped("checks", "read"),
+            list_checks(json!([complete])).bearer(CHECKS_READ_TOKEN),
+            mint("checks"),
+            list_checks(json!([complete])),
+            mint("pull_requests"),
+            list_comments(1, json!([preview])),
+            Step::json(
+                Method::PATCH,
+                path,
+                StatusCode::OK,
+                comment(base, 42, 4, Some(APP_ID), deployed.comment_body()),
+            ),
+        ]
+    })
+    .await;
+    let guard = || async { Ok(true) };
+    assert_eq!(
+        fake.app.publish_rollout(&target, &deployed, guard).await,
+        Err(GitHubAnnotationError::AmbiguousWrite)
+    );
+    assert_eq!(
+        fake.app.publish_rollout(&target, &ambiguous, guard).await,
+        Err(GitHubAnnotationError::CompletedCheck)
+    );
+    assert_eq!(
+        fake.app
+            .completed_rollout_summary(&target)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(deployed.check_summary())
+    );
+    fake.app
+        .publish_rollout(&target, &deployed, guard)
+        .await
+        .unwrap();
+    fake.finished();
+}
+
+#[tokio::test]
 async fn check_updates_this_app_and_generation_then_does_not_reopen_it() {
     let target = target();
     let rendered = render(&target, &AnnotationView::Untrusted).unwrap();

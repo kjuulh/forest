@@ -11,10 +11,10 @@ const MAX_RECONNECT: Duration = Duration::from_secs(60);
 const STABLE_STREAM: Duration = Duration::from_secs(60);
 
 /// A durable Forest subscription Forage owns in each organisation it serves:
-/// one resource type, no other filter.
+/// selected resource types, no other filter.
 pub(crate) struct DurableSubscription {
     pub name: &'static str,
-    pub resource_type: &'static str,
+    pub resource_types: &'static [&'static str],
     /// Whether a newly created subscription skips the organisation's history.
     pub from_latest: bool,
 }
@@ -22,7 +22,7 @@ pub(crate) struct DurableSubscription {
 impl DurableSubscription {
     pub(crate) fn is_ours(&self, sub: &forage_grpc::EventSubscription) -> bool {
         sub.status == "active"
-            && sub.resource_types == [self.resource_type]
+            && sub.resource_types == self.resource_types
             && sub.actions.is_empty()
             && sub.projects.is_empty()
     }
@@ -57,7 +57,11 @@ impl DurableSubscription {
                             name: self.name.into(),
                             status: Some("active".into()),
                             update_filters: true,
-                            resource_types: vec![self.resource_type.into()],
+                            resource_types: self
+                                .resource_types
+                                .iter()
+                                .map(|s| (*s).into())
+                                .collect(),
                             actions: Vec::new(),
                             projects: Vec::new(),
                         },
@@ -74,7 +78,11 @@ impl DurableSubscription {
                         forage_grpc::CreateEventSubscriptionRequest {
                             organisation: organisation.to_string(),
                             name: self.name.into(),
-                            resource_types: vec![self.resource_type.into()],
+                            resource_types: self
+                                .resource_types
+                                .iter()
+                                .map(|s| (*s).into())
+                                .collect(),
                             actions: Vec::new(),
                             projects: Vec::new(),
                             from_latest: self.from_latest,
@@ -88,7 +96,7 @@ impl DurableSubscription {
         }
     }
 
-    /// Hands each event of this subscription's resource type to `handle` and
+    /// Hands each event of the selected resource types to `handle` and
     /// acknowledges it once `handle` succeeds. An `Err` from `handle` ends the
     /// stream unacknowledged, so the event is delivered again.
     pub(crate) async fn consume<F, Fut>(
@@ -123,7 +131,7 @@ impl DurableSubscription {
         while let Some(item) = stream.next().await {
             let event = item.map_err(|e| format!("stream: {}", e.message()))?;
             let sequence = event.sequence;
-            if event.resource_type == self.resource_type {
+            if self.resource_types.contains(&event.resource_type.as_str()) {
                 handle(event).await?;
             }
             events

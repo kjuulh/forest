@@ -1,6 +1,7 @@
-//! One explicitly enrolled PR receives a plan-only Forest preview. A signed
-//! GitHub observation wakes this worker; GitHub supplies the authoritative PR
-//! head and test-merge root, and Forest owns the annotation, plan and result.
+//! The enrolled PR follows its preview, then its merged release. Events
+//! invalidate reads; GitHub owns the revision and Forest the release status.
+
+mod merged;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -34,7 +35,7 @@ const GITHUB_ACTIONS: NonZeroU64 = NonZeroU64::new(15368).unwrap();
 const PREVIEW_GENERATION: u64 = 2;
 const SUBSCRIPTION: DurableSubscription = DurableSubscription {
     name: "forage-github-pr-preview-v1",
-    resource_type: "github_pr_observation",
+    resource_types: &["approval", "github_pr_observation", "pipeline", "release"],
     from_latest: false,
 };
 const PROJECT: &str = "infrastructure-hubspot";
@@ -106,7 +107,7 @@ pub(crate) fn parse_scope(value: &str) -> Result<Scope, String> {
 impl Scope {
     fn wants_event(&self, event: &forage_grpc::OrgEvent) -> bool {
         event.organisation == self.organisation
-            && event.resource_type == SUBSCRIPTION.resource_type
+            && event.resource_type == "github_pr_observation"
             && event
                 .metadata
                 .get("installation_id")
@@ -333,7 +334,7 @@ impl Bot {
         Ok(())
     }
 
-    async fn reconcile(&self) -> anyhow::Result<()> {
+    async fn reconcile(&self, merged_only: bool) -> anyhow::Result<()> {
         if self
             .provider_not_before
             .lock()
@@ -342,7 +343,7 @@ impl Bot {
         {
             return Ok(());
         }
-        let outcome = self.reconcile_once().await;
+        let outcome = self.reconcile_once(merged_only).await;
         if let Err(error) = &outcome
             && let Some(GitHubAnnotationError::RateLimited(limit)) = error.downcast_ref()
         {
@@ -370,7 +371,7 @@ impl Bot {
         outcome
     }
 
-    async fn reconcile_once(&self) -> anyhow::Result<()> {
+    async fn reconcile_once(&self, merged_only: bool) -> anyhow::Result<()> {
         // One session-level advisory lock per enrolled PR. No open SQL
         // transaction during GitHub I/O. A cancelled/dropped connection never
         // returns to the pool still holding the lock.
@@ -392,8 +393,11 @@ impl Bot {
         if !owns || !self.binding_is_live().await? {
             return Ok(());
         }
+        if merged_only {
+            return self.reconcile_merge().await;
+        }
         let Some(head_target) = self.current_head_target().await? else {
-            return Ok(());
+            return self.reconcile_merge().await;
         };
         let Some((target, revision)) = self.current_target().await? else {
             self.publish_stale_for_head(&head_target).await?;
@@ -707,23 +711,12 @@ impl Bot {
     ) -> anyhow::Result<()> {
         match self
             .github
-            .upsert_guarded_pr_check(target, rendered, async || {
+            .publish_rollout(target, rendered, || async {
                 Ok(still_current().await? && self.publication_consent().await?)
             })
             .await
         {
-            Ok(_) => {}
-            Err(GitHubAnnotationError::StalePublication) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        }
-        match self
-            .github
-            .upsert_guarded_pr_comment(target, rendered, async || {
-                Ok(still_current().await? && self.publication_consent().await?)
-            })
-            .await
-        {
-            Ok(_) | Err(GitHubAnnotationError::StalePublication) => Ok(()),
+            Ok(()) | Err(GitHubAnnotationError::StalePublication) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -757,8 +750,8 @@ impl Component for PreviewWorker {
 
     async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
         let bot = &self.0;
-        // The timer is a backstop, not an independent trigger. On startup it
-        // cannot post until a scoped, signed-intake event reaches this listener.
+        // Only signed intake can enable planning. Merged releases can resume
+        // after restart from the existing preview annotation alone.
         let observed = &AtomicBool::new(false);
         let stream = run_reconnecting(
             &bot.scope.organisation,
@@ -770,9 +763,12 @@ impl Component for PreviewWorker {
                     bot.token(),
                     &bot.scope.organisation,
                     |event| async move {
-                        if bot.scope.wants_event(&event) {
-                            observed.store(true, Ordering::Relaxed);
-                            bot.reconcile()
+                        let github = bot.scope.wants_event(&event);
+                        if github || bot.scope.wants_release(&event) {
+                            if github {
+                                observed.store(true, Ordering::Relaxed);
+                            }
+                            bot.reconcile(!github)
                                 .await
                                 .map_err(|_| "GitHub preview reconciliation failed".to_owned())?;
                             tracing::info!(
@@ -795,7 +791,7 @@ impl Component for PreviewWorker {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {
-                        if observed.load(Ordering::Relaxed) && bot.reconcile().await.is_err() {
+                        if bot.reconcile(!observed.load(Ordering::Relaxed)).await.is_err() {
                             tracing::warn!("GitHub preview reconciliation deferred");
                         }
                     }
@@ -826,7 +822,7 @@ mod tests {
         let scope = parse_scope(PILOT).unwrap();
         let event = forage_grpc::OrgEvent {
             organisation: "fixture".into(),
-            resource_type: SUBSCRIPTION.resource_type.into(),
+            resource_type: "github_pr_observation".into(),
             action: "pull_request".into(),
             resource_id: "59".into(),
             metadata: [

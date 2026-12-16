@@ -221,6 +221,7 @@ fn check_outcome(rollout: &Rollout<'_>) -> (&'static str, CheckState) {
             MergeState::Superseded => ("Rollout superseded", Completed(CheckConclusion::Cancelled)),
             MergeState::Stale => ("Plan stale", InProgress),
             MergeState::Applying => ("Deploying", InProgress),
+            MergeState::Finalizing => ("Waiting for deployment result", InProgress),
             MergeState::Succeeded => ("Deployed", Completed(CheckConclusion::Success)),
             MergeState::Failed => ("Rollout failed", Completed(CheckConclusion::Failure)),
             MergeState::NoRollout => ("No rollout", Completed(CheckConclusion::Neutral)),

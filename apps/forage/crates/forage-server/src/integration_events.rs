@@ -260,7 +260,7 @@ struct OrgIngest {
 /// an organisation's first sink is lost.
 pub(crate) const INTEGRATION_SUBSCRIPTION: DurableSubscription = DurableSubscription {
     name: DURABLE_SUBSCRIPTION,
-    resource_type: EVENT_RESOURCE_TYPE,
+    resource_types: &[EVENT_RESOURCE_TYPE],
     from_latest: false,
 };
 

@@ -2,6 +2,12 @@
 
 Forest since v0.3.20. Background: [Integration Events](../concepts/integration-events.md).
 
+## GitHub PR rollout status
+
+In the private HubSpot pilot after v0.3.24, the App's original comment and head check switch from the speculative plan to the merged release. This uses Forest release, approval and pipeline events, not an event sink. An infrastructure-only change can therefore appear on the PR without producing a deployment marker.
+
+The App matches the GitHub merge commit to the recorded `main` commit in the enrolled project. This is not a build attestation. Missing or ambiguous matches stay unlinked. Once the check completes, another attempt does not reopen it or replace the result. The release link opens Forest for review; the App cannot approve the plan. **Deployed** requires a successful deploy stage and matching destination step, not just a successful plan. The status does not establish a state version or apply counts.
+
 ## GitHub PR previews
 
 In the private HubSpot pilot after v0.3.24, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. The preview cannot be applied and does not produce a deployment event.
