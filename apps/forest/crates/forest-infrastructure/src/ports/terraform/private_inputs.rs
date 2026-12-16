@@ -78,8 +78,8 @@ impl<'de> de::Visitor<'de> for Json {
 }
 
 /// Check every declaration, including overrides and shadowed .tf/.tofu
-/// variants. No value can be bound to a variable declared persistent or public.
-pub async fn require_ephemeral_inputs(root: &Path, names: &HashSet<String>) -> anyhow::Result<()> {
+/// variants. Persistent inputs are allowed, but public declarations are not.
+pub async fn require_sensitive_inputs(root: &Path, names: &HashSet<String>) -> anyhow::Result<()> {
     let mut found = HashSet::new();
     let mut files = tokio::fs::read_dir(root).await?;
     while let Some(entry) = files.next_entry().await? {
@@ -120,7 +120,10 @@ pub async fn require_ephemeral_inputs(root: &Path, names: &HashSet<String>) -> a
                                 _ => std::slice::from_ref(declarations),
                             };
                             for decl in declarations {
-                                check_flags(name, |flag| decl.get(flag).and_then(Value::as_bool))?;
+                                check_sensitive(
+                                    name,
+                                    decl.get("sensitive").and_then(Value::as_bool),
+                                )?;
                                 found.insert(name);
                             }
                         }
@@ -135,11 +138,12 @@ pub async fn require_ephemeral_inputs(root: &Path, names: &HashSet<String>) -> a
                     continue;
                 };
                 if let Some(name) = names.get(label.as_str()) {
-                    check_flags(name, |flag| {
+                    check_sensitive(
+                        name,
                         decl.body
-                            .get_attribute(flag)
-                            .and_then(|attr| attr.value.as_bool())
-                    })?;
+                            .get_attribute("sensitive")
+                            .and_then(|attr| attr.value.as_bool()),
+                    )?;
                     found.insert(name);
                 }
             }
@@ -152,19 +156,74 @@ pub async fn require_ephemeral_inputs(root: &Path, names: &HashSet<String>) -> a
     Ok(())
 }
 
-fn check_flags(name: &str, flag: impl Fn(&str) -> Option<bool>) -> anyhow::Result<()> {
-    for key in ["ephemeral", "sensitive"] {
-        ensure!(
-            flag(key) == Some(true),
-            "private Terraform variable '{name}' requires literal {key} = true"
-        );
-    }
+fn check_sensitive(name: &str, sensitive: Option<bool>) -> anyhow::Result<()> {
+    ensure!(
+        sensitive == Some(true),
+        "private Terraform variable '{name}' requires literal sensitive = true"
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn private_inputs_accept_persistent_and_ephemeral_sensitive_variables() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("main.tf"),
+            "variable \"durable\" { sensitive = true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("vars.tf.json"),
+            r#"{"variable":{"temporary":{"sensitive":true,"ephemeral":true}}}"#,
+        )
+        .unwrap();
+
+        require_sensitive_inputs(
+            root.path(),
+            &HashSet::from(["durable".into(), "temporary".into()]),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_inputs_reject_public_overrides_and_undeclared_variables() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("main.tf"),
+            "variable \"bound\" { sensitive = true }\n",
+        )
+        .unwrap();
+        let missing = require_sensitive_inputs(root.path(), &HashSet::from(["missing".into()]))
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("declaration for every bound variable")
+        );
+
+        let override_path = root.path().join("override.tofu.json");
+        for declaration in [
+            r#"{"variable":{"bound":{"ephemeral":true}}}"#,
+            r#"{"variable":{"bound":{"sensitive":false}}}"#,
+            r#"{"variable":{"bound":{"sensitive":"${true}"}}}"#,
+        ] {
+            std::fs::write(&override_path, declaration).unwrap();
+            let public = require_sensitive_inputs(root.path(), &HashSet::from(["bound".into()]))
+                .await
+                .unwrap_err();
+            assert!(
+                public
+                    .to_string()
+                    .contains("requires literal sensitive = true")
+            );
+        }
+    }
 
     #[test]
     fn private_grants_refuse_non_objects_and_duplicate_members_without_echoing_values() {

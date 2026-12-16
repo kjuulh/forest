@@ -71,7 +71,7 @@ destination; remote runners do not receive these credentials.
 | `forest_plan_role_arns`, `forest_apply_role_arns` | Optional literal JSON maps of account keys to role ARN strings. Each requires that phase's AWS secret. Only the active map becomes `TF_VAR_forest_role_arns`; the OpenTofu root declares that input `ephemeral = true` and uses it only for provider configuration. |
 | `aws_plan_role_arn`, `aws_apply_role_arn` | On a server that supports single-account phase roles, supply both literal IAM role ARNs and the AWS secret pair instead of role maps. Only the active ARN becomes `TF_VAR_forest_role_arn`; declare that input `ephemeral = true` and use it only in provider configuration. `aws_account_id`, if set, supplies the literal 12-digit root input, not a credential. |
 | `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider environment names to values. A credential is a same-org secret reference; use `#field` for a string in a JSON grant (for example `#api_key`). The selected value is a non-empty string without NUL. A plain setting, such as `ALGOLIA_APP_ID`, is a literal string. The maps may accompany the AWS pair or supply both phases on their own; each phase needs at least one secret. |
-| `forest_plan_private_inputs_secret`, `forest_apply_private_inputs_secret` | Optional pair of different whole same-org secret references for destinations that opt in to split credentials or a GitHub source. Each contains a non-empty JSON object keyed by root variable name, with no duplicate members at any level. Set both keys. Declare the bound variables with literal `ephemeral = true` and `sensitive = true` in each root; an override of a bound variable also needs both flags. |
+| `forest_plan_private_inputs_secret`, `forest_apply_private_inputs_secret` | Optional pair of different whole same-org secret references for destinations that opt in to split credentials or a GitHub source. Each contains a non-empty JSON object keyed by root variable name, with no duplicate members at any level. Set both keys. Declare every bound variable with literal `sensitive = true`, including in overrides. Use `ephemeral = true` when OpenTofu must not persist the input. |
 | `forest_preview_private_inputs_secret` | Optional whole same-org reference overriding the plan's private inputs for proposed plans. If omitted, proposed plans use the plan reference. |
 | `forest_github_modules_secret` | Optional whole same-org reference to a GitHub App secret: a JSON object with numeric `app_id` and `installation_id` and the PEM `private_key`. With phase credentials, each plan, proposed plan and apply mints an installation token limited to `contents: read` and passes it to `tofu init` only, as a Git `http.https://github.com/.extraHeader` in `GIT_CONFIG_*` (never in a URL or argument); `git@github.com:` and `ssh://git@github.com/` sources are rewritten to HTTPS. The token is masked in logs; the key never reaches OpenTofu. Cannot be combined with `terraform_module_mirror`. The secret's use policy selects the destinations, so one secret can serve several. Public registry modules need no secret. |
 | `forest_preview_provider_env` | Optional map overriding the plan's provider environment for proposed plans. It binds the same credential environment names and replaces the plain settings. If omitted, proposed plans use the plan map. AWS uses the plan grant. |
@@ -104,14 +104,19 @@ without wildcards. The same reference cannot appear in both phases. Remove
 legacy AWS credentials, ordinary secret references and raw sensitive metadata
 when opting in. The phase keys and resolved credentials do not become
 `TF_VAR_*` inputs; only the selected role ARN or role map does. Private inputs
-require upgraded Linux executors and an engine supporting ephemeral variables
-in saved plans (verified with OpenTofu 1.13.11). A memory-backed file outside
-the root holds the active values only while the command runs. Each staged
-root must declare the full set of bound variables. Forest discards raw output
-from plan/apply commands that receive private inputs; it reports plan change
-counts. OpenTofu does not serialize ephemeral inputs in the saved plan or state;
-resource and provider behavior can still persist or disclose values. Use
-write-only resource attributes when a private input must stay out of state.
+require upgraded Linux executors. If you declare ephemeral inputs, use an engine
+supporting them in saved plans (verified with OpenTofu 1.13.11). A memory-backed
+file outside the root holds the active values only while the command runs. Each
+staged root must declare the full set of bound variables. Ordinary release
+plans and applies discard raw command output when given private inputs.
+Proposed plans may report bounded masked errors and publish a masked excerpt.
+
+OpenTofu can persist non-ephemeral sensitive values in saved plans and state.
+The saved plan fixes the plan-time value; if the apply grant supplies that
+variable, the value must match. Restrict access to plans and state accordingly.
+Use ephemeral inputs and write-only resource attributes for values that must
+not be persisted. Sensitivity masks ordinary display; it does not encrypt
+artifacts or prevent trusted root or provider code from disclosing values.
 
 Private inputs do not isolate jobs from each other. Use this feature only
 when all code sharing the executor is trusted with its credentials, including

@@ -17,7 +17,7 @@ mod terraform {
 
     use anyhow::Context;
     use forest_infrastructure::ports::terraform::{
-        github_modules, private_input_names, require_ephemeral_inputs,
+        github_modules, private_input_names, require_sensitive_inputs,
     };
 
     use super::{
@@ -531,7 +531,7 @@ mod terraform {
         let Some(inputs) = PHASE_ENV.with(|env| env.inputs.clone()) else {
             return Ok(None);
         };
-        require_ephemeral_inputs(root, &inputs.names).await?;
+        require_sensitive_inputs(root, &inputs.names).await?;
         Ok(Some(PrivateInputFile::open(&inputs.json)?))
     }
 

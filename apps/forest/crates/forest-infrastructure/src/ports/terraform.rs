@@ -17,7 +17,7 @@ mod module_mirror;
 mod private_inputs;
 pub use local_backend::{use_disposable_backend, use_forest_backend};
 pub use module_mirror::{NORMAL_MODULE_CATALOG, NORMAL_MODULE_MIRROR_KEY, stage_normal_modules};
-pub use private_inputs::{private_input_names, require_ephemeral_inputs};
+pub use private_inputs::{private_input_names, require_sensitive_inputs};
 
 pub const PROFILE_KEY: &str = "forest_opentofu_versions";
 pub const CATALOG: &str = "/usr/local/share/forest/opentofu/linux_amd64";

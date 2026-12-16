@@ -4657,7 +4657,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[sqlx::test(migrations = "./migrations")]
-    async fn private_inputs_are_reloaded_for_apply_and_absent_from_the_saved_plan_and_state(
+    async fn private_inputs_preserve_sensitive_saved_values_and_reload_ephemeral_values(
         db: PgPool,
     ) -> anyhow::Result<()> {
         use crate::{
@@ -4682,6 +4682,7 @@ mod tests {
         );
         let mut destination = destination_with(&[
             ("forest_github_source", "{}"),
+            ("forest_pr_plan_excerpt", "true"),
             (
                 "forest_plan_secret",
                 "secret://understory/forest-iac-core-dev-plan",
@@ -4730,7 +4731,12 @@ variable "payload" {
   ephemeral = true
   sensitive = true
 }
+variable "durable" {
+  type = string
+  sensitive = true
+}
 resource "terraform_data" "fixture" {
+  input = var.durable
   provisioner "local-exec" {
     command = "printf '%s' \"$PAYLOAD\" > applied"
     environment = { PAYLOAD = var.payload.token }
@@ -4756,12 +4762,12 @@ resource "terraform_data" "fixture" {
             ),
             (
                 "forest-core-dev-inputs-plan",
-                r#"{"payload":{"token":"plan-secret-fixture"}} "#,
+                r#"{"payload":{"token":"plan-secret-fixture"},"durable":"persistent-fixture"} "#,
             ),
             ("mailgun-read-token", "synthetic-mailgun-read"),
             (
                 "forest-core-dev-inputs-apply",
-                r#"{"payload":{"token":"initial-apply-input-fixture"}}"#,
+                r#"{"payload":{"token":"initial-apply-input-fixture"},"durable":"persistent-fixture"}"#,
             ),
             (
                 "forest-algolia-core-dev-apply",
@@ -4805,9 +4811,17 @@ resource "terraform_data" "fixture" {
                         .contains("plan-secret-fixture")
                 );
                 tokio::fs::write(root.join(LOCK_FILE), "# fixture lock\n").await?;
-                let (report, _) =
+                let (report, display) =
                     proposed::plan_on_snapshot(&logger, &destination, root, &env).await?;
                 assert!(report.pointer("/variables/payload").is_none());
+                assert_eq!(
+                    report
+                        .pointer("/variables/durable/value")
+                        .and_then(serde_json::Value::as_str),
+                    Some("persistent-fixture")
+                );
+                assert!(display.contains("(sensitive value)"));
+                assert!(!display.contains("persistent-fixture"));
                 tokio::fs::remove_file(root.join(PLAN_FILE)).await?;
                 Ok::<_, anyhow::Error>(())
             })
@@ -4820,7 +4834,7 @@ resource "terraform_data" "fixture" {
         );
         set(
             "forest-core-dev-inputs-preview",
-            r#"{"payload":{"token":"preview-input-fixture"}}"#,
+            r#"{"payload":{"token":"preview-input-fixture"},"durable":"preview-persistent-fixture"}"#,
             "destination:core-dev",
         )
         .await?;
@@ -4893,14 +4907,18 @@ resource "terraform_data" "fixture" {
             init(&logger, &destination, root, &env).await?;
             tokio::fs::write(
                 root.join("override.tf.json"),
-                r#"{"variable":{"payload":{"ephemeral":false,"sensitive":true}}}"#,
+                r#"{"variable":{"durable":{"sensitive":false}}}"#,
             )
             .await?;
             let args = ["plan", "-input=false", "-out", PLAN_FILE];
             let fault = run_command(&logger, &destination, root, &env, &args)
                 .await
                 .unwrap_err();
-            assert!(fault.to_string().contains("ephemeral = true"));
+            assert!(
+                fault
+                    .to_string()
+                    .contains("requires literal sensitive = true")
+            );
             assert!(!root.join(PLAN_FILE).exists());
             tokio::fs::remove_file(root.join("override.tf.json")).await?;
             let (code, output) =
@@ -4909,6 +4927,12 @@ resource "terraform_data" "fixture" {
             assert_eq!(output, "Terraform output withheld for private inputs.");
             let plan_json = show_plan(&destination, root, &env).await?;
             assert!(plan_json.pointer("/variables/payload").is_none());
+            assert_eq!(
+                plan_json
+                    .pointer("/variables/durable/value")
+                    .and_then(serde_json::Value::as_str),
+                Some("persistent-fixture")
+            );
             let bytes = tokio::fs::read(root.join(PLAN_FILE)).await?;
             let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
             let needle = b"plan-secret-fixture";
@@ -4943,7 +4967,7 @@ resource "terraform_data" "fixture" {
         );
         set(
             "forest-core-dev-inputs-apply",
-            r#"{"payload":{"token":"apply-secret-fixture${literal}"}}"#,
+            r#"{"payload":{"token":"apply-secret-fixture${literal}"},"durable":"persistent-fixture"}"#,
             "destination:core-dev",
         )
         .await?;
@@ -4976,11 +5000,9 @@ resource "terraform_data" "fixture" {
             tokio::fs::read_to_string(root.join("applied")).await?,
             "apply-secret-fixture${literal}"
         );
-        assert!(
-            !tokio::fs::read_to_string(root.join("terraform.tfstate"))
-                .await?
-                .contains("apply-secret-fixture")
-        );
+        let state = tokio::fs::read_to_string(root.join("terraform.tfstate")).await?;
+        assert!(state.contains("persistent-fixture"));
+        assert!(!state.contains("apply-secret-fixture"));
         Ok(())
     }
 
