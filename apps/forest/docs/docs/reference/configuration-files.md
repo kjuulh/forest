@@ -231,9 +231,14 @@ The pipeline and stage names are arbitrary. A proposed release prefers a
 pipeline that plans the target environment without deploying it. It can also
 use the normal pipeline: deploy and destroy stages are skipped. A proposed
 plan never waits for approval and cannot be promoted. For a merge, make
-deploy depend on plan. A `github_push` plan waits for manual approval even
-when the pipeline normally auto-approves. Only service-account releases may
-run on a GitHub App destination.
+deploy depend on plan. A `github_push` ignores the pipeline's auto-approval
+flag. A successful plan can auto-approve when it is the only plan stage for
+its environment, GitHub confirms the exact commit merged into the target
+branch, and all its destinations set `forest_merge_auto_approval` to
+`on-merge`. Forage checks recent closed pull requests on the target branch
+if the commit association has not appeared yet. Without a verified merge the
+plan waits for manual approval. Only service-account releases may run on a
+GitHub App destination.
 
 Reopening or editing an open pull request, or marking it ready for review,
 starts a fresh proposal for its current head even if the commit has not changed.

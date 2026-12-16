@@ -102,7 +102,8 @@ pub(super) fn package_for(
         .collect()
 }
 
-/// Display metadata from GitHub's API and the signed webhook. Never authority.
+/// Metadata from GitHub's API and the signed webhook. For a push, a verified
+/// pull request association also makes the release eligible for merge approval.
 #[derive(Default)]
 pub(super) struct Details {
     /// The pushed commit. For a preview, the pull request head: the candidate

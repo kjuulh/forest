@@ -8,6 +8,8 @@ const MERGE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const EARLIER_BASE: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const PULLS: &str = "/repos/acme/demo/commits/0123456789abcdef0123456789abcdef01234567/pulls";
+const RECENT_PULLS: &str =
+    "/repos/acme/demo/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=10";
 
 fn sha(value: &str) -> CommitSha {
     CommitSha::parse(value).unwrap()
@@ -46,6 +48,10 @@ fn commit(body: Value) -> Step {
 
 fn pulls(status: StatusCode, body: Value) -> Step {
     Step::json(Method::GET, PULLS, status, body).bearer(PR_READ_TOKEN)
+}
+
+fn recent_pulls(status: StatusCode, body: Value) -> Step {
+    Step::json(Method::GET, RECENT_PULLS, status, body).bearer(PR_READ_TOKEN)
 }
 
 fn pull(number: u64, merged_as: &str, base: &str, repository: u64) -> Value {
@@ -154,6 +160,44 @@ async fn a_push_names_only_the_pull_request_merged_into_this_branch_as_this_comm
     ])
     .await;
     assert_eq!(ambiguous, Ok(None));
+}
+
+#[tokio::test]
+async fn a_fresh_merge_can_be_verified_before_github_indexes_the_commit_association() {
+    let mut unmerged = pull(6, SHA, "main", 93);
+    unmerged["merged_at"] = Value::Null;
+    let unrelated = [
+        pull(1, MERGE, "main", 93),
+        pull(2, SHA, "other", 93),
+        pull(3, SHA, "main", 94),
+        unmerged,
+    ];
+    for (records, expected) in [
+        (json!([pull(4, SHA, "main", 93)]), Some(4)),
+        (json!(unrelated), None),
+        (json!([pull(4, SHA, "main", 93), pull(5, SHA, "main", 93)]), None),
+    ] {
+        let found = merged_pull_request(vec![
+            mint_scoped("pull_requests", "read"),
+            pulls(StatusCode::OK, json!([])),
+            recent_pulls(StatusCode::OK, records),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(found.map(|pr| pr.number), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_fallback_leaves_the_push_plan_manual() {
+    let found = merged_pull_request(vec![
+        mint_scoped("pull_requests", "read"),
+        pulls(StatusCode::OK, json!([])),
+        recent_pulls(StatusCode::TOO_MANY_REQUESTS, json!({"message":"limited"}))
+            .header("retry-after", "30"),
+    ])
+    .await;
+    assert_eq!(found, Ok(None));
 }
 
 #[tokio::test]

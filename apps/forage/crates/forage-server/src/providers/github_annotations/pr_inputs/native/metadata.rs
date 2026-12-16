@@ -1,5 +1,5 @@
-//! Display-only GitHub reads for the native producer, never authority. Values
-//! are raw: sanitise and bound them before storing, and do not log them.
+//! GitHub release metadata, including the verified merge association. Display
+//! values are raw: sanitise and bound them before storing, and do not log them.
 
 use serde::Deserializer;
 
@@ -132,7 +132,7 @@ fn merged_as(
     repository: &RepositoryTarget,
     branch: &str,
     sha: CommitSha,
-) -> Option<PrDetails> {
+) -> Result<Option<PrDetails>, GitHubAnnotationError> {
     let mut merged = pulls.into_iter().filter(|pull| {
         pull.merged_at.is_some()
             && pull.merge_commit_sha.as_deref() == Some(sha.as_str())
@@ -144,16 +144,21 @@ fn merged_as(
                         .is_some_and(|repo| repo.id.get() == repository.repository_id())
             })
     });
-    let pull = merged.next()?;
+    let Some(pull) = merged.next() else {
+        return Ok(None);
+    };
     if merged.next().is_some() {
-        return None;
+        return Err(GitHubAnnotationError::InvalidResponse);
     }
-    Some(PrDetails {
-        number: pull.number.filter(|number| *number > 0)?,
+    Ok(Some(PrDetails {
+        number: pull
+            .number
+            .filter(|number| *number > 0)
+            .ok_or(GitHubAnnotationError::InvalidResponse)?,
         title: pull.title,
         author: pull.user,
         branch: pull.head.map(|head| head.git_ref),
-    })
+    }))
 }
 
 /// Only a rate limit leaves a display read. The producer drops a release on a permanent
@@ -200,7 +205,22 @@ impl GitHubApp {
             let pulls: Vec<AssociatedPull> = session
                 .get_pr_object(&format!("commits/{}/pulls", sha.as_str()))
                 .await?;
-            Ok(merged_as(pulls, repository, branch, sha))
+            if let Some(pull) = merged_as(pulls, repository, branch, sha)? {
+                return Ok(Some(pull));
+            }
+            // The commit association can lag behind a fresh merge. Look for
+            // the same exact merge on the base branch, not in commit text.
+            let Ok(recent) = session
+                .get_pr_object(&format!(
+                    "pulls?state=closed&base={}&sort=updated&direction=desc&per_page=10",
+                    urlencoding::encode(branch)
+                ))
+                .await
+            else {
+                // An unavailable fallback must not stop the push's manual plan.
+                return Ok(None);
+            };
+            merged_as(recent, repository, branch, sha)
         };
         display_only(read.await)
     }

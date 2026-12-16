@@ -123,7 +123,10 @@ environments; Forest runs the full graph.
 A Terraform destination may set `forest_merge_auto_approval` to
 `on-merge`. A verified GitHub merge approves its successful plan stage when
 it is the only plan stage for that environment and every destination in it
-opts in. The policy does not inspect the planned actions. Require the Forest
+opts in. If the commit association has not appeared yet, Forage also looks
+for the exact merge commit among recent closed pull requests on the target
+branch. A push without a verified merge still waits for manual approval. The
+policy does not inspect the planned actions. Require the Forest
 preview check on the protected branch so the pull request's plan is reviewed
 before merge. Require `Forest preview / <destination> (<branch>)` from the
 Forest GitHub App, with the branch required to be up to date. GitHub evaluates
