@@ -12,6 +12,7 @@ const LEGACY: &[u8] = b"legacy-xor-key-exposed-by-old-rows-0123";
 const SIGNING: &str = "fake-webhook-signing-secret";
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static RESEAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn pool() -> Option<sqlx::PgPool> {
     let url = std::env::var("FORAGE_TEST_DATABASE_URL").ok()?;
@@ -101,6 +102,7 @@ async fn a_new_config_is_sealed_and_reads_back() {
 #[tokio::test]
 async fn a_legacy_xor_row_is_resealed_with_the_independent_key() {
     let Some(pool) = pool().await else { return };
+    let _reseal = RESEAL.lock().await;
     let org = format!("org-{}", uuid::Uuid::new_v4());
     let id = create(&pool, &org).await;
     overwrite(&pool, &id, &xor(&serde_json::to_vec(&webhook()).unwrap(), LEGACY)).await;
@@ -121,6 +123,7 @@ async fn a_legacy_xor_row_is_resealed_with_the_independent_key() {
 #[tokio::test]
 async fn without_the_legacy_key_a_legacy_row_is_counted_as_remaining() {
     let Some(pool) = pool().await else { return };
+    let _reseal = RESEAL.lock().await;
     let org = format!("org-{}", uuid::Uuid::new_v4());
     let id = create(&pool, &org).await;
     let legacy = xor(&serde_json::to_vec(&webhook()).unwrap(), LEGACY);
