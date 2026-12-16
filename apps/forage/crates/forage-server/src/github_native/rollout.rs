@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forage_core::integrations::github_pr::{
-    AnnotationView, CommitSha, ForestId, ForestOrigin, Label, MergeState, PlanView, PrTarget,
-    PreviewPlan, ProjectRef, ReleaseStage, RenderError, RenderedAnnotation, RepositoryTarget,
-    Rollout, Scope, StageStatus, render,
+    AnnotationView, CheckConclusion, CheckState, CommitSha, ForestId, ForestOrigin, Label,
+    MergeState, PlanView, PrTarget, PreviewPlan, ProjectRef, ReleaseCheck, ReleaseStage,
+    RenderError, RenderedAnnotation, RepositoryTarget, Rollout, Scope, StageStatus, render,
+    render_release_check,
 };
 use forage_core::integrations::{IntegrationConfig, IntegrationStore, IntegrationType};
 use forage_core::platform::ReleaseIntentState;
@@ -25,7 +26,7 @@ use super::wire::{annotation_pr_number, matching_ref};
 use crate::durable_subscription::{DurableSubscription, run_reconnecting};
 use crate::forest_client::GrpcForestClient;
 use crate::providers::GitHubApp;
-use crate::providers::github_annotations::GitHubAnnotationError;
+use crate::providers::github_annotations::{CommitCheck, CommitDeployment, GitHubAnnotationError};
 
 const SUBSCRIPTION: DurableSubscription = DurableSubscription {
     name: "forage-github-pr-rollout-v1",
@@ -36,6 +37,7 @@ const GENERATION: u64 = 1;
 const ORGANISATIONS_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_ATTEMPTS: u32 = 8;
 const MERGED_CACHE: usize = 512;
+const DEPLOYMENTS_RETRY: Duration = Duration::from_secs(3600);
 
 pub(crate) struct Publisher {
     origin: ForestOrigin,
@@ -45,6 +47,7 @@ pub(crate) struct Publisher {
     db: sqlx::PgPool,
     merged: Mutex<HashMap<(u64, String), (u64, CommitSha)>>,
     repositories: Mutex<HashMap<String, RepositoryTarget>>,
+    deployments_refused: Mutex<HashMap<u64, Instant>>,
     provider_not_before: Mutex<Option<Instant>>,
     failing: Mutex<HashMap<String, (i64, u32)>>,
 }
@@ -169,6 +172,82 @@ fn release_state(stages: &[StageStatus]) -> MergeState {
 }
 
 /// `None` while Forest has not started anything for this release.
+/// The stages of the newest run of this release, each with its environment,
+/// or its destination steps when it runs without a pipeline. An earlier run
+/// of the same artifact no longer decides what the commit shows.
+fn commit_stages<'a>(
+    project: &str,
+    released: &Artifact,
+    intents: &'a [ReleaseIntentState],
+) -> anyhow::Result<Vec<(&'a str, ReleaseStage<'a>)>> {
+    let Some(intent) = intents
+        .iter()
+        .filter(|i| i.project == project && i.artifact_id == released.artifact_id)
+        .max_by(|a, b| a.created_at.cmp(&b.created_at))
+    else {
+        return Ok(Vec::new());
+    };
+    let id = Label::new(&intent.release_intent_id)?;
+    let mut stages = Vec::new();
+    for stage in &intent.stages {
+        let Some(environment) = stage.environment.as_deref() else {
+            continue;
+        };
+        stages.push((
+            environment,
+            ReleaseStage {
+                name: Label::new(&stage.stage_id)?,
+                environment: Some(Label::new(environment)?),
+                status: stage_status(&stage.status, stage.approval_status.as_deref()),
+                intent: id,
+            },
+        ));
+    }
+    if intent.stages.is_empty() {
+        for step in &intent.steps {
+            stages.push((
+                step.environment.as_str(),
+                ReleaseStage {
+                    name: Label::new(&step.destination_name)?,
+                    environment: Some(Label::new(&step.environment)?),
+                    status: stage_status(&step.status, None),
+                    intent: id,
+                },
+            ));
+        }
+    }
+    Ok(stages)
+}
+
+/// A check run's status and conclusion and a deployment's state for one
+/// environment of a release.
+fn commit_status(
+    check: &ReleaseCheck,
+    stages: &[StageStatus],
+) -> (&'static str, Option<&'static str>, &'static str) {
+    if check.waiting_for_approval {
+        return ("completed", Some("action_required"), "pending");
+    }
+    match check.state {
+        CheckState::InProgress if stages.iter().all(|s| *s == StageStatus::Pending) => {
+            ("queued", None, "queued")
+        }
+        CheckState::InProgress => ("in_progress", None, "in_progress"),
+        CheckState::Completed(CheckConclusion::Success) => {
+            ("completed", Some("success"), "success")
+        }
+        CheckState::Completed(CheckConclusion::Failure) => {
+            ("completed", Some("failure"), "failure")
+        }
+        CheckState::Completed(CheckConclusion::Neutral) => {
+            ("completed", Some("neutral"), "inactive")
+        }
+        CheckState::Completed(CheckConclusion::Cancelled) => {
+            ("completed", Some("cancelled"), "inactive")
+        }
+    }
+}
+
 fn render_released<'t>(
     origin: &ForestOrigin,
     organisation: &str,
@@ -320,6 +399,7 @@ impl Publisher {
             db,
             merged: Mutex::default(),
             repositories: Mutex::default(),
+            deployments_refused: Mutex::default(),
             provider_not_before: Mutex::default(),
             failing: Mutex::default(),
         }
@@ -597,7 +677,7 @@ impl Publisher {
         .for_project(route.project_name())?;
         let open = || async { Ok(live_head().await? == Some(current_head)) };
         let rendered = render_proposal(&self.origin, route, &target, proposed.annotation)?;
-        let _writer = self.lock(&target).await?;
+        let _writer = self.lock_pull(&target).await?;
         self.publish(route.organisation, &target, &rendered, open)
             .await
     }
@@ -627,6 +707,168 @@ impl Publisher {
     }
 
     async fn publish_release(
+        &self,
+        organisation: &str,
+        intents: &[ReleaseIntentState],
+        released: &Artifact,
+    ) -> anyhow::Result<()> {
+        let on_commit = self
+            .publish_on_commit(organisation, intents, released)
+            .await;
+        let on_pull = self.publish_on_pull(organisation, intents, released).await;
+        match (on_commit, on_pull) {
+            // Report the one a retry can still change.
+            (Err(commit), Err(pull)) if permanent(&commit) => Err(pull),
+            (on_commit, on_pull) => on_commit.and(on_pull),
+        }
+    }
+
+    /// One check per environment on the released commit itself, and a GitHub
+    /// deployment for it, whether or not a pull request produced the commit.
+    async fn publish_on_commit(
+        &self,
+        organisation: &str,
+        intents: &[ReleaseIntentState],
+        released: &Artifact,
+    ) -> anyhow::Result<()> {
+        let (Some(reference), Some(project)) = (&released.r#ref, &released.project) else {
+            return Ok(());
+        };
+        let (Ok(sha), Some(url)) = (
+            CommitSha::parse(&reference.commit_sha),
+            reference.repo_url.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let stages = commit_stages(&project.project, released, intents)?;
+        if stages.is_empty() {
+            return Ok(());
+        }
+        let Some(repository) = self.named_repository(organisation, url).await? else {
+            return Ok(());
+        };
+        if !self.binding_is_live(organisation, &repository).await? {
+            return Ok(());
+        }
+        let forest_project = ProjectRef {
+            organisation: ForestId::new(organisation)?,
+            project: ForestId::new(&project.project)?,
+        };
+        let release = ForestId::new(&released.slug)?;
+        let mut environments: Vec<&str> = stages.iter().map(|(env, _)| *env).collect();
+        environments.sort_unstable();
+        environments.dedup();
+        let _writer = self
+            .lock(format!(
+                "forage/github-release-commit/{}/{}/{}",
+                repository.repository_id(),
+                project.project,
+                sha.as_str()
+            ))
+            .await?;
+        for environment in environments {
+            let group: Vec<ReleaseStage<'_>> = stages
+                .iter()
+                .filter(|(env, _)| *env == environment)
+                .map(|(_, stage)| *stage)
+                .collect();
+            let statuses: Vec<StageStatus> = group.iter().map(|s| s.status).collect();
+            let check = render_release_check(
+                &self.origin,
+                forest_project,
+                release,
+                release_state(&statuses),
+                &group,
+            )?;
+            let (status, conclusion, deployment) = commit_status(&check, &statuses);
+            let name = if repository.name() == project.project {
+                format!("Forest / {environment}")
+            } else {
+                format!("Forest / {} / {environment}", project.project)
+            };
+            let external_id = format!(
+                "forest/release-check/v1/{}/{}/{environment}/{}",
+                repository.repository_id(),
+                project.project,
+                sha.as_str()
+            );
+            self.github
+                .upsert_commit_check(
+                    &repository,
+                    sha,
+                    &CommitCheck {
+                        name: &name,
+                        external_id: &external_id,
+                        status,
+                        conclusion,
+                        title: check.title,
+                        summary: &check.summary,
+                        details_url: &check.details_url,
+                    },
+                )
+                .await?;
+            let task = format!("deploy:{}", project.project);
+            self.publish_deployment(
+                &repository,
+                sha,
+                &CommitDeployment {
+                    environment,
+                    task: &task,
+                    state: deployment,
+                    description: check.title,
+                    url: &check.details_url,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// An installation without the Deployments permission keeps its checks;
+    /// ask it again after an hour, in case its owner has accepted since.
+    async fn publish_deployment(
+        &self,
+        repository: &RepositoryTarget,
+        sha: CommitSha,
+        deployment: &CommitDeployment<'_>,
+    ) -> anyhow::Result<()> {
+        let installation = repository.installation_id();
+        let refused = self
+            .deployments_refused
+            .lock()
+            .expect("deployments lock")
+            .get(&installation)
+            .is_some_and(|at| at.elapsed() < DEPLOYMENTS_RETRY);
+        if refused {
+            return Ok(());
+        }
+        let result = self
+            .github
+            .upsert_deployment(repository, sha, deployment)
+            .await;
+        let denied = match &result {
+            Err(GitHubAnnotationError::PermissionDenied) => true,
+            Err(GitHubAnnotationError::Rejected(status)) => {
+                *status == reqwest::StatusCode::FORBIDDEN
+                    || *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            }
+            _ => false,
+        };
+        if denied {
+            self.deployments_refused
+                .lock()
+                .expect("deployments lock")
+                .insert(installation, Instant::now());
+            tracing::warn!(
+                installation,
+                "GitHub refused a deployment; publishing checks only for this installation"
+            );
+            return Ok(());
+        }
+        Ok(result?)
+    }
+
+    async fn publish_on_pull(
         &self,
         organisation: &str,
         intents: &[ReleaseIntentState],
@@ -668,7 +910,7 @@ impl Publisher {
         else {
             return Ok(());
         };
-        let _writer = self.lock(&target).await?;
+        let _writer = self.lock_pull(&target).await?;
         self.publish(organisation, &target, &rendered, current)
             .await
     }
@@ -702,20 +944,28 @@ impl Publisher {
 
     async fn lock(
         &self,
-        target: &PrTarget,
+        key: String,
     ) -> anyhow::Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
         let mut writer = self.db.acquire().await?;
         writer.close_on_drop();
         sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-            .bind(format!(
-                "forage/github-pr-rollout/{}/{}/{}",
-                target.repository().installation_id(),
-                target.repository().repository_id(),
-                target.number()
-            ))
+            .bind(key)
             .execute(&mut *writer)
             .await?;
         Ok(writer)
+    }
+
+    async fn lock_pull(
+        &self,
+        target: &PrTarget,
+    ) -> anyhow::Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        self.lock(format!(
+            "forage/github-pr-rollout/{}/{}/{}",
+            target.repository().installation_id(),
+            target.repository().repository_id(),
+            target.number()
+        ))
+        .await
     }
 }
 

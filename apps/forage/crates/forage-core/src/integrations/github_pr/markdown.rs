@@ -282,25 +282,65 @@ fn check_outcome(rollout: &Rollout<'_>) -> (&'static str, CheckState) {
             }
             PreviewState::Stale => ("Preview stale", Completed(CheckConclusion::Neutral)),
         },
-        Rollout::Merged { state, .. } | Rollout::Released { state, .. } => match state {
-            MergeState::AwaitingRelease => ("Waiting for the merge release", InProgress),
-            MergeState::Planning => ("Planning rollout", InProgress),
-            MergeState::WaitingForApproval => ("Waiting for approval", InProgress),
-            MergeState::Approved => ("Approved", InProgress),
-            MergeState::Rejected => ("Plan rejected", Completed(CheckConclusion::Failure)),
-            MergeState::Superseded => ("Rollout superseded", Completed(CheckConclusion::Cancelled)),
-            MergeState::Stale => ("Plan stale", InProgress),
-            MergeState::Applying => ("Deploying", InProgress),
-            MergeState::Finalizing => ("Waiting for deployment result", InProgress),
-            MergeState::Succeeded => ("Deployed", Completed(CheckConclusion::Success)),
-            MergeState::Failed => ("Rollout failed", Completed(CheckConclusion::Failure)),
-            MergeState::NoRollout => ("No rollout", Completed(CheckConclusion::Neutral)),
-            MergeState::Cancelled => ("Rollout cancelled", Completed(CheckConclusion::Cancelled)),
-        },
+        Rollout::Merged { state, .. } | Rollout::Released { state, .. } => merged_outcome(*state),
         Rollout::ClosedUnmerged => (
             "Closed without merging",
             Completed(CheckConclusion::Cancelled),
         ),
+    }
+}
+
+pub(super) fn release_check(
+    origin: &ForestOrigin,
+    project: ProjectRef<'_>,
+    release: ForestId<'_>,
+    state: MergeState,
+    stages: &[ReleaseStage<'_>],
+) -> Result<ReleaseCheck, RenderError> {
+    let (title, check) = merged_outcome(state);
+    let mut out = Markdown {
+        text: format!("**{title}**"),
+        limit: MAX_BYTES,
+    };
+    progress::released(&mut out, origin, project, release, stages)
+        .map_err(|_| RenderError::OutputLimit)?;
+    Ok(ReleaseCheck {
+        title,
+        state: check,
+        waiting_for_approval: state == MergeState::WaitingForApproval,
+        summary: out.text,
+        details_url: Link {
+            release: Some(release.0),
+            ..project_url(origin, project)
+        }
+        .to_string(),
+    })
+}
+
+fn merged_outcome(state: MergeState) -> (&'static str, CheckState) {
+    use CheckState::{Completed, InProgress};
+    {
+        {
+            match state {
+                MergeState::AwaitingRelease => ("Waiting for the merge release", InProgress),
+                MergeState::Planning => ("Planning rollout", InProgress),
+                MergeState::WaitingForApproval => ("Waiting for approval", InProgress),
+                MergeState::Approved => ("Approved", InProgress),
+                MergeState::Rejected => ("Plan rejected", Completed(CheckConclusion::Failure)),
+                MergeState::Superseded => {
+                    ("Rollout superseded", Completed(CheckConclusion::Cancelled))
+                }
+                MergeState::Stale => ("Plan stale", InProgress),
+                MergeState::Applying => ("Deploying", InProgress),
+                MergeState::Finalizing => ("Waiting for deployment result", InProgress),
+                MergeState::Succeeded => ("Deployed", Completed(CheckConclusion::Success)),
+                MergeState::Failed => ("Rollout failed", Completed(CheckConclusion::Failure)),
+                MergeState::NoRollout => ("No rollout", Completed(CheckConclusion::Neutral)),
+                MergeState::Cancelled => {
+                    ("Rollout cancelled", Completed(CheckConclusion::Cancelled))
+                }
+            }
+        }
     }
 }
 

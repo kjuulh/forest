@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use forage_core::integrations::github_pr::{
-    CheckConclusion, CheckPhase, CheckState, PrTarget, RenderedAnnotation, RepositoryTarget,
+    CheckConclusion, CheckPhase, CheckState, CommitSha, PrTarget, RenderedAnnotation,
+    RepositoryTarget,
 };
 use reqwest::header::HeaderValue;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -34,6 +35,7 @@ enum Permission {
     ChecksRead,
     PullRequestsRead,
     ContentsRead,
+    DeploymentsWrite,
 }
 
 impl Permission {
@@ -42,13 +44,14 @@ impl Permission {
             Self::PullRequestsRead | Self::PullRequestsWrite => "pull_requests",
             Self::ChecksRead | Self::ChecksWrite => "checks",
             Self::ContentsRead => "contents",
+            Self::DeploymentsWrite => "deployments",
         }
     }
 
     fn access(self) -> &'static str {
         match self {
             Self::PullRequestsRead | Self::ChecksRead | Self::ContentsRead => "read",
-            Self::PullRequestsWrite | Self::ChecksWrite => "write",
+            Self::PullRequestsWrite | Self::ChecksWrite | Self::DeploymentsWrite => "write",
         }
     }
 
@@ -270,6 +273,136 @@ impl GitHubApp {
         Ok(posted.id)
     }
 
+    /// A check on a released commit itself. GitHub does not reopen a completed
+    /// check, so a release that moves on after one gets a further attempt.
+    pub(crate) async fn upsert_commit_check(
+        &self,
+        repository: &RepositoryTarget,
+        sha: CommitSha,
+        check: &CommitCheck<'_>,
+    ) -> Result<(), GitHubAnnotationError> {
+        let session = self
+            .repository_session(repository, Permission::ChecksWrite)
+            .await?;
+        let desired = CheckOutput {
+            status: check.status,
+            conclusion: check.conclusion,
+            details_url: Some(check.details_url),
+            output: OutputText {
+                title: check.title,
+                summary: check.summary,
+            },
+        };
+        let path = format!("{}/check-runs", session.repo_path);
+        let mut external_id = check.external_id.to_owned();
+        let request = match session.find_check(sha.as_str(), check.external_id).await? {
+            Some((_, run)) if run.matches_output(&desired) => return Ok(()),
+            Some((attempt, run)) if run.status == "completed" => {
+                let next = attempt
+                    .checked_add(1)
+                    .ok_or(GitHubAnnotationError::InvalidResponse)?;
+                external_id.push_str(&format!("/attempt/{next}"));
+                None
+            }
+            Some((_, run)) => Some(
+                session
+                    .request(Method::PATCH, &format!("{path}/{}", run.id))
+                    .json(&desired),
+            ),
+            None => None,
+        };
+        let (request, status) = match request {
+            Some(request) => (request, StatusCode::OK),
+            None => (
+                session.request(Method::POST, &path).json(&NewCheck {
+                    head_sha: sha.as_str(),
+                    name: check.name,
+                    external_id: &external_id,
+                    update: &desired,
+                }),
+                StatusCode::CREATED,
+            ),
+        };
+        let _: CheckRun = mutate(request, status).await?;
+        Ok(())
+    }
+
+    /// The deployment of one commit to one environment and its latest status.
+    pub(crate) async fn upsert_deployment(
+        &self,
+        repository: &RepositoryTarget,
+        sha: CommitSha,
+        deployment: &CommitDeployment<'_>,
+    ) -> Result<(), GitHubAnnotationError> {
+        let session = self
+            .repository_session(repository, Permission::DeploymentsWrite)
+            .await?;
+        let path = format!("{}/deployments", session.repo_path);
+        let listed: Vec<Deployment> = read_bounded_json(
+            read_response(
+                session.request(Method::GET, &path).query(&[
+                    ("sha", sha.as_str()),
+                    ("environment", deployment.environment),
+                    ("task", deployment.task),
+                    ("per_page", "20"),
+                ]),
+                StatusCode::OK,
+            )
+            .await?,
+            1024 * 1024,
+        )
+        .await?;
+        let id = match listed.first() {
+            Some(found) => found.id,
+            None => {
+                let created: Deployment = mutate(
+                    session
+                        .request(Method::POST, &path)
+                        .json(&serde_json::json!({
+                            "ref": sha.as_str(),
+                            "task": deployment.task,
+                            "environment": deployment.environment,
+                            "description": deployment.description,
+                            "auto_merge": false,
+                            "required_contexts": [],
+                        })),
+                    StatusCode::CREATED,
+                )
+                .await?;
+                created.id
+            }
+        };
+        let statuses = format!("{path}/{id}/statuses");
+        let latest: Vec<DeploymentStatus> = read_bounded_json(
+            read_response(
+                session
+                    .request(Method::GET, &statuses)
+                    .query(&[("per_page", "1")]),
+                StatusCode::OK,
+            )
+            .await?,
+            1024 * 1024,
+        )
+        .await?;
+        if latest.first().is_some_and(|s| s.state == deployment.state) {
+            return Ok(());
+        }
+        let _: DeploymentStatus = mutate(
+            session
+                .request(Method::POST, &statuses)
+                .json(&serde_json::json!({
+                    "state": deployment.state,
+                    "log_url": deployment.url,
+                    "environment_url": deployment.url,
+                    "description": deployment.description,
+                    "auto_inactive": false,
+                })),
+            StatusCode::CREATED,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn annotation_session<'a>(
         &'a self,
         target: &PrTarget,
@@ -446,6 +579,35 @@ impl CheckRun {
                     && output.summary.as_deref() == Some(desired.output.summary)
             })
     }
+}
+
+pub(crate) struct CommitCheck<'a> {
+    pub name: &'a str,
+    pub external_id: &'a str,
+    pub status: &'static str,
+    pub conclusion: Option<&'static str>,
+    pub title: &'a str,
+    pub summary: &'a str,
+    pub details_url: &'a str,
+}
+
+pub(crate) struct CommitDeployment<'a> {
+    pub environment: &'a str,
+    /// Tells one Forest project's deployments from another's in the same environment.
+    pub task: &'a str,
+    pub state: &'static str,
+    pub description: &'a str,
+    pub url: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Deployment {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct DeploymentStatus {
+    state: String,
 }
 
 #[derive(Serialize)]

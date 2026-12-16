@@ -611,3 +611,113 @@ fn projects_released_from_one_pull_request_keep_separate_checks_and_comments() {
     assert_eq!(ledger.check_name(), "Forest / infra-ledger PR #712 rollout");
     assert!(pilot.for_project("../escape").is_err());
 }
+
+#[test]
+fn a_released_commit_gets_one_status_per_environment_without_diagnostics() {
+    let mut intent = pipeline(&[
+        ("deploy-dev", "deploy", "SUCCEEDED", None),
+        ("plan-prod", "plan", "RUNNING", Some("AWAITING_APPROVAL")),
+        ("deploy-prod", "deploy", "PENDING", None),
+    ]);
+    intent.stages[0].environment = Some("dev".into());
+    for stage in &mut intent.stages[1..] {
+        stage.environment = Some("prod".into());
+    }
+    let released = annotation("ci", "ci", MERGE);
+    let intents = [intent];
+    let stages = commit_stages("infra-ledger", &released, &intents).unwrap();
+    assert_eq!(
+        stages.iter().map(|(env, _)| *env).collect::<Vec<_>>(),
+        ["dev", "prod", "prod"]
+    );
+    let project = ProjectRef {
+        organisation: ForestId::new("tenant").unwrap(),
+        project: ForestId::new("infra-ledger").unwrap(),
+    };
+    let check = |environment: &str| {
+        let group: Vec<ReleaseStage<'_>> = stages
+            .iter()
+            .filter(|(env, _)| *env == environment)
+            .map(|(_, stage)| *stage)
+            .collect();
+        let statuses: Vec<StageStatus> = group.iter().map(|s| s.status).collect();
+        let check = render_release_check(
+            &origin(),
+            project,
+            ForestId::new(&released.slug).unwrap(),
+            release_state(&statuses),
+            &group,
+        )
+        .unwrap();
+        let status = commit_status(&check, &statuses);
+        (check, status)
+    };
+
+    let (dev, status) = check("dev");
+    assert_eq!(status, ("completed", Some("success"), "success"));
+    assert_eq!(dev.title, "Deployed");
+    assert!(dev.summary.contains("<code>deploy-dev</code>") && !dev.summary.contains("prod"));
+
+    let (prod, status) = check("prod");
+    assert_eq!(status, ("completed", Some("action_required"), "pending"));
+    assert_eq!(prod.title, "Waiting for approval");
+    assert!(prod.summary.contains("[Review in Forest]"));
+    assert_eq!(
+        prod.details_url,
+        "https://forest.example/orgs/tenant/projects/infra-ledger/releases/slug-ci"
+    );
+    assert!(!prod.summary.contains("private diagnostic"));
+
+    let mut rerun = pipeline(&[("deploy-dev", "deploy", "RUNNING", None)]);
+    rerun.release_intent_id = "intent-8".into();
+    rerun.created_at = "2026-12-16T13:00:00Z".into();
+    let mut failed = pipeline(&[("deploy-dev", "deploy", "FAILED", None)]);
+    failed.created_at = "2026-12-16T12:00:00Z".into();
+    let runs = [failed, rerun];
+    let newest = commit_stages("infra-ledger", &released, &runs).unwrap();
+    assert_eq!(
+        newest.iter().map(|(_, s)| s.status).collect::<Vec<_>>(),
+        [StageStatus::Running]
+    );
+}
+
+#[test]
+fn a_commit_status_follows_the_release_from_queued_to_its_outcome() {
+    use StageStatus::*;
+    let status = |stages: &[StageStatus]| {
+        let project = ProjectRef {
+            organisation: ForestId::new("tenant").unwrap(),
+            project: ForestId::new("infra-ledger").unwrap(),
+        };
+        let check = render_release_check(
+            &origin(),
+            project,
+            ForestId::new("slug").unwrap(),
+            release_state(stages),
+            &[],
+        )
+        .unwrap();
+        commit_status(&check, stages)
+    };
+    assert_eq!(status(&[Pending, Pending]), ("queued", None, "queued"));
+    assert_eq!(
+        status(&[Succeeded, Running]),
+        ("in_progress", None, "in_progress")
+    );
+    assert_eq!(
+        status(&[Succeeded, Pending]),
+        ("in_progress", None, "in_progress")
+    );
+    assert_eq!(
+        status(&[Succeeded, Failed]),
+        ("completed", Some("failure"), "failure")
+    );
+    assert_eq!(
+        status(&[Rejected, Cancelled]),
+        ("completed", Some("failure"), "failure")
+    );
+    assert_eq!(
+        status(&[Superseded]),
+        ("completed", Some("cancelled"), "inactive")
+    );
+}

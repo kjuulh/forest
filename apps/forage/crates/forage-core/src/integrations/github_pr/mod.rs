@@ -676,6 +676,26 @@ pub struct StateReceipt<'a> {
     pub write_sequence: u64,
 }
 
+/// A release's state for one environment, for a check on the released commit
+/// itself. Carries no pull request and nothing a stage did not report.
+pub struct ReleaseCheck {
+    pub title: &'static str,
+    pub state: CheckState,
+    pub waiting_for_approval: bool,
+    pub summary: String,
+    pub details_url: String,
+}
+
+pub fn render_release_check(
+    origin: &ForestOrigin,
+    project: ProjectRef<'_>,
+    release: ForestId<'_>,
+    state: MergeState,
+    stages: &[ReleaseStage<'_>],
+) -> Result<ReleaseCheck, RenderError> {
+    markdown::release_check(origin, project, release, state, stages)
+}
+
 pub fn render<'target>(
     target: &'target PrTarget,
     view: &AnnotationView<'_>,

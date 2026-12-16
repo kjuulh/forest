@@ -16,6 +16,17 @@ The repository must belong to the account of the organisation's GitHub installat
 
 With [`forest_pr_plan_excerpt`](configuration-files.md#plan-excerpt-on-pull-requests) set on the destination, the comment shows changed resources as OpenTofu rendered them, without the output section or provider diagnostics. Counts cover the full plan even if the excerpt is truncated. A replacement counts as both an add and a destroy. The check and comment link to the run in Forest. A proposed release cannot be approved or applied; a protected-branch release has its own plan and never substitutes the preview for a missing release plan.
 
+## GitHub checks and deployments on the released commit
+
+After v0.3.25, every release whose recorded commit is in a repository of the organisation's GitHub installation also appears on that commit itself, as GitHub Actions jobs do, whether or not a pull request produced it.
+
+| GitHub | One per | Shows |
+|---|---|---|
+| Check run `Forest / <environment>` (`Forest / <project> / <environment>` when the project is not named after the repository) | Environment of the release | `queued` until a stage starts, `in_progress` while one runs, `action_required` while a plan waits for approval, then `success`, `failure` or `cancelled`. **Details** opens the release in Forest; approval happens there. |
+| Deployment and its statuses | Environment and project | `queued`, `in_progress`, `pending` while waiting for approval, `success`, `failure`, or `inactive` when cancelled or superseded. The environment and log links open the release. |
+
+Both follow the newest run of the release. GitHub does not reopen a completed check, so a release that continues after approval gets a new run with the same name; GitHub shows the latest. The summary lists the environment's stages with their states and nothing else: no logs or diagnostics. A deployment creates the GitHub environment of that name if the repository has none. Deployments need the GitHub App's **Deployments: read and write** repository permission; an installation without it gets the checks only.
+
 ## Event schema
 
 `schema: forest.integration_event.v1`. Fields are only added within v1. A rename or removal ships as v2, alongside v1.
