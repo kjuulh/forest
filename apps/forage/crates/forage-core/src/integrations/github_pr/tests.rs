@@ -407,6 +407,8 @@ fn service_completion_links_the_exact_release_without_terraform_counts_or_receip
         route(RouteSnapshot::NoMatch),
         Rollout::Merged {
             merge_sha: CommitSha::parse(SHA).unwrap(),
+            plans: &[],
+            preview: None,
             state: MergeState::Succeeded,
             stages: &[stage],
         },
@@ -416,10 +418,10 @@ fn service_completion_links_the_exact_release_without_terraform_counts_or_receip
         CheckState::Completed(CheckConclusion::Success)
     );
     for output in [rendered.comment_body(), rendered.check_summary()] {
-        let (_, result) = output.split_once("## Result").unwrap();
-        assert!(result.contains("Deployment complete"));
-        assert!(result.contains("Release: <code>service-release</code>"));
-        assert!(result.contains("[View release in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/service-release)"));
+        let (answer, debug) = output.split_once("<summary>Debug</summary>").unwrap();
+        assert!(answer.contains("Deployed"));
+        assert!(debug.contains("Release: <code>service-release</code>"));
+        assert!(answer.contains("[View in Forest](https://forest.example:8443/orgs/example/projects/infra/releases/service-release)"));
         for forbidden in [
             "to import",
             "to add",
@@ -458,6 +460,8 @@ fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_
         route(RouteSnapshot::NoMatch),
         Rollout::Merged {
             merge_sha: CommitSha::parse(SHA).unwrap(),
+            plans: &[],
+            preview: None,
             state: MergeState::WaitingForApproval,
             stages: &[plan],
         },
@@ -511,6 +515,8 @@ fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_
         route(RouteSnapshot::NoMatch),
         Rollout::Merged {
             merge_sha: CommitSha::parse(SHA).unwrap(),
+            plans: &[],
+            preview: None,
             state: MergeState::Succeeded,
             stages: &[verified, second],
         },
@@ -558,6 +564,8 @@ fn approval_eligibility_notification_and_observed_actor_are_distinct_from_exact_
         route(RouteSnapshot::NoMatch),
         Rollout::Merged {
             merge_sha: CommitSha::parse(SHA).unwrap(),
+            plans: &[],
+            preview: None,
             state: MergeState::Failed,
             stages: &[interrupted],
         },
@@ -607,6 +615,8 @@ fn preview_errors_finish_and_unavailable_or_stale_previews_are_neutral() {
         route(RouteSnapshot::NoMatch),
         Rollout::Merged {
             merge_sha: CommitSha::parse(SHA).unwrap(),
+            plans: &[],
+            preview: None,
             state: MergeState::NoRollout,
             stages: &[],
         },
@@ -631,6 +641,8 @@ fn a_merged_rollout_without_a_preview_route_keeps_both_revisions_in_debug() {
             route: None,
             rollout: Rollout::Merged {
                 merge_sha: CommitSha::parse(merge).unwrap(),
+                plans: &[],
+                preview: None,
                 state: MergeState::AwaitingRelease,
                 stages: &[],
             },
@@ -781,6 +793,32 @@ fn a_large_destroy_keeps_the_answer_above_safe_collapsed_diffs_on_both_surfaces(
     assert_eq!(details.matches("OpenTofu plan").count(), 2);
     assert!(details.contains("old = \"value\" -&gt; null"));
     assert!(details.contains("resource truncated"));
+    let merged = render_trusted(
+        route(RouteSnapshot::NoMatch),
+        Rollout::Merged {
+            merge_sha: CommitSha::parse(SHA).unwrap(),
+            state: MergeState::Succeeded,
+            stages: &[],
+            plans: &[plan; 25],
+            preview: Some(other),
+        },
+    );
+    let (_, previous) = merged.comment_body().split_once("Last PR preview").unwrap();
+    assert!(previous.contains("/west-run#logs") && previous.contains("old = "));
+    for output in [merged.comment_body(), merged.check_summary()] {
+        assert!(output.len() <= 32 * 1024);
+        assert!(output.contains("**1 destroy**") && output.contains("/destroy-run#logs"));
+        assert_eq!(
+            output.matches("<details>").count(),
+            output.matches("</details>").count()
+        );
+        assert_eq!(
+            output.matches("<pre><code>").count(),
+            output.matches("</code></pre>").count()
+        );
+        assert_eq!(output.matches("```").count() % 2, 0);
+        assert!(!output.contains("@team"));
+    }
     assert!(details.contains("/destroy-run#logs)") && details.contains("/west-run#logs)"));
     assert!(debug.contains(SHA) && debug.contains("resource#"));
     assert!(!body.contains("@team") && !body.contains("copy this diagnostic"));

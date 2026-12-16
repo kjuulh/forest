@@ -478,18 +478,22 @@ fn closed_annotation(target: &PrTarget) -> RenderedAnnotation<'_> {
 async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
     use forage_core::integrations::github_pr::MergeState;
     let target = target();
-    let view = |state| {
+    use forage_core::integrations::github_pr::{PlanView, PreviewPlan, Scope};
+    let project = ProjectRef {
+        organisation: ForestId::new("org").unwrap(),
+        project: ForestId::new("project").unwrap(),
+    };
+    let view = |state, preview| {
         render(
             &target,
             &AnnotationView::Trusted {
                 origin: &ForestOrigin::new("https://forest.example").unwrap(),
-                project: ProjectRef {
-                    organisation: ForestId::new("org").unwrap(),
-                    project: ForestId::new("project").unwrap(),
-                },
+                project,
                 route: None,
                 rollout: Rollout::Merged {
                     merge_sha: CommitSha::parse(&"b".repeat(40)).unwrap(),
+                    plans: &[],
+                    preview,
                     state,
                     stages: &[],
                 },
@@ -497,8 +501,28 @@ async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
         )
         .unwrap()
     };
-    let deployed = view(MergeState::Succeeded);
-    let ambiguous = view(MergeState::AwaitingRelease);
+    let deployed = view(MergeState::Succeeded, None);
+    let ambiguous = view(MergeState::AwaitingRelease, None);
+    let summary = forest_plan_summary::summarize_plan(
+        &json!({"format_version":"1.2","configuration":{},"planned_values":{},"resource_changes":[]}),
+        &[1; 32],
+        &Default::default(),
+    ).unwrap();
+    let repaired = view(
+        MergeState::Succeeded,
+        Some(PreviewPlan {
+            scope: Scope {
+                project,
+                environment: Label::new("test").unwrap(),
+                destination: Label::new("test").unwrap(),
+                root: None,
+            },
+            release: ForestId::new("late-preview").unwrap(),
+            plan: PlanView::Ready(&summary),
+            diff: None,
+        }),
+    );
+    assert!(repaired.comment_body().contains("late-preview"));
     let external = target.external_id();
     let complete = with_output(
         check(55, APP_ID, SHA, &external, Some("success")),
@@ -537,7 +561,7 @@ async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
                 Method::PATCH,
                 path,
                 StatusCode::OK,
-                comment(base, 42, 4, Some(APP_ID), deployed.comment_body()),
+                comment(base, 42, 4, Some(APP_ID), repaired.comment_body()),
             ),
         ]
     })
@@ -564,7 +588,7 @@ async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
         Some(deployed.check_summary())
     );
     fake.app
-        .publish_rollout(&target, &deployed, None, guard)
+        .publish_rollout(&target, &repaired, None, guard)
         .await
         .unwrap();
     fake.finished();

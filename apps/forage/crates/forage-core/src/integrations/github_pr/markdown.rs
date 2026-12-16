@@ -21,6 +21,7 @@ pub(super) fn render<'target>(
     let mut validation_notice = None;
     let mut phase = CheckPhase::Other;
     let mut details_url = None;
+    let mut previous = None;
     let (check_title, check_state, check_summary) = match view {
         AnnotationView::ValidationOnly(status) => {
             check_name_override = Some(VALIDATION_TITLE);
@@ -77,7 +78,20 @@ pub(super) fn render<'target>(
                 text: format!("**{title}**"),
                 limit: MAX_BYTES - marker.len() - 1 - TRUNCATED.len() - "\n</details>\n".len(),
             };
+            // A preview can finish after the final check is sealed. Keep it
+            // on the mutable comment only, with an independent budget, so a
+            // retry can still match that check and repair a failed comment.
+            if matches!(rollout, Rollout::Merged { .. }) {
+                out.limit -= 14 * 1024;
+            }
             answer(&mut out, origin, *project, rollout).map_err(|_| RenderError::OutputLimit)?;
+            if let Rollout::Merged {
+                preview: Some(plan),
+                ..
+            } = rollout
+            {
+                previous = Some((out.text.len(), origin, plan));
+            }
             out.write_str("\n<details>\n<summary>Debug</summary>\n\n")
                 .map_err(|_| RenderError::OutputLimit)?;
             if debug(&mut out, target, route.as_ref(), rollout).is_err() {
@@ -91,7 +105,19 @@ pub(super) fn render<'target>(
     comment_body
         .reserve(1 + check_summary.len() + validation_notice.map_or(0, |notice| notice.len() + 2));
     comment_body.push('\n');
-    comment_body.push_str(&check_summary);
+    if let Some((at, origin, plan)) = previous {
+        let (answer, debug) = check_summary.split_at(at);
+        comment_body.push_str(answer);
+        let mut out = Markdown {
+            text: comment_body,
+            limit: MAX_BYTES - debug.len(),
+        };
+        plans::previous(&mut out, origin, plan).map_err(|_| RenderError::OutputLimit)?;
+        comment_body = out.text;
+        comment_body.push_str(debug);
+    } else {
+        comment_body.push_str(&check_summary);
+    }
     if let Some(notice) = validation_notice {
         comment_body.push_str("\n\n");
         comment_body.push_str(notice);
@@ -268,10 +294,14 @@ fn answer(
     let result = match rollout {
         Rollout::Open { plans, .. } if !plans.is_empty() => {
             out.write_str(" · Plan only\n\n")?;
-            plans::previews(out, origin, plans).map_err(Some)
+            plans::render(out, origin, plans, true).map_err(Some)
         }
-        Rollout::Merged { stages, .. } if !stages.is_empty() => {
-            progress::merged(out, origin, stages).map_err(|_| None)
+        Rollout::Merged { stages, plans, .. } => {
+            progress::link(out, origin, project, stages)?;
+            if !plans.is_empty() {
+                out.write_str("Release plan\n\n")?;
+            }
+            plans::render(out, origin, plans, false).map_err(Some)
         }
         _ => {
             writeln!(out, " · [View in Forest]({})", project_url(origin, project))?;
@@ -302,8 +332,12 @@ fn debug(
     route: Option<&RouteComparison<'_>>,
     rollout: &Rollout<'_>,
 ) -> fmt::Result {
-    if let Rollout::Merged { merge_sha, .. } = rollout {
+    if let Rollout::Merged {
+        merge_sha, stages, ..
+    } = rollout
+    {
         writeln!(out, "Merge commit: {}\n", Label(merge_sha.as_str()))?;
+        progress::details(out, stages)?;
     }
     if let Some(route) = route {
         routes::comparison(out, target, route)?;

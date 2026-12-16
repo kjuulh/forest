@@ -28,7 +28,9 @@ use crate::durable_subscription::{DurableSubscription, run_reconnecting};
 use crate::forest_client::{GrpcForestClient, service_request};
 use crate::providers::GitHubApp;
 use crate::providers::github_annotations::GitHubAnnotationError;
-use crate::providers::github_annotations::pr_inputs::hubspot_plan_source::HubspotRevision;
+use crate::providers::github_annotations::pr_inputs::hubspot_plan_source::{
+    HubspotRevision, HubspotSourcePin,
+};
 
 const GITHUB_ACTIONS: NonZeroU64 = NonZeroU64::new(15368).unwrap();
 /// The earlier validation-only check used generation 1 on the same head.
@@ -265,7 +267,11 @@ impl Bot {
     async fn current_target(
         &self,
     ) -> Result<Option<(PrTarget, HubspotRevision)>, GitHubAnnotationError> {
-        let Some(revision) = self.github.current_hubspot_revision().await? else {
+        let Some(revision) = self
+            .github
+            .current_hubspot_revision(&self.scope.repository, self.scope.pull_request.get())
+            .await?
+        else {
             return Ok(None);
         };
         let target = PrTarget::new(
@@ -343,8 +349,8 @@ impl Bot {
             .is_some_and(|at| Instant::now() < at)
         {
             anyhow::ensure!(
-                wake.rerun().is_none(),
-                "defer check rerun until provider budget resets"
+                !wake.must_deliver(),
+                "defer GitHub event until provider budget resets"
             );
             return Ok(());
         }
@@ -377,12 +383,14 @@ impl Bot {
     }
 
     async fn reconcile_once(&self, wake: Wake) -> anyhow::Result<()> {
-        let rerun = wake.rerun();
         // One session-level advisory lock per enrolled PR. No open SQL
         // transaction during GitHub I/O. A cancelled/dropped connection never
         // returns to the pool still holding the lock.
-        let Some(mut writer) = self.db.try_acquire() else {
-            anyhow::ensure!(rerun.is_none(), "defer check rerun until writer available");
+        let mut writer = if wake.must_deliver() {
+            self.db.acquire().await?
+        } else if let Some(writer) = self.db.try_acquire() {
+            writer
+        } else {
             return Ok(());
         };
         writer.close_on_drop();
@@ -398,8 +406,8 @@ impl Bot {
             .fetch_one(&mut *writer)
             .await?;
         anyhow::ensure!(
-            owns || rerun.is_none(),
-            "defer check rerun until lock available"
+            owns || !wake.must_deliver(),
+            "defer GitHub event until lock available"
         );
         if !owns || !self.binding_is_live().await? {
             return Ok(());
@@ -525,7 +533,11 @@ impl Bot {
     ) -> anyhow::Result<bool> {
         let Some(source) = self
             .github
-            .read_current_hubspot_source()
+            .read_hubspot_plan_source(HubspotSourcePin {
+                target,
+                base: revision.base(),
+                candidate: revision.candidate(),
+            })
             .await
             .map_err(|error| anyhow::anyhow!("read HubSpot PR source: {error}"))?
         else {
@@ -540,7 +552,7 @@ impl Bot {
         }
         let base = source.base().as_str().to_string();
         let candidate = source.candidate().as_str().to_string();
-        let title = source
+        let title = revision
             .title()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("PR #{}", target.number()));
@@ -777,6 +789,12 @@ enum Wake {
 }
 
 impl Wake {
+    // A concurrent sweep can still be writing the previous phase. Do not
+    // advance the durable cursor past the only wake for the final result.
+    fn must_deliver(self) -> bool {
+        matches!(self, Self::Release | Self::Rerun(_))
+    }
+
     fn rerun(self) -> Option<NonZeroU64> {
         match self {
             Self::Rerun(id) => Some(id),

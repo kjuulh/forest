@@ -35,6 +35,8 @@ fn projection<'a>(target: &'a PrTarget, merged: Option<MergeState>) -> RenderedA
             plans: &preview,
         },
         Some(state) => Rollout::Merged {
+            plans: &[],
+            preview: Some(preview[0]),
             merge_sha: CommitSha::parse(&"b".repeat(40)).unwrap(),
             state,
             stages: &stages,

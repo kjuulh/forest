@@ -125,7 +125,15 @@ fn ambiguous_retry_repairs_only_the_original_completed_projection() {
     let i = intent("APPROVED", "SUCCEEDED");
     let mut later = intent("APPROVED", "FAILED");
     later.release_intent_id = "other".into();
-    let sealed = render_merge(&target, &origin, "org", merge, attempt(&a, &i).as_ref()).unwrap();
+    let sealed = render_merge(
+        &target,
+        &origin,
+        "org",
+        merge,
+        attempt(&a, &i).as_ref(),
+        None,
+    )
+    .unwrap();
     let repair = |summary| {
         sealed_view(
             &target,
@@ -135,6 +143,7 @@ fn ambiguous_retry_repairs_only_the_original_completed_projection() {
             std::slice::from_ref(&a),
             &[later.clone(), i.clone()],
             summary,
+            None,
         )
         .unwrap()
     };
@@ -232,7 +241,34 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
     .unwrap();
     let merge = CommitSha::parse(&"b".repeat(40)).unwrap();
     let origin = ForestOrigin::new("https://forest.example").unwrap();
-    let a = artifact();
+    let mut a = artifact();
+    let mut preview = artifact();
+    preview.slug = "speculative".into();
+    for (annotation, state, action, name) in [
+        (&mut a, "release:plan-step", "update", "actual"),
+        (&mut preview, "ready", "delete", "proposed"),
+    ] {
+        let json = serde_json::json!({"format_version":"1.2","configuration":{},"planned_values":{},
+            "resource_changes":[{"address":format!("example.{name}"),"type":"example","name":name,"change":{"actions":[action]}}]});
+        let summary =
+            forest_plan_summary::summarize_plan(&json, &[1; 32], &Default::default()).unwrap();
+        let symbol = if action == "update" { "~" } else { "-" };
+        let text = format!(
+            "OpenTofu will perform the following actions:\n\n  # example.{name} will change\n  {symbol} resource \"example\" \"{name}\" {{\n      {symbol} label = \"before\" -> \"after\"\n    }}\n\nPlan: 1 action.\n"
+        );
+        let diff = PreviewDiff::from_masked_plan(&text, &json, |_| {});
+        annotation.metadata = HashMap::from([
+            (PLAN_STATE_KEY.into(), state.into()),
+            (
+                PLAN_SUMMARY_KEY.into(),
+                serde_json::to_string(&summary).unwrap(),
+            ),
+            (PLAN_DIFF_KEY.into(), serde_json::to_string(&diff).unwrap()),
+        ]);
+    }
+    let waiting = render_merge(&target, &origin, "org", merge, None, Some(&preview)).unwrap();
+    assert!(waiting.comment_body().contains("Last PR preview"));
+    assert!(waiting.comment_body().contains("proposed"));
     for (approval, deploy, title, outcome) in [
         (
             "AWAITING_APPROVAL",
@@ -253,7 +289,15 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
         ),
     ] {
         let release = release_status(&a, &[intent(approval, deploy)]).unwrap();
-        let view = render_merge(&target, &origin, "org", merge, Some(&release)).unwrap();
+        let view = render_merge(
+            &target,
+            &origin,
+            "org",
+            merge,
+            Some(&release),
+            Some(&preview),
+        )
+        .unwrap();
         assert_eq!(view.check_state(), outcome);
         assert_eq!(view.check_title(), title);
         assert_eq!(
@@ -263,12 +307,38 @@ fn same_head_check_and_comment_follow_authoritative_release_only() {
             )
         );
         assert!(view.comment_body().starts_with(&target.comment_marker()));
+        let sealed = render_merge(&target, &origin, "org", merge, Some(&release), None).unwrap();
+        assert_eq!(view.check_summary(), sealed.check_summary());
+        assert!(!sealed.comment_body().contains("proposed"));
+        let (_, old) = view.comment_body().split_once("Last PR preview").unwrap();
+        assert!(old.contains("**1 destroy**") && old.contains("\"proposed\""));
         for output in [view.comment_body(), view.check_summary()] {
             assert!(output.contains("https://forest.example/orgs/org/projects/infrastructure-hubspot/releases/real-release"));
             assert!(output.contains(merge.as_str()) && output.contains(target.head_sha()));
             assert!(output.contains("exact-intent") && !output.contains("private diagnostic"));
+            let current = output
+                .split("<details>\n<summary>Last PR preview")
+                .next()
+                .unwrap()
+                .split("<details>\n<summary>Debug")
+                .next()
+                .unwrap();
+            assert!(current.contains("1 change") && current.contains("\"actual\""));
+            assert!(current.contains("\"before\" -&gt; \"after\""));
+            assert!(!current.contains("proposed") && !current.contains("exact-intent"));
+            assert_eq!(current.matches("](https://").count(), 1);
+            for noise in ["none listed", "Pending.", "## Result"] {
+                assert!(!output.contains(noise));
+            }
         }
     }
+    a.metadata
+        .insert(PLAN_STATE_KEY.into(), "release:other-step".into());
+    let other = release_status(&a, &[intent("APPROVED", "SUCCEEDED")]).unwrap();
+    let view = render_merge(&target, &origin, "org", merge, Some(&other), Some(&preview)).unwrap();
+    assert!(view.check_summary().contains("Plan unavailable"));
+    assert!(!view.check_summary().contains("\"actual\""));
+    assert!(view.comment_body().contains("\"proposed\""));
     let mut stale = intent("AWAITING_APPROVAL", "PENDING");
     stale.stages[0].error_message = Some("stale: private".into());
     assert_eq!(

@@ -14,17 +14,19 @@ const ACTION_GROUPS: [(PlanAction, &str, &str); 5] = [
     (PlanAction::Update, "Update", "! UPDATE"),
 ];
 
-pub(super) fn previews<'a>(
+pub(super) fn render<'a>(
     out: &mut Markdown,
     origin: &ForestOrigin,
     plans: &'a [PreviewPlan<'a>],
+    link_rows: bool,
 ) -> Result<(), &'a PreviewPlan<'a>> {
     // Even when the summary overflows, destructive changes come first.
     for destructive in [true, false] {
         for plan in plans {
             let destroys = matches!(plan.plan, PlanView::Ready(s) if s.counts().destroyed > 0);
             if destroys == destructive {
-                out.block(|out| row(out, origin, plan)).map_err(|_| plan)?;
+                out.block(|out| row(out, origin, plan, link_rows))
+                    .map_err(|_| plan)?;
             }
         }
     }
@@ -46,7 +48,29 @@ pub(super) fn run<'a>(origin: &'a ForestOrigin, plan: &PreviewPlan<'a>) -> Link<
     }
 }
 
-fn row(out: &mut Markdown, origin: &ForestOrigin, plan: &PreviewPlan<'_>) -> fmt::Result {
+pub(super) fn previous(
+    out: &mut Markdown,
+    origin: &ForestOrigin,
+    plan: &PreviewPlan<'_>,
+) -> fmt::Result {
+    out.write_str("\n<details>\n<summary>Last PR preview · not for approval</summary>\n\n")?;
+    row(out, origin, plan, true)?;
+    if let (PlanView::Ready(_), Some(diff)) = (plan.plan, plan.diff)
+        && !diff.text().is_empty()
+    {
+        out.write_str("\n")?;
+        excerpt(out, origin, plan, diff)
+    } else {
+        out.write_str("\n</details>\n")
+    }
+}
+
+fn row(
+    out: &mut Markdown,
+    origin: &ForestOrigin,
+    plan: &PreviewPlan<'_>,
+    link: bool,
+) -> fmt::Result {
     write!(out, "- {} · ", plan.scope.destination)?;
     status(out, plan.plan)?;
     if let PlanView::Ready(summary) = plan.plan {
@@ -63,7 +87,10 @@ fn row(out: &mut Markdown, origin: &ForestOrigin, plan: &PreviewPlan<'_>) -> fmt
             None => {}
         }
     }
-    writeln!(out, " · [View in Forest]({})", run(origin, plan))
+    if link {
+        write!(out, " · [View in Forest]({})", run(origin, plan))?;
+    }
+    writeln!(out)
 }
 
 pub(super) fn facts(out: &mut Markdown, plan: PlanView<'_>) -> fmt::Result {
@@ -111,6 +138,15 @@ fn display(
         "\n<details>\n<summary>OpenTofu plan · {}</summary>\n",
         plan.scope.destination
     )?;
+    excerpt(out, origin, plan, diff)
+}
+
+fn excerpt(
+    out: &mut Markdown,
+    origin: &ForestOrigin,
+    plan: &PreviewPlan<'_>,
+    diff: &forest_plan_summary::preview::PreviewDiff,
+) -> fmt::Result {
     out.write_str("<pre><code>")?;
     let notice = format!(
         "\nTruncated — [full plan in Forest]({}#logs)\n",
@@ -180,7 +216,12 @@ pub(super) fn details(out: &mut Markdown, rollout: &Rollout<'_>) -> fmt::Result 
                 }
             }
         }
-        Rollout::Merged { stages, .. } => {
+        Rollout::Merged { stages, plans, .. } => {
+            for plan in *plans {
+                if let PlanView::Ready(summary) = plan.plan {
+                    budget.plan(out, plan.scope, None, summary)?;
+                }
+            }
             for stage in *stages {
                 if let StageActivity::Plan(PlanView::Ready(summary)) = stage.activity {
                     budget.plan(out, stage.scope, Some(stage.stage), summary)?;

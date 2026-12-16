@@ -1,66 +1,69 @@
 use std::fmt::{self, Write};
 
 use super::super::*;
-use super::{Markdown, labels, plans, release_url, scope};
+use super::{Markdown, labels, plans, project_url, release_url, scope};
 
-pub(super) fn merged(
+pub(super) fn link(
     out: &mut Markdown,
     origin: &ForestOrigin,
+    project: ProjectRef<'_>,
     stages: &[StageProgress<'_>],
 ) -> fmt::Result {
-    out.write_str("\n\n")?;
+    for stage in stages {
+        if let Some(Approval {
+            state: ApprovalState::Waiting { review_stage },
+            ..
+        }) = stage.approval
+        {
+            let anchor = crate::integrations::slack_release::anchor_id(review_stage.0);
+            return writeln!(
+                out,
+                " · [Review in Forest]({}#plan-{anchor})\n",
+                release_url(origin, stage)
+            );
+        }
+    }
+    let url = stages.first().map_or_else(
+        || project_url(origin, project),
+        |stage| release_url(origin, stage),
+    );
+    writeln!(out, " · [View in Forest]({url})\n")
+}
+
+pub(super) fn details(out: &mut Markdown, stages: &[StageProgress<'_>]) -> fmt::Result {
     for stage in stages {
         out.block(|out| {
-            stage_identity(out, origin, stage)?;
+            scope(out, stage.scope)?;
+            writeln!(
+                out,
+                "  - Release: {} · Intent: {} · Stage: {}",
+                Label(stage.release.0),
+                stage.intent,
+                Label(stage.stage.0)
+            )?;
             if let Some(approval) = stage.approval {
-                approval_facts(out, origin, stage, approval)?;
+                approval_facts(out, approval)?;
             }
-            activity_facts(out, stage.activity)
+            activity_facts(out, stage.activity)?;
+            stage_result(out, stage)
         })?;
-    }
-    out.write_str("\n## Result\n")?;
-    for stage in stages {
-        stage_result(out, origin, stage)?;
     }
     Ok(())
 }
 
-fn stage_identity(
-    out: &mut Markdown,
-    origin: &ForestOrigin,
-    stage: &StageProgress<'_>,
-) -> fmt::Result {
-    scope(out, stage.scope)?;
-    writeln!(
-        out,
-        "  - Release: {} · Intent: {} · Stage: {} · [View release in Forest]({})",
-        Label(stage.release.0),
-        stage.intent,
-        Label(stage.stage.0),
-        release_url(origin, stage)
-    )
-}
-
-fn approval_facts(
-    out: &mut Markdown,
-    origin: &ForestOrigin,
-    stage: &StageProgress<'_>,
-    approval: Approval<'_>,
-) -> fmt::Result {
-    out.write_str("  - Eligible: ")?;
-    labels(out, approval.eligible)?;
-    out.write_str(" · Notified: ")?;
-    labels(out, approval.notified)?;
-    writeln!(out)?;
-    match approval.state {
-        ApprovalState::Waiting { review_stage } => {
-            let anchor = crate::integrations::slack_release::anchor_id(review_stage.0);
-            writeln!(
-                out,
-                "  - Waiting for approval · [Review in Forest]({}#plan-{anchor})",
-                release_url(origin, stage)
-            )
+fn approval_facts(out: &mut Markdown, approval: Approval<'_>) -> fmt::Result {
+    for (name, people) in [
+        ("Eligible", approval.eligible),
+        ("Notified", approval.notified),
+    ] {
+        if !people.is_empty() {
+            write!(out, "  - {name}: ")?;
+            labels(out, people)?;
+            writeln!(out)?;
         }
+    }
+    match approval.state {
+        ApprovalState::Waiting { .. } => Ok(()),
         ApprovalState::Approved { actor } => writeln!(out, "  - Approved by {actor}"),
         ApprovalState::Rejected { actor } => writeln!(out, "  - Rejected by {actor}"),
     }
@@ -68,7 +71,7 @@ fn approval_facts(
 
 fn activity_facts(out: &mut Markdown, activity: StageActivity<'_>) -> fmt::Result {
     match activity {
-        StageActivity::Pending => out.write_str("  - Pending.\n"),
+        StageActivity::Pending => Ok(()),
         StageActivity::Approved => out.write_str("  - Plan approved.\n"),
         StageActivity::Rejected => out.write_str("  - Plan rejected.\n"),
         StageActivity::Superseded => out.write_str("  - Superseded.\n"),
@@ -107,26 +110,14 @@ fn apply_facts(
     }
 }
 
-fn stage_result(
-    out: &mut Markdown,
-    origin: &ForestOrigin,
-    stage: &StageProgress<'_>,
-) -> fmt::Result {
+fn stage_result(out: &mut Markdown, stage: &StageProgress<'_>) -> fmt::Result {
     match stage.activity {
-        StageActivity::Deployed => out.block(|out| {
-            stage_identity(out, origin, stage)?;
-            out.write_str("  - Deployment complete.\n")
-        }),
-        StageActivity::Applied { state, .. } => {
-            out.block(|out| stage_identity(out, origin, stage))?;
-            applied_state(out, state)
-        }
+        StageActivity::Applied { state, .. } => applied_state(out, state),
         StageActivity::Failed {
             partial_receipts, ..
         }
         | StageActivity::Interrupted { partial_receipts } => {
             out.block(|out| {
-                stage_identity(out, origin, stage)?;
                 out.write_str(if partial_receipts.is_empty() {
                     "  - State receipt unknown.\n"
                 } else {

@@ -39,24 +39,35 @@ impl Bot {
             head.as_str().into(),
             PREVIEW_GENERATION,
         )?;
-        let annotations = self
+        let org = &self.scope.organisation;
+        // A successful plan step commits after its display. Read the step
+        // first so we cannot seal a terminal check with a pre-plan snapshot.
+        let intents = self
             .forest
-            .project_annotations(&self.scope.organisation, PROJECT)
+            .get_release_intent_states_for_notifications(self.token(), org, PROJECT)
             .await
             .map_err(anyhow::Error::msg)?;
-        // A release wake alone must never enrol a PR or start a preview.
-        if !annotations.iter().any(|a| self.matches_preview(&target, a)) {
+        let annotations = self
+            .forest
+            .project_annotations(org, PROJECT)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        // The API returns newest first. A later pending candidate must
+        // not hide the last completed preview of this exact PR head.
+        let mut enrolled = false;
+        let mut preview = None;
+        for a in &annotations {
+            if self.matches_preview(&target, a) {
+                enrolled = true;
+                if a.metadata.get(PLAN_STATE_KEY).is_some_and(|s| s == "ready") {
+                    preview = Some(a);
+                    break;
+                }
+            }
+        }
+        if !enrolled {
             return Ok(());
         }
-        let org = &self.scope.organisation;
-        let intents = if annotations.iter().any(|a| matches_merge(org, merge, a)) {
-            self.forest
-                .get_release_intent_states_for_notifications(self.token(), org, PROJECT)
-                .await
-                .map_err(anyhow::Error::msg)?
-        } else {
-            Vec::new()
-        };
         let release =
             merge_annotation(org, merge, &annotations).and_then(|a| release_status(a, &intents));
         let rendered = render_merge(
@@ -65,21 +76,25 @@ impl Bot {
             &self.scope.organisation,
             merge,
             release.as_ref(),
+            preview,
         )?;
         let current = || async { Ok(self.merge_revision().await? == Some((head, merge))) };
         let result = self.publish(&target, &rendered, None, current).await;
         // A second attempt can arrive between the check PATCH and a failed
         // comment PATCH. Repair only the typed projection already sealed by
         // the App on this exact head, never select a later attempt by order.
-        if release.is_some()
-            || !result.as_ref().is_err_and(|e| {
-                matches!(
-                    e.downcast_ref::<GitHubAnnotationError>(),
-                    Some(GitHubAnnotationError::CompletedCheck)
-                )
-            })
-        {
+        if !result.as_ref().is_err_and(|e| {
+            matches!(
+                e.downcast_ref::<GitHubAnnotationError>(),
+                Some(GitHubAnnotationError::CompletedCheck)
+            )
+        }) {
             return result;
+        }
+        // An immutable result (including an older renderer's output) is
+        // not retryable. Don't wedge the subscription on its event.
+        if release.is_some() {
+            return Ok(());
         }
         let Some(summary) = self.github.completed_rollout_summary(&target).await? else {
             return result;
@@ -92,6 +107,7 @@ impl Bot {
             &annotations,
             &intents,
             &summary,
+            preview,
         )? {
             self.publish(&target, &view, None, current).await?;
         }
@@ -138,6 +154,7 @@ fn sealed_view<'a>(
     annotations: &[Artifact],
     intents: &[ReleaseIntentState],
     summary: &str,
+    preview: Option<&Artifact>,
 ) -> anyhow::Result<Option<RenderedAnnotation<'a>>> {
     for a in annotations
         .iter()
@@ -150,7 +167,7 @@ fn sealed_view<'a>(
             let Some(release) = attempt(a, intent) else {
                 continue;
             };
-            let view = render_merge(target, origin, org, merge, Some(&release))?;
+            let view = render_merge(target, origin, org, merge, Some(&release), preview)?;
             if view.check_summary() == summary
                 && matches!(
                     view.check_state(),
@@ -166,6 +183,7 @@ fn sealed_view<'a>(
 
 struct Release<'a> {
     slug: &'a str,
+    plan: Option<&'a Artifact>,
     intent: String,
     state: MergeState,
     approved: bool,
@@ -213,6 +231,13 @@ fn attempt<'a>(annotation: &'a Artifact, intent: &ReleaseIntentState) -> Option<
     let state = phase(plan, deploy, deploy_step, approved)?;
     Some(Release {
         slug: &annotation.slug,
+        plan: (plan_step == Some("SUCCEEDED")
+            && annotation
+                .metadata
+                .get(PLAN_STATE_KEY)
+                .and_then(|s| s.strip_prefix("release:"))
+                == plan.release_ids.first().map(String::as_str))
+        .then_some(annotation),
         intent: intent.release_intent_id.clone(),
         state,
         approved,
@@ -297,28 +322,69 @@ fn deployment_phase(plan: &str, deploy: &str, step: Option<&str>) -> Option<Merg
     }
 }
 
+struct Plan {
+    summary: forest_plan_summary::PublicPlanSummary,
+    diff: Option<PreviewDiff>,
+}
+
+impl Plan {
+    fn read(annotation: &Artifact) -> Option<Self> {
+        let metadata = &annotation.metadata;
+        Some(Self {
+            summary: read_opaque_worker_summary(metadata.get(PLAN_SUMMARY_KEY)?.as_bytes()).ok()?,
+            diff: metadata
+                .get(PLAN_DIFF_KEY)
+                .and_then(|value| PreviewDiff::read(value)),
+        })
+    }
+
+    fn view<'a>(&'a self, scope: RenderScope<'a>, release: ForestId<'a>) -> PreviewPlan<'a> {
+        PreviewPlan {
+            scope,
+            release,
+            plan: PlanView::Ready(&self.summary),
+            diff: self.diff.as_ref(),
+        }
+    }
+}
+
 fn render_merge<'a>(
     target: &'a PrTarget,
     origin: &ForestOrigin,
     org: &str,
     merge_sha: CommitSha,
     release: Option<&Release<'_>>,
+    preview: Option<&Artifact>,
 ) -> anyhow::Result<RenderedAnnotation<'a>> {
     let project = ProjectRef {
         organisation: ForestId::new(org)?,
         project: ForestId::new(PROJECT)?,
     };
     let state = release.map_or(MergeState::AwaitingRelease, |r| r.state);
+    let scope = RenderScope {
+        project,
+        environment: Label::new(ENVIRONMENT)?,
+        destination: Label::new(DESTINATION)?,
+        root: Some(Label::new(".")?),
+    };
+    let previous = preview.and_then(|a| Some((Plan::read(a)?, ForestId::new(&a.slug).ok()?)));
+    let saved = release.and_then(|r| r.plan).and_then(Plan::read);
+    let mut plan = None;
     let mut stages = Vec::new();
     if let Some(release) = release {
+        let slug = ForestId::new(release.slug)?;
+        plan = saved.as_ref().map(|p| p.view(scope, slug));
+        if plan.is_none() && state != MergeState::Planning {
+            plan = Some(PreviewPlan {
+                scope,
+                release: slug,
+                plan: PlanView::Unavailable,
+                diff: None,
+            });
+        }
         let mut stage = StageProgress {
-            scope: RenderScope {
-                project,
-                environment: Label::new(ENVIRONMENT)?,
-                destination: Label::new(DESTINATION)?,
-                root: Some(Label::new(".")?),
-            },
-            release: ForestId::new(release.slug)?,
+            scope,
+            release: slug,
             intent: Label::new(&release.intent)?,
             stage: ForestId::new(PLAN_STAGE)?,
             approval: None,
@@ -367,6 +433,8 @@ fn render_merge<'a>(
                 merge_sha,
                 state,
                 stages: &stages,
+                plans: plan.as_slice(),
+                preview: previous.as_ref().map(|(p, slug)| p.view(scope, *slug)),
             },
         },
     )?)

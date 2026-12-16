@@ -19,7 +19,6 @@ pub struct HubspotSourcePin<'a> {
 pub struct HubspotPlanSource {
     pin: Selection,
     files: BTreeMap<&'static str, String>,
-    title: Option<String>,
 }
 
 /// Current open PR identity without downloading any source blobs.
@@ -67,10 +66,6 @@ impl HubspotPlanSource {
         &self.pin.target_branch
     }
 
-    pub fn title(&self) -> Option<&str> {
-        self.title.as_deref()
-    }
-
     pub fn into_files(self) -> BTreeMap<&'static str, String> {
         self.files
     }
@@ -104,7 +99,6 @@ impl GitHubApp {
         Ok(Some(HubspotPlanSource {
             pin: current,
             files,
-            title: None,
         }))
     }
 
@@ -147,29 +141,33 @@ impl GitHubApp {
         repository: &RepositoryTarget,
         number: u64,
     ) -> Result<Option<(CommitSha, CommitSha)>, GitHubAnnotationError> {
-        if number != PR || *repository != hubspot_repository()? {
+        if *repository != hubspot_repository()? {
             return Ok(None);
         }
         let session = self
             .repository_session(repository, Permission::PullRequestsRead)
             .await?;
-        let pr: PullRequest = session.get_pr_object(&format!("pulls/{PR}")).await?;
-        merged_revision(&pr)
+        let pr: PullRequest = session.get_pr_object(&format!("pulls/{number}")).await?;
+        merged_revision(&pr, number)
     }
 
     /// Read the current open PR's base, head and test-merge candidate without
     /// downloading any candidate blobs.
-    pub async fn current_hubspot_revision(
+    pub(crate) async fn current_hubspot_revision(
         &self,
+        repository: &RepositoryTarget,
+        number: u64,
     ) -> Result<Option<HubspotRevision>, GitHubAnnotationError> {
-        let repository = hubspot_repository()?;
+        if *repository != hubspot_repository()? {
+            return Ok(None);
+        }
         let pr_session = self
-            .repository_session(&repository, Permission::PullRequestsRead)
+            .repository_session(repository, Permission::PullRequestsRead)
             .await?;
-        let first: PullRequest = pr_session.get_pr_object(&format!("pulls/{PR}")).await?;
+        let first: PullRequest = pr_session.get_pr_object(&format!("pulls/{number}")).await?;
         let title = first.title.clone();
         let head = parse_sha(&first.head.sha)?;
-        let target = PrTarget::new(repository, PR, head.as_str().to_string(), 1)
+        let target = PrTarget::new(repository.clone(), number, head.as_str().to_string(), 1)
             .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
         let current = match first.select(&target)? {
             Ok(selection) => selection,
@@ -180,46 +178,14 @@ impl GitHubApp {
             title,
         }))
     }
-
-    /// Read the current open PR's exact test-merge candidate and seven-file
-    /// root for the ordinary PR preview annotation. A signed webhook is only
-    /// a wake-up; the head, base and candidate come from this GitHub read.
-    pub async fn read_current_hubspot_source(
-        &self,
-    ) -> Result<Option<HubspotPlanSource>, GitHubAnnotationError> {
-        let repository = hubspot_repository()?;
-        let pr_session = self
-            .repository_session(&repository, Permission::PullRequestsRead)
-            .await?;
-        let path = format!("pulls/{PR}");
-        let first: PullRequest = pr_session.get_pr_object(&path).await?;
-        let title = first.title.clone();
-        let head = parse_sha(&first.head.sha)?;
-        let target = PrTarget::new(repository, PR, head.as_str().to_string(), 1)
-            .map_err(|_| GitHubAnnotationError::InvalidResponse)?;
-        let current = match first.select(&target)? {
-            Ok(selection) => selection,
-            Err(_) => return Ok(None),
-        };
-        let Some(files) = self
-            .read_hubspot_root(&target, &current, &pr_session)
-            .await?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(HubspotPlanSource {
-            pin: current,
-            files,
-            title,
-        }))
-    }
 }
 
 // GitHub also supplies merge_commit_sha for open and closed-unmerged PRs.
 fn merged_revision(
     pr: &PullRequest,
+    number: u64,
 ) -> Result<Option<(CommitSha, CommitSha)>, GitHubAnnotationError> {
-    if pr.number != PR
+    if pr.number != number
         || pr.state != "closed"
         || pr.merged != Some(true)
         || pr.base.git_ref != "main"
@@ -245,17 +211,19 @@ fn only_a_confirmed_same_repository_main_merge_replaces_the_preview() {
         "base": {"sha": "c".repeat(40), "ref": "main", "repo": {"id": REPOSITORY}}
     }))
     .unwrap();
-    let (observed_head, observed_merge) = merged_revision(&pr).unwrap().unwrap();
+    assert!(merged_revision(&pr, PR + 1).unwrap().is_none());
+    pr.number = PR + 1;
+    let (observed_head, observed_merge) = merged_revision(&pr, PR + 1).unwrap().unwrap();
     assert_eq!(observed_head.as_str(), head);
     assert_eq!(observed_merge.as_str(), merge);
     pr.merged = Some(false);
-    assert!(merged_revision(&pr).unwrap().is_none());
+    assert!(merged_revision(&pr, PR + 1).unwrap().is_none());
     pr.merged = Some(true);
     pr.base.git_ref = "other".into();
-    assert!(merged_revision(&pr).unwrap().is_none());
+    assert!(merged_revision(&pr, PR + 1).unwrap().is_none());
     pr.base.git_ref = "main".into();
     pr.head.repo = None;
-    assert!(merged_revision(&pr).unwrap().is_none());
+    assert!(merged_revision(&pr, PR + 1).unwrap().is_none());
 }
 
 fn hubspot_repository() -> Result<RepositoryTarget, GitHubAnnotationError> {

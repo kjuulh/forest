@@ -10,6 +10,8 @@ The App matches the GitHub merge commit to the recorded `main` commit in the enr
 
 After v0.3.24, new single-root HubSpot releases retain a separate, redacted plan summary and resource excerpt on the release annotation. It describes the saved plan for that plan step, not the PR preview or the result of applying it. Older releases do not have this excerpt.
 
+**Release plan** shows the planned counts through approval and deployment. Expand **OpenTofu plan** for changed attributes. With no resource changes there is no diff to expand. **Review in Forest** opens the approval stage. **Last PR preview** keeps the last successful preview of this head separate, including while the release is still being planned. A missing release plan is never filled from the preview. Commit and intent IDs are in **Debug**.
+
 ## GitHub PR previews
 
 In the private HubSpot pilot after v0.3.24, **Logs** on the preview run shows the changed resources as OpenTofu rendered them, without the output section or provider diagnostics. OpenTofu hides attributes marked sensitive. Avoid putting secrets in unmarked fields. The preview cannot be applied and does not produce a deployment event.

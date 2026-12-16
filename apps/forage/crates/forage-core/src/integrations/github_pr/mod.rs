@@ -472,6 +472,9 @@ pub enum Rollout<'a> {
         merge_sha: CommitSha,
         state: MergeState,
         stages: &'a [StageProgress<'a>],
+        /// Saved release plans are independent of the current stage activity.
+        plans: &'a [PreviewPlan<'a>],
+        preview: Option<PreviewPlan<'a>>,
     },
     ClosedUnmerged,
 }
