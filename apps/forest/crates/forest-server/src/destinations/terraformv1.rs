@@ -2408,27 +2408,22 @@ impl TerraformV1Destination {
         let excerpt = publishes_plan_excerpt(destination);
         let counted = github || excerpt;
         let dir = &staged.dirs[0];
-        let started = Instant::now();
         let shown = if crate::secret_refs::private_inputs_active() {
             // The public count, GitHub summary and approval policy use the
             // same private JSON document. Never render it again for the count.
-            let plan = show_plan(destination, dir, &env).await?;
+            let plan = timed_show_plan(logger, destination, dir, &env, None).await?;
             let count = pending_changes(&plan);
             outputs[0].1 = format!(
                 "Terraform planned {count} changes. Raw output is withheld for private inputs."
             );
             Some(plan)
         } else if counted {
-            tokio::time::timeout(POLICY_SHOW_TIMEOUT, show_plan(destination, dir, &env))
+            timed_show_plan(logger, destination, dir, &env, Some(POLICY_SHOW_TIMEOUT))
                 .await
                 .ok()
-                .and_then(Result::ok)
         } else {
             None
         };
-        if shown.is_some() {
-            log_plan_timing(logger, "show JSON", started);
-        }
         let display = counted.then(
             || forest_persistence::repositories::pr_preview::ReleasePlan {
                 step: release.id,
@@ -2520,21 +2515,18 @@ impl TerraformV1Destination {
         let reduced = if destroy {
             Err("destroy plan")
         } else {
-            match tokio::time::timeout(
-                POLICY_SHOW_TIMEOUT,
-                reduce_saved_roots(destination, env, dirs, saved, shown),
-            )
-            .await
-            {
-                Ok(Ok(plan)) => Ok(plan),
-                Ok(Err(_))
+            match reduce_saved_roots(logger, destination, env, dirs, saved, shown).await {
+                Ok(plan) => Ok(plan),
+                Err(error) if error.is::<tokio::time::error::Elapsed>() => {
+                    Err("reading the plan timed out")
+                }
+                Err(_)
                     if crate::release_drain::interrupt_signal()
                         .is_some_and(|interrupt| interrupt.is_cancelled()) =>
                 {
                     Err("the server is draining")
                 }
-                Ok(Err(_)) => Err("the plan could not be read as JSON"),
-                Err(_) => Err("reading the plan timed out"),
+                Err(_) => Err("the plan could not be read as JSON"),
             }
         };
         let recorded = match reduced {
@@ -3045,6 +3037,7 @@ pub fn saved_plans_digest(saved: &[SavedPlan]) -> String {
 }
 
 async fn reduce_saved_roots(
+    logger: &DestinationLogger,
     destination: &Destination,
     env: &RunEnv,
     dirs: &[std::path::PathBuf],
@@ -3060,12 +3053,33 @@ async fn reduce_saved_roots(
         let plan = if let Some(plan) = shown {
             plan
         } else {
-            raw = show_plan(destination, dir, env).await?;
+            raw = timed_show_plan(logger, destination, dir, env, Some(POLICY_SHOW_TIMEOUT)).await?;
             &raw
         };
         plans.push(forest_policy::reduce(plan)?);
     }
     Ok(forest_policy::Plan::merge(plans))
+}
+
+async fn timed_show_plan(
+    logger: &DestinationLogger,
+    destination: &Destination,
+    dir: &std::path::Path,
+    env: &RunEnv,
+    timeout: Option<std::time::Duration>,
+) -> anyhow::Result<serde_json::Value> {
+    let started = Instant::now();
+    let show = show_plan(destination, dir, env);
+    let result = if let Some(timeout) = timeout {
+        tokio::time::timeout(timeout, show)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+    } else {
+        show.await
+    };
+    log_plan_timing(logger, "show JSON", started);
+    result
 }
 
 /// The saved plan in `dir` as JSON. Read without logging: plans carry secrets.
@@ -5855,7 +5869,7 @@ resource "terraform_data" "x" {{
         .await
         .expect("plan");
 
-        let plan = reduce_saved_roots(&dest, &RunEnv::default(), &dirs, &saved, None)
+        let plan = reduce_saved_roots(&logger, &dest, &RunEnv::default(), &dirs, &saved, None)
             .await
             .expect("reduce");
 
