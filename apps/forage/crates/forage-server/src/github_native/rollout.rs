@@ -700,8 +700,6 @@ impl Publisher {
         let open = || async { Ok(live_head().await? == Some(current_head)) };
         let rendered = render_proposal(&self.origin, route, &target, proposed.annotation)?;
         let _writer = self.lock_pull(&target).await?;
-        self.publish(route.organisation, &target, &rendered, open)
-            .await?;
         if !open().await?
             || !self
                 .binding_is_live(route.organisation, &route.repository)
@@ -715,16 +713,13 @@ impl Publisher {
         let (status, conclusion) = preview_gate_status(rendered.check_state());
         // The merge candidate covers both parents. A successful preview of an
         // older base on the same PR head must not satisfy branch protection.
-        self.github
+        let gate = self
+            .github
             .upsert_commit_check(
                 &route.repository,
                 candidate,
                 &CommitCheck {
-                    name: &format!(
-                        "Forest preview / {} ({})",
-                        route.destination,
-                        route.branch()
-                    ),
+                    name: &format!("Forest preview / {} ({})", route.destination, route.branch()),
                     external_id: &format!(
                         "forest/preview/{}/{}/{}/{}",
                         route.organisation,
@@ -739,8 +734,12 @@ impl Publisher {
                     details_url,
                 },
             )
-            .await?;
-        Ok(())
+            .await;
+        // These use different GitHub permissions. A failed comment must not
+        // suppress the required check, and a failed check must not hide the plan.
+        let rollout = self.publish(route.organisation, &target, &rendered, open).await;
+        gate?;
+        rollout
     }
 
     async fn merged_pull(
