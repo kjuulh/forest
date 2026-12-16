@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use forest_lifecycle::{Admission, Lifecycle};
 use notmad::{Component, ComponentInfo, MadError};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Deployment, EcsTask, FARGATE_STOP_BUDGET, PROTECTION};
@@ -14,6 +14,7 @@ const STOPPING: &str = "ECS is stopping this task";
 pub struct Timing {
     pub stopping_poll: Duration,
     pub deployment_poll: Duration,
+    pub protection_renewal: Duration,
     pub stop_budget: Duration,
 }
 
@@ -22,6 +23,7 @@ impl Default for Timing {
         Self {
             stopping_poll: Duration::from_secs(5),
             deployment_poll: Duration::from_secs(15),
+            protection_renewal: Duration::from_secs(5 * 60),
             stop_budget: FARGATE_STOP_BUDGET,
         }
     }
@@ -35,6 +37,8 @@ pub struct EcsLifecycle {
     task: Arc<dyn EcsTask>,
     timing: Timing,
     admission: Arc<watch::Sender<Admission>>,
+    /// Held across each protection request, so a renewal never lands after an idle signal.
+    busy: Arc<Mutex<bool>>,
 }
 
 impl EcsLifecycle {
@@ -43,6 +47,17 @@ impl EcsLifecycle {
             task,
             timing,
             admission: Arc::new(watch::Sender::new(Admission::Accepting)),
+            busy: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    async fn renew_protection(&self) {
+        let busy = self.busy.lock().await;
+        if !*busy {
+            return;
+        }
+        if let Err(e) = self.task.set_protection(true, PROTECTION).await {
+            tracing::warn!("renewing ECS task protection failed: {e:#}");
         }
     }
 
@@ -91,6 +106,8 @@ impl EcsLifecycle {
 #[async_trait]
 impl Lifecycle for EcsLifecycle {
     async fn on_busy(&self, busy: bool) -> anyhow::Result<()> {
+        let mut signalled = self.busy.lock().await;
+        *signalled = busy;
         self.task.set_protection(busy, PROTECTION).await
     }
 
@@ -115,13 +132,19 @@ impl Component for EcsLifecycle {
     async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
         let mut stopping = tokio::time::interval(self.timing.stopping_poll);
         let mut deployment = tokio::time::interval(self.timing.deployment_poll);
+        let mut renewal = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.timing.protection_renewal,
+            self.timing.protection_renewal,
+        );
         stopping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         deployment.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cancellation_token.cancelled() => return Ok(()),
                 _ = stopping.tick() => self.check_stopping().await,
                 _ = deployment.tick() => self.check_deployment().await,
+                _ = renewal.tick() => self.renew_protection().await,
             }
         }
     }
@@ -175,6 +198,25 @@ mod tests {
         lifecycle.on_busy(false).await.unwrap();
         assert!(!task.protected());
         assert_eq!(lifecycle.stop_budget(), Some(Duration::from_secs(120)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn protection_is_renewed_while_busy_and_never_after_idle() {
+        let task = Arc::new(FakeTask::running());
+        let (lifecycle, stop) = started(&task);
+        lifecycle.on_busy(true).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(16 * 60)).await;
+        assert_eq!(task.protection_calls(), vec![true, true, true, true]);
+        assert!(
+            task.protection_expiries().last().unwrap()
+                > &(tokio::time::Instant::now() + Duration::from_secs(10 * 60)),
+            "a step longer than one protection window stays protected"
+        );
+
+        lifecycle.on_busy(false).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(16 * 60)).await;
+        assert!(!task.protected(), "idle is not renewed");
+        stop.cancel();
     }
 
     #[tokio::test]

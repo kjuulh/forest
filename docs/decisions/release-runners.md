@@ -27,7 +27,7 @@ On 3 December 2026 a forest-server prod deploy killed a running canopy-data-ui a
   The default lifecycle does nothing, so SIGTERM alone is enough wherever the platform's grace period exceeds the drain (about 21 minutes with the default).
 - **The deadline is 20 minutes per step.** A deploy waits at most that long for the step a replica holds. After that, killing it is acceptable.
 - **ECS adapter** (crate `forest-ecs-task`, on only with `FOREST_LIFECYCLE=ecs`). It describes how Understory runs forest, not Forest's model.
-  - Busy is ECS task scale-in protection. Every claim sets it with `ExpiresInMinutes=20`, so the 20 minutes count from the newest claim. There is no renewal timer. Protection is dropped when nothing is held. ECS deployments and scale-in skip protected tasks, which is how Fargate gets a 20-minute deadline despite its 120-second `stopTimeout`.
+  - Busy is ECS task scale-in protection. Every claim sets it with `ExpiresInMinutes=20`, and while anything is held it is renewed every 5 minutes, so a step longer than 20 minutes keeps its task until it finishes (the run cap bounds it). Protection is dropped when nothing is held, and a renewal never lands after that. ECS deployments and scale-in skip protected tasks, which is how Fargate gets a 20-minute deadline despite its 120-second `stopTimeout`.
   - Claiming pauses when the task metadata says `DesiredStatus=STOPPED`, and while the task's deployment (`DescribeTasks` `startedBy`) is not the service's PRIMARY deployment and PRIMARY runs at least one task. A failed or rolled-back deployment lifts the pause.
   - On ECS a claim fails closed: if protection or the stop check fails, the release stays queued for another replica.
   - The stop budget is 120 seconds (`FOREST_ECS_STOP_BUDGET_SECS`, kept equal to the task's `stopTimeout`). The drain after SIGTERM is cut to leave 10 seconds of it unused, so it stays about 85 seconds.
@@ -54,7 +54,7 @@ Protection holds off deployments and scale-in only. It does not stop:
 - Fargate task retirement;
 - an out-of-memory kill or a lost host.
 
-Those take the SIGTERM path, and on Fargate that drain is about 85 seconds. A step longer than 20 minutes is also stopped when its protection runs out during a deploy. Until interrupted steps are retryable (step 3 below, on prod), such a step fails the release, and a failed stage cancels the stages after it. **Until then, deploy forest-server to prod only when no long release is running.**
+Those take the SIGTERM path, and on Fargate that drain is about 85 seconds. With `FOREST_RELEASE_JOBS=on` such an interrupted step is requeued with its locks released (step 3a), so prod deploys no longer wait for prod to be idle.
 
 ### Two versions run side by side
 

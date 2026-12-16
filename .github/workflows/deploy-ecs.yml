@@ -170,8 +170,10 @@ jobs:
           echo "arn=$arn" >> "$GITHUB_OUTPUT"
           echo "registered $arn from $base"
 
-      - name: Wait for idle Forest prod before changing service
-        id: forest_idle
+      # No wait for idle: a superseded Forest task stops claiming and finishes
+      # its in-flight Terraform runs under ECS task protection.
+      - name: Record the current Forest prod revision
+        id: forest_current
         if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'prod' && inputs.service == 'forest'
         env:
           IMAGE: ${{ inputs.image }}
@@ -183,7 +185,7 @@ jobs:
           fi
           python3 scripts/forest_prod_deploy.py preflight
 
-      # Idle and rollout can each wait 25 minutes; recovery needs its own
+      # Preflight and rollout can each wait 25 minutes; recovery needs its own
       # headroom before the one-hour AWS session expires.
       - name: Refresh AWS session for Forest prod rollout and rollback
         if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'prod' && inputs.service == 'forest'
@@ -202,9 +204,9 @@ jobs:
         if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'prod' && inputs.service == 'forest'
         env:
           REVISION: ${{ steps.taskdef.outputs.arn }}
-          PREVIOUS: ${{ steps.forest_idle.outputs.previous }}
-          PREVIOUS_ID: ${{ steps.forest_idle.outputs.previous_deployment }}
-          PREVIOUS_DIGEST: ${{ steps.forest_idle.outputs.previous_digest }}
+          PREVIOUS: ${{ steps.forest_current.outputs.previous }}
+          PREVIOUS_ID: ${{ steps.forest_current.outputs.previous_deployment }}
+          PREVIOUS_DIGEST: ${{ steps.forest_current.outputs.previous_digest }}
           IMAGE: ${{ inputs.image }}
           RUNTIME: ${{ inputs.runtime }}
         run: python3 scripts/forest_prod_deploy.py promote "$REVISION" "$IMAGE" "$RUNTIME" "$PREVIOUS" "$PREVIOUS_ID" "$PREVIOUS_DIGEST"

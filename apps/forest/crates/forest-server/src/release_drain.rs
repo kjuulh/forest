@@ -293,6 +293,7 @@ impl ReleaseDrain {
         };
         {
             let mut busy = self.inner.busy.lock().await;
+            *busy = Signalled::Unknown;
             if let Err(e) = self.inner.lifecycle.on_busy(true).await {
                 *busy = Signalled::Unknown;
                 return Err(Refusal::Lifecycle(e));

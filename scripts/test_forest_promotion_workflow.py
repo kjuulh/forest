@@ -297,7 +297,7 @@ esac
 
     def test_missing_strict_forest_proof_does_not_disable_forage_prod(self):
         verify = step(self.deploy, "Verify exact Forest dev digest and HTTP readiness")
-        gate = step(self.deploy, "Wait for idle Forest prod before changing service")
+        gate = step(self.deploy, "Record the current Forest prod revision")
         self.assertTrue(verify["continue-on-error"])
         state = SimpleNamespace(resolve_images=SimpleNamespace(result="success"),
                                 verify_dev=SimpleNamespace(result="success"))

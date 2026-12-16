@@ -46,17 +46,6 @@ def primary(svc):
     return deployments[0]
 
 
-def converged(svc, deployment):
-    desired = svc["desiredCount"]
-    # ECS can retain an empty DRAINING deployment and report IN_PROGRESS
-    # indefinitely. A retired deployment with any work still prevents success.
-    return (deployment["rolloutState"] in ("COMPLETED", "IN_PROGRESS") and desired > 0
-            and svc["runningCount"] == deployment["runningCount"] == desired
-            and svc["pendingCount"] == deployment["pendingCount"] == 0
-            and all(d["id"] == deployment["id"] or (d["runningCount"] == d["pendingCount"] == 0)
-                    for d in svc["deployments"]))
-
-
 def batches(items, size):
     for i in range(0, len(items), size):
         yield items[i:i + size]
@@ -67,22 +56,24 @@ def running_arns():
                "--desired-status", "RUNNING")["taskArns"]
 
 
-def running_tasks(svc, deployment):
+def primary_tasks(svc, deployment):
+    """Ignores older deployments' tasks, which drain their in-flight runs under protection."""
+    desired = svc["desiredCount"]
+    if not (deployment["rolloutState"] in ("COMPLETED", "IN_PROGRESS") and desired > 0
+            and deployment["runningCount"] == desired and deployment["pendingCount"] == 0):
+        return []
     arns = running_arns()
-    if len(set(arns)) != len(arns) or len(arns) != svc["desiredCount"]:
+    if len(set(arns)) != len(arns):
         return []
     tasks = []
     for batch in batches(arns, 100):
-        response = aws("describe-tasks", "--cluster", os.environ["ECS_CLUSTER"], "--tasks", *batch)
-        reported = response["tasks"]
-        if (response["failures"] or len(reported) != len(batch)
-                or {t["taskArn"] for t in reported} != set(batch)):
-            return []
-        tasks.extend(reported)
-    if not all(t["lastStatus"] == "RUNNING" and t["startedBy"] == deployment["id"]
-               and t["taskDefinitionArn"] == deployment["taskDefinition"] for t in tasks):
+        tasks.extend(aws("describe-tasks", "--cluster", os.environ["ECS_CLUSTER"], "--tasks", *batch)["tasks"])
+    mine = [t for t in tasks if t["startedBy"] == deployment["id"]]
+    if len(mine) != desired or not all(t["lastStatus"] == "RUNNING"
+                                       and t["taskDefinitionArn"] == deployment["taskDefinition"]
+                                       for t in mine):
         return []
-    return tasks
+    return mine
 
 
 def runtime_digest(tasks):
@@ -97,17 +88,6 @@ def runtime_digest(tasks):
         if DIGEST.fullmatch(digest):
             return digest
     return None
-
-
-def unprotected(tasks):
-    for batch in batches([t["taskArn"] for t in tasks], 10):
-        response = aws("get-task-protection", "--cluster", os.environ["ECS_CLUSTER"], "--tasks", *batch)
-        states = response["protectedTasks"]
-        if (response["failures"] or len(states) != len(batch)
-                or {t["taskArn"] for t in states} != set(batch)
-                or any(t["protectionEnabled"] is not False for t in states)):
-            return False
-    return True
 
 
 def until(label, probe, interval=POLL_SECONDS):
@@ -174,7 +154,7 @@ def verify(revision, image_digest, runtime, url, deployment_id=None):
         if streak_id != deployment["id"]:
             streak_id = deployment["id"]
             successes = 0
-        tasks = running_tasks(svc, deployment) if candidate and converged(svc, deployment) else []
+        tasks = primary_tasks(svc, deployment) if candidate else []
         healthy = (bool(tasks) and runtime_digest(tasks) in (image_digest, runtime)
                    and all(t["healthStatus"] == "HEALTHY" for t in tasks))
         successes = successes + 1 if healthy and ready(url) else 0
@@ -183,20 +163,25 @@ def verify(revision, image_digest, runtime, url, deployment_id=None):
     until(f"readiness at {url} on {revision}", probe, interval=5)
 
 
-def idle_snapshot():
+def surge_room(svc):
+    """A rollout needs room for a new task beside every task still draining."""
+    ceiling = svc["desiredCount"] * svc["deploymentConfiguration"]["maximumPercent"] // 100
+    return svc["runningCount"] + svc["pendingCount"] + svc["desiredCount"] <= ceiling
+
+
+def snapshot():
     svc = service()
     deployment = primary(svc)
-    tasks = running_tasks(svc, deployment) if converged(svc, deployment) else []
-    if not tasks or not all(t["healthStatus"] == "HEALTHY" for t in tasks) or not unprotected(tasks):
+    tasks = primary_tasks(svc, deployment)
+    if not tasks or not all(t["healthStatus"] == "HEALTHY" for t in tasks):
         return None
     digest = runtime_digest(tasks)
     latest = service()
-    latest_primary = primary(latest)
-    arns = running_arns()
-    if (digest and latest_primary["id"] == deployment["id"]
-            and latest_primary["taskDefinition"] == deployment["taskDefinition"]
-            and converged(latest, latest_primary) and latest["desiredCount"] == len(tasks) == len(arns)
-            and set(arns) == {t["taskArn"] for t in tasks}):
+    current = primary(latest)
+    if (digest and current["id"] == deployment["id"]
+            and current["taskDefinition"] == deployment["taskDefinition"]
+            and current["runningCount"] == latest["desiredCount"] and current["pendingCount"] == 0
+            and surge_room(latest)):
         return deployment["taskDefinition"], deployment["id"], digest
     return None
 
@@ -242,11 +227,11 @@ def log_summary(lines):
 def preflight():
     start = time.monotonic()
     try:
-        previous, deployment_id, digest = until("idle Forest prod (all running tasks unprotected)", idle_snapshot)
+        previous, deployment_id, digest = until("a healthy Forest prod PRIMARY deployment with room to roll out", snapshot)
         if not pinned_image(forest_container(previous)["image"]):
             raise DeployError("Previous Forest task definition has a mutable image; cannot guarantee rollback")
     finally:
-        log_summary([f"### Forest prod idle wait: {time.monotonic() - start:.0f} seconds"])
+        log_summary([f"### Forest prod preflight wait: {time.monotonic() - start:.0f} seconds"])
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         output.write(f"previous={previous}\nprevious_deployment={deployment_id}\nprevious_digest={digest}\n")
 
@@ -267,8 +252,8 @@ def promote(candidate, image, runtime, previous, previous_id, previous_digest):
         if not fresh() or order(previous_container) >= candidate_order:
             summary.append("- Skipped: a later main change or already promoted run superseded this candidate")
             return
-        if idle_snapshot() != (previous, previous_id, previous_digest):
-            raise DeployError("Forest prod changed or became busy after preflight; no deployment sent")
+        if snapshot() != (previous, previous_id, previous_digest):
+            raise DeployError("Forest prod changed after preflight; no deployment sent")
         print(f"Dev-verified candidate: {image} ({candidate})", flush=True)
         deployment_id = None
         try:

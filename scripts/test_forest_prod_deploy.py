@@ -22,6 +22,7 @@ TASK = "task-1"
 def state(revision, deployment, rollout="COMPLETED"):
     return {
         "taskDefinition": revision, "desiredCount": 1, "runningCount": 1, "pendingCount": 0,
+        "deploymentConfiguration": {"maximumPercent": 200},
         "deployments": [{"id": deployment, "status": "PRIMARY", "rolloutState": rollout,
                          "taskDefinition": revision, "runningCount": 1, "pendingCount": 0}],
     }
@@ -60,11 +61,11 @@ class ForestPromotionTests(unittest.TestCase):
             output = Path(directory) / "output"
             summary = Path(directory) / "summary"
             with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}), \
-                    patch.object(deploy, "idle_snapshot", return_value=(OLD, OLD_ID, PREVIOUS_DIGEST)), \
+                    patch.object(deploy, "snapshot", return_value=(OLD, OLD_ID, PREVIOUS_DIGEST)), \
                     patch.object(deploy, "aws", return_value={"taskDefinition": definition}):
                 deploy.preflight()
             self.assertEqual(output.read_text(), f"previous={OLD}\nprevious_deployment={OLD_ID}\nprevious_digest={PREVIOUS_DIGEST}\n")
-            self.assertIn("Forest prod idle wait", summary.read_text())
+            self.assertIn("Forest prod preflight wait", summary.read_text())
 
     def test_live_native_authority_prevents_rollout(self):
         for reader in [
@@ -78,43 +79,51 @@ class ForestPromotionTests(unittest.TestCase):
                     {"name": "forest", "image": REPO + PREVIOUS_DIGEST},
                     {"name": "forest-native-init", **reader},
                 ]}
-                with patch.object(deploy, "idle_snapshot", return_value=(OLD, OLD_ID, PREVIOUS_DIGEST)), \
+                with patch.object(deploy, "snapshot", return_value=(OLD, OLD_ID, PREVIOUS_DIGEST)), \
                         patch.object(deploy, "aws", return_value={"taskDefinition": definition}):
                     with self.assertRaisesRegex(deploy.DeployError, "Remove native clearances and proposals"):
                         deploy.preflight()
 
-    def test_idle_wait_times_out_when_any_running_task_is_protected(self):
+    def test_a_protected_draining_task_does_not_hold_up_the_rollout(self):
+        svc = state(OLD, OLD_ID, "IN_PROGRESS")
+        svc["runningCount"] = 2
+        svc["deploymentConfiguration"]["maximumPercent"] = 300
+        svc["deployments"].append({"id": "retired", "status": "ACTIVE", "taskDefinition": "older",
+                                   "runningCount": 1, "pendingCount": 0})
+        draining = {"taskArn": "draining", "startedBy": "retired", "lastStatus": "RUNNING",
+                    "taskDefinitionArn": "older"}
+        current = dict(task(PREVIOUS_DIGEST), startedBy=OLD_ID, lastStatus="RUNNING", taskDefinitionArn=OLD)
+
+        def ecs(*args):
+            if args[0] == "list-tasks":
+                return {"taskArns": [TASK, "draining"]}
+            return {"failures": [], "tasks": [current, draining]}
+
+        with patch.object(deploy, "service", return_value=svc), patch.object(deploy, "aws", side_effect=ecs):
+            self.assertEqual(deploy.snapshot(), (OLD, OLD_ID, PREVIOUS_DIGEST))
+            svc["runningCount"] = 3
+            self.assertIsNone(deploy.snapshot(), "two draining revisions leave no room for a third")
+
+    def test_preflight_times_out_without_a_healthy_primary(self):
+        unhealthy = dict(task(PREVIOUS_DIGEST), healthStatus="UNKNOWN")
         with patch.object(deploy, "service", return_value=state(OLD, OLD_ID)), \
-                patch.object(deploy, "running_tasks", return_value=[task(PREVIOUS_DIGEST)]), \
-                patch.object(deploy, "aws", return_value={"failures": [], "protectedTasks": [
-                    {"taskArn": TASK, "protectionEnabled": True},
-                ]}), patch.object(deploy, "WAIT_SECONDS", 0):
-            with self.assertRaisesRegex(deploy.DeployError, "Timed out waiting for idle Forest prod"):
+                patch.object(deploy, "primary_tasks", return_value=[unhealthy]), \
+                patch.object(deploy, "WAIT_SECONDS", 0):
+            with self.assertRaisesRegex(deploy.DeployError, "Timed out waiting for a healthy Forest prod PRIMARY"):
                 deploy.preflight()
 
-    def test_idle_rejects_replaced_tasks_and_duplicate_protection(self):
-        off = {"taskArn": TASK, "protectionEnabled": False}
-        with patch.object(deploy, "service", return_value=state(OLD, OLD_ID)), \
-                patch.object(deploy, "running_tasks", return_value=[task(PREVIOUS_DIGEST)]), \
-                patch.object(deploy, "running_arns", return_value=["replacement-task"]), \
-                patch.object(deploy, "aws", return_value={"failures": [], "protectedTasks": [off]}):
-            self.assertIsNone(deploy.idle_snapshot())
-        with patch.object(deploy, "aws", return_value={"failures": [], "protectedTasks": [off, off]}):
-            self.assertFalse(deploy.unprotected([task()]))
-
-    def test_idle_allows_an_empty_retired_deployment(self):
-        svc = state(OLD, OLD_ID, "IN_PROGRESS")
-        svc["deployments"].append({"id": "retired", "status": "DRAINING", "runningCount": 0, "pendingCount": 0})
-        with patch.object(deploy, "service", return_value=svc), \
-                patch.object(deploy, "running_tasks", return_value=[task(PREVIOUS_DIGEST)]), \
-                patch.object(deploy, "running_arns", return_value=[TASK]), \
-                patch.object(deploy, "unprotected", return_value=True):
-            self.assertEqual(deploy.idle_snapshot(), (OLD, OLD_ID, PREVIOUS_DIGEST))
+    def test_primary_needs_every_desired_task_of_its_own(self):
+        svc = state(OLD, OLD_ID)
+        other = {"taskArn": TASK, "startedBy": "retired", "lastStatus": "RUNNING", "taskDefinitionArn": OLD}
+        with patch.object(deploy, "aws", side_effect=[{"taskArns": [TASK]}, {"failures": [], "tasks": [other]}]):
+            self.assertEqual(deploy.primary_tasks(svc, svc["deployments"][0]), [])
+        svc["deployments"][0]["pendingCount"] = 1
+        self.assertEqual(deploy.primary_tasks(svc, svc["deployments"][0]), [])
 
     def test_wrong_dev_revision_or_runtime_digest_cannot_satisfy_readiness(self):
         for svc, tasks in [(state(OLD, OLD_ID), [task()]), (state(NEW, NEW_ID), [task(PREVIOUS_DIGEST)])]:
             with self.subTest(svc=svc), patch.object(deploy, "service", return_value=svc), \
-                    patch.object(deploy, "running_tasks", return_value=tasks), \
+                    patch.object(deploy, "primary_tasks", return_value=tasks), \
                     patch.object(deploy, "ready") as ready, patch.object(deploy, "WAIT_SECONDS", 0):
                 with self.assertRaisesRegex(deploy.DeployError, "Timed out waiting for readiness"):
                     deploy.verify(NEW, DIGEST, RUNTIME, deploy.DEV_READY)
@@ -122,7 +131,7 @@ class ForestPromotionTests(unittest.TestCase):
 
     def test_healthy_candidate_requires_three_consecutive_readiness_probes(self):
         with patch.object(deploy, "service", return_value=state(NEW, NEW_ID)), \
-                patch.object(deploy, "running_tasks", return_value=[task()]), \
+                patch.object(deploy, "primary_tasks", return_value=[task()]), \
                 patch.object(deploy, "ready", side_effect=[True, False, True, True, True]) as ready:
             deploy.verify(NEW, DIGEST, RUNTIME, deploy.PROD_READY, NEW_ID)
             self.assertEqual(ready.call_count, 5)
@@ -134,14 +143,14 @@ class ForestPromotionTests(unittest.TestCase):
             return {"image": previous_image, "dockerLabels": {deploy.RUN_ORDER: previous_order} if previous_order else {}}
 
         self.enterContext(patch.object(deploy, "forest_container", side_effect=container))
-        self.enterContext(patch.object(deploy, "idle_snapshot", return_value=(OLD, OLD_ID, PREVIOUS_DIGEST)))
+        self.enterContext(patch.object(deploy, "snapshot", return_value=(OLD, OLD_ID, PREVIOUS_DIGEST)))
         self.enterContext(patch.object(deploy, "fresh", return_value=True))
         return self.enterContext(patch.object(deploy, "update", side_effect=[NEW_ID, OLD_ID]))
 
     def test_healthy_candidate_promotes_the_requested_revision(self):
         update = self.promotion()
         with patch.object(deploy, "service", return_value=state(NEW, NEW_ID)), \
-                patch.object(deploy, "running_tasks", return_value=[task()]), \
+                patch.object(deploy, "primary_tasks", return_value=[task()]), \
                 patch.object(deploy, "ready", return_value=True):
             promote()
         update.assert_called_once_with(NEW)
@@ -149,7 +158,7 @@ class ForestPromotionTests(unittest.TestCase):
     def test_http_failure_rolls_back_owned_revision_and_reports_deploy_failed(self):
         update = self.promotion()
         with patch.object(deploy, "service", side_effect=[state(NEW, NEW_ID)] * 2 + [state(OLD, OLD_ID)] * 3), \
-                patch.object(deploy, "running_tasks", side_effect=[[task()]] + [[task(PREVIOUS_DIGEST)]] * 3), \
+                patch.object(deploy, "primary_tasks", side_effect=[[task()]] + [[task(PREVIOUS_DIGEST)]] * 3), \
                 patch.object(deploy, "ready", side_effect=[False, True, True, True]), \
                 patch.object(deploy.time, "monotonic", side_effect=[0, 1501, 1502, 1503, 1504, 1505]):
             with self.assertRaisesRegex(deploy.DeployError, "previous revision verified healthy"):
