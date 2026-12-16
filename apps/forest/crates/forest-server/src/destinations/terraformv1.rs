@@ -203,9 +203,8 @@ mod proposed {
         PreviewPlanFailure::new(code, anyhow::Error::msg(message))
     }
 
-    /// Resolve the same locator as the ordinary backend without claiming shared
-    /// state or creating any binding. Read only the current head of this tenant's
-    /// bound plaintext scope. At publication, request the version only.
+    /// Use the ordinary read-only locator, including state restored before a
+    /// binding exists. A proposed plan never claims or creates a binding.
     async fn snapshot(
         conn: &mut PgConnection,
         release: &ReleaseItem,
@@ -213,12 +212,15 @@ mod proposed {
         content: bool,
     ) -> anyhow::Result<(i64, Option<String>)> {
         let project = release.project_id.to_string();
-        let legacy = TerraformStateStore::legacy_state_id(&destination.environment, &project);
-        let scoped = TerraformStateStore::destination_state_id(
+        let state_id = TerraformStateStore::lookup_state_id_on(
+            conn,
+            &destination.organisation,
             &destination.environment,
             &project,
-            &destination.name,
-        );
+            Some(&destination.name),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         forest_persistence::repositories::pr_preview::state_head(
             conn,
             release.destination_id,
@@ -226,8 +228,8 @@ mod proposed {
             &destination.name,
             &destination.environment,
             &project,
-            &legacy,
-            &scoped,
+            &state_id,
+            &TerraformStateStore::legacy_state_id(&destination.environment, &project),
             content,
         )
         .await
@@ -439,7 +441,7 @@ mod proposed {
         }
 
         #[sqlx::test(migrations = "./migrations")]
-        async fn proposed_snapshot_requires_the_bound_tenant_and_reads_only_the_latest_head(
+        async fn proposed_snapshot_uses_the_ordinary_read_only_state_locator(
             db: PgPool,
         ) -> anyhow::Result<()> {
             let mut destination = destination_with(&[("forest_github_source", "{}")]);
@@ -476,11 +478,23 @@ mod proposed {
                     .await
                     .is_err()
             );
+            sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (10,$1,'{}'), (11,$1,'{\"serial\":11}')")
+                .bind(&locator).execute(&mut *conn).await?;
+            assert_eq!(
+                snapshot(&mut conn, &release, &destination, true).await?,
+                (11, Some("{\"serial\":11}".into()))
+            );
+            assert!(
+                !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM terraform_state_bindings WHERE state_id=$1)"
+                )
+                .bind(&locator)
+                .fetch_one(&mut *conn)
+                .await?
+            );
             sqlx::query("INSERT INTO terraform_state_bindings(state_id,organisation,destination) VALUES($1,'fixture',$2)")
                 .bind(&locator).bind(&destination.name)
                 .execute(&mut *conn).await?;
-            sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (10,$1,'{}'), (11,$1,'{\"serial\":11}')")
-                .bind(&locator).execute(&mut *conn).await?;
             assert_eq!(
                 snapshot(&mut conn, &release, &destination, true).await?,
                 (11, Some("{\"serial\":11}".into()))
@@ -488,6 +502,60 @@ mod proposed {
             assert_eq!(
                 snapshot(&mut conn, &release, &destination, false).await?,
                 (11, None)
+            );
+            sqlx::query(
+                "UPDATE terraform_state_bindings SET destination='legacy-owner' WHERE state_id=$1",
+            )
+            .bind(&locator)
+            .execute(&mut *conn)
+            .await?;
+            assert!(
+                pr_preview::state_head(
+                    &mut conn,
+                    release.destination_id,
+                    &destination.organisation,
+                    &destination.name,
+                    &destination.environment,
+                    &release.project_id.to_string(),
+                    &locator,
+                    &locator,
+                    true,
+                )
+                .await
+                .is_err(),
+                "a legacy locator selected before the claim cannot read the new owner's head"
+            );
+            let scoped = TerraformStateStore::destination_state_id(
+                &destination.environment,
+                &release.project_id.to_string(),
+                &destination.name,
+            );
+            sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (12,$1,'{\"serial\":12}')")
+                .bind(&scoped)
+                .execute(&mut *conn)
+                .await?;
+            assert_eq!(
+                snapshot(&mut conn, &release, &destination, true).await?,
+                (12, Some("{\"serial\":12}".into()))
+            );
+            let mut release = release;
+            let destination_id = release.destination_id;
+            release.destination_id = Uuid::now_v7();
+            assert!(
+                snapshot(&mut conn, &release, &destination, true)
+                    .await
+                    .is_err()
+            );
+            release.destination_id = destination_id;
+            sqlx::query("UPDATE terraform_state_bindings SET organisation='other-tenant', destination=$2 WHERE state_id=$1")
+                .bind(&locator)
+                .bind(&destination.name)
+                .execute(&mut *conn)
+                .await?;
+            assert!(
+                snapshot(&mut conn, &release, &destination, true)
+                    .await
+                    .is_err()
             );
             destination.organisation = "other-tenant".into();
             assert!(
@@ -682,6 +750,28 @@ impl TerraformStateStore {
         project_id: &str,
         destination: Option<&str>,
     ) -> Result<String, StateLookupError> {
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|error| StateLookupError::Internal(error.into()))?;
+        Self::lookup_state_id_on(
+            &mut conn,
+            organisation,
+            environment,
+            project_id,
+            destination,
+        )
+        .await
+    }
+
+    async fn lookup_state_id_on(
+        conn: &mut sqlx::PgConnection,
+        organisation: &str,
+        environment: &str,
+        project_id: &str,
+        destination: Option<&str>,
+    ) -> Result<String, StateLookupError> {
         let legacy = Self::legacy_state_id(environment, project_id);
         let internal = |e: sqlx::Error| StateLookupError::Internal(e.into());
 
@@ -689,7 +779,7 @@ impl TerraformStateStore {
             r#"SELECT destination FROM terraform_state_bindings WHERE state_id = $1"#,
             legacy,
         )
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(internal)?;
 
@@ -703,7 +793,7 @@ impl TerraformStateStore {
             organisation,
             environment,
         )
-        .fetch_all(&self.db)
+        .fetch_all(&mut *conn)
         .await
         .map_err(internal)?;
 
@@ -717,8 +807,7 @@ impl TerraformStateStore {
             }
             None => match candidates.as_slice() {
                 [only] => only.clone(),
-                [] if self
-                    .exists(&legacy)
+                [] if Self::exists(conn, &legacy)
                     .await
                     .map_err(StateLookupError::Internal)? =>
                 {
@@ -730,8 +819,7 @@ impl TerraformStateStore {
                     )));
                 }
                 _ if owner.is_none()
-                    && self
-                        .exists(&legacy)
+                    && Self::exists(conn, &legacy)
                         .await
                         .map_err(StateLookupError::Internal)? =>
                 {
@@ -753,13 +841,13 @@ impl TerraformStateStore {
         })
     }
 
-    async fn exists(&self, state_id: &str) -> anyhow::Result<bool> {
+    async fn exists(conn: &mut sqlx::PgConnection, state_id: &str) -> anyhow::Result<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM terraform_states WHERE state_id = $1)
                  OR EXISTS (SELECT 1 FROM terraform_state_locks WHERE state_id = $1)",
         )
         .bind(state_id)
-        .fetch_one(&self.db)
+        .fetch_one(conn)
         .await
         .context("check for terraform state")
     }

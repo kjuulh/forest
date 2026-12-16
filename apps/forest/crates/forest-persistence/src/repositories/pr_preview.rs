@@ -203,8 +203,8 @@ pub async fn record_preview_failure_if_pending<'a>(
     Ok(result.rows_affected() > 0)
 }
 
-/// A project binding chooses either the legacy locator or the scoped one.
-/// Neither a binding nor a state head is created for proposed releases.
+/// Recheck legacy ownership in the head read: the read-only locator may have
+/// been resolved before another destination claimed the legacy state.
 pub async fn state_head(
     conn: &mut PgConnection,
     destination_id: Uuid,
@@ -212,31 +212,30 @@ pub async fn state_head(
     name: &str,
     environment: &str,
     project: &str,
+    state_id: &str,
     legacy: &str,
-    scoped: &str,
     content: bool,
 ) -> anyhow::Result<(i64, Option<String>)> {
     sqlx::query_as(
-        "WITH scope AS MATERIALIZED (
-           SELECT CASE WHEN b.destination = d.name THEN $4 ELSE $5 END AS state_id
-           FROM destinations d JOIN terraform_state_bindings b ON b.state_id = $4
+        "SELECT s.id, CASE WHEN $8 AND octet_length(s.content) <= $9 THEN s.content END
+         FROM terraform_states s
+         WHERE s.state_id = $6 AND EXISTS (
+           SELECT 1 FROM destinations d
+           LEFT JOIN terraform_state_bindings b ON b.state_id = $7
            WHERE d.id = $1 AND d.organisation = $2 AND d.name = $3
-             AND d.organisation = b.organisation AND d.environment = $6
-             AND d.metadata ->> 'forest_release_project_id' = $7
+             AND d.environment = $4 AND d.metadata ->> 'forest_release_project_id' = $5
+             AND (b.organisation IS NULL OR b.organisation = d.organisation)
+             AND (($6 = $7) = (b.destination IS NULL OR b.destination = d.name))
          )
-         SELECT s.id, CASE WHEN $8 AND octet_length(s.content) <= $9 THEN s.content END
-         FROM scope CROSS JOIN LATERAL (
-           SELECT id, content FROM terraform_states WHERE state_id = scope.state_id
-           ORDER BY id DESC LIMIT 1
-         ) s",
+         ORDER BY s.id DESC LIMIT 1",
     )
     .bind(destination_id)
     .bind(organisation)
     .bind(name)
-    .bind(legacy)
-    .bind(scoped)
     .bind(environment)
     .bind(project)
+    .bind(state_id)
+    .bind(legacy)
     .bind(content)
     .bind(16 * 1024 * 1024)
     .fetch_one(conn)
