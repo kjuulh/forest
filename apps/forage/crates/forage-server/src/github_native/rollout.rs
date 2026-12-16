@@ -711,13 +711,13 @@ impl Publisher {
             return Ok(());
         };
         let (status, conclusion) = preview_gate_status(rendered.check_state());
-        // The merge candidate covers both parents. A successful preview of an
-        // older base on the same PR head must not satisfy branch protection.
+        // GitHub rulesets expect an App check on the PR head. We plan the
+        // verified test merge, and strict branch rules keep that head current.
         let gate = self
             .github
             .upsert_commit_check(
                 &route.repository,
-                candidate,
+                current_head,
                 &CommitCheck {
                     name: &format!("Forest preview / {} ({})", route.destination, route.branch()),
                     external_id: &format!(

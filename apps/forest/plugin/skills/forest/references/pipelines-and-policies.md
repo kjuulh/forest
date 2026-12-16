@@ -126,9 +126,10 @@ it is the only plan stage for that environment and every destination in it
 opts in. The policy does not inspect the planned actions. Require the Forest
 preview check on the protected branch so the pull request's plan is reviewed
 before merge. Require `Forest preview / <destination> (<branch>)` from the
-Forest GitHub App, with the branch required to be up to date. The check is
-published on GitHub's test merge commit and only passes after the preview is
-ready. Direct pushes, manual replays, and PR previews do not use this policy.
+Forest GitHub App, with the branch required to be up to date. GitHub evaluates
+the check on the pull request head. It passes only after a successful preview
+of that head's verified test merge. Direct pushes, manual replays, and PR
+previews do not use this policy.
 The release and GitHub rollout checks show
 `auto-approved by policy: GitHub merge` when the policy approved the plan.
 
