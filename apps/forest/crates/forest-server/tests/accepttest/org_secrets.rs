@@ -176,26 +176,7 @@ async fn an_admin_sets_a_secret_that_is_stored_sealed_and_listed_without_its_val
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_reader_and_writer_material_is_not_a_generic_secret_even_without_a_policy() {
-    let org = an_org().await;
-    for name in [
-        "forest-iac-example-plan",
-        "forest-iac-example-apply",
-        "forest-stripe-es-ingest-example",
-        "forest-cloudflare-example-plan",
-        "forest-stripe-dk-example-plan",
-        "forest-linear-agents-example-plan",
-    ] {
-        org.set(&org.admin, name, VALUE).await.unwrap();
-        let error = resolve_as(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, &org.name, name)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_matching_integration_policy_does_not_authorise_a_reserved_plan_secret() {
+async fn a_legacy_secret_name_obeys_its_integration_policy() {
     let org = an_org().await;
     let name = "forest-iac-data-dev-plan";
     org.set(&org.admin, name, VALUE).await.unwrap();
@@ -210,12 +191,15 @@ async fn a_matching_integration_policy_does_not_authorise_a_reserved_plan_secret
     .await
     .unwrap();
 
-    let err = org.resolve_for(name, "billing").await.unwrap_err();
+    let err = org.resolve_for(name, "unrelated").await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(org.resolve_for(name, "billing").await.unwrap().value, VALUE);
     let audit = org.audit().await;
-    assert!(!audit.iter().any(|(action, _)| action == "resolved"));
     assert!(audit.iter().any(|(action, event)| {
-        action == "denied" && event["used_by"] == "integration:billing"
+        action == "denied" && event["used_by"] == "integration:unrelated"
+    }));
+    assert!(audit.iter().any(|(action, event)| {
+        action == "resolved" && event["used_by"] == "integration:billing"
     }));
     assert!(!format!("{audit:?}").contains(VALUE));
 }

@@ -72,8 +72,8 @@ destination; remote runners do not receive these credentials.
 | `aws_plan_role_arn`, `aws_apply_role_arn` | On a server that supports single-account phase roles, supply both literal IAM role ARNs and the AWS secret pair instead of role maps. Only the active ARN becomes `TF_VAR_forest_role_arn`; declare that input `ephemeral = true` and use it only in provider configuration. `aws_account_id`, if set, supplies the literal 12-digit root input, not a credential. |
 | `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider environment names to values. A credential is a same-org secret reference; use `#field` for a string in a JSON grant (for example `#api_key`). The selected value is a non-empty string without NUL. A plain setting, such as `ALGOLIA_APP_ID`, is a literal string. The maps may accompany the AWS pair or supply both phases on their own; each phase needs at least one secret. |
 | `forest_plan_private_inputs_secret`, `forest_apply_private_inputs_secret` | Optional pair of different whole same-org secret references for destinations that opt in to split credentials or a GitHub source. Each contains a non-empty JSON object keyed by root variable name, with no duplicate members at any level. Set both keys. Declare the bound variables with literal `ephemeral = true` and `sensitive = true` in each root; an override of a bound variable also needs both flags. |
-| `forest_preview_private_inputs_secret` | Separate whole same-org grant for GitHub proposed plans when plan/apply private inputs are configured. Proposed code can read every value in this grant. Use only inputs separately approved for unmerged code. Without it, a proposed plan fails before resolving any phase grants. It is never resolved for main-branch plan or apply. |
-| `forest_preview_provider_env` | For GitHub proposed plans, the same secret-bound provider environment names as the plan map, each with a separate grant approved for unmerged code. Its plain settings replace the plan map's settings. Required when the normal plan's provider map references a native-reader grant name. AWS uses the destination's existing read-only plan grant. |
+| `forest_preview_private_inputs_secret` | Optional whole same-org reference overriding the plan's private inputs for proposed plans. If omitted, proposed plans use the plan reference. |
+| `forest_preview_provider_env` | Optional map overriding the plan's provider environment for proposed plans. It binds the same credential environment names and replaces the plain settings. If omitted, proposed plans use the plan map. AWS uses the plan grant. |
 
 Forest has no list of supported providers: a destination names the environment
 its providers read. A name matches `^[A-Z_][A-Z0-9_]*$`, is at most 128
@@ -116,12 +116,12 @@ Private inputs do not isolate jobs from each other. Use this feature only
 when all code sharing the executor is trusted with its credentials, including
 unmerged code on a shared proposed-plan worker.
 
-Phase keys resolve any secret whose only use policy is
-`destination:<destination>`, whatever its name, so grants issued for the native
-reader (`forest-iac-<destination>-plan`, `forest-<vendor>-<destination>-plan`,
-…) work in whichever phase binding the destination configures. The separation
-is the configuration: plan, apply and preview reference different secrets.
-Ordinary metadata still cannot resolve those native-reader names.
+Secret names do not grant or restrict access. Keep existing names and set
+the exact policy, if needed, with
+`forest secret policy <name> --org <org> --allow destination:<destination>`.
+Proposed plans
+can use plan secrets but cannot reference apply secrets. Give proposed plans
+only credentials and inputs safe for the code they run.
 
 Plan and drift use the plan grants. Deploy uses the apply grants and requires
 the saved plan for that release and destination; it does not fall back to

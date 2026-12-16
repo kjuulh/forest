@@ -18,26 +18,6 @@ pub mod proposal;
 pub const KEY: &str = "forest_native_preview";
 pub use activation::check_activation;
 
-pub fn reserved(name: &str) -> bool {
-    if name == hubspot::READER_SECRET {
-        return true;
-    }
-    [
-        "forest-iac-",
-        "forest-cloudflare-",
-        "forest-stripe-es-",
-        "forest-stripe-dk-",
-        "forest-linear-agents-",
-        "forest-platform-dev-inputs-",
-        "forest-core-dev-",
-        "forest-core-prod-",
-        "forest-vercel-core-",
-        "forest-algolia-core-",
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
-}
-
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
@@ -906,8 +886,6 @@ output "snapshot" { value = "reviewed" }
             a.versions.pop_last();
             assert!(a.check_policy().is_err());
         }
-        assert!(reserved("forest-platform-dev-inputs-plan"));
-        assert!(reserved("forest-core-prod-inputs-plan"));
     }
 
     #[test]

@@ -6256,7 +6256,7 @@ resource "terraform_data" "proof" {
             ),
             (
                 "forest_plan_provider_env",
-                r#"{"ACME_API_TOKEN":"secret://understory/plan-token","ACME_REGION":"eu"}"#,
+                r#"{"MAILGUN_API_KEY":"secret://understory/plan-token","ACME_REGION":"eu"}"#,
             ),
             ("forest_plan_role_arns", PLAN_ROLES),
             ("forest_apply_role_arns", APPLY_ROLES),
@@ -6283,29 +6283,20 @@ resource "terraform_data" "proof" {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            store
-                .resolve(
-                    "understory",
-                    "forest-iac-aws-plan",
-                    "ordinary metadata",
-                    &forest_models::secret_policy::SecretUse {
-                        destination: Some("aws".into()),
-                        ..Default::default()
-                    }
-                )
-                .await,
-            Err(crate::secrets::SecretError::Denied { .. })
-        ));
         for other in ["other", "aws*"] {
             assert!(matches!(
                 store
-                    .resolve_for_terraform("understory", "forest-iac-aws-plan", "split:other", other)
+                    .resolve_for_terraform(
+                        "understory",
+                        "forest-iac-aws-plan",
+                        "split:other",
+                        other
+                    )
                     .await,
                 Err(crate::secrets::SecretError::Denied { .. })
             ));
         }
-        set("plan-token", "fake-acme-token", vec![policy.clone()])
+        set("plan-token", "fake-mailgun-token", vec![policy.clone()])
             .await
             .unwrap();
 
@@ -6318,7 +6309,7 @@ resource "terraform_data" "proof" {
                 "fake-plan-id",
                 "fake-plan-key",
                 PLAN_ROLES,
-                Some("fake-acme-token"),
+                Some("fake-mailgun-token"),
             ),
             (
                 TerraformPhase::Apply,
@@ -6405,11 +6396,11 @@ resource "terraform_data" "proof" {
                         .collect();
                     assert!(vars.get("AWS_ACCESS_KEY_ID") == Some(&id));
                     assert!(vars.get("AWS_SECRET_ACCESS_KEY") == Some(&key));
-                    assert!(vars.get("ACME_API_TOKEN").copied() == token);
+                    assert!(vars.get("MAILGUN_API_KEY").copied() == token);
                     assert_eq!(vars.get("ACME_REGION").copied(), token.map(|_| "eu"));
                     assert!(
                         vars.keys()
-                            .filter(|name| !matches!(**name, "ACME_API_TOKEN" | "ACME_REGION"))
+                            .filter(|name| !matches!(**name, "MAILGUN_API_KEY" | "ACME_REGION"))
                             .all(|name| forest_domain::provider_env::reserved(
                                 &name.to_ascii_uppercase()
                             )),
@@ -6465,7 +6456,7 @@ resource "terraform_data" "proof" {
         .execute(&db)
         .await?;
         let store = SecretStore::new(
-            db,
+            db.clone(),
             events,
             Some(KeyConfig::Local {
                 master_key: zeroize::Zeroizing::new(vec![1; 32]),
@@ -6483,7 +6474,7 @@ resource "terraform_data" "proof" {
             ),
             (
                 "forest_plan_provider_env",
-                r#"{"ALGOLIA_API_KEY":"secret://understory/forest-algolia-core-dev-plan#api_key"}"#,
+                r#"{"ALGOLIA_API_KEY":"secret://understory/forest-algolia-core-dev-plan#api_key","MAILGUN_API_KEY":"secret://understory/mailgun-read-token"}"#,
             ),
             (
                 "forest_plan_private_inputs_secret",
@@ -6549,6 +6540,11 @@ resource "terraform_data" "fixture" {
                 "forest-core-dev-inputs-plan",
                 r#"{"payload":{"token":"plan-secret-fixture"}} "#,
             ),
+            ("mailgun-read-token", "synthetic-mailgun-read"),
+            (
+                "forest-core-dev-inputs-apply",
+                r#"{"payload":{"token":"initial-apply-input-fixture"}}"#,
+            ),
             (
                 "forest-algolia-core-dev-apply",
                 r#"{"api_key":"provider-secret-fixture","app_id":"public-id"}"#,
@@ -6564,17 +6560,39 @@ resource "terraform_data" "fixture" {
             TerraformPhase::Plan,
         )
         .await?;
-        let attempted_preview = resolve_for_phase(
+        let default_preview = resolve_for_phase(
             &store,
             &mut destination,
             None,
-            "private:preview-no-grant",
+            "private:preview-with-plan-grants",
             TerraformPhase::Preview,
         )
-        .await;
-        assert!(
-            matches!(attempted_preview, Err(error) if error.to_string().contains("separate private-input grant"))
-        );
+        .await?;
+        default_preview
+            .scope(async {
+                let child = command(&destination, root, &env).await;
+                assert!(child.as_std().get_envs().any(|(key, value)| {
+                    key == "ALGOLIA_API_KEY" && value.is_some_and(|v| v == "test-normal-plan-key")
+                }));
+                assert!(child.as_std().get_envs().any(|(key, value)| {
+                    key == "MAILGUN_API_KEY" && value.is_some_and(|v| v == "synthetic-mailgun-read")
+                }));
+                let inputs =
+                    crate::secret_refs::stage_phase_inputs(&destination, root, Some("plan"), true)
+                        .await?
+                        .unwrap();
+                assert!(
+                    tokio::fs::read_to_string(inputs.path())
+                        .await?
+                        .contains("plan-secret-fixture")
+                );
+                tokio::fs::write(root.join(LOCK_FILE), "# fixture lock\n").await?;
+                let report = proposed::plan_on_snapshot(&logger, &destination, root, &env).await?;
+                assert!(report.pointer("/variables/payload").is_none());
+                tokio::fs::remove_file(root.join(PLAN_FILE)).await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
 
         let preview_key = "forest_preview_private_inputs_secret";
         destination.metadata.insert(
@@ -6587,20 +6605,9 @@ resource "terraform_data" "fixture" {
             "destination:core-dev",
         )
         .await?;
-        let attempted = resolve_for_phase(
-            &store,
-            &mut destination,
-            None,
-            "private:preview-no-provider",
-            TerraformPhase::Preview,
-        )
-        .await;
-        assert!(
-            matches!(attempted, Err(error) if error.to_string().contains("separate provider grants"))
-        );
         destination.metadata.insert(
             "forest_preview_provider_env".into(),
-            r#"{"ALGOLIA_API_KEY":"secret://understory/forest-algolia-core-dev-preview#api_key"}"#
+            r#"{"ALGOLIA_API_KEY":"secret://understory/forest-algolia-core-dev-preview#api_key","MAILGUN_API_KEY":"secret://understory/mailgun-read-token"}"#
                 .into(),
         );
         set(
@@ -6630,6 +6637,36 @@ resource "terraform_data" "fixture" {
             assert!(report.pointer("/variables/payload").is_none());
             Ok::<_, anyhow::Error>(())
         }).await?;
+        for (purpose, provider, inputs) in [
+            (
+                "private:preview-with-plan-grants",
+                "forest-algolia-core-dev-plan",
+                "forest-core-dev-inputs-plan",
+            ),
+            (
+                "private:preview",
+                "forest-algolia-core-dev-preview",
+                "forest-core-dev-inputs-preview",
+            ),
+        ] {
+            let grants: Vec<String> = sqlx::query_scalar(
+                "SELECT resource_id FROM org_events
+                 WHERE organisation = 'understory' AND action = 'resolved'
+                   AND metadata->>'purpose' = $1 ORDER BY sequence",
+            )
+            .bind(purpose)
+            .fetch_all(&db)
+            .await?;
+            assert_eq!(
+                grants,
+                [
+                    "forest-iac-core-dev-plan",
+                    provider,
+                    "mailgun-read-token",
+                    inputs
+                ]
+            );
+        }
         tokio::fs::remove_file(root.join(PLAN_FILE)).await?;
         tokio::fs::remove_file(root.join(LOCK_FILE)).await?;
         plan.scope(async {

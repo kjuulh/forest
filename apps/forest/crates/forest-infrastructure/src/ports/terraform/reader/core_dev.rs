@@ -292,7 +292,6 @@ mod tests {
             a.versions.remove(&plan);
             assert!(a.check_policy().is_err());
             let writer = format!("forest-{vendor}-core-dev-apply");
-            assert!(super::super::reserved(&writer) && super::super::reserved(&plan));
             a.versions.insert(writer, 1);
             assert!(a.check_policy().is_err());
             assert!(approval().input(&plan).is_none());

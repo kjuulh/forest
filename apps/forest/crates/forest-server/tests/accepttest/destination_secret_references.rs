@@ -842,9 +842,12 @@ async fn the_preview_key_on_a_non_terraform_destination_stops_dispatch_before_re
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_exact_policy_cannot_turn_a_reader_pair_into_a_generic_destination_field() {
+async fn a_legacy_name_with_a_matching_policy_can_supply_a_terraform_input() {
+    require_terraform();
     let org = an_org().await;
     let name = "forest-iac-data-dev-plan";
+    let out = tempfile::tempdir().unwrap();
+    let out_file = out.path().join("token.txt");
     org.set_secret(
         name,
         r#"{"access_key_id":"test","secret_access_key":"sample"}"#,
@@ -854,10 +857,13 @@ async fn an_exact_policy_cannot_turn_a_reader_pair_into_a_generic_destination_fi
     org.create_destination(
         "data-dev",
         terraform_type(),
-        HashMap::from([(
-            "forest_token".into(),
-            format!("secret://{}/{name}#secret_access_key", org.name),
-        )]),
+        HashMap::from([
+            (
+                "forest_token".into(),
+                format!("secret://{}/{name}#secret_access_key", org.name),
+            ),
+            ("out_path".into(), out_file.display().to_string()),
+        ]),
         vec![],
     )
     .await
@@ -865,12 +871,10 @@ async fn an_exact_policy_cannot_turn_a_reader_pair_into_a_generic_destination_fi
 
     let intent = org.terraform_release("data-dev").await;
     let (status, error) = org.wait_terminal(intent).await;
-    assert_eq!(status, "FAILED", "{error:?}");
-    assert!(org.resolves().await.is_empty());
-    let denials = org.denials().await;
-    assert_eq!(denials.len(), 1);
-    assert_eq!(denials[0]["name"], name);
-    assert!(!denials[0].to_string().contains("sample"));
+    assert_eq!(status, "SUCCEEDED", "{error:?}");
+    assert_eq!(std::fs::read_to_string(out_file).unwrap(), "sample");
+    let logs = org.logs_containing(intent, "token is ***").await;
+    assert!(!logs.contains("sample"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

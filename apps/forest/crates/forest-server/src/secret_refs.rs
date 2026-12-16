@@ -344,11 +344,6 @@ mod terraform {
             .get(PREVIEW_PROVIDERS)
             .map(|value| provider_env(organisation, PREVIEW_PROVIDERS, value))
             .transpose()?;
-        if (inputs.is_some() || providers.is_some())
-            && !metadata.contains_key(forest_domain::github_source::CONFIG)
-        {
-            return Err("Terraform preview grants require a GitHub source".into());
-        }
         if inputs.is_some() && plan.inputs.is_none() {
             return Err("preview private inputs require plan/apply private inputs".into());
         }
@@ -367,15 +362,8 @@ mod terraform {
             .iter()
             .chain(providers.iter().flat_map(|p| p.refs.iter().map(|(_, r)| r)));
         for reference in preview_refs {
-            if plan
-                .refs()
-                .chain(apply.refs())
-                .any(|other| other.name == reference.name)
-            {
-                return Err(
-                    "Terraform preview grants must be separate from normal plan and apply grants"
-                        .into(),
-                );
+            if apply.refs().any(|other| other.name == reference.name) {
+                return Err("Terraform preview must not reference apply secrets".into());
             }
         }
         Ok(([plan, apply], PreviewRefs { inputs, providers }))
@@ -566,29 +554,18 @@ mod terraform {
             TerraformPhase::Apply => apply,
         };
         let mut provider_key = active.keys.providers;
-        let inputs_key = if phase == TerraformPhase::Preview {
-            anyhow::ensure!(
-                active.inputs.is_none() || preview.inputs.is_some(),
-                "Terraform preview requires a separate private-input grant"
-            );
-            active.inputs = preview.inputs;
+        let mut inputs_key = active.keys.inputs;
+        if phase == TerraformPhase::Preview {
+            if let Some(inputs) = preview.inputs {
+                active.inputs = Some(inputs);
+                inputs_key = PREVIEW_INPUTS;
+            }
             if let Some(providers) = preview.providers {
                 active.providers = providers.refs;
                 active.settings = providers.settings;
                 provider_key = PREVIEW_PROVIDERS;
-            } else {
-                anyhow::ensure!(
-                    !active
-                        .providers
-                        .iter()
-                        .any(|(_, reference)| super::reader::reserved(&reference.name)),
-                    "Terraform preview requires separate provider grants for migrated plan credentials"
-                );
             }
-            PREVIEW_INPUTS
-        } else {
-            active.keys.inputs
-        };
+        }
         let mut resolved = Resolved::default();
         let mut env = Vec::with_capacity(
             active.providers.len() + active.settings.len() + 2 * usize::from(active.aws.is_some()),
@@ -941,7 +918,7 @@ mod terraform {
         }
 
         #[test]
-        fn a_preview_map_binds_the_same_secret_names_and_may_differ_in_settings() {
+        fn a_preview_can_use_plan_secrets_without_a_github_source_but_not_apply_secrets() {
             let base = [
                 (
                     PLAN.providers,
@@ -951,26 +928,26 @@ mod terraform {
                     APPLY.providers,
                     r#"{"ACME_API_TOKEN":"secret://example/write"}"#,
                 ),
-                (forest_domain::github_source::CONFIG, "{}"),
+                (PLAN.inputs, "secret://example/plan-inputs"),
+                (APPLY.inputs, "secret://example/apply-inputs"),
             ];
-            let with = |preview: &str| {
+            let with = |preview: &str, inputs: &str| {
                 let mut pairs = base.to_vec();
                 pairs.push((PREVIEW_PROVIDERS, preview));
-                parse("example", KIND, &phase_metadata(&pairs)).map(|(_, preview)| preview)
+                pairs.push((PREVIEW_INPUTS, inputs));
+                parse("example", KIND, &phase_metadata(&pairs)).map(|_| ())
             };
-            let preview = with(r#"{"ACME_API_TOKEN":"secret://example/preview"}"#)
-                .map_err(drop)
-                .unwrap()
-                .providers
-                .unwrap();
-            assert!(preview.settings.is_empty());
+            let plan = r#"{"ACME_API_TOKEN":"secret://example/read"}"#;
+            let plan_inputs = "secret://example/plan-inputs";
+            assert!(with(plan, plan_inputs).is_ok());
+            assert!(with(plan, "secret://example/apply-inputs").is_err());
             for invalid in [
                 r#"{"ACME_REGION":"eu"}"#,
                 r#"{"OTHER_API_TOKEN":"secret://example/preview"}"#,
-                r#"{"ACME_API_TOKEN":"secret://example/read"}"#,
+                r#"{"ACME_API_TOKEN":"secret://example/write"}"#,
                 r#"{"ACME_API_TOKEN":"secret://example/preview","LD_PRELOAD":"x"}"#,
             ] {
-                assert!(with(invalid).is_err(), "{invalid}");
+                assert!(with(invalid, plan_inputs).is_err(), "{invalid}");
             }
         }
     }

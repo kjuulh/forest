@@ -17,7 +17,7 @@ use crate::domains::org_secret::{
     self, OrgSecret, OrgSecretCommand, OrgSecretError, OrgSecretEvent, OrgSecretStatus,
 };
 use forest_infrastructure::ports::terraform::reader;
-use forest_models::secret_policy::{SecretUse, Selector, SelectorKind};
+use forest_models::secret_policy::{SecretUse, Selector};
 pub use keys::KeyConfig;
 use keys::{KeyWrapper, WrappedKey};
 
@@ -136,18 +136,21 @@ enum Resolution<'a> {
 impl Resolution<'_> {
     fn allows(&self, policy: &[String], usage: &str) -> bool {
         match self {
-            Self::Generic { name, used_by } => {
-                !reader::reserved(name)
-                    && policy
-                        .iter()
-                        .map(|s| Selector::parse(s))
-                        .collect::<Result<Vec<_>, _>>()
-                        .is_ok_and(|selectors| used_by.allowed_by(&selectors))
+            Self::Generic { used_by, .. } => policy
+                .iter()
+                .map(|s| Selector::parse(s))
+                .collect::<Result<Vec<_>, _>>()
+                .is_ok_and(|selectors| used_by.allowed_by(&selectors)),
+            Self::Terraform { destination, .. } => {
+                exact_destination_policy(policy, destination, usage)
             }
-            Self::Terraform { destination, .. } => !destination.contains('*') && policy == [usage],
             Self::Reader(_) => unreachable!("reader pins have their own version check"),
         }
     }
+}
+
+fn exact_destination_policy(policy: &[String], destination: &str, usage: &str) -> bool {
+    !destination.contains('*') && policy == [usage]
 }
 
 impl ReaderPin<'_> {
@@ -198,18 +201,13 @@ impl ReaderPin<'_> {
             });
         }
         self.check_version(version)?;
-        if reader::reserved(self.name)
-            && let [only] = policy.as_slice()
-            && let Ok(selector) = Selector::parse(only)
-            && selector.kind == SelectorKind::Destination
-            && selector.pattern == self.destination
-            && !selector.pattern.contains('*')
-        {
+        let used_by = format!("destination:{}", self.destination);
+        if exact_destination_policy(&policy, self.destination, &used_by) {
             return Ok(());
         }
         Err(SecretError::Denied {
             name: self.name.to_owned(),
-            used_by: format!("destination:{}", self.destination),
+            used_by,
             policy,
         })
     }
@@ -1132,7 +1130,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn only_the_pr_reader_port_can_resolve_hubspot_reader_v1(db: PgPool) {
+    async fn a_legacy_name_obeys_policy_and_the_pr_reader_still_requires_its_pin(db: PgPool) {
         use forest_features::sagas::hubspot_preview_job::{Error, Reader};
 
         let store = store(db.clone()).await;
@@ -1157,8 +1155,17 @@ mod tests {
             destination: Some("hubspot".to_owned()),
             ..SecretUse::default()
         };
+        let allowed = store
+            .resolve("understory", name, "generic", &dest)
+            .await
+            .unwrap();
+        assert_eq!(allowed.value.as_str(), "synthetic-reader-v1");
+        let wrong = SecretUse {
+            destination: Some("another-destination".to_owned()),
+            ..SecretUse::default()
+        };
         assert!(matches!(
-            store.resolve("understory", name, "generic", &dest).await,
+            store.resolve("understory", name, "generic", &wrong).await,
             Err(SecretError::Denied { .. })
         ));
         let job = uuid::Uuid::now_v7();
@@ -1168,8 +1175,9 @@ mod tests {
         );
         assert_eq!(Reader::check(&store).await, Ok(()));
         let metadata: serde_json::Value = sqlx::query_scalar(
-            "SELECT metadata FROM org_events WHERE organisation = 'understory' AND action = 'resolved'",
+            "SELECT metadata FROM org_events WHERE organisation = 'understory' AND action = 'resolved' AND metadata->>'purpose' = $1",
         )
+        .bind(format!("hubspot-pr-preview:{job}"))
         .fetch_one(&db)
         .await
         .unwrap();

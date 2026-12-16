@@ -65,9 +65,7 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   `destination:<name>` without wildcards. Only the phase's AWS key pair enters
   the provider environment; there is no ambient AWS credential fallback.
   Phase keys accept any secret whose only policy is `destination:<name>`,
-  including native-reader names such as `forest-iac-<destination>-plan`;
-  plan, apply and preview must reference different secrets. Ordinary metadata
-  still cannot resolve native-reader names.
+  regardless of its name. Plan and apply must reference different secrets.
 - Optional literal JSON maps `forest_plan_role_arns` / `forest_apply_role_arns`
   supply `TF_VAR_forest_role_arns` for that phase only. Single-account roots
   can set both `aws_plan_role_arn` and `aws_apply_role_arn` instead, with
@@ -96,8 +94,10 @@ keys are ordinary metadata; do not set them until every executor is upgraded.
   Each secret is a strict JSON object of root variable names and values. The
   root declares those variables with `ephemeral = true` and `sensitive = true`;
   use write-only resource attributes when a private input must stay out of state.
-  A GitHub proposed plan needs a distinct `forest_preview_private_inputs_secret`
-  with inputs approved for unmerged code. It never uses the normal plan grant.
+  Proposed plans use the plan grants by default. `forest_preview_private_inputs_secret`
+  and `forest_preview_provider_env` can override the corresponding plan settings.
+  Neither can reference an apply secret. Use only credentials and inputs safe
+  for the proposed code.
   Upgrade all executors before setting these keys or using `#field` in a provider map.
 - Configure as an org admin. Remove legacy AWS credentials, ordinary secret
   refs and sensitive metadata. Plan, drift and interrupted-apply reconciliation
