@@ -363,17 +363,53 @@ async fn the_owning_organisation_reports_health_and_reads_approvals_of_its_inten
 
     let mut policies = PolicyServiceClient::new(intent.fixture.channel.clone());
     policies
-        .evaluate_policies(authed(
+        .create_policy(authed(
             &intent.token,
-            EvaluatePoliciesRequest {
+            CreatePolicyRequest {
                 project: Some(own_project.clone()),
-                target_environment: intent.environment.clone(),
-                branch: None,
-                release_intent_id: Some(intent.release_intent_id.clone()),
+                name: "main-only".into(),
+                policy_type: PolicyType::BranchRestriction as i32,
+                config: Some(create_policy_request::Config::BranchRestriction(
+                    BranchRestrictionConfig {
+                        target_environment: intent.environment.clone(),
+                        branch_pattern: "^main$".into(),
+                    },
+                )),
             },
         ))
         .await
-        .expect("a member evaluates policies for their own intent");
+        .expect("create a branch policy");
+    let id: uuid::Uuid = intent.release_intent_id.parse().unwrap();
+    for (recorded, supplied, expected) in [
+        (Some("main"), None, true),
+        (Some("feature/review"), Some("main"), false),
+        (None, Some("main"), false),
+    ] {
+        sqlx::query(
+            "UPDATE annotations a SET ref = jsonb_set(ref, '{commit_branch}', $2)
+             FROM release_intents i WHERE i.id=$1 AND a.id=i.annotation_id",
+        )
+        .bind(id)
+        .bind(serde_json::json!(recorded))
+        .execute(&intent.fixture.db)
+        .await
+        .unwrap();
+        let evaluation = policies
+            .evaluate_policies(authed(
+                &intent.token,
+                EvaluatePoliciesRequest {
+                    project: Some(own_project.clone()),
+                    target_environment: intent.environment.clone(),
+                    branch: supplied.map(str::to_owned),
+                    release_intent_id: Some(intent.release_intent_id.clone()),
+                },
+            ))
+            .await
+            .expect("a member evaluates policies for their own intent")
+            .into_inner();
+        assert_eq!(evaluation.evaluations.len(), 1);
+        assert_eq!(evaluation.evaluations[0].passed, expected, "{recorded:?}");
+    }
 
     let err = policies
         .get_external_approval_state(authed(

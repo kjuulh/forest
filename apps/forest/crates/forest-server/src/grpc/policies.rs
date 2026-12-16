@@ -476,7 +476,7 @@ impl PolicyService for PoliciesServer {
             .context("invalid release_intent_id")
             .to_internal_error()?;
 
-        if let Some(release_intent_id) = release_intent_id {
+        let (branch, artifact_id) = if let Some(release_intent_id) = release_intent_id {
             authorize::require_intent_in_project(
                 &self.state.db,
                 release_intent_id,
@@ -484,7 +484,23 @@ impl PolicyService for PoliciesServer {
                 &project.project,
             )
             .await?;
-        }
+            // Evaluate the intent's own inputs, as dispatch does, rather than a
+            // hypothetical branch or another artifact's deployment history.
+            let (branch, artifact_id) =
+                forest_persistence::repositories::release_intents::policy_inputs(
+                    &self.state.db,
+                    project_id,
+                    release_intent_id,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "load intent inputs for policy evaluation");
+                    tonic::Status::internal("could not load release policy inputs")
+                })?;
+            (branch, Some(artifact_id))
+        } else {
+            (req.branch, None)
+        };
 
         let evaluations = self
             .state
@@ -492,9 +508,9 @@ impl PolicyService for PoliciesServer {
             .evaluate_for_environment(
                 &project_id,
                 &req.target_environment,
-                req.branch.as_deref(),
+                branch.as_deref(),
                 release_intent_id.as_ref(),
-                None,
+                artifact_id.as_ref(),
             )
             .await
             .context("evaluate policies")
