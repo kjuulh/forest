@@ -329,6 +329,8 @@ Do not also pass an environment to the release action: that can race the trigger
 
 List release attempts by slug, or print one attempt's stages, destinations, plan output and deploy logs.
 
+On forest-server after v0.3.25, plan output and logs name Terraform root outputs and show `(value hidden)` in place of [their values](../concepts/destinations.md#terraform-output-values).
+
 ```bash
 forest release show <slug> [--page-size <N>] [--page-token <TOKEN>]
 forest release show <intent-id|intent-prefix> [--organisation <ORG>] [--project <PROJECT>] [--follow]

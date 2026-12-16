@@ -10,6 +10,7 @@ use axum::{
 use axum::{response::IntoResponse, routing::get};
 use forest_domain::native_route::{Route, bootstrap};
 use forest_domain::pr_preview::PullRequestPreview;
+use forest_domain::terraform_output_values::OutputValues;
 use forest_domain::terraform_state::{Operation, Scope};
 use forest_features::sagas::pr_preview_plan::PreviewReport;
 use forest_infrastructure::ports::terraform::reader::proposal::{Phase, Run as ProposalRun};
@@ -4153,16 +4154,19 @@ async fn run_command_captured(
         let captured = captured.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut outputs = OutputValues::default();
             while let Ok(Some(line)) = lines.next_line().await {
-                if !quiet {
-                    tracing::debug!("terraform@1: {}", logger.mask(&line));
-                    logger.log_stdout(&line);
+                for line in outputs.line(&line) {
+                    if !quiet {
+                        tracing::debug!("terraform@1: {}", logger.mask(&line));
+                        logger.log_stdout(&line);
+                    }
+                    let mut buf = captured.lock().await;
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&logger.mask(&line));
                 }
-                let mut buf = captured.lock().await;
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                buf.push_str(&logger.mask(&line));
             }
         })
     });
@@ -4570,8 +4574,12 @@ async fn run_command(
         let logger = logger.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut outputs = OutputValues::default();
             while let Ok(Some(line)) = lines.next_line().await {
-                if !quiet {
+                if quiet {
+                    continue;
+                }
+                for line in outputs.line(&line) {
                     tracing::debug!("terraform@1: {}", logger.mask(&line));
                     logger.log_stdout(&line);
                 }
@@ -8008,6 +8016,45 @@ resource "local_file" "x" {{
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.tf"), main_tf).unwrap();
         (root, vec![dir])
+    }
+
+    #[tokio::test]
+    async fn a_plan_names_a_changed_output_without_its_value() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let state = tempfile::tempdir().unwrap();
+        let (root, dirs) = lay_out_config(&format!(
+            r#"
+terraform {{
+  backend "local" {{
+    path = "{}/terraform.tfstate"
+  }}
+}}
+
+output "service_user" {{
+  value = {{
+    access_key = "plain-output-credential"
+  }}
+}}
+"#,
+            state.path().display()
+        ));
+        let (outputs, _) = plan_roots(
+            &DestinationLogger::detached(),
+            &destination_with(&[]),
+            &RunEnv::default(),
+            root.path(),
+            &dirs,
+            false,
+        )
+        .await
+        .expect("plan");
+        let plan = &outputs[0].1;
+        assert!(
+            plan.contains("Changes to Outputs:\n  + service_user = (value hidden)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("plain-output-credential"), "{plan}");
     }
 
     #[tokio::test]

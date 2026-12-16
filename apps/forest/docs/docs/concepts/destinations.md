@@ -74,6 +74,17 @@ sandbox: it does not stop Terraform code accessing credentials or services
 that it can reach outside its process environment. Split destinations skip
 the best-effort refresh after apply so deploy performs only the saved plan.
 
+## Terraform output values
+
+After v0.3.25, a release never shows the value of a root output. OpenTofu prints
+every output that is not declared `sensitive`, in the plan's "Changes to
+Outputs" and again after the apply, and roots export credentials that way. Plan
+output and release logs keep each output's name and whether it changes, and
+replace the value with `(value hidden)`. Outputs that OpenTofu already hides
+keep its own `(sensitive value)` or `<sensitive>`. Releases recorded by older
+servers are shown the same way. Resource attributes are not affected: mark
+those sensitive in the provider or root.
+
 ## Terraform engine
 
 The embedded runner normally uses the server's default executable. After v0.3.21,

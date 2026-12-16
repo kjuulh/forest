@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use forest_domain::{
     release_pipelines::{ApprovalStatus, PipelineStages, StageConfig, StageStates},
+    terraform_output_values,
     triggers::AnnotationMatchData,
 };
 use forest_features::{EvaluateTriggers, UpdateProject};
@@ -1264,6 +1265,10 @@ impl ReleaseService for ReleaseServer {
             > = std::collections::HashMap::new();
             let mut log_cursors: std::collections::HashMap<uuid::Uuid, i64> =
                 std::collections::HashMap::new();
+            let mut shown_logs: std::collections::HashMap<
+                uuid::Uuid,
+                terraform_output_values::OutputValues,
+            > = std::collections::HashMap::new();
             let mut last_stage_statuses: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
 
@@ -1401,12 +1406,31 @@ impl ReleaseService for ReleaseServer {
                                                 );
                                             }
 
-                                            for log_line in block.log_lines {
+                                            let shown = shown_logs
+                                                .entry(block.release_attempt)
+                                                .or_default();
+                                            let lines =
+                                                block.log_lines.iter().flat_map(|log_line| {
+                                                    let lines: Vec<String> = match log_line.channel
+                                                    {
+                                                        LogChannel::Stdout => shown
+                                                            .line(&log_line.line)
+                                                            .map(|line| line.into_owned())
+                                                            .collect(),
+                                                        LogChannel::Stderr => {
+                                                            vec![log_line.line.clone()]
+                                                        }
+                                                    };
+                                                    lines
+                                                        .into_iter()
+                                                        .map(move |line| (log_line, line))
+                                                });
+                                            for (log_line, line) in lines {
                                                 let event = WaitReleaseEvent {
                                                     event: Some(wait_release_event::Event::LogLine(
                                                         ReleaseLogLine {
                                                             destination: status_info.destination.clone(),
-                                                            line: log_line.line,
+                                                            line,
                                                             timestamp: log_line.timestamp.to_string(),
                                                             channel: match log_line.channel {
                                                                 LogChannel::Stdout => {
@@ -2353,7 +2377,9 @@ impl ReleaseService for ReleaseServer {
             .map(|r| PlanDestinationOutput {
                 destination_id: r.destination_id.to_string(),
                 destination_name: r.destination_name.clone(),
-                plan_output: r.plan_output.clone().unwrap_or_default(),
+                plan_output: terraform_output_values::hide(
+                    r.plan_output.as_deref().unwrap_or_default(),
+                ),
                 status: r.status.clone(),
             })
             .collect();
