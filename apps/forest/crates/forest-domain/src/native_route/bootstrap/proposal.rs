@@ -266,8 +266,19 @@ impl Proposal {
     /// before application. Never put plan values into a refusal.
     pub fn check_plan(&self, root: Root, plan: &Value) -> Result<(), Refused> {
         self.validate(root)?;
-        if !successful(root, plan) {
+        if !successful(plan) {
             return Err(Refused("unsupported, failed or incomplete bootstrap plan"));
+        }
+        let drift = plan.get("resource_drift");
+        let expected_drift = match root {
+            Root::Aws => drift.is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+            Root::IamCore => permits_refresh(drift),
+        };
+        if !expected_drift {
+            return Err(Refused("unexpected bootstrap refresh drift"));
+        }
+        if !checks_pass(root, &plan["checks"]) {
+            return Err(Refused("unexpected bootstrap check results"));
         }
         if let Some(outputs) = plan.get("output_changes")
             && !outputs
@@ -432,42 +443,18 @@ fn known_policy(change: &Value, resource: &str) -> bool {
 
 // Like the comparison reader, admit only the pinned OpenTofu report schema.
 // This version emits `errored` but does not normally emit `complete`.
-fn successful(root: Root, plan: &Value) -> bool {
+fn successful(plan: &Value) -> bool {
     plan["format_version"] == "1.2"
         && plan["terraform_version"] == "1.13.11"
         && plan["errored"] == false
         && plan["configuration"].is_object()
         && plan["planned_values"].is_object()
         && plan["timestamp"].is_string()
-        && complete(root, plan)
-}
-
-fn complete(root: Root, plan: &Value) -> bool {
-    plan.get("complete").is_none_or(|v| v == true)
+        && plan.get("complete").is_none_or(|v| v == true)
         && plan.get("applyable").is_none_or(|v| v == true)
         && plan
             .get("deferred_changes")
             .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty))
-        && match root {
-            Root::IamCore => {
-                permits_refresh(plan.get("resource_drift")) && checks_pass(plan.get("checks"))
-            }
-            Root::Aws => {
-                plan.get("resource_drift")
-                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-                    && plan.get("checks").is_none_or(|v| {
-                        v.as_array().is_some_and(|rows| {
-                            rows.iter().all(|row| {
-                                row["status"] == "pass"
-                                    && row["instances"].as_array().is_some_and(|instances| {
-                                        !instances.is_empty()
-                                            && instances.iter().all(|c| c["status"] == "pass")
-                                    })
-                            })
-                        })
-                    })
-            }
-        }
         && plan.as_object().is_some_and(|fields| {
             fields.keys().all(|key| {
                 matches!(
@@ -575,38 +562,54 @@ fn only_mirror_fields(
         })
 }
 
-fn checks_pass(checks: Option<&Value>) -> bool {
-    let Some(rows) = checks else { return true };
-    let Some(rows) = rows.as_array() else {
+fn checks_pass(root: Root, checks: &Value) -> bool {
+    let Some(rows) = checks.as_array() else {
         return false;
     };
-    // A targeted OpenTofu plan still lists non-selected checks as unknown.
-    // Bind that exception to the exact sorted "kind:to_display\\n" inventory
-    // of #236. No unknown instance, failed check or additional check qualifies.
-    const UNSELECTED: &str = "1bba493bc1a71c0b8dc5b19e067aef0371506abc119212adc18a42f321550248";
     let mut unknown = Vec::new();
     let mut passed = HashSet::new();
     for row in rows {
-        let Some((kind, name, checked)) = check_result(row) else {
-            return false;
-        };
-        if !checked {
-            unknown.push((kind, name));
-        } else if !passed.insert(name) {
-            return false;
+        match check_result(row) {
+            Some((kind, name, 0)) => unknown.push((kind, name)),
+            Some(check) if passed.insert(check) => {}
+            _ => return false,
         }
     }
-    if unknown.len() != 44
-        || passed.len() != READERS.len()
-        || !READERS.iter().all(|(module, _)| {
-            passed.contains(format!("module.forest_native_{module}.aws_iam_user.source").as_str())
-        })
-    {
+    // The pinned provider inputs are evaluated even in a targeted plan.
+    if !passed.remove(&("var", "var.forest_role_arns", 1)) {
         return false;
     }
     unknown.sort_unstable();
+    match root {
+        Root::Aws => {
+            passed.is_empty()
+                && unknown
+                    == [
+                        (
+                            "resource",
+                            "aws_cloudwatch_log_metric_filter.giftcard_writes",
+                        ),
+                        ("resource", "aws_config_configuration_aggregator.org"),
+                    ]
+        }
+        Root::IamCore => {
+            passed.remove(&("var", "var.management_account_id", 1))
+                && passed.len() == READERS.len()
+                && READERS.iter().all(|(module, _)| {
+                    let name = format!("module.forest_native_{module}.aws_iam_user.source");
+                    passed.contains(&("resource", name.as_str(), 2))
+                })
+                && iam_unselected_checks(&unknown)
+        }
+    }
+}
+
+fn iam_unselected_checks(checks: &[(&str, &str)]) -> bool {
+    // Exact sorted "kind:to_display\n" inventory for #236, excluding the
+    // two root variables evaluated by the hosted provider configuration.
+    const UNSELECTED: &str = "f807e27ed2b0a90712ab7fc68f2c4ac7a4bf218b0c938bfa438f1dd1fc98da0c";
     let mut hash = Sha256::new();
-    for (kind, name) in unknown {
+    for (kind, name) in checks {
         hash.update(kind);
         hash.update(b":");
         hash.update(name);
@@ -615,24 +618,27 @@ fn checks_pass(checks: Option<&Value>) -> bool {
     format!("{:x}", hash.finalize()) == UNSELECTED
 }
 
-fn check_result(row: &Value) -> Option<(&str, &str, bool)> {
+fn check_result(row: &Value) -> Option<(&str, &str, usize)> {
     let name = row["address"]["to_display"].as_str()?;
     let kind = row["address"]["kind"].as_str()?;
+    if !matches!(kind, "resource" | "var") || name.contains('\n') {
+        return None;
+    }
     match row["status"].as_str()? {
         "unknown"
             if row
                 .get("instances")
                 .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)) =>
         {
-            Some((kind, name, false))
+            Some((kind, name, 0))
         }
-        "pass"
-            if kind == "resource"
-                && row["instances"]
-                    .as_array()
-                    .is_some_and(|a| a.len() == 2 && a.iter().all(|c| c["status"] == "pass")) =>
-        {
-            Some((kind, name, true))
+        "pass" => {
+            let instances = row["instances"].as_array()?;
+            (!instances.is_empty() && instances.iter().all(|c| c["status"] == "pass")).then_some((
+                kind,
+                name,
+                instances.len(),
+            ))
         }
         _ => None,
     }
@@ -797,10 +803,35 @@ mod tests {
         rows.push(
             json!({"address":DEPENDENCIES[0], "mode":"data", "change":{"actions":["no-op"]}}),
         );
+        let mut checks: Vec<_> = include_str!("fixtures/iam-core-236-unselected-checks.txt")
+            .lines()
+            .map(|line| {
+                let (kind, name) = line.split_once(':').unwrap();
+                json!({"address":{"kind":kind,"to_display":name},"status":"unknown"})
+            })
+            .collect();
+        checks.push(passed_check("var", "var.forest_role_arns", 1));
+        checks.push(passed_check("var", "var.management_account_id", 1));
+        for (module, _) in READERS {
+            checks.push(passed_check(
+                "resource",
+                &format!("module.forest_native_{module}.aws_iam_user.source"),
+                2,
+            ));
+        }
         json!({
             "format_version":"1.2", "terraform_version":"1.13.11", "errored":false,
             "timestamp":"2026-12-15T00:00:00Z", "configuration":{}, "planned_values":{},
-            "resource_changes":rows, "output_changes":{"stable":{"actions":["no-op"]}}
+            "resource_changes":rows, "output_changes":{"stable":{"actions":["no-op"]}},
+            "checks":checks
+        })
+    }
+
+    fn passed_check(kind: &str, name: &str, instances: usize) -> Value {
+        json!({
+            "address":{"kind":kind,"to_display":name},
+            "status":"pass",
+            "instances":vec![json!({"status":"pass"}); instances]
         })
     }
 
@@ -945,6 +976,11 @@ mod tests {
 
     fn aws_report() -> Value {
         let mut report = report();
+        report["checks"] = json!([
+            {"address":{"kind":"resource","to_display":"aws_cloudwatch_log_metric_filter.giftcard_writes"},"status":"unknown"},
+            {"address":{"kind":"resource","to_display":"aws_config_configuration_aggregator.org"},"status":"unknown"},
+            passed_check("var", "var.forest_role_arns", 1),
+        ]);
         report["resource_changes"] = json!([{
             "address": AWS_BACKUP, "mode": "managed", "type": "aws_backup_global_settings",
             "name": "cross_account", "provider_name": "registry.terraform.io/hashicorp/aws",
@@ -1049,6 +1085,50 @@ mod tests {
                 "change":{"actions":["update"]}
             }));
         assert!(p.check_plan(Root::Aws, &report).is_err());
+    }
+
+    #[test]
+    fn targeted_checks_must_match_the_reviewed_inventory_and_outcomes() {
+        for (root, proposal, plan) in [
+            (Root::Aws, aws_proposal(), aws_report()),
+            (Root::IamCore, proposal(), report()),
+        ] {
+            let refused = |changed: &Value| {
+                assert_eq!(
+                    proposal.check_plan(root, changed).unwrap_err().0,
+                    "unexpected bootstrap check results",
+                );
+            };
+            let mut changed = plan.clone();
+            changed.as_object_mut().unwrap().remove("checks");
+            refused(&changed);
+
+            let mut changed = plan.clone();
+            let checks = changed["checks"].as_array_mut().unwrap();
+            checks.push(checks[0].clone());
+            refused(&changed);
+
+            let mut changed = plan.clone();
+            changed["checks"][0]["address"]["to_display"] = json!("foreign");
+            refused(&changed);
+
+            let selected = plan["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|row| row["address"]["to_display"] == "var.forest_role_arns")
+                .unwrap();
+            let mut changed = plan.clone();
+            changed["checks"][selected]["instances"][0]["status"] = json!("fail");
+            refused(&changed);
+
+            changed["checks"][selected]["status"] = json!("unknown");
+            changed["checks"][selected]
+                .as_object_mut()
+                .unwrap()
+                .remove("instances");
+            refused(&changed);
+        }
     }
 
     #[test]
