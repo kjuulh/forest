@@ -56,6 +56,18 @@ If the App cannot be used, a **separately approved** per-destination organisatio
 
 Reserve the class `forest-module-fetch-` in the same store. Only a trusted installer context derived from an active lease may resolve it. Deny **every** generic destination, integration and field-selection path before decryption, even for the right destination, an empty use policy or a caller claiming installer purpose. Check the policy and active version against the exact value returned in one consistent resolution, not by prechecking metadata and later fetching the latest value. Test generic destination and integration references on the allowed destination, field access, forged purpose, missing policy and rotation during resolution. None may obtain a value.
 
+## Offline option for normal releases
+
+Normal embedded Terraform execution has a separate, opt-in module-only
+mirror. It reuses the offline installer with operator-owned pins matched to
+the destination UUID, project UUID and environment. It never issues GitHub
+credentials or installs the native provider archive. The module pin digest
+is checked again against the saved plan before apply. A read-only catalog is
+not isolation from Terraform or providers sharing the worker's filesystem;
+the mirror is only for a worker trust domain whose jobs may read that source.
+This is not the GitHub App fetcher proposed above and does not amend native
+parity admission.
+
 ## Acceptance before enabling
 
 Prove Data init with its existing tag and subdirectory, a nested module, a public archive and a locked provider. Confirm the job observes the reviewed bytes and no Git credentials. Verify no private fetch for Finance without a private dependency. Exercise wrong destination, transfer, moved tag, excess permission, expiration, ambiguous path, unapproved nested source, redirected archive, cancellation and credential cleanup. Refuse materialization after grant revocation and access by a second project requesting the same digest. No provider execution, plan or state mutation on refusal. This decision does not enable the installer or authorise token issuance.

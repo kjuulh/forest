@@ -136,7 +136,7 @@ impl Stage {
         matches!(self.kind, StageKind::Deploy | StageKind::Plan)
     }
 
-    pub fn label(&self) -> Option<String> {
+    pub fn label(&self, proposed: bool) -> Option<String> {
         let s = self.status;
         let text = match self.kind {
             StageKind::Deploy => match s {
@@ -165,6 +165,9 @@ impl Stage {
                 (Some(PlanHold::Waiting), _) => "Waiting to plan",
                 (Some(PlanHold::Stale), _) => "Plan stale",
                 (Some(PlanHold::Superseded), _) => "Plan superseded",
+                (None, RunStatus::Succeeded | RunStatus::AwaitingApproval) if proposed => {
+                    "Plan complete"
+                }
                 (None, RunStatus::Succeeded) => "Plan approved",
                 (None, RunStatus::AwaitingApproval) => "Awaiting plan approval",
                 (None, RunStatus::Running) => "Planning",
@@ -288,13 +291,13 @@ mod tests {
     fn stage_labels_follow_kind_and_status() {
         assert_eq!(
             stage(StageKind::Deploy, RunStatus::Queued)
-                .label()
+                .label(false)
                 .as_deref(),
             Some("Queued for")
         );
         assert_eq!(
             stage(StageKind::Plan, RunStatus::AwaitingApproval)
-                .label()
+                .label(false)
                 .as_deref(),
             Some("Awaiting plan approval")
         );
@@ -302,13 +305,13 @@ mod tests {
             duration_seconds: Some(30),
             ..stage(StageKind::Wait, RunStatus::Succeeded)
         };
-        assert_eq!(wait.label().as_deref(), Some("Waited 30s"));
+        assert_eq!(wait.label(false).as_deref(), Some("Waited 30s"));
         let zero = Stage {
             duration_seconds: Some(0),
             ..stage(StageKind::Wait, RunStatus::Pending)
         };
-        assert_eq!(zero.label().as_deref(), Some("Wait"));
-        assert_eq!(stage(StageKind::Other, RunStatus::Running).label(), None);
+        assert_eq!(zero.label(false).as_deref(), Some("Wait"));
+        assert_eq!(stage(StageKind::Other, RunStatus::Running).label(false), None);
     }
 
     #[test]
@@ -336,7 +339,7 @@ mod tests {
             "waiting for release brave-otter to apply its plan for prod-eu before planning";
         let plan = plan_with(RunStatus::Running, reason);
         assert_eq!(plan.plan_hold(), Some(PlanHold::Waiting));
-        assert_eq!(plan.label().as_deref(), Some("Waiting to plan"));
+        assert_eq!(plan.label(false).as_deref(), Some("Waiting to plan"));
         assert_eq!(plan.hold_note(), Some(reason));
         assert_eq!(plan.failure_message(), None);
     }
@@ -348,7 +351,7 @@ mod tests {
             "stale: release brave-otter planned prod-eu after this plan; reject it and release again to plan afresh",
         );
         assert_eq!(plan.plan_hold(), Some(PlanHold::Stale));
-        assert_eq!(plan.label().as_deref(), Some("Plan stale"));
+        assert_eq!(plan.label(false).as_deref(), Some("Plan stale"));
         assert!(plan.awaiting_approval());
         assert!(!plan.approvable());
         assert!(stage(StageKind::Plan, RunStatus::AwaitingApproval).approvable());
@@ -361,14 +364,14 @@ mod tests {
             "superseded by release brave-otter, which planned prod-eu after it (supersede-pending policy 'collapse')",
         );
         assert_eq!(plan.plan_hold(), Some(PlanHold::Superseded));
-        assert_eq!(plan.label().as_deref(), Some("Plan superseded"));
+        assert_eq!(plan.label(false).as_deref(), Some("Plan superseded"));
     }
 
     #[test]
     fn a_failed_plan_keeps_its_error() {
         let plan = plan_with(RunStatus::Failed, "terraform exploded");
         assert_eq!(plan.plan_hold(), None);
-        assert_eq!(plan.label().as_deref(), Some("Plan failed"));
+        assert_eq!(plan.label(false).as_deref(), Some("Plan failed"));
         assert_eq!(plan.failure_message(), Some("terraform exploded"));
         let deploy = Stage {
             error_message: Some("waiting".into()),

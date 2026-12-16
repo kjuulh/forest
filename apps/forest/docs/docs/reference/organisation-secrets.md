@@ -57,6 +57,39 @@ metadata key 'forest_token' refers to secret://acme/forest-runs-token, but versi
 metadata key 'aws_secret_access_key' refers to secret://acme/deployer#secret_key, but it has no field 'secret_key'
 ```
 
+## Terraform phase credentials
+
+After v0.3.25, `forest/terraform@1` destinations can opt in to split credentials.
+Check the deployed server version before setting these keys; older servers
+treat them as ordinary metadata. An organisation admin configures them with the
+destination's `forest_release_project_id` pin. The embedded executor runs the
+destination; remote runners do not receive these credentials.
+
+| Destination metadata | Value |
+|---|---|
+| `forest_plan_secret`, `forest_apply_secret` | A pair of different, whole `secret://<org>/<name>` references. Each secret is a JSON object with non-empty `access_key_id` and `secret_access_key` strings. They become `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for their phase. `aws_region`, if set, supplies the region. |
+| `forest_plan_role_arns`, `forest_apply_role_arns` | Optional literal JSON maps of account keys to role ARN strings. Each requires that phase's AWS secret. Only the active map becomes `TF_VAR_forest_role_arns`; the OpenTofu root declares that input `ephemeral = true` and uses it only for provider configuration. |
+| `forest_plan_provider_env`, `forest_apply_provider_env` | Optional literal JSON maps from provider credential environment names to whole, same-org secret references. These may accompany the AWS pair or supply both phases on their own. Supported names: `ALGOLIA_API_KEY`, `CLOUDFLARE_API_TOKEN`, `HUBSPOT_ACCESS_TOKEN`, `MAILGUN_API_KEY`, `VERCEL_API_TOKEN`. Secret values are non-empty strings without NUL. |
+
+Every secret needs exactly one use policy selector, `destination:<destination>`
+without wildcards. The same reference cannot appear in both phases. Remove
+legacy AWS credentials, ordinary secret references and raw sensitive metadata
+when opting in. The phase keys and resolved credentials do not become
+`TF_VAR_*` inputs; only the selected role map does.
+
+For a GitHub source, the existing reserved `forest-iac-<destination>-plan` and
+`forest-iac-<destination>-apply` grants are accepted only in the matching AWS
+phase for that exact destination. Neither ordinary metadata nor a provider
+environment map can use these grants. Other reserved names remain unavailable.
+
+Plan and drift use the plan grants. Deploy uses the apply grants and requires
+the saved plan for that release and destination; it does not fall back to
+re-planning and applying. Reconciliation after an interrupted apply uses the
+plan grants. A missing, malformed, disabled or out-of-policy grant fails its
+phase. Forest does not verify permissions at the provider or sandbox Terraform
+code: issue least-privilege plan credentials and run only trusted artifacts
+with apply grants.
+
 ## Use policy
 
 Since v0.3.21. A secret's use policy lists who may use it; an empty policy (the default, and every secret set before) allows any destination or integration in the organisation.

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n            SELECT FROM release_intents i\n            LEFT JOIN artifacts ar ON ar.id = i.artifact\n            LEFT JOIN artifacts sibling ON sibling.artifact_id = ar.artifact_id\n            JOIN annotations a ON a.artifact_id = COALESCE(sibling.id, i.artifact)\n            WHERE i.id = $1 AND a.metadata ? 'forest_pr_preview'\n        ) AS \"proposed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "proposed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "40b182d76d377d5f6e11e9e7bf9b1114906e8268188c44d210efe343a93db7e3"
+}

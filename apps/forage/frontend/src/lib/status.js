@@ -54,7 +54,7 @@ export function planHoldChip(hold) {
   }
 }
 
-export function pipelineSummary(stages) {
+export function pipelineSummary(stages, proposed = false) {
   if (!stages || stages.length === 0) return null;
   let allDone = true, anyFailed = false, anyRunning = false, anyWaiting = false, anyQueued = false;
   let done = 0;
@@ -64,7 +64,7 @@ export function pipelineSummary(stages) {
     if (s.status === "SUCCEEDED") done++;
     if (s.status !== "SUCCEEDED") allDone = false;
     if (s.status === "FAILED") anyFailed = true;
-    if (s.status === "RUNNING") anyRunning = true;
+    if (s.status === "RUNNING" && !(proposed && isPlanApprovalPending(s))) anyRunning = true;
     if (s.status === "QUEUED") anyQueued = true;
     if (s.stage_type === "wait" && s.status === "RUNNING") anyWaiting = true;
   }
@@ -73,21 +73,22 @@ export function pipelineSummary(stages) {
     s => s.stage_type === "gate" && s.status === "RUNNING" &&
       Array.isArray(s.gate_waiting_on) && s.gate_waiting_on.length > 0
   );
-  let anyApprovalBlocked = stages.some(s => s.blocked_by);
+  let anyApprovalBlocked = !proposed && stages.some(s => s.blocked_by);
   let anyPlanAwaiting = stages.some(s => isPlanApprovalPending(s) && planHold(s)?.kind !== "stale");
   let anyPlanStale = stages.some(s => planHold(s)?.kind === "stale");
   let anyPlanWaiting = stages.some(s => planHold(s)?.kind === "waiting");
 
   if (allDone) return { label: "Pipeline complete", color: "text-gray-600", icon: "check-circle", iconColor: "text-green-500", done, total };
   if (anyFailed) return { label: "Pipeline failed", color: "text-red-600", icon: "x-circle", iconColor: "text-red-500", done, total };
-  if (anyPlanAwaiting) return { label: "Awaiting plan approval", color: "text-purple-700", icon: "shield", iconColor: "text-purple-500", done, total };
+  if (!proposed && anyPlanAwaiting) return { label: "Awaiting plan approval", color: "text-purple-700", icon: "shield", iconColor: "text-purple-500", done, total };
   if (anyApprovalBlocked) return { label: "Awaiting approval", color: "text-emerald-700", icon: "shield", iconColor: "text-emerald-500", done, total };
   if (anyPlanStale) return { label: "Plan stale", color: "text-purple-700", icon: "shield", iconColor: "text-purple-500", done, total };
   if (anyGateAwaiting) return { label: "Waiting for signals", color: "text-yellow-700", icon: "clock", iconColor: "text-yellow-500", done, total };
   if (anyPlanWaiting) return { label: "Waiting to plan", color: "text-yellow-700", icon: "clock", iconColor: "text-yellow-500", done, total };
   if (anyWaiting) return { label: "Waiting for time window", color: "text-yellow-700", icon: "clock", iconColor: "text-yellow-500", done, total };
-  if (anyRunning) return { label: "Deploying to", color: "text-yellow-700", icon: "pulse", iconColor: "text-yellow-500", done, total };
+  if (anyRunning) return { label: proposed ? "Planning" : "Deploying to", color: "text-yellow-700", icon: "pulse", iconColor: "text-yellow-500", done, total };
   if (anyQueued) return { label: "Queued", color: "text-blue-600", icon: "clock", iconColor: "text-blue-400", done, total };
+  if (anyPlanAwaiting) return { label: "Plan complete", color: "text-gray-600", icon: "check-circle", iconColor: "text-green-500", done, total };
   return { label: "Pipeline pending", color: "text-gray-400", icon: "pending", iconColor: "text-gray-300", done, total };
 }
 
@@ -132,16 +133,16 @@ export function gateStageLabel(status) {
   }
 }
 
-export function planStageLabel(status, hold = null) {
+export function planStageLabel(status, hold = null, proposed = false) {
   switch (hold?.kind) {
     case "waiting": return "Waiting to plan";
     case "stale": return "Plan stale";
     case "superseded": return "Plan superseded";
   }
   switch (status) {
-    case "SUCCEEDED": return "Plan approved";
+    case "SUCCEEDED": return proposed ? "Plan complete" : "Plan approved";
     case "RUNNING": return "Planning";
-    case "AWAITING_APPROVAL": return "Awaiting plan approval";
+    case "AWAITING_APPROVAL": return proposed ? "Plan complete" : "Awaiting plan approval";
     case "AWAITING_SIGNAL": return "Waiting for signals";
     case "FAILED": return "Plan failed";
     case "CANCELLED": return "Plan cancelled";

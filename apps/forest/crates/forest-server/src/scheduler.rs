@@ -14,12 +14,13 @@ use crate::{
     destinations::{
         DestinationIndex,
         logger::DestinationLogger,
+        terraform_plans::TerraformPlanStore,
         terraformv1::{TerraformStateStore, TerraformStateStoreState, report_stale_lock_check},
     },
     domains::release_job::{InterruptReason, JobKind, Outcome},
     release_drain::ReleaseDrain,
     runner_manager::RunnerManager,
-    secret_refs,
+    secret_refs::{self, TerraformPhase},
     secrets::SecretStore,
     services::{
         destination_registry::{DestinationRegistry, DestinationRegistryState},
@@ -139,14 +140,20 @@ struct DispatchTarget {
     destination: forest_models::Destination,
     branch: Option<String>,
     retry: Option<i32>,
-    preview: Option<forest_domain::pr_preview::HubspotPreview>,
+    preview: Option<forest_domain::pr_preview::PullRequestPreview>,
 }
 
 // Both readers and proposals rely on a local job lease and an operator-mounted catalog.
-fn local_only(dest: &forest_models::Destination, project: Uuid) -> bool {
+fn single_local_attempt(dest: &forest_models::Destination, project: Uuid) -> bool {
     dest.metadata
         .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
         || forest_domain::native_route::bootstrap::protected_project(project)
+}
+
+fn local_only(dest: &forest_models::Destination, project: Uuid) -> bool {
+    dest.metadata
+        .contains_key(forest_infrastructure::ports::terraform::NORMAL_MODULE_MIRROR_KEY)
+        || single_local_attempt(dest, project)
 }
 
 impl SchedulerInner {
@@ -222,7 +229,7 @@ impl SchedulerInner {
         .await?
         {
             Some((_, metadata)) => {
-                forest_domain::pr_preview::HubspotPreview::from_metadata(&metadata)
+                forest_domain::pr_preview::PullRequestPreview::from_metadata(&metadata)
                     .map_err(anyhow::Error::msg)?
             }
             None => None,
@@ -235,7 +242,7 @@ impl SchedulerInner {
             .await?;
             return Ok(None);
         }
-        if (local_only(&destination, release.project_id) || preview.is_some())
+        if (single_local_attempt(&destination, release.project_id) || preview.is_some())
             && (retry.is_some()
                 || self.release_jobs_mode != ReleaseJobsMode::On
                 || self.disable_in_process)
@@ -429,6 +436,7 @@ impl SchedulerInner {
         }
 
         if retry.is_none()
+            && preview.is_none()
             && crate::services::plan_guard::waits_for_outstanding_plan(
                 &self.release_event_store.db,
                 &self.event_store,
@@ -473,6 +481,7 @@ impl SchedulerInner {
 
         // Remote assignments do not carry the local reader's admission and lease checks.
         if preview.is_none()
+            && !secret_refs::has_phase_credentials(&dest.metadata)
             && !local_only(&dest, release_state.project_id)
             && let Some((runner_id, work_sender)) =
                 self.runner_manager.try_assign(&dest_index).await
@@ -710,31 +719,55 @@ impl SchedulerInner {
             }
         };
 
+        let is_plan_mode = release_state.mode == "plan";
         let purpose = secret_refs::release_purpose(release_id, &dest.name);
-        let resolved = if let Some(preview) = &preview {
-            secret_refs::resolve_hubspot_preview(
-                &self.secret_store,
-                &mut dest,
-                &release_item.project,
-                preview,
-                &purpose,
-            )
-            .await
-        } else {
-            secret_refs::resolve_destination(
-                &self.secret_store,
-                &mut dest,
-                Some(&release_item.project),
-                &purpose,
-            )
-            .await
-        };
+        let resolved = async {
+            let reconcile = match &job {
+                Some((job, _)) if !is_plan_mode => {
+                    self.release_jobs.prior_apply_started(job).await?
+                }
+                _ => false,
+            };
+            if !is_plan_mode && !reconcile && secret_refs::has_phase_credentials(&dest.metadata) {
+                anyhow::ensure!(
+                    TerraformPlanStore::new(self.release_event_store.db.clone())
+                        .has_saved(release_item.release_intent_id, release_item.destination_id)
+                        .await?,
+                    "Terraform phase credentials require a saved plan from this release"
+                );
+            }
+            let credentials = if let Some(preview) = preview.as_ref().filter(|p| !p.configured()) {
+                secret_refs::resolve_hubspot_preview(
+                    &self.secret_store,
+                    &mut dest,
+                    &release_item.project,
+                    preview,
+                    &purpose,
+                )
+                .await
+            } else {
+                secret_refs::resolve_for_phase(
+                    &self.secret_store,
+                    &mut dest,
+                    Some(&release_item.project),
+                    &purpose,
+                    if is_plan_mode || reconcile {
+                        TerraformPhase::Plan
+                    } else {
+                        TerraformPhase::Apply
+                    },
+                )
+                .await
+            }?;
+            Ok::<_, anyhow::Error>((credentials, reconcile))
+        }
+        .await;
         let logger =
             DestinationLogger::new(release_item.clone(), self.release_log_registry.clone())
                 .with_masks(
                     resolved
                         .as_ref()
-                        .map(|r| r.masks.clone())
+                        .map(|(r, _)| r.masks.clone())
                         .unwrap_or_default(),
                 );
 
@@ -772,11 +805,12 @@ impl SchedulerInner {
             }
         });
 
-        let is_plan_mode = release_state.mode == "plan";
-
-        let result = self.drain.run_release(async {
-            let resolved = resolved?;
-            secret_refs::log_used(&logger, &resolved);
+        let result = self
+            .drain
+            .run_release(async {
+                let (resolved, _) = resolved?;
+                secret_refs::log_used(&logger, &resolved);
+                resolved.scope(async {
             if is_plan_mode {
                 if !dest_svc.supports_plan() {
                     dest_svc.prepare(&logger, &release_item, &dest).await?;
@@ -812,8 +846,9 @@ impl SchedulerInner {
                 }
             }
             Ok::<(), anyhow::Error>(())
-        })
-        .await;
+            }).await
+            })
+            .await;
 
         heartbeat_token.cancel();
 
@@ -892,7 +927,7 @@ impl SchedulerInner {
         dest: forest_models::Destination,
         release_item: ReleaseItem,
         logger: DestinationLogger,
-        resolved: anyhow::Result<secret_refs::Resolved>,
+        resolved: anyhow::Result<(secret_refs::Resolved, bool)>,
         is_plan_mode: bool,
     ) -> anyhow::Result<()> {
         let release_id = release_item.id;
@@ -923,8 +958,9 @@ impl SchedulerInner {
             jobs: self.release_jobs.clone(),
         };
         let work = release_jobs::with_job(Some(current), async {
-            let resolved = resolved?;
+            let (resolved, reconcile) = resolved?;
             secret_refs::log_used(&logger, &resolved);
+            resolved.scope(async {
             if dest
                 .metadata
                 .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
@@ -944,7 +980,7 @@ impl SchedulerInner {
                         .await?;
                 }
             } else {
-                if self.release_jobs.prior_apply_started(&job).await? {
+                if reconcile {
                     verify_interrupted_apply(dest_svc, &logger, &release_item, &dest).await?;
                 } else {
                     dest_svc.prepare(&logger, &release_item, &dest).await?;
@@ -967,6 +1003,7 @@ impl SchedulerInner {
                 }
             }
             Ok(None)
+            }).await
         });
         let result = self.drain.run_release_stoppable(work, stop).await;
 
@@ -1061,10 +1098,13 @@ impl SchedulerInner {
             ),
             Err(e) => (Outcome::Failed, Some(logger.mask(&format!("{e:#}")))),
         };
-        let failure_code = result
-            .as_ref()
-            .err()
-            .map(|_| if capped { "timed_out" } else { "execution_failed" });
+        let failure_code = result.as_ref().err().map(|_| {
+            if capped {
+                "timed_out"
+            } else {
+                "execution_failed"
+            }
+        });
         let completion = self
             .release_jobs
             .complete(job, outcome, error.clone())

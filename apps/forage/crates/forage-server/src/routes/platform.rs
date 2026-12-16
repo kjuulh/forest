@@ -1779,6 +1779,7 @@ pub enum ApiTimelineItem {
 pub struct ApiRelease {
     pub artifact_id: String,
     pub slug: String,
+    pub proposed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_intent_id: Option<String>,
     pub title: String,
@@ -2112,6 +2113,7 @@ fn build_timeline_json(
                     .map(|s| s.to_string()),
                 artifact_id: artifact.artifact_id,
                 slug: artifact.slug,
+                proposed: artifact.proposed,
                 title: artifact.context.title,
                 description: artifact.context.description,
                 web: artifact.context.web,
@@ -2167,12 +2169,12 @@ fn build_timeline_json(
             .collect()
     };
 
-    let last_deployed_idx = raw_releases
+    let last_release_idx = raw_releases
         .iter()
-        .rposition(|r| r.has_dests)
+        .rposition(|r| r.has_dests || r.release.proposed)
         .map(|i| i + 1)
         .unwrap_or(0);
-    let keep = last_deployed_idx + RELEASE_TIMELINE_CONTEXT_LIMIT;
+    let keep = last_release_idx + RELEASE_TIMELINE_CONTEXT_LIMIT;
     if keep < raw_releases.len() {
         raw_releases.truncate(keep);
     }
@@ -2185,7 +2187,7 @@ fn build_timeline_json(
         let needs_action = raw.release.pipeline_stages.iter().any(|s| {
             s.blocked_by.is_some() || (s.stage_type == "plan" && s.status == "AWAITING_APPROVAL")
         });
-        if raw.has_dests || needs_action {
+        if raw.has_dests || raw.release.proposed || needs_action {
             if !hidden_buf.is_empty() {
                 let count = hidden_buf.len();
                 timeline.push(ApiTimelineItem::Hidden {

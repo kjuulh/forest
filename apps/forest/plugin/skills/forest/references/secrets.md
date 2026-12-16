@@ -54,6 +54,31 @@ forest destination update -o acme --name prod-infra --metadata forest_token=secr
 - A reference is only a name: `destination list` shows it even under a sensitive key, and it belongs in Terraform's `metadata`, not `sensitive_metadata`.
 - Rotation: `forest secret set` the new value; the next release uses it. No destination change.
 
+### After v0.3.25: split Terraform credentials
+
+Detect by deployed server version (no new CLI flag). On older servers these
+keys are ordinary metadata; do not set them until every executor is upgraded.
+
+- For `forest/terraform@1`, set `forest_release_project_id` and distinct
+  `forest_plan_secret` / `forest_apply_secret` whole references to JSON
+  `{access_key_id, secret_access_key}` secrets. The only allowed use policy is
+  `destination:<name>` without wildcards. Only the phase's AWS key pair enters
+  the provider environment; there is no ambient AWS credential fallback.
+  A GitHub source may use migrated `forest-iac-<destination>-plan` and
+  `forest-iac-<destination>-apply` grants only for the matching AWS phase.
+  Ordinary metadata and provider environment maps cannot use them.
+- Optional literal JSON maps `forest_plan_role_arns` / `forest_apply_role_arns`
+  supply `TF_VAR_forest_role_arns` for that phase only. The root needs an
+  ephemeral provider-only input. `forest_plan_provider_env` /
+  `forest_apply_provider_env` map supported provider credential environment
+  names to whole destination-only secret refs. Both phases can use these maps
+  without an AWS pair. See the [provider name list](../../../../docs/docs/reference/organisation-secrets.md#terraform-phase-credentials).
+- Configure as an org admin. Remove legacy AWS credentials, ordinary secret
+  refs and sensitive metadata. Plan, drift and interrupted-apply reconciliation
+  use only plan grants. Deploy runs in-process, uses only apply grants and
+  requires the saved plan; no implicit plan-and-apply fallback. This does not
+  sandbox Terraform code. Destinations without the opt-in keep existing behavior.
+
 ## Moving existing sensitive metadata
 
 1. `forest destination list -o <org>` to find hidden (`••••••••`) keys.

@@ -126,7 +126,47 @@ enum Resolution<'a> {
         name: &'a str,
         used_by: &'a SecretUse,
     },
+    Terraform {
+        name: &'a str,
+        destination: &'a str,
+        github_aws_phase: Option<crate::secret_refs::TerraformPhase>,
+    },
     Reader(ReaderPin<'a>),
+}
+
+impl Resolution<'_> {
+    fn allows(&self, policy: &[String], usage: &str) -> bool {
+        match self {
+            Self::Generic { name, used_by } => {
+                !reader::reserved(name)
+                    && policy
+                        .iter()
+                        .map(|s| Selector::parse(s))
+                        .collect::<Result<Vec<_>, _>>()
+                        .is_ok_and(|selectors| used_by.allowed_by(&selectors))
+            }
+            Self::Terraform {
+                name,
+                destination,
+                github_aws_phase,
+            } => {
+                if destination.contains('*') || policy != [usage] {
+                    return false;
+                }
+                // A migrated AWS pair is valid only in its original phase and
+                // destination. Other reserved grants never become generic inputs.
+                !reader::reserved(name)
+                    || github_aws_phase.is_some_and(|phase| {
+                        let suffix = match phase {
+                            crate::secret_refs::TerraformPhase::Plan => "plan",
+                            crate::secret_refs::TerraformPhase::Apply => "apply",
+                        };
+                        *name == format!("forest-iac-{destination}-{suffix}")
+                    })
+            }
+            Self::Reader(_) => unreachable!("reader pins have their own version check"),
+        }
+    }
 }
 
 impl ReaderPin<'_> {
@@ -597,6 +637,26 @@ impl SecretStore {
             .await
     }
 
+    pub(crate) async fn resolve_for_terraform(
+        &self,
+        organisation: &str,
+        name: &str,
+        purpose: &str,
+        destination: &str,
+        github_aws_phase: Option<crate::secret_refs::TerraformPhase>,
+    ) -> Result<ResolvedSecret, SecretError> {
+        self.resolve_for(
+            organisation,
+            purpose,
+            Resolution::Terraform {
+                name,
+                destination,
+                github_aws_phase,
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn resolve_reader(
         &self,
         organisation: &str,
@@ -615,6 +675,9 @@ impl SecretStore {
     ) -> Result<ResolvedSecret, SecretError> {
         let (name, used_by) = match resolution {
             Resolution::Generic { name, used_by } => (name, used_by.to_string()),
+            Resolution::Terraform {
+                name, destination, ..
+            } => (name, format!("destination:{destination}")),
             Resolution::Reader(pin) => {
                 pin.check_organisation(organisation)?;
                 (pin.name, format!("destination:{}", pin.destination))
@@ -639,7 +702,7 @@ impl SecretStore {
                     }
                 }
             }
-            Resolution::Generic { used_by: usage, .. } => {
+            Resolution::Generic { .. } | Resolution::Terraform { .. } => {
                 let (policy, disabled) =
                     projection::access(&self.db, organisation, name, stored.version)
                         .await?
@@ -649,13 +712,7 @@ impl SecretStore {
                         name: name.to_owned(),
                         version: stored.version,
                     })
-                } else if reader::reserved(name)
-                    || !policy
-                        .iter()
-                        .map(|s| Selector::parse(s))
-                        .collect::<Result<Vec<_>, _>>()
-                        .is_ok_and(|selectors| usage.allowed_by(&selectors))
-                {
+                } else if !resolution.allows(&policy, &used_by) {
                     Err(SecretError::Denied {
                         name: name.to_owned(),
                         used_by: used_by.clone(),

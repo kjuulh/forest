@@ -27,6 +27,27 @@ describe("a plan held by the plan guard says why", () => {
   });
 });
 
+it("labels an active proposal as planning, not deploying", () => {
+  const stages = [{ stage_type: "plan", status: "RUNNING" }];
+  expect(pipelineSummary(stages, true).label).toBe("Planning");
+});
+
+it("does not describe a proposed plan as approved or awaiting approval", () => {
+  expect(planStageLabel("SUCCEEDED", null, true)).toBe("Plan complete");
+  expect(planStageLabel("SUCCEEDED")).toBe("Plan approved");
+  expect(planStageLabel("AWAITING_APPROVAL", null, true)).toBe("Plan complete");
+  expect(planStageLabel("AWAITING_APPROVAL")).toBe("Awaiting plan approval");
+});
+
+it("does not report a policy approval as the next step for a proposal", () => {
+  const stages = [
+    { stage_type: "plan", status: "RUNNING" },
+    { stage_type: "deploy", status: "PENDING", blocked_by: "Awaiting approval" },
+  ];
+  expect(pipelineSummary(stages, true).label).toBe("Planning");
+  expect(pipelineSummary(stages).label).toBe("Awaiting approval");
+});
+
 describe("a stale plan cannot be approved", () => {
   it("marks an awaiting plan whose reason starts with `stale:`", () => {
     const hold = planHold(prodPlan("plan-stale"));

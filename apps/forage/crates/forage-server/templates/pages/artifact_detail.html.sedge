@@ -22,7 +22,7 @@ props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_
         }}
       </div>
       <p class="text-sm font-mono text-gray-400 mt-1">{release.slug}</p>
-      <div class="flex flex-wrap items-center gap-2 mt-3">
+      <div class="flex flex-wrap items-center gap-2 mt-3">{if release.proposed { <OutlineChip tone={Tone::Purple}>Proposed</OutlineChip> }}
         {if let Some(branch) = &release.branch {
           <OutlineChip tone={Tone::Blue} icon="branch">{branch}</OutlineChip>
         }}
@@ -45,7 +45,7 @@ props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_
       </div>
     }}
 
-    {if *is_admin {
+    {if *is_admin && !release.proposed {
       <div class="mb-8">
         <details class="border border-gray-200 rounded-lg group">
           <summary class="px-4 py-3 flex items-center gap-2 text-sm cursor-pointer list-none hover:bg-gray-50">
@@ -87,8 +87,8 @@ props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_
         <SectionHeading>Pipeline</SectionHeading>
         <div class="border border-gray-200 rounded-lg divide-y divide-gray-100">
           {for stage in stages.iter() {
-            {if stage.kind == StageKind::Plan && stage.awaiting_approval() && !release_intent_id.is_empty() {
-              <StageRow stage={stage}>
+            {if !release.proposed && stage.kind == StageKind::Plan && stage.awaiting_approval() && !release_intent_id.is_empty() {
+              <StageRow stage={stage} proposed={false}>
                 <:actions>
                   <div class="flex items-center gap-2 ml-auto">
                     {if stage.approvable() {
@@ -109,7 +109,7 @@ props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_
                 </:actions>
               </StageRow>
             } else {
-              <StageRow stage={stage} />
+              <StageRow stage={stage} proposed={release.proposed} />
             }}
           }}
         </div>
@@ -179,29 +179,31 @@ props crate::views::release::ReleasePage { chrome, org, project, csrf_token, is_
                         }}
                       </div>
                     }}
-                    <div class="flex items-center gap-2">
-                      <form method="post" action="{release_href(org, project, &release.slug)}/approve" class="inline">
-                        <CsrfField token={csrf_token} />
-                        <input type="hidden" name="release_intent_id" value={release_intent_id}>
-                        <input type="hidden" name="target_environment" value={check.target_environment}>
-                        <button type="submit" class="text-xs px-3 py-1.5 rounded-md bg-green-600 text-white hover:bg-green-700 transition-colors">Approve</button>
-                      </form>
-                      {if *is_admin {
-                        <form method="post" action="{release_href(org, project, &release.slug)}/approve" class="inline" data-confirm="Admin bypass — skip remaining approvals?">
+                    {if !release.proposed {
+                      <div class="flex items-center gap-2">
+                        <form method="post" action="{release_href(org, project, &release.slug)}/approve" class="inline">
                           <CsrfField token={csrf_token} />
                           <input type="hidden" name="release_intent_id" value={release_intent_id}>
                           <input type="hidden" name="target_environment" value={check.target_environment}>
-                          <input type="hidden" name="force_bypass" value="true">
-                          <button type="submit" class="text-xs px-3 py-1.5 rounded-md bg-red-600 text-white hover:bg-red-700 transition-colors">Bypass (Admin)</button>
+                          <button type="submit" class="text-xs px-3 py-1.5 rounded-md bg-green-600 text-white hover:bg-green-700 transition-colors">Approve</button>
                         </form>
-                      }}
-                      <form method="post" action="{release_href(org, project, &release.slug)}/reject" class="inline">
-                        <CsrfField token={csrf_token} />
-                        <input type="hidden" name="release_intent_id" value={release_intent_id}>
-                        <input type="hidden" name="target_environment" value={check.target_environment}>
-                        <button type="submit" class="text-xs px-3 py-1.5 rounded-md border border-red-300 text-red-600 hover:bg-red-50 transition-colors">Reject</button>
-                      </form>
-                    </div>
+                        {if *is_admin {
+                          <form method="post" action="{release_href(org, project, &release.slug)}/approve" class="inline" data-confirm="Admin bypass — skip remaining approvals?">
+                            <CsrfField token={csrf_token} />
+                            <input type="hidden" name="release_intent_id" value={release_intent_id}>
+                            <input type="hidden" name="target_environment" value={check.target_environment}>
+                            <input type="hidden" name="force_bypass" value="true">
+                            <button type="submit" class="text-xs px-3 py-1.5 rounded-md bg-red-600 text-white hover:bg-red-700 transition-colors">Bypass (Admin)</button>
+                          </form>
+                        }}
+                        <form method="post" action="{release_href(org, project, &release.slug)}/reject" class="inline">
+                          <CsrfField token={csrf_token} />
+                          <input type="hidden" name="release_intent_id" value={release_intent_id}>
+                          <input type="hidden" name="target_environment" value={check.target_environment}>
+                          <button type="submit" class="text-xs px-3 py-1.5 rounded-md border border-red-300 text-red-600 hover:bg-red-50 transition-colors">Reject</button>
+                        </form>
+                      </div>
+                    }}
                   </div>
                 }}
               </div>

@@ -112,14 +112,14 @@ async fn sweep_active_intents(state: &State) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// All plan jobs succeeded. Intake terminates without an approval event;
-/// an ordinary manual plan parks until someone actually makes a decision.
-fn finish_plan(stage: &mut StageState, intake: bool, auto: bool, now: &str) -> bool {
-    if auto && !intake {
+/// A terminal plan succeeds without generating an approval, even when the
+/// pipeline requests automatic completion.
+fn finish_plan(stage: &mut StageState, terminal: bool, auto: bool, now: &str) -> bool {
+    if auto && !terminal {
         stage.approval_status = Some(ApprovalStatus::Approved);
         stage.approval_at = Some(now.to_owned());
     }
-    match (intake, stage.approval_status) {
+    match (terminal, stage.approval_status) {
         (true, _) | (false, Some(ApprovalStatus::Approved)) => {
             stage.status = StageStatus::Succeeded;
         }
@@ -160,6 +160,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let proposed = forest_persistence::repositories::pr_preview::proposed(tx, intent_id).await?;
     let frozen = intent.stages.unwrap();
     let intake = forest_domain::native_route::intake_stage(&frozen).map(str::to_owned);
     let stages: PipelineStages = serde_json::from_value(frozen).context("parse pipeline stages")?;
@@ -413,7 +414,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     changed = true;
                 } else if finish_plan(
                     &mut updated,
-                    intake.as_ref() == Some(stage_id),
+                    proposed || intake.as_ref() == Some(stage_id),
                     *auto_approve,
                     &now_str,
                 ) {
@@ -484,6 +485,19 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
             continue;
         };
 
+        if proposed && !matches!(stage_def.config, StageConfig::Plan { destroy: false, .. }) {
+            stage_states.insert(
+                stage_id.clone(),
+                StageState {
+                    status: StageStatus::Failed,
+                    error_message: Some("proposed releases can only plan".into()),
+                    completed_at: Some(now_str.clone()),
+                    ..StageState::pending()
+                },
+            );
+            changed = true;
+            continue;
+        }
         match &stage_def.config {
             StageConfig::Deploy { environment } => {
                 let branch_blocked = check_branch_policies(

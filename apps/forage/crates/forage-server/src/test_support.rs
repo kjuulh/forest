@@ -535,6 +535,7 @@ impl ForestPlatform for MockPlatformClient {
             return Ok(by_project.get(project).cloned().unwrap_or_default());
         }
         b.list_artifacts_result.clone().unwrap_or(Ok(vec![Artifact {
+            proposed: false,
             artifact_id: "art-1".into(),
             slug: "my-api-abc123".into(),
             context: ArtifactContext {
@@ -626,6 +627,7 @@ impl ForestPlatform for MockPlatformClient {
         b.get_artifact_by_slug_result
             .clone()
             .unwrap_or(Ok(Artifact {
+                proposed: false,
                 artifact_id: "art-1".into(),
                 slug: slug.into(),
                 context: ArtifactContext {

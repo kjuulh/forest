@@ -182,6 +182,70 @@ restriction. The key is consumed by Forest, not sent to runners. It does not
 grant access, change past releases, move state or replace secret policies.
 An engine version binding by itself does **not** scope a destination.
 
+### Proposed Terraform plans
+
+After v0.3.25, on servers that admit the `forest_github_source` destination
+setting, GitHub pull requests use their destination's plan-only pipeline.
+The root needs a committed `.terraform.lock.hcl` and an existing plaintext
+state version in Forest. A protected state binding is not used as a
+plaintext fallback. The state copy limit is 16 MiB and the plan JSON limit is
+64 MiB per root; larger inputs fail the preview rather than truncating it.
+
+Use this only for private repositories whose same-repository authors you trust
+with plan execution. Forks are not eligible. The proposed root must keep the
+provider lock from its protected base commit. A changed lock produces a
+refused proposal, not permission to install different plugins. Review provider
+updates separately before merging them. Use only trusted providers and modules;
+module calls must be local HCL or supplied by the approved module mirror.
+The embedded worker is not a sandbox: a process runs with the worker's OS
+identity and network access. The phase split controls the credentials Forest
+passes to it, not host isolation.
+
+Only opaque plan results are published. Raw plans, state and command output
+are not attached to the release. A result is refused if Forest observes a
+new state version before publishing it. A protected-branch push gets a new
+release and uses the ordinary saved-plan workflow, with the selected engine
+and provider lock. It cannot apply the proposed plan.
+
+### GitHub App source for Terraform
+
+After v0.3.25, on a Forest and Forage deployment with signed-source support, a
+`forest/terraform@1` destination opts in with the string-valued metadata key
+`forest_github_source`. Its value is a JSON object:
+
+| Field | Value |
+|---|---|
+| `project` | Forest project name in the connected organisation |
+| `repository` | GitHub `owner/name` |
+| `repository_id` | Positive GitHub repository ID |
+| `installation_id` | Positive ID of the enabled GitHub App installation connected to this organisation |
+| `branch` | Exact protected branch name, without `refs/heads/` |
+| `includes` | Optional list of exact repository-relative asset paths to add |
+| `exclude` | Optional repository-relative path or directory prefix to omit |
+
+Set `forest_release_project_id` to the UUID of `project`. Removing the source
+key disables production for that destination. The connected app delivers `push`
+and `pull_request` events and has read access to Contents and Pull requests.
+
+| Annotation source | Exact pipeline | Stages |
+|---|---|---|
+| `github_pr_preview` | `<destination>-preview` | `plan-<destination>`, `auto_approve: true`, no deploy |
+| `github_native_push` | `<destination>` | `plan-<destination>`, `auto_approve: false`; then `deploy-<destination>` depending on the plan |
+
+Both stages target the destination's environment. Each source needs an enabled
+pipeline trigger matching only that source and protected branch, with exactly
+that environment, no destination override and no force. The legacy enrolled
+preview does not require this metadata.
+
+The package reads tracked Terraform/OpenTofu configuration and templates, the
+root `.terraform.lock.hcl`, and the listed assets from the verified commit. It
+does not run repository scripts or use `forest.cue`. The hard limits are 512
+source files, 4 MiB of raw source in total, 256 KiB per text file and 64 KiB per
+ZIP, to bound GitHub reads and artifact transport. ZIP paths retain the
+existing lower-case environment and destination naming constraint. Forage
+stops retrying a delivery after ten minutes; a push that is no longer the
+protected tip is not backfilled.
+
 ### Embedded Terraform runner
 
 After v0.3.21, `forest/terraform@1` destination metadata accepts
@@ -225,6 +289,42 @@ allow a job to write the mirror. No runner downloads an engine. The
 operator's mirror is the trust anchor; Forest checks the binary against it,
 not against an upstream signature. A version must be present on every
 replica before a project selects it.
+
+### Terraform module mirror
+
+After forest-server v0.3.24, `terraform_module_mirror = "required"` selects
+an operator-provisioned module-only mirror for an embedded `forest/terraform@1`
+destination. An unset key preserves existing module resolution. Any other
+value fails staging. The key is not sent to Terraform and does not grant
+access by itself. Older servers ignore the key.
+
+The operator mounts `/usr/local/share/forest/terraform-modules` read-only on
+each eligible worker. Only the exact destination UUID directory is used:
+
+| Path relative to `<destination-uuid>/` | Contents |
+|---|---|
+| `bindings.json` | List of `{project_id, environment, repository, pins}`. Project UUID and environment must match the release. Each matching `owner/repo` appears once. |
+| `<owner>/<repo>.git` | Self-contained bare Git repository holding the approved commits. No alternate object stores. |
+
+Git pins are `{tag, subdirectory, commit}` and resolve the exact literal
+`git::https://github.com/<owner>/<repo>.git//<subdirectory>?ref=<tag>`.
+Registry pins are `{source, version, subdirectory, commit}`. They map an exact
+`namespace/name/provider` and exact version to a separately reviewed Git
+snapshot; use `.` for the root of that snapshot. `commit` is a full lowercase
+Git SHA-1 in the bundle. Moving an upstream tag does not change installed bytes.
+
+With the mirror required, every remote module, including a nested or public
+one, needs a pin. Local modules must stay in their package. Only literal HCL
+sources are supported; JSON configurations and Terraform test modules are
+refused. Missing bindings, missing objects and unapproved sources fail before
+`init`, with no module download fallback. Provider installation and the
+provider lock policy are separate. Normal planning, proposed planning and saved
+apply use the same staged sources. Saved apply refuses added, missing or
+changed pins and requires a fresh plan.
+
+The [operator guide](../guides/mirror-terraform-modules.md) covers provisioning
+and safe activation. This mount is separate from the native parity worker
+overlay. It contains no providers, state, plans or Git credentials.
 
 ### Native parity previews
 

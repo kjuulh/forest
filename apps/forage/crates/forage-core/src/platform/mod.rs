@@ -156,6 +156,8 @@ mod prettify_url_tests {
 pub struct Artifact {
     pub artifact_id: String,
     pub slug: String,
+    #[serde(default)]
+    pub proposed: bool,
     pub context: ArtifactContext,
     #[serde(default)]
     pub source: Option<ArtifactSource>,

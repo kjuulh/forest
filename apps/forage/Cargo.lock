@@ -1637,12 +1637,14 @@ dependencies = [
  "forage-grpc",
  "forage-ui",
  "forest-hubspot-pr-source",
+ "forest-manifest",
  "forest-plan-summary",
  "futures-util",
  "hmac 0.12.1",
  "image",
  "insta",
  "lettre",
+ "mire",
  "nostatus",
  "notmad",
  "opentelemetry",
@@ -1709,6 +1711,16 @@ name = "forest-hubspot-pr-source"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+]
+
+[[package]]
+name = "forest-manifest"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]

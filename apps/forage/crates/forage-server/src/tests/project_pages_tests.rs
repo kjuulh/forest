@@ -53,6 +53,7 @@ fn assert_no_inline_script(html: &str) {
 
 fn artifact(slug: &str, title: &str, created_at: &str, envs: &[&str]) -> Artifact {
     Artifact {
+        proposed: false,
         artifact_id: format!("id-{slug}"),
         slug: slug.into(),
         context: ArtifactContext {

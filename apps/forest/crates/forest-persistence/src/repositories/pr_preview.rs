@@ -2,8 +2,81 @@
 
 use std::collections::HashMap;
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+/// The annotation is fixed when the intent is created. Neither the current
+/// pipeline nor a later plan result can change whether it was proposed.
+pub async fn proposed(conn: &mut PgConnection, intent: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+            SELECT FROM release_intents i
+            LEFT JOIN artifacts ar ON ar.id = i.artifact
+            LEFT JOIN artifacts sibling ON sibling.artifact_id = ar.artifact_id
+            JOIN annotations a ON a.artifact_id = COALESCE(sibling.id, i.artifact)
+            WHERE i.id = $1 AND a.metadata ? 'forest_pr_preview'
+        ) AS "proposed!""#,
+        intent
+    )
+    .fetch_one(conn)
+    .await
+}
+
+/// Old uploads can already have both ordinary and proposed annotations.
+/// Only the proposal itself may run. Check under the upload lock at admission
+/// and again before dispatching work queued before the upgrade.
+pub async fn conflicting_proposal(
+    conn: &mut PgConnection,
+    artifact: Uuid,
+    annotation: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+            SELECT FROM artifacts ar JOIN artifacts sibling USING (artifact_id)
+            JOIN annotations a ON a.artifact_id = sibling.id
+            WHERE ar.id = $1 AND a.id <> $2 AND a.metadata ? 'forest_pr_preview'
+        ) AS "conflict!""#,
+        artifact,
+        annotation
+    )
+    .fetch_one(conn)
+    .await
+}
+
+/// Public artifact IDs can alias a staging upload. Serialize on that upload,
+/// then check again using a fresh snapshot after any competing writer commits.
+pub async fn check_annotation(
+    conn: &mut PgConnection,
+    artifact: Uuid,
+    proposed: bool,
+) -> anyhow::Result<()> {
+    let Some(upload) = sqlx::query_scalar!(
+        r#"SELECT artifact_id AS "upload!" FROM (
+             SELECT artifact_id, pg_advisory_xact_lock(hashtextextended('forest:upload:' || artifact_id::text, 0))
+             FROM artifacts WHERE id = $1
+         ) locked"#,
+        artifact
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        anyhow::ensure!(!proposed, "a proposed release requires an upload");
+        return Ok(());
+    };
+
+    let conflict = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+            SELECT FROM artifacts ar JOIN annotations a ON a.artifact_id = ar.id
+            WHERE ar.artifact_id = $1 AND ($2 OR a.metadata ? 'forest_pr_preview' OR a.metadata ? 'forest_github_destination')
+        ) AS "conflict!""#,
+        upload,
+        proposed
+    )
+    .fetch_one(conn)
+    .await?;
+    anyhow::ensure!(!conflict, "a proposed upload cannot be reannotated");
+    Ok(())
+}
 
 pub async fn release_preview_metadata(
     pool: &PgPool,
@@ -52,6 +125,15 @@ pub async fn set_preview_plan_ready(
     summary_json: &str,
     diff_json: &str,
 ) -> anyhow::Result<()> {
+    record_preview_ready(pool, annotation_id, summary_json, diff_json).await
+}
+
+pub async fn record_preview_ready<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
+    annotation_id: Uuid,
+    summary_json: &str,
+    diff_json: &str,
+) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE annotations
          SET metadata = (metadata - 'forest_pr_plan_failure')
@@ -65,7 +147,7 @@ pub async fn set_preview_plan_ready(
     .bind(annotation_id)
     .bind(summary_json)
     .bind(diff_json)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -98,6 +180,14 @@ pub async fn fail_preview_plan_if_pending(
     annotation_id: Uuid,
     reason: &str,
 ) -> anyhow::Result<bool> {
+    record_preview_failure_if_pending(pool, annotation_id, reason).await
+}
+
+pub async fn record_preview_failure_if_pending<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
+    annotation_id: Uuid,
+    reason: &str,
+) -> anyhow::Result<bool> {
     let result = sqlx::query(
         "UPDATE annotations
          SET metadata = (metadata - 'forest_pr_plan_summary' - 'forest_pr_plan_diff')
@@ -111,7 +201,7 @@ pub async fn fail_preview_plan_if_pending(
     )
     .bind(annotation_id)
     .bind(reason)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)
 }

@@ -535,6 +535,7 @@ async fn mfa_setup_requires_csrf() {
 
 fn my_artifact() -> Artifact {
     Artifact {
+        proposed: false,
         artifact_id: "art-9".into(),
         slug: "api-\"quoted\"".into(),
         context: ArtifactContext {

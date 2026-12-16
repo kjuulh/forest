@@ -10,6 +10,28 @@ Triggers turn release annotations into releases. When an annotation matches a tr
 
 `forest release annotate --annotation-only` skips trigger evaluation. Since v0.3.17, `forest release create` with `--environment` or `--destination` also skips triggers **unless `--skip-commit` is supplied**. With `--skip-commit`, even `-e dev` enables triggers and can deploy prod. Released v0.3.16 requires an environment for `create`, skips triggers, and `--skip-commit` releases nothing; use `prepare` + `annotate` for its trigger flow.
 
+## Proposed releases
+
+A pull request preview is a proposed release. Its plan finishes without approval.
+Changing the pipeline later cannot make that release deployable, and its upload
+cannot be annotated again as a regular release. Merging the pull request creates
+a different revision that needs its own release and plan.
+
+## Terraform releases from the GitHub App
+
+With the signed-source changes after v0.3.25, an opted-in Terraform destination
+can get proposed releases for pull requests and normal releases for protected
+branch pushes. The GitHub App connection identifies the Forest organisation.
+Forage reads the destination's [GitHub source binding](../reference/configuration-files.md#github-app-source-for-terraform)
+and verifies the live repository and revision; the webhook alone is not proof
+that a commit is still current.
+
+An open pull request from the same repository plans its current GitHub test
+merge, not the contributor's head or the merge SHA from the webhook. A push
+creates a separate release only while the signed commit is the protected
+branch's tip. A merge never promotes the proposed plan into a deploy. The
+protected-branch release makes its own plan and waits for approval.
+
 ## Pattern matching
 
 Every pattern is a **regular expression, tested unanchored**: `--branch main` matches `feature/maintenance`. Anchor it as `^main$`. All patterns given must match. A pattern whose field is missing from the annotation does not match, and an invalid regex never matches.

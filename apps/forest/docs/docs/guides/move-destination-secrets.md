@@ -4,6 +4,11 @@ Since v0.3.20: how to replace a credential a destination holds as sensitive meta
 
 You need to be an **organisation admin**. Background: [Organisation Secrets](../concepts/organisation-secrets.md).
 
+If you want to replace a shared Terraform credential with a read-only plan
+identity and a write identity for deploy, use
+[Terraform phase credentials](../reference/organisation-secrets.md#terraform-phase-credentials)
+instead of moving the same value.
+
 ## 1. Find the credentials
 
 ```bash

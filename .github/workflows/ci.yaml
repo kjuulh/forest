@@ -58,6 +58,8 @@ jobs:
               - 'apps/forage/**'
               - 'apps/forest/crates/forest-plan-summary/**'
               - 'apps/forest/crates/forest-hubspot-pr-source/**'
+              - 'apps/forest/crates/forest-manifest/**'
+              - 'apps/forest/Cargo.toml'
               - '.github/workflows/ci.yaml'
             terraform_provider:
               - 'apps/terraform-provider-forest/**'
@@ -799,6 +801,7 @@ jobs:
             terraform-provider-src=apps/terraform-provider-forest
             forest-plan-summary-src=apps/forest/crates/forest-plan-summary
             forest-hubspot-pr-source-src=apps/forest/crates/forest-hubspot-pr-source
+            forest-workspace-src=apps/forest
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.image_tags.outputs.tags }}
           build-args: |

@@ -27,3 +27,13 @@ deadline (five seconds by default, capped at ten seconds).
 The legacy `GetReleaseIntentStates` RPC, its organisation-wide 50-attempt
 limit and its project-wide history semantics have not changed. Neither method
 runs or approves a release.
+
+## Proposed releases in Forage
+
+After v0.3.24, Forage displays a **Proposed** badge in the release graph and
+on the release detail page. The badge means the persisted release annotation
+contains `forest_pr_preview`; the marker value and the current pipeline do
+not affect it. A completed plan shows **Plan complete**, not **Plan approved**.
+Legacy approval state does not prompt for approval. The plan remains readable,
+but the release graph and detail page omit approval actions, including admin
+bypass, and the detail page omits the deploy form.

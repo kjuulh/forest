@@ -51,17 +51,19 @@ export function releaseEnvStates(release) {
     else put(d.environment, "pending");
   }
 
-  for (const s of release.pipeline_stages || []) {
-    if (isPlanAwaiting(s)) put(s.environment, "awaiting");
-  }
+  if (!release.proposed) {
+    for (const s of release.pipeline_stages || []) {
+      if (isPlanAwaiting(s)) put(s.environment, "awaiting");
+    }
 
-  for (const s of release.pipeline_stages || []) {
-    if (s.stage_type !== "deploy" || !s.environment) continue;
-    if (byEnv.has(s.environment)) continue;
-    const status = effectiveStatus(s);
-    if (IN_FLIGHT.has(status)) put(s.environment, "flight");
-    else if (STOPPED.has(status)) put(s.environment, "past");
-    else if (status === "PENDING" || status === "AWAITING_APPROVAL" || status === "AWAITING_SIGNAL") put(s.environment, "pending");
+    for (const s of release.pipeline_stages || []) {
+      if (s.stage_type !== "deploy" || !s.environment) continue;
+      if (byEnv.has(s.environment)) continue;
+      const status = effectiveStatus(s);
+      if (IN_FLIGHT.has(status)) put(s.environment, "flight");
+      else if (STOPPED.has(status)) put(s.environment, "past");
+      else if (status === "PENDING" || status === "AWAITING_APPROVAL" || status === "AWAITING_SIGNAL") put(s.environment, "pending");
+    }
   }
 
   return [...byEnv].map(([env, kind]) => ({ env, kind }));

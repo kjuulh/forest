@@ -86,6 +86,21 @@ impl TerraformPlanStore {
         Ok(())
     }
 
+    pub(crate) async fn has_saved(
+        &self,
+        release_intent_id: Uuid,
+        destination_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM terraform_plans WHERE release_intent_id = $1 AND destination_id = $2)",
+        )
+        .bind(release_intent_id)
+        .bind(destination_id)
+        .fetch_one(&self.db)
+        .await
+        .context("check for a saved Terraform plan")
+    }
+
     pub async fn load(
         &self,
         release_intent_id: Uuid,

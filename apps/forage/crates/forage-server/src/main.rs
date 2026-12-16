@@ -7,6 +7,7 @@ mod compute_grpc;
 mod durable_subscription;
 mod email_consumer;
 mod forest_client;
+mod github_native;
 mod github_pr_preview;
 mod forest_event_sinks;
 mod forest_secrets;
@@ -421,6 +422,25 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?;
         tracing::info!("GitHub organisation connections enabled");
         state = state.with_github_app(std::sync::Arc::new(app));
+    }
+
+    if let (Some(github), Some(integrations), Some(db), Some(_)) = (
+        &state.github_app,
+        &integration_store,
+        &health_db,
+        forest_client.service_account_key(),
+    ) && !github.webhook_secret.is_empty() {
+        let events = forage_db::event_store(db)
+            .await
+            .map_err(|_| anyhow::anyhow!("migrate the GitHub source intake event store"))?;
+        let producer = Arc::new(github_native::Producer {
+            github: github.clone(),
+            integrations: integrations.clone(),
+            forest: forest_client.clone(),
+            events,
+        });
+        mad.add(github_native::Worker(producer.clone()));
+        state.github_native = Some(producer);
     }
 
     if let Some(scope) = config.github_pr_preview {

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n            SELECT FROM artifacts ar JOIN annotations a ON a.artifact_id = ar.id\n            WHERE ar.artifact_id = $1 AND ($2 OR a.metadata ? 'forest_pr_preview' OR a.metadata ? 'forest_github_destination')\n        ) AS \"conflict!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "conflict!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c25b42b6b3dd964ea9b6895a0131013f9fd4fcf41e90a6012954e72b88b58adb"
+}

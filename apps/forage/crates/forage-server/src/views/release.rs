@@ -61,6 +61,7 @@ pub fn plan_stage_href(org: &str, project: &str, stage_id: &str, action: &str) -
 pub struct ReleaseDetails {
     pub artifact_id: String,
     pub slug: String,
+    pub proposed: bool,
     pub heading: String,
     pub full_title: String,
     pub description: Option<Excerpt>,
@@ -157,6 +158,7 @@ pub fn details(artifact: &Artifact, description_meta: &HashMap<String, String>) 
     ReleaseDetails {
         artifact_id: artifact.artifact_id.clone(),
         slug: artifact.slug.clone(),
+        proposed: artifact.proposed,
         heading,
         full_title,
         description,

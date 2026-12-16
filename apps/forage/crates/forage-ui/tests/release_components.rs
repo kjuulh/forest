@@ -33,10 +33,12 @@ fn stage_rows() {
         html(StageRow {
             stage: &awaiting,
             actions: Some(&actions),
+            proposed: false,
         }),
         html(StageRow {
             stage: &stage(StageKind::Deploy, RunStatus::Pending),
             actions: None,
+            proposed: false,
         }),
         html(StageRow {
             stage: &Stage {
@@ -45,6 +47,7 @@ fn stage_rows() {
                 ..stage(StageKind::Wait, RunStatus::Running)
             },
             actions: None,
+            proposed: false,
         }),
     ];
     assert!(out[0].contains(r#"<details data-plan-output class="px-4 pb-3" open>"#));

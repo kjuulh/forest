@@ -99,19 +99,16 @@ pub(crate) async fn check_drift(
                 "drift:{}/{}/destination:{}",
                 project.organisation, project.project, dest.name
             );
-            let resolved = crate::secret_refs::resolve_destination(
+            let resolved = crate::secret_refs::resolve_for_phase(
                 &state.secret_store,
                 &mut dest,
                 Some(&project.project),
                 &purpose,
+                crate::secret_refs::TerraformPhase::Plan,
             )
             .await?;
-            svc.drift(
-                &DestinationLogger::detached().with_masks(resolved.masks),
-                &deployed,
-                &dest,
-            )
-            .await
+            let logger = DestinationLogger::detached().with_masks(resolved.masks.clone());
+            resolved.scope(svc.drift(&logger, &deployed, &dest)).await
         }
         .await;
 

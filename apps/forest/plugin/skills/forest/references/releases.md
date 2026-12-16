@@ -89,6 +89,14 @@ return IDs. A project name, release UUID or destination ID is not a substitute.
 
 ## Observing a release
 
+After v0.3.24, look for the **Proposed** badge in Forage’s release graph
+and on the release page. This is a plan-only release, not a release waiting
+for approval. A completed plan shows **Plan complete**, even if an older
+run recorded that it was awaiting approval. You can read its plan, but
+Forage offers no approve, bypass or deploy actions for it. The badge comes
+from the immutable release annotation, not from the project’s current
+pipeline. A release for the merged commit is separate and has its own plan.
+
 Use a snapshot to read a parked plan; `--follow` intentionally waits through approval until the release is terminal.
 
 Since v0.3.17, a follower reads the final intent state before rendering its body, so a completed release does not retain its initial queued blocker. Follow stream errors or a stream ending before a terminal outcome exit nonzero; they are not deployment success. Snapshot mode retains its existing persisted-history fallback.
@@ -140,6 +148,14 @@ A green release says the destination provider reported success. That is good evi
 `forest release fail <slug> -r "<reason>" -e <env>` records that a deploy announced by an annotation never happened, when something outside Forest did the deploying.
 
 ## Terraform destinations
+
+Only enable GitHub sources for trusted same-repository authors. This is not a
+sandbox. A PR must keep its protected base's provider lock, and modules must
+be local HCL or come from the approved mirror. Inspect the proposed resource
+totals in **View plan**; the merge gets a separate plan.
+
+- Module-only mirror (embedded forest-server after v0.3.24; check the running server revision, not CLI help): set `terraform_module_mirror = "required"` only after the operator has mounted `/usr/local/share/forest/terraform-modules` read-only on every eligible worker. The operator supplies `<destination-uuid>/bindings.json` and approved bare Git repositories; destination metadata cannot supply pins. All remote modules, including nested and public ones, need exact pins. Normal and proposed plans stage them without GitHub credentials, and changing or revoking pins invalidates saved plans. Providers use their existing lock and installation path. Use only in a single worker trust domain; the mount is not a sandbox. See `docs/docs/guides/mirror-terraform-modules.md` under `apps/forest`.
+- Proposed GitHub plans (after v0.3.24; detect a server that admits `forest_github_source`): use a disposable copy of existing plaintext state, with no Forest state credential, and publish an opaque result, not a saved plan. A push to the protected branch gets its own release and saved plan. See `docs/docs/reference/configuration-files.md#proposed-terraform-plans` under `apps/forest`. The HubSpot pilot on older servers still uses its existing route.
 
 - Native parity previews (server after v0.3.23; detect `forest_native_preview=required` and the approved `intake_sha256` route): only the plaintext scopes listed in `docs/docs/reference/configuration-files.md#native-parity-previews` qualify. Finance, both Platform routes and both Core routes additionally need the live owner pin. Core uses reviewed `removed` blocks with `destroy = false` for two never-imported Upstash databases and four dependent variables. Never add plan exclusion flags. Core prod and Platform dev private inputs stay out of metadata and out of published artifacts. Only the two named Platform tunnel output creates are allowed, and the resource action map must still match. The normal Linux worker runs trusted, pinned providers directly, without a sandbox, on a private copy of the locked head. This is a terminal comparison, never a saved plan to approve or retry. On `intake_teardown_pending`, keep writers stopped. Never use ordinary `forest state unlock` for a native preview.
 - Retained native preview recovery (after v0.3.24; check `forest state release-native-preview-lock --help`): require a human organisation admin and explicit authorisation. Confirm the exact job is terminal and all descendants and private storage are gone; compare the head against the original receipt. Then use the exact `--destination`, `--intent`, `--lock-id`, and original Forest `--expected-head-version` with `--teardown-confirmed`. Forest releases only that terminal job's lock, audits the action, and does not write state. Older servers do not support this recovery path; keep the lock if teardown or the original head is unverified.

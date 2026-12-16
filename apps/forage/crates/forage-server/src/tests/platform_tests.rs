@@ -61,6 +61,7 @@ async fn dashboard_shows_recent_artifacts() {
 async fn dashboard_recent_activity_orders_across_projects_not_per_project() {
     fn artifact(slug: &str, title: &str, created_at: &str) -> Artifact {
         Artifact {
+            proposed: false,
             artifact_id: slug.into(),
             slug: slug.into(),
             context: ArtifactContext {
@@ -719,6 +720,7 @@ async fn project_releases_empty_artifacts_shows_empty_state() {
 async fn project_releases_shows_enriched_artifact_data() {
     let platform = MockPlatformClient::with_behavior(MockPlatformBehavior {
         list_artifacts_result: Some(Ok(vec![Artifact {
+            proposed: false,
             artifact_id: "art-2".into(),
             slug: "my-api-def456".into(),
             context: ArtifactContext {
@@ -872,6 +874,7 @@ async fn artifact_detail_returns_200() {
 async fn artifact_detail_shows_enriched_data() {
     let platform = MockPlatformClient::with_behavior(MockPlatformBehavior {
         get_artifact_by_slug_result: Some(Ok(Artifact {
+            proposed: false,
             artifact_id: "art-2".into(),
             slug: "my-api-def456".into(),
             context: ArtifactContext {
@@ -948,6 +951,7 @@ fn awaiting_plan_fixture(plan: &str) -> MockPlatformBehavior {
 
     MockPlatformBehavior {
         get_artifact_by_slug_result: Some(Ok(Artifact {
+            proposed: false,
             artifact_id: "art-plan".into(),
             slug: "my-api-plan".into(),
             context: ArtifactContext {
@@ -2347,6 +2351,7 @@ fn superseded_release_fixture() -> MockPlatformBehavior {
     };
 
     let artifact = |id: &str, slug: &str, title: &str, created: &str| Artifact {
+        proposed: false,
         artifact_id: id.into(),
         slug: slug.into(),
         context: ArtifactContext {
@@ -2432,6 +2437,50 @@ fn superseded_release_fixture() -> MockPlatformBehavior {
         ])),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn an_older_plan_only_proposal_is_not_folded_into_hidden_commits() {
+    let mut behavior = superseded_release_fixture();
+    let artifacts = behavior
+        .list_artifacts_result
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap();
+    let mut proposal = artifacts[1].clone();
+    proposal.artifact_id = "art-preview".into();
+    proposal.slug = "my-api-preview".into();
+    proposal.created_at = "2026-03-06T12:00:00Z".into();
+    proposal.proposed = true;
+    artifacts.push(proposal);
+    let intents = behavior
+        .get_release_intent_states_result
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap();
+    intents.push(forage_core::platform::ReleaseIntentState {
+        release_intent_id: "intent-preview".into(),
+        artifact_id: "art-preview".into(),
+        project: "my-api".into(),
+        created_at: "2026-03-06T12:00:00Z".into(),
+        stages: vec![forage_core::platform::PipelineRunStageState {
+            stage_id: "plan-prod".into(),
+            stage_type: "plan".into(),
+            status: "SUCCEEDED".into(),
+            ..Default::default()
+        }],
+        steps: vec![],
+    });
+
+    let json = timeline_json(behavior).await;
+    let items = json["timeline"].as_array().unwrap();
+    assert_eq!(items[0]["release"]["proposed"], false);
+    assert_eq!(items[2]["kind"], "release");
+    assert_eq!(items[2]["release"]["slug"], "my-api-preview");
+    assert_eq!(items[2]["release"]["proposed"], true);
+    assert_eq!(items[2]["release"]["pipeline_stages"][0]["id"], "plan-prod");
 }
 
 async fn timeline_json(behavior: MockPlatformBehavior) -> serde_json::Value {

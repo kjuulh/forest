@@ -1,4 +1,4 @@
-//! The HubSpot PR plan-preview annotation contract and its plan-only route.
+//! Pull request identity shared by configured GitHub sources and the HubSpot pilot.
 //!
 //! A preview annotation is an ordinary Forest annotation carrying server-side
 //! route metadata. The destination plan path reads its exact source and state
@@ -42,7 +42,8 @@ pub fn strip_plan_results(metadata: &mut HashMap<String, String>) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HubspotPreview {
+pub struct PullRequestPreview {
+    configured: bool,
     pub head: String,
     pub base: String,
     pub candidate: String,
@@ -52,16 +53,18 @@ pub struct HubspotPreview {
     pub target_branch: String,
 }
 
-impl HubspotPreview {
+impl PullRequestPreview {
     /// Returns `Ok(None)` for an ordinary annotation. A present marker is
     /// always validated, so a typo cannot silently take the normal release path.
     pub fn from_metadata(metadata: &HashMap<String, String>) -> Result<Option<Self>, String> {
         let Some(marker) = metadata.get(MARKER_KEY) else {
             return Ok(None);
         };
-        if marker != MARKER_VALUE {
-            return Err("unknown pull request preview marker".into());
-        }
+        let configured = match marker.as_str() {
+            MARKER_VALUE => false,
+            "native" => true,
+            _ => return Err("unknown pull request preview marker".into()),
+        };
         let sha = |key: &str| -> Result<String, String> {
             let value = metadata
                 .get(key)
@@ -89,9 +92,10 @@ impl HubspotPreview {
         };
         let target_branch = metadata
             .get(TARGET_BRANCH_KEY)
-            .filter(|branch| branch.as_str() == "main")
-            .ok_or_else(|| "preview annotation target branch must be main".to_owned())?;
+            .filter(|branch| !branch.is_empty() && (configured || branch.as_str() == "main"))
+            .ok_or_else(|| "invalid preview target branch".to_owned())?;
         Ok(Some(Self {
+            configured,
             head: sha(HEAD_KEY)?,
             base: sha(BASE_KEY)?,
             candidate: sha(CANDIDATE_KEY)?,
@@ -102,6 +106,10 @@ impl HubspotPreview {
         }))
     }
 
+    pub fn configured(&self) -> bool {
+        self.configured
+    }
+
     /// The only approved destination for the pilot.
     pub fn validate_route(
         &self,
@@ -110,7 +118,8 @@ impl HubspotPreview {
         destination: &str,
         environment: &str,
     ) -> Result<(), String> {
-        if organisation == ORGANISATION
+        if !self.configured
+            && organisation == ORGANISATION
             && project == PROJECT
             && destination == DESTINATION
             && environment == ENVIRONMENT
@@ -207,12 +216,14 @@ mod tests {
 
     #[test]
     fn ordinary_annotations_keep_the_normal_release_path() {
-        assert_eq!(HubspotPreview::from_metadata(&HashMap::new()), Ok(None));
+        assert_eq!(PullRequestPreview::from_metadata(&HashMap::new()), Ok(None));
     }
 
     #[test]
     fn preview_metadata_is_bounded_to_the_approved_route() {
-        let preview = HubspotPreview::from_metadata(&metadata()).unwrap().unwrap();
+        let preview = PullRequestPreview::from_metadata(&metadata())
+            .unwrap()
+            .unwrap();
         preview
             .validate_route("understory", "infrastructure-hubspot", "hubspot", "hubspot")
             .unwrap();
@@ -230,13 +241,13 @@ mod tests {
         }
         let mut bad = metadata();
         bad.insert(HEAD_KEY.into(), "short".into());
-        assert!(HubspotPreview::from_metadata(&bad).is_err());
+        assert!(PullRequestPreview::from_metadata(&bad).is_err());
         let mut bad = metadata();
         bad.insert(NUMBER_KEY.into(), "0".into());
-        assert!(HubspotPreview::from_metadata(&bad).is_err());
+        assert!(PullRequestPreview::from_metadata(&bad).is_err());
         let mut bad = metadata();
         bad.insert(TARGET_BRANCH_KEY.into(), "release".into());
-        assert!(HubspotPreview::from_metadata(&bad).is_err());
+        assert!(PullRequestPreview::from_metadata(&bad).is_err());
     }
 
     #[test]

@@ -825,8 +825,7 @@ pub(super) async fn github_connection_page(
     Ok(Html(html).into_response())
 }
 
-/// GitHub App webhook. Verify the signature before handling installation
-/// lifecycle or recording an observation for the explicitly enrolled PR.
+/// GitHub App webhook. Authenticate the body before delivering to either producer.
 async fn github_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -847,18 +846,33 @@ async fn github_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     if event != "installation" {
-        let Some(bot) = &state.github_pr_preview else {
-            return StatusCode::NO_CONTENT.into_response();
-        };
         let delivery = headers
             .get("x-github-delivery")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
+        // Keep the enrolled pilot independent of destination discovery failures.
+        let pilot = async {
+            match &state.github_pr_preview {
+                Some(bot) => bot.ingest(event, delivery, &body).await,
+                None => Ok(()),
+            }
+        };
+        let configured = async {
+            match &state.github_native {
+                Some(producer) => producer.ingest(event, delivery, &body).await,
+                None => Ok(()),
+            }
+        };
+        let (pilot, configured) = tokio::join!(pilot, configured);
         use crate::github_pr_preview::IngestError;
-        return match bot.ingest(event, delivery, &body).await {
-            Ok(()) => StatusCode::NO_CONTENT,
-            Err(IngestError::Invalid) => StatusCode::BAD_REQUEST,
-            Err(IngestError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+        return match (pilot, configured) {
+            (Err(IngestError::Unavailable), _) | (_, Err(IngestError::Unavailable)) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            (Err(IngestError::Invalid), _) | (_, Err(IngestError::Invalid)) => {
+                StatusCode::BAD_REQUEST
+            }
+            (Ok(()), Ok(())) => StatusCode::NO_CONTENT,
         }
         .into_response();
     }

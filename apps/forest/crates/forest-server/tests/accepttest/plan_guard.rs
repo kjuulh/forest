@@ -689,6 +689,54 @@ fn awaiting_approval() -> serde_json::Value {
     serde_json::json!({ "status": "ACTIVE", "approval_status": "AWAITING_APPROVAL" })
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn proposed_plans_never_approve_or_deploy_even_with_a_deploy_stage() -> anyhow::Result<()> {
+    let s = Scene::new().await?;
+    let (token, _) = s.member().await;
+    let intent = s
+        .annotated_intent(
+            stage_states(awaiting_approval(), "PENDING"),
+            "proposed",
+            "main",
+        )
+        .await;
+    sqlx::query(
+        "UPDATE annotations SET metadata = '{\"forest_pr_preview\":\"hubspot\"}'
+         WHERE id = (SELECT annotation_id FROM release_intents WHERE id = $1)",
+    )
+    .bind(intent)
+    .execute(&s.f.db)
+    .await?;
+    let denial = s.decide(&token, intent, true).await.unwrap_err();
+    assert_eq!(denial.code(), tonic::Code::FailedPrecondition);
+    assert!(denial.message().contains("proposed"));
+    s.set_stage_states(intent, stage_states(planning(), "PENDING"))
+        .await;
+    sqlx::query(
+        "UPDATE release_intents SET stages = jsonb_set(stages, '{plan-prod,auto_approve}', 'true'),
+         stage_states = jsonb_set(stage_states, '{deploy-dev,status}', '\"SUCCEEDED\"') WHERE id = $1",
+    )
+    .bind(intent)
+    .execute(&s.f.db)
+    .await?;
+    s.release(intent, "plan-prod", "plan", "SUCCEEDED", -1)
+        .await;
+    s.evaluate(intent).await;
+    let plan = s.plan_stage(intent).await;
+    assert_eq!(plan["status"], "SUCCEEDED");
+    assert!(plan["approval_status"].is_null());
+    assert!(s.approval(intent).await.is_none());
+    let deploy: String = sqlx::query_scalar(
+        "SELECT stage_states #>> '{deploy-prod,status}' FROM release_intents WHERE id = $1",
+    )
+    .bind(intent)
+    .fetch_one(&s.f.db)
+    .await?;
+    assert_eq!(deploy, "FAILED");
+    s.cleanup().await;
+    Ok(())
+}
+
 async fn parked_no_op_plans_never_hold_a_new_plan() -> anyhow::Result<()> {
     let s = Scene::new().await?;
 

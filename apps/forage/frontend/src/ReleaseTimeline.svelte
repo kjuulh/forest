@@ -246,6 +246,7 @@
       const oldR = existing.release;
       const newR = newItem.release;
       if (oldR.dest_envs === newR.dest_envs &&
+          oldR.proposed === newR.proposed &&
           oldR.has_pipeline === newR.has_pipeline &&
           pipelineStagesEqual(oldR.pipeline_stages, newR.pipeline_stages) &&
           destinationsEqual(oldR.destinations, newR.destinations)) {
@@ -942,7 +943,7 @@
           {@const release = item.release}
           {@const accent = cardAccent(release)}
           {@const accentPair = accent ? envColorPair(accent) : null}
-          {@const summary = release.has_pipeline ? pipelineSummary(release.pipeline_stages) : null}
+          {@const summary = release.has_pipeline ? pipelineSummary(release.pipeline_stages, release.proposed) : null}
           {@const backwards = rollbacksBySlug.get(release.slug) ?? EMPTY_SET}
           {@const destEnvs = destinationsByEnv(release)}
           <article
@@ -979,6 +980,9 @@
               >{release.title}</a>
 
               <div class="rt-meta">
+                {#if release.proposed}
+                  <span class="rt-chip" title="Plan only; cannot be approved or deployed">Proposed</span>
+                {/if}
                 {#if release.branch}
                   <span class="rt-meta-item" title="Branch">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 3v12m0 0a3 3 0 103 3m-3-3a3 3 0 113-3m9-6a3 3 0 11-3 3m3-3v6a6 6 0 01-6 6"/></svg>
@@ -1029,7 +1033,7 @@
                     {/if}
                     {#if stage.stage_type === "plan" && (planHold(stage)?.kind === "stale" || planHold(stage)?.kind === "waiting")}
                       <span class="rt-chip rt-chip-attention" title={planHold(stage).reason}>{stage.environment} plan · {planHoldChip(planHold(stage))}</span>
-                    {:else if stage.stage_type === "plan" && isPlanAwaiting(stage) && release.release_intent_id && csrf}
+                    {:else if !release.proposed && stage.stage_type === "plan" && isPlanAwaiting(stage) && release.release_intent_id && csrf}
                       <span class="rt-chip rt-chip-attention">{stage.environment} plan</span>
                       <button
                         class="rt-button rt-button-go"
@@ -1037,7 +1041,7 @@
                         on:click|preventDefault|stopPropagation={() => approvePlanStage(release, stage)}
                       >Approve plan</button>
                     {/if}
-                    {#if stage.blocked_by && release.release_intent_id && csrf}
+                    {#if !release.proposed && stage.blocked_by && release.release_intent_id && csrf}
                       {#if isAuthor(release) && isAdmin()}
                         <button
                           class="rt-button rt-button-warn"
@@ -1115,14 +1119,14 @@
                           <span class="rt-stage-label">{waitStageLabel(stage.status)} {stage.duration_seconds}s</span>
                         {:else if stage.stage_type === "plan"}
                           {@const hold = planHold(stage)}
-                          <span class="rt-stage-label">{planStageLabel(stageStatus, hold)}</span>
+                          <span class="rt-stage-label">{planStageLabel(stageStatus, hold, release.proposed)}</span>
                           <span class="rt-chip env-scope" style={envChipStyle(stage.environment || "")}>
                             {stage.environment}<span class="rt-chip-mark" data-status={stage.status} aria-hidden="true"></span>
                           </span>
                           {#if hold}
                             <span class="rt-chip" class:rt-chip-attention={hold.kind !== "superseded"} data-plan-hold={hold.kind} title={hold.reason}>{planHoldChip(hold)}</span>
                           {/if}
-                          {#if stageStatus === "AWAITING_APPROVAL" && release.release_intent_id && csrf}
+                          {#if !release.proposed && stageStatus === "AWAITING_APPROVAL" && release.release_intent_id && csrf}
                             {#if hold?.kind !== "stale"}
                               <button
                                 class="rt-button rt-button-go"

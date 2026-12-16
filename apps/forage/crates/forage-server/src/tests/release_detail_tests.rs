@@ -14,6 +14,7 @@ const PAGE: &str = "/orgs/testorg/projects/my-api/releases/my-api-rel";
 
 fn artifact() -> Artifact {
     Artifact {
+        proposed: false,
         artifact_id: "art-rel".into(),
         slug: "my-api-rel".into(),
         context: ArtifactContext {
@@ -265,6 +266,61 @@ async fn an_admin_can_deploy_the_release_through_the_pipeline() {
     assert!(deploy.contains(r#"<option value="">All environments (pipeline decides)</option>"#));
     assert!(deploy.contains(r#"<option value="staging">staging</option>"#));
     assert!(deploy.contains(r#"<option value="prod">prod</option>"#));
+}
+
+#[tokio::test]
+async fn a_proposal_keeps_its_plan_visible_but_offers_no_approval_or_deploy() {
+    let mut behavior = behaviour();
+    behavior.get_artifact_by_slug_result = Some(Ok(Artifact {
+        proposed: true,
+        ..artifact()
+    }));
+
+    let html = page(behavior).await;
+    let main = main_element(&html);
+    assert!(main.contains(">Proposed</"));
+    assert!(main.contains(">Plan complete</span>"));
+    assert!(!main.contains("Awaiting plan approval"));
+    assert!(main.contains("ledger_table"));
+    assert!(main.contains("two-person-rule"));
+    for action in [
+        "/orgs/testorg/projects/my-api/deploy",
+        "/api/orgs/testorg/projects/my-api/plan-stages/plan-prod/approve",
+        "/api/orgs/testorg/projects/my-api/plan-stages/plan-prod/reject",
+        "/orgs/testorg/projects/my-api/releases/my-api-rel/approve",
+        "/orgs/testorg/projects/my-api/releases/my-api-rel/reject",
+    ] {
+        assert!(form(&main, action).is_empty(), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn a_successful_proposed_plan_does_not_claim_approval() {
+    for (proposed, expected, unexpected) in [
+        (true, "Plan complete", "Plan approved"),
+        (false, "Plan approved", "Plan complete"),
+    ] {
+        let mut behavior = behaviour();
+        behavior.get_artifact_by_slug_result = Some(Ok(Artifact {
+            proposed,
+            ..artifact()
+        }));
+        let intents = behavior
+            .get_release_intent_states_result
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap();
+        intents[0].stages = vec![stage("plan-prod", "plan", "SUCCEEDED", Some("prod"))];
+        behavior.get_destination_states_result = Some(Ok(DeploymentStates::default()));
+        behavior.evaluate_policies_result = Some(Ok(vec![]));
+
+        let html = page(behavior).await;
+        let main = main_element(&html);
+        assert!(main.contains(&format!(">{expected}</span>")));
+        assert!(!main.contains(unexpected));
+        assert!(main.contains("ledger_table"));
+    }
 }
 
 #[tokio::test]

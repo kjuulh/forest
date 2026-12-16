@@ -13,3 +13,4 @@ How-to guides: steps to reach a specific goal, for when you already know what yo
 - [Manage Forest with Terraform](manage-forest-with-terraform.md) — Environments, destinations, pipelines, policies, members and secrets as code
 - [Adopting Existing Infrastructure](terraform-adoption.md) — Move resources another Terraform state owns under a component, in configuration
 - [Lock Terraform providers](lock-terraform-providers.md) — Commit a lock file, upgrade a provider, and require the lock on a destination
+- [Mirror private Terraform modules](mirror-terraform-modules.md) — Install reviewed module commits on an embedded worker without giving Terraform GitHub credentials

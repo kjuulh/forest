@@ -20,6 +20,11 @@ Version boundary: v0.3.16 and older have the old `create` behaviour; the new rou
 - Existing CLI limitation: `release release --pipeline` still selects or prompts for an environment before starting the pipeline, even though the pipeline ignores that filter. Pass `-e <env>` in noninteractive use; it avoids the prompt, not prod stages.
 - **Don't do both.** Annotating in CI (which fires the trigger) *and* passing an `environment` to the release action double-fires or races.
 
+**Proposed releases (server after v0.3.24).** A `github_pr_preview` annotation
+is plan-only. A successful proposed plan has no approval decision. Neither a
+pipeline edit nor a second annotation of its upload can promote it. Use a fresh
+release of the merge commit, never `release approve` on the preview.
+
 ## Inspect before changing anything
 
 ```bash
@@ -83,6 +88,32 @@ forest project trigger create -o <org> -p <project> --name deploy-main-via-pipel
 ```
 
 Flags: `--name`, `--branch`, `--title`, `--author`, `--commit-message`, `--source-type` (all regexes, ANDed), `-e/--env` and `-d/--dest` (repeatable; ignored with `--use-pipeline`), `--force` (cancel queued releases; it does not bypass policies), and `--use-pipeline`. Older docs show `--target-environment`, `--target-destination` and `--force-release`; those flags don't exist. Triggers fire only on `release annotate` without `--annotation-only`.
+
+### Signed GitHub App sources for Terraform (after v0.3.24)
+
+This requires the matching Forest and Forage builds, not a CLI flag. Detect
+activation in the Terraform destination's metadata: look for `forest_github_source`
+and `forest_release_project_id`. The source value is a JSON object with `project`
+(Forest project name), `repository` (`owner/name`), positive `repository_id`
+and `installation_id`, exact protected `branch`, optional `includes` (exact
+asset paths) and optional `exclude` (path or directory prefix). The project UUID
+must match `forest_release_project_id`; an enabled GitHub App connection supplies
+the organisation. No separate per-repository producer setting is required.
+
+- `github_pr_preview` uses `<destination>-preview` with only `plan-<destination>`
+  (`auto_approve: true`). Forage submits the live same-repository PR test merge as
+  a proposed release. It cannot be approved or deployed.
+- `github_native_push` uses `<destination>` with `plan-<destination>`
+  (`auto_approve: false`) followed by `deploy-<destination>` depending on that
+  plan. Forage submits only the signed SHA while it is the live protected tip.
+- Both sources require an enabled trigger with anchored exact branch and source,
+  this destination's environment as its only target, no destination overrides,
+  `use_pipeline: true` and no force. Stage environments match that destination.
+  The existing enrolled PR preview is unchanged.
+
+A merge gets a separate normal release and its own plan; never approve or apply
+the preview. Keep source paths and the lock file committed. Forage uses the
+verified GitHub tree, not the repository's `forest.cue` or CI claims.
 
 ## Policies
 

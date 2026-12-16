@@ -192,6 +192,15 @@ impl ReleaseService for ReleaseServer {
             }
         }
 
+        if source.source_type.as_deref() == Some("github_pr_preview")
+            && !req
+                .metadata
+                .contains_key(forest_domain::pr_preview::MARKER_KEY)
+        {
+            return Err(tonic::Status::invalid_argument(
+                "github_pr_preview requires a proposed release",
+            ));
+        }
         let preview = if req
             .metadata
             .contains_key(forest_domain::pr_preview::MARKER_KEY)
@@ -211,15 +220,36 @@ impl ReleaseService for ReleaseServer {
                     "pull request preview annotations cannot be annotation-only",
                 ));
             }
-            forest_domain::pr_preview::HubspotPreview::from_metadata(&req.metadata)
-                .map_err(|error| {
+            forest_domain::pr_preview::PullRequestPreview::from_metadata(&req.metadata).map_err(
+                |error| {
                     tonic::Status::invalid_argument(format!(
                         "invalid pull request preview metadata: {error}"
                     ))
-                })?
+                },
+            )?
         } else {
             None
         };
+
+        let github = req
+            .metadata
+            .contains_key(forest_domain::github_source::TARGET);
+        if github
+            || source.source_type.as_deref() == Some(forest_domain::github_source::PUSH)
+            || preview.as_ref().is_some_and(|p| p.configured())
+        {
+            if !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil())
+            {
+                return Err(tonic::Status::permission_denied(
+                    "GitHub annotations require the trusted producer",
+                ));
+            }
+            if !github || req.annotation_only {
+                return Err(tonic::Status::invalid_argument(
+                    "GitHub releases require a destination and trigger",
+                ));
+            }
+        }
 
         release_author::strip_server_owned(&mut req.metadata);
 
@@ -278,10 +308,10 @@ impl ReleaseService for ReleaseServer {
             .to_internal_error()?;
         if let Some(preview) = &preview
             && (reference.commit_sha != preview.candidate
-                || reference.commit_branch.as_deref() != Some("main"))
+                || reference.commit_branch.as_deref() != Some(&preview.target_branch))
         {
             return Err(tonic::Status::invalid_argument(
-                "preview annotation must reference the test-merge commit on main",
+                "preview annotation must reference the test-merge commit on its target branch",
             ));
         }
 
@@ -318,7 +348,37 @@ impl ReleaseService for ReleaseServer {
                 &deployment_items,
             )
             .await
-            .to_internal_error()?;
+            .map_err(|error| {
+                match error.downcast_ref::<forest_domain::native_route::Refused>() {
+                    Some(reason) if github => tonic::Status::failed_precondition(reason.0),
+                    Some(reason) => tonic::Status::invalid_argument(reason.0),
+                    None => {
+                        tracing::error!(%error, "annotation could not be recorded");
+                        tonic::Status::internal("could not record release annotation")
+                    }
+                }
+            })?;
+        let artifact_id = artifact.artifact_id;
+        let slug = &artifact.slug;
+        if github
+            && forest_persistence::repositories::github_source::started(
+                &mut *self
+                    .state
+                    .db
+                    .acquire()
+                    .await
+                    .context("acquire for GitHub replay")
+                    .to_internal_error()?,
+                artifact.id,
+            )
+            .await
+            .context("check GitHub replay")
+            .to_internal_error()?
+        {
+            return Ok(Response::new(AnnotateReleaseResponse {
+                artifact: Some(artifact.into()),
+            }));
+        }
 
         if let Err(e) = self
             .state
@@ -393,6 +453,9 @@ impl ReleaseService for ReleaseServer {
                 "skipping trigger evaluation, the caller may not release this artifact: {}",
                 refused.message()
             );
+            if github {
+                return Err(refused);
+            }
             if let Some(preview) = &preview {
                 fail_preview_annotation(
                     &self.state,
@@ -432,6 +495,11 @@ impl ReleaseService for ReleaseServer {
             Ok(id) => id,
             Err(e) => {
                 tracing::warn!("failed to resolve project for trigger evaluation: {e:#}");
+                if github {
+                    return Err(tonic::Status::failed_precondition(
+                        "GitHub project is unavailable",
+                    ));
+                }
                 if let Some(preview) = &preview {
                     fail_preview_annotation(
                         &self.state,
@@ -555,6 +623,26 @@ impl ReleaseService for ReleaseServer {
             Err(e) => {
                 tracing::warn!("failed to evaluate triggers: {e:#}");
             }
+        }
+        if github
+            && !preview_release_started
+            && !forest_persistence::repositories::github_source::started(
+                &mut *self
+                    .state
+                    .db
+                    .acquire()
+                    .await
+                    .context("acquire for GitHub admission")
+                    .to_internal_error()?,
+                artifact.id,
+            )
+            .await
+            .context("check GitHub admission")
+            .to_internal_error()?
+        {
+            return Err(tonic::Status::failed_precondition(
+                "no eligible GitHub trigger started this release",
+            ));
         }
         if let Some(preview) = &preview
             && !preview_release_started
@@ -1918,6 +2006,25 @@ impl ReleaseService for ReleaseServer {
             ));
         }
 
+        if by.user_id.is_none()
+            && forest_persistence::repositories::github_source::requires_person(tx, intent_id)
+                .await
+                .context("check approval authority")
+                .to_internal_error()?
+        {
+            return Err(tonic::Status::permission_denied(
+                "GitHub plans require a user approval",
+            ));
+        }
+        if forest_persistence::repositories::pr_preview::proposed(tx, intent_id)
+            .await
+            .map_err(|_| tonic::Status::internal("could not check release proposal"))?
+        {
+            return Err(tonic::Status::failed_precondition(
+                "proposed releases cannot be approved",
+            ));
+        }
+
         state.approval_status = Some(ApprovalStatus::Approved);
         state.approval_at = Some(chrono::Utc::now().to_rfc3339());
         state.approved_by = Some(by.username.clone());
@@ -2800,7 +2907,7 @@ mod tests {
 async fn fail_preview_annotation(
     state: &State,
     annotation_id: Uuid,
-    preview: &forest_domain::pr_preview::HubspotPreview,
+    preview: &forest_domain::pr_preview::PullRequestPreview,
     organisation: &str,
     project: &str,
 ) {

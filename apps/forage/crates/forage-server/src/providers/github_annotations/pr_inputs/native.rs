@@ -1,0 +1,292 @@
+//! Immutable GitHub tree reads for the native producer. No checkout or manifest evaluation.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use forest_manifest::native_asset;
+use futures_util::{StreamExt, TryStreamExt, stream};
+
+use super::*;
+
+const MAX_FILE_BYTES: usize = 256 * 1024;
+const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FILES: usize = 512;
+const LOCK: &str = ".terraform.lock.hcl";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeRevision {
+    pub base: CommitSha,
+    pub head: CommitSha,
+    pub candidate: CommitSha,
+}
+
+pub(crate) enum PrRevision {
+    Current(NativeRevision),
+    Pending,
+    Ineligible,
+}
+
+#[derive(Deserialize)]
+struct LiveRepository {
+    id: u64,
+    full_name: String,
+    owner: RepositoryId,
+}
+
+#[derive(Deserialize)]
+struct Branch {
+    name: String,
+    protected: bool,
+    commit: ObjectId,
+}
+
+impl Branch {
+    fn protected_tip(self, expected: &str) -> Result<Option<CommitSha>, GitHubAnnotationError> {
+        if self.name != expected || !self.protected {
+            return Ok(None);
+        }
+        parse_sha(&self.commit.sha).map(Some)
+    }
+}
+
+pub(crate) struct NativeContents<'a>(AnnotationSession<'a>);
+
+pub(crate) struct SourcePackage {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub protected_lock: bool,
+}
+
+fn matches_protected_lock(
+    tree: &Tree,
+    id: CommitSha,
+    candidate: CommitSha,
+) -> Result<bool, GitHubAnnotationError> {
+    check_sha(&tree.sha, id)?;
+    if tree.truncated {
+        return Err(GitHubAnnotationError::InvalidResponse);
+    }
+    let mut entries = tree.tree.iter().filter(|entry| entry.path == LOCK);
+    let Some(entry) = entries.next() else {
+        return Ok(false);
+    };
+    Ok(entries.next().is_none()
+        && entry.kind == "blob"
+        && entry.mode == "100644"
+        && parse_sha(&entry.sha)? == candidate)
+}
+
+impl GitHubApp {
+    pub(crate) async fn native_contents(
+        &self,
+        repository: &RepositoryTarget,
+        owner_id: u64,
+    ) -> Result<Option<NativeContents<'_>>, GitHubAnnotationError> {
+        let session = self
+            .repository_session(repository, Permission::ContentsRead)
+            .await?;
+        let contents = NativeContents(session);
+        Ok(contents
+            .repository_matches(repository, owner_id)
+            .await?
+            .then_some(contents))
+    }
+
+    pub(crate) async fn native_pr_revision(
+        &self,
+        target: &PrTarget,
+        branch: &str,
+        base_tip: CommitSha,
+    ) -> Result<PrRevision, GitHubAnnotationError> {
+        let session = self
+            .repository_session(target.repository(), Permission::PullRequestsRead)
+            .await?;
+        let pr: PullRequest = session
+            .get_pr_object(&format!("pulls/{}", target.number()))
+            .await?;
+        if pr.base.git_ref != branch {
+            return Ok(PrRevision::Ineligible);
+        }
+        Ok(match pr.select(target)? {
+            Ok(selection) if selection.base == base_tip => PrRevision::Current(NativeRevision {
+                base: selection.base,
+                head: selection.head,
+                candidate: selection.candidate,
+            }),
+            Ok(_) | Err(ManifestUnavailable::MergePending) => PrRevision::Pending,
+            Err(_) => PrRevision::Ineligible,
+        })
+    }
+}
+
+impl NativeContents<'_> {
+    pub(crate) async fn repository_matches(
+        &self,
+        expected: &RepositoryTarget,
+        owner_id: u64,
+    ) -> Result<bool, GitHubAnnotationError> {
+        let response = read_response(
+            self.0.request(Method::GET, &self.0.repo_path),
+            StatusCode::OK,
+        )
+        .await?;
+        let live: LiveRepository = read_bounded_json(response, MAX_RECORD_BYTES).await?;
+        Ok(live.owner.id.get() == owner_id
+            && live.id == expected.repository_id()
+            && live.full_name.eq_ignore_ascii_case(&format!(
+                "{}/{}",
+                expected.owner(),
+                expected.name()
+            )))
+    }
+
+    pub(crate) async fn protected_tip(
+        &self,
+        branch: &str,
+    ) -> Result<Option<CommitSha>, GitHubAnnotationError> {
+        let live: Branch = match self
+            .0
+            .get_pr_object(&format!("branches/{}", urlencoding::encode(branch)))
+            .await
+        {
+            Err(GitHubAnnotationError::Rejected(StatusCode::NOT_FOUND)) => return Ok(None),
+            result => result?,
+        };
+        live.protected_tip(branch)
+    }
+
+    /// `revision` requires an actual two-parent test merge, not a head SHA or cached candidate.
+    pub(crate) async fn package(
+        &self,
+        sha: CommitSha,
+        revision: Option<NativeRevision>,
+        includes: &[String],
+        exclude: Option<&str>,
+    ) -> Result<Option<SourcePackage>, GitHubAnnotationError> {
+        let commit = self.0.git_commit(sha).await?;
+        if let Some(revision) = revision
+            && (revision.candidate != sha || !commit.has_parents(revision.base, revision.head)?)
+        {
+            return Ok(None);
+        }
+        let tree_id = parse_sha(&commit.tree.sha)?;
+        let tree: Tree = self
+            .0
+            .get_pr_object(&format!("git/trees/{}?recursive=1", tree_id.as_str()))
+            .await?;
+        let files = select_files(tree, tree_id, includes, exclude)?;
+        // A PR may change Terraform but it cannot select new plugin binaries.
+        // Keep a changed lock visible as a refused release, not a missing PR.
+        let protected_lock = if let Some(revision) = revision {
+            let base = self.0.git_commit(revision.base).await?;
+            let base_id = parse_sha(&base.tree.sha)?;
+            let tree = self
+                .0
+                .get_pr_object(&format!("git/trees/{}", base_id.as_str()))
+                .await?;
+            matches_protected_lock(&tree, base_id, files[LOCK])?
+        } else {
+            true
+        };
+        let mut total = 0;
+        let files = stream::iter(files)
+            .map(|(path, oid)| async move {
+                let blob: Blob = self
+                    .0
+                    .get_pr_object(&format!("git/blobs/{}", oid.as_str()))
+                    .await?;
+                let limit = if path.ends_with(".zip") {
+                    native_asset::MAX_ZIP_BYTES
+                } else {
+                    MAX_FILE_BYTES
+                };
+                let bytes = blob.decode_bytes(oid, limit)?;
+                Ok((path, bytes))
+            })
+            .buffer_unordered(8)
+            .try_filter_map(|(path, bytes)| {
+                total += bytes.len();
+                std::future::ready(if total <= MAX_PACKAGE_BYTES {
+                    Ok(Some((path, bytes)))
+                } else {
+                    Err(GitHubAnnotationError::InvalidResponse)
+                })
+            })
+            .try_collect()
+            .await?;
+        Ok(Some(SourcePackage {
+            files,
+            protected_lock,
+        }))
+    }
+}
+
+fn configuration(path: &str) -> bool {
+    [".tf", ".tf.json", ".tofu", ".tofu.json"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+fn select_files(
+    tree: Tree,
+    id: CommitSha,
+    includes: &[String],
+    exclude: Option<&str>,
+) -> Result<BTreeMap<String, CommitSha>, GitHubAnnotationError> {
+    let invalid = GitHubAnnotationError::InvalidResponse;
+    check_sha(&tree.sha, id)?;
+    if tree.truncated {
+        return Err(invalid);
+    }
+    let mut files = BTreeMap::new();
+    let mut aliases = BTreeSet::new();
+    for entry in tree.tree {
+        let path = &entry.path;
+        if path.to_ascii_lowercase().ends_with("forest/config.json") {
+            return Err(invalid);
+        }
+        if exclude.is_some_and(|prefix| {
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            continue;
+        }
+        // Git trees are recursive; directories are not payloads. Symlinks and submodules
+        // must never silently stand in for source or an explicitly included asset.
+        if entry.kind == "tree" {
+            continue;
+        }
+        let included = includes.contains(path);
+        if !included
+            && !configuration(path)
+            && !path.ends_with(".tftpl")
+            && path.rsplit('/').next() != Some(LOCK)
+        {
+            continue;
+        }
+        if !native_asset::allowed_path(path)
+            || entry.kind != "blob"
+            || !(entry.mode == "100644"
+                || (included && path.ends_with(".sh") && entry.mode == "100755"))
+            || !aliases.insert(path.to_ascii_lowercase())
+        {
+            return Err(invalid);
+        }
+        files.insert(entry.path, parse_sha(&entry.sha)?);
+        if files.len() > MAX_FILES {
+            return Err(invalid);
+        }
+    }
+    if !files.contains_key(LOCK)
+        || !files
+            .keys()
+            .any(|path| !path.contains('/') && configuration(path))
+        || includes.iter().any(|path| !files.contains_key(path))
+    {
+        return Err(invalid);
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests;

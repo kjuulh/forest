@@ -5,13 +5,14 @@ use crate::services::artifact_staging_registry::{
     ArtifactStagingRegistry, ArtifactStagingRegistryState,
 };
 use anyhow::Context;
+use forest_domain::github_source::{DESTINATION_ID, PUSH, TARGET};
 use forest_domain::{
     native_route::{Catalog, QueuedTarget, Refused, Route},
     projects::{ProjectMetadata, ProjectRecord},
     release_pipelines::{PipelineStages, StageConfig, StageType, init_stage_states},
 };
 use forest_models::{Destination, OrganisationName, ProjectName, ReleaseStatus};
-use forest_persistence::native_route;
+use forest_persistence::{native_route, repositories::github_source};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -43,6 +44,7 @@ pub enum Routing {
 
 enum PipelineSelection<'a> {
     Native(&'a Route, Vec<(String, String)>),
+    GitHub(&'a str),
     Ordinary(PipelineStages),
 }
 
@@ -65,6 +67,21 @@ async fn lock_for_annotation(conn: &mut PgConnection, artifact: Uuid) -> sqlx::R
         .bind(artifact)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+async fn reject_proposal_alias(
+    conn: &mut PgConnection,
+    artifact: Uuid,
+    annotation: Uuid,
+) -> anyhow::Result<()> {
+    if forest_persistence::repositories::pr_preview::conflicting_proposal(
+        conn, artifact, annotation,
+    )
+    .await?
+    {
+        return Err(Refused("cannot release another annotation of a proposed upload").into());
+    }
     Ok(())
 }
 
@@ -172,7 +189,19 @@ impl ReleaseRegistry {
     ) -> anyhow::Result<ReleaseAnnotation> {
         let mut metadata = metadata.clone();
         forest_domain::pr_preview::strip_plan_results(&mut metadata);
-        let metadata = serde_json::to_value(metadata)?;
+        let trusted = metadata.contains_key(TARGET);
+        if trusted
+            != (source.source_type.as_deref() == Some(PUSH)
+                || metadata
+                    .get(forest_domain::pr_preview::MARKER_KEY)
+                    .is_some_and(|m| m == "native"))
+            || metadata.contains_key(DESTINATION_ID)
+            || (trusted
+                && !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil()))
+        {
+            return Err(Refused("invalid GitHub producer or reserved metadata").into());
+        }
+        let mut metadata = serde_json::to_value(metadata)?;
         let deployment_items = serde_json::to_value(deployment_items)?;
         let source = serde_json::to_value(source)?;
         let context = serde_json::to_value(context)?;
@@ -220,7 +249,37 @@ impl ReleaseRegistry {
             }
         };
 
+        if trusted {
+            // The producer names the destination. Pin its server-owned ID
+            // before accepting the revision, including interrupted deliveries.
+            let id = sqlx::query_scalar!(
+                "SELECT id FROM destinations WHERE organisation=$1 AND name=$2 FOR SHARE",
+                organisation,
+                metadata[TARGET]
+                    .as_str()
+                    .context("missing GitHub destination")?
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Refused("missing GitHub destination"))?;
+            metadata[DESTINATION_ID] = serde_json::json!(id);
+            if let Some(previous) =
+                github_source::previous(&mut tx, project_id, &metadata, &source, &reference).await?
+            {
+                tx.commit().await?;
+                return self.get_release_annotation_by_slug(&previous).await;
+            }
+        }
         lock_for_annotation(&mut tx, *artifact_id).await?;
+        forest_persistence::repositories::pr_preview::check_annotation(
+            &mut tx,
+            *artifact_id,
+            trusted
+                || metadata
+                    .get(forest_domain::pr_preview::MARKER_KEY)
+                    .is_some(),
+        )
+        .await?;
 
         let actor_id = actor.actor_id();
         let actor_type = actor.actor_type();
@@ -267,6 +326,9 @@ impl ReleaseRegistry {
         .await
         .context("annotate (db)")?;
 
+        if trusted {
+            github_source::load(&mut tx, project_id, *artifact_id, annotation_rec.id).await?;
+        }
         tx.commit().await.context("annotate (db/tx)")?;
 
         Ok(ReleaseAnnotation {
@@ -360,19 +422,39 @@ impl ReleaseRegistry {
                 Refused("validation-only releases must be direct and cannot use force").into(),
             );
         }
-        let preview =
-            match forest_persistence::repositories::pr_preview::annotation_preview_metadata(
-                &self.db,
-                annotation_id,
-            )
-            .await?
-            {
-                Some(metadata) => {
-                    forest_domain::pr_preview::HubspotPreview::from_metadata(&metadata)
-                        .map_err(|_| Refused("invalid pull request preview metadata"))?
-                }
-                None => None,
+        let metadata = forest_persistence::repositories::pr_preview::annotation_preview_metadata(
+            &self.db,
+            annotation_id,
+        )
+        .await?
+        .ok_or(Refused("missing release annotation"))?;
+        if metadata.contains_key(DESTINATION_ID) {
+            let [environment] = environments.as_slice() else {
+                return Err(Refused("expected one GitHub environment").into());
             };
+            if validation_only
+                || force
+                || !destinations.is_empty()
+                || !matches!(routing, Routing::Trigger(true))
+                || !matches!(actor, Actor::ServiceAccount { service_account_id } if service_account_id.is_nil())
+            {
+                return Err(Refused("GitHub releases require a signed pipeline trigger").into());
+            }
+            return self
+                .release_with_pipeline(
+                    artifact_id,
+                    &annotation_id,
+                    &project_id,
+                    &organisation,
+                    &project,
+                    actor,
+                    event_store,
+                    PipelineSelection::GitHub(environment),
+                )
+                .await;
+        }
+        let preview = forest_domain::pr_preview::PullRequestPreview::from_metadata(&metadata)
+            .map_err(|_| Refused("invalid pull request preview metadata"))?;
         if preview.is_some()
             && (validation_only
                 || force
@@ -488,6 +570,7 @@ impl ReleaseRegistry {
 
         let mut scope = event_store.events.begin_transaction().await?;
         native_route::guard_upload(scope.tx(), *artifact_id, project_id, None).await?;
+        reject_proposal_alias(scope.tx(), *artifact_id, annotation_id).await?;
         let release_intent = sqlx::query!(
             "
             INSERT INTO release_intents (
@@ -788,7 +871,26 @@ impl ReleaseRegistry {
         release: &crate::services::release_event_store::ReleaseState,
         dest: Option<&Destination>,
     ) -> anyhow::Result<Option<String>> {
+        if let Some(bound) =
+            github_source::execution(&self.db, release.release_id, release.artifact_id).await?
+        {
+            if !dest.is_some_and(|d| {
+                d.metadata == bound.inputs
+                    && d.name == bound.deployment.destination
+                    && d.environment == bound.deployment.environment
+                    && d.destination_type.qualified() == "forest/terraform@1"
+            }) {
+                return Err(Refused("GitHub destination changed before dispatch").into());
+            }
+            return Ok(Some(bound.deployment.branch));
+        }
         let job = native_route::dispatch(&self.db, release.release_id).await?;
+        reject_proposal_alias(
+            &mut *self.db.acquire().await?,
+            release.artifact_id,
+            job.annotation_id,
+        )
+        .await?;
         let preview = dest.is_some_and(|d| {
             d.metadata
                 .contains_key(forest_infrastructure::ports::terraform::reader::KEY)
@@ -940,6 +1042,15 @@ impl ReleaseRegistry {
         if self.routes.enrolled(project_id, &organisation, &project) {
             return Err(Refused("direct failure reports cannot create native intents").into());
         }
+        if forest_persistence::repositories::pr_preview::annotation_preview_metadata(
+            &self.db,
+            annotation_id,
+        )
+        .await?
+        .is_some_and(|m| m.contains_key(forest_domain::pr_preview::MARKER_KEY))
+        {
+            return Err(Refused("proposed releases cannot create direct intents").into());
+        }
 
         let declared = destination_selector::recorded_declaration(&self.db, artifact_id)
             .await
@@ -963,6 +1074,7 @@ impl ReleaseRegistry {
 
         let mut scope = event_store.events.begin_transaction().await?;
         native_route::guard_upload(scope.tx(), *artifact_id, project_id, None).await?;
+        reject_proposal_alias(scope.tx(), *artifact_id, annotation_id).await?;
         let release_intent = sqlx::query!(
             "
             INSERT INTO release_intents (
@@ -1056,8 +1168,21 @@ impl ReleaseRegistry {
         selection: PipelineSelection<'_>,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         let mut scope = event_store.events.begin_transaction().await?;
-        let guarded = matches!(selection, PipelineSelection::Native(..));
+        let guarded = !matches!(selection, PipelineSelection::Ordinary(..));
         let (stages_json, stage_states) = match selection {
+            PipelineSelection::GitHub(environment) => {
+                lock_intake_scope(scope.tx(), *project_id, *artifact_id).await?;
+                let bound =
+                    github_source::load(scope.tx(), *project_id, *artifact_id, *annotation_id)
+                        .await?;
+                if bound.deployment.environment != environment
+                    || github_source::started(scope.tx(), *annotation_id).await?
+                {
+                    return Err(Refused("wrong GitHub environment or duplicate revision").into());
+                }
+                let stages = PipelineStages::deserialize(&bound.snapshot)?;
+                (bound.snapshot, init_stage_states(&stages))
+            }
             PipelineSelection::Native(route, pins) => {
                 if route.intake().is_some() || route.proposal().is_some() {
                     lock_intake_scope(scope.tx(), *project_id, *artifact_id).await?;
@@ -1086,6 +1211,7 @@ impl ReleaseRegistry {
             Some(&stages_json).filter(|_| guarded),
         )
         .await?;
+        reject_proposal_alias(scope.tx(), *artifact_id, *annotation_id).await?;
         let release_intent = sqlx::query!(
             "INSERT INTO release_intents (
                 artifact, annotation_id, project_id,
@@ -1786,6 +1912,52 @@ impl AnnotationContext {
 mod intake_tests {
     use super::*;
     use serde_json::json;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_proposed_upload_cannot_be_promoted_through_an_alias(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        use forest_persistence::repositories::pr_preview::check_annotation;
+        let mut tx = db.begin().await?;
+        let original = Uuid::now_v7();
+        let alias = Uuid::now_v7();
+        sqlx::query("INSERT INTO artifacts(id,artifact_id) VALUES ($1,$1),($2,$1)")
+            .bind(original)
+            .bind(alias)
+            .execute(&mut *tx)
+            .await?;
+        check_annotation(&mut tx, original, true).await?;
+        sqlx::query(
+            "INSERT INTO annotations(slug,artifact_id,metadata,source,context,project_id,ref)
+             VALUES('preview',$1,'{\"forest_pr_preview\":\"hubspot\"}','{}','{}',$2,'{}')",
+        )
+        .bind(original)
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await?;
+        for id in [original, alias] {
+            let err = check_annotation(&mut tx, id, false).await.unwrap_err();
+            assert!(err.to_string().contains("cannot be reannotated"));
+        }
+        // Both slugs and a queued alias can predate the upload fence.
+        let legacy = Uuid::now_v7();
+        let intent: Uuid = sqlx::query_scalar(
+            "WITH a AS (
+                 INSERT INTO annotations(id,slug,artifact_id,metadata,source,context,project_id,ref)
+                 VALUES($1,'legacy',$2,'{}','{}','{}',$3,'{}') RETURNING *
+             )
+             INSERT INTO release_intents(annotation_id,artifact,project_id)
+             SELECT id,artifact_id,project_id FROM a RETURNING id",
+        )
+        .bind(legacy)
+        .bind(alias)
+        .bind(Uuid::now_v7())
+        .fetch_one(&mut *tx)
+        .await?;
+        assert!(reject_proposal_alias(&mut tx, alias, legacy).await.is_err());
+        assert!(forest_persistence::repositories::pr_preview::proposed(&mut tx, intent).await?);
+        Ok(())
+    }
 
     async fn claimed_intake(db: &PgPool) -> anyhow::Result<(Uuid, Uuid)> {
         let project = Uuid::now_v7();

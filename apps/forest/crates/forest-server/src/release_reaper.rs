@@ -256,7 +256,7 @@ pub(crate) async fn mark_preview_failed(
     else {
         return;
     };
-    let Ok(Some(preview)) = forest_domain::pr_preview::HubspotPreview::from_metadata(&metadata)
+    let Ok(Some(preview)) = forest_domain::pr_preview::PullRequestPreview::from_metadata(&metadata)
     else {
         return;
     };
@@ -274,12 +274,15 @@ pub(crate) async fn mark_preview_failed(
             return;
         }
     }
-    let Ok((organisation, project)) = release_registry.get_project_context(&release.project_id).await
+    let Ok((organisation, project)) = release_registry
+        .get_project_context(&release.project_id)
+        .await
     else {
         return;
     };
     let (environment, destination) = match destination_registry.get(&release.destination_id).await {
         Ok(Some(dest)) => (dest.environment, dest.name),
+        _ if preview.configured() => return,
         _ => (
             forest_domain::pr_preview::ENVIRONMENT.to_string(),
             forest_domain::pr_preview::DESTINATION.to_string(),

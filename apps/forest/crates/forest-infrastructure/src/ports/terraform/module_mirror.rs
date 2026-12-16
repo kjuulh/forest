@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,8 @@ mod tests;
 
 pub const MODULE_MIRROR_KEY: &str = "forest_git_module_mirrors";
 pub const MODULE_CATALOG: &str = "/usr/local/share/forest/git-modules";
+pub const NORMAL_MODULE_CATALOG: &str = "/usr/local/share/forest/terraform-modules";
+pub const NORMAL_MODULE_MIRROR_KEY: &str = "terraform_module_mirror";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +70,49 @@ fn valid_name(name: &str) -> bool {
         && !name.ends_with('.')
 }
 
+fn matching_bindings(
+    raw: &str,
+    project_id: Uuid,
+    environment: &str,
+) -> anyhow::Result<Vec<Binding>> {
+    let bindings: Vec<Binding> =
+        serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("invalid module mirror bindings"))?;
+    let mut matches: Vec<_> = bindings
+        .into_iter()
+        .filter(|b| b.project_id == project_id && b.environment == environment)
+        .collect();
+    matches.sort_unstable_by(|a, b| a.repository.cmp(&b.repository));
+    ensure!(
+        matches
+            .windows(2)
+            .all(|pair| pair[0].repository != pair[1].repository),
+        "duplicate {MODULE_MIRROR_KEY} repository"
+    );
+    Ok(matches)
+}
+
+/// Stage from the operator's destination-specific bundle, never from a
+/// repository path or pins supplied by the release or destination metadata.
+pub fn stage_normal_modules(
+    catalog: &Path,
+    root: &Path,
+    destination_id: Uuid,
+    project_id: Uuid,
+    environment: &str,
+) -> anyhow::Result<String> {
+    let bundle = catalog.join(destination_id.to_string());
+    let raw = std::fs::read_to_string(bundle.join("bindings.json"))
+        .context("read the operator's Terraform module mirror bindings")?;
+    let bindings = matching_bindings(&raw, project_id, environment)?;
+    ensure!(
+        !bindings.is_empty(),
+        "no Terraform module mirror binding for this project and environment"
+    );
+    let mirror = ModuleMirror::prepare(&bundle, bindings)?;
+    mirror.stage(root)?;
+    Ok(mirror.identity)
+}
+
 impl ModuleMirror {
     /// The catalog is operator-owned and immutable through staging. No catalog
     /// path, Git configuration, object store or credentials go to OpenTofu.
@@ -78,22 +123,11 @@ impl ModuleMirror {
         environment: &str,
     ) -> anyhow::Result<Option<Self>> {
         let Some(raw) = bindings else { return Ok(None) };
-        let bindings: Vec<Binding> = serde_json::from_str(raw)
-            .map_err(|_| anyhow::anyhow!("invalid {MODULE_MIRROR_KEY} binding"))?;
-        let mut matches = bindings
-            .into_iter()
-            .filter(|b| b.project_id == project_id && b.environment == environment)
-            .collect::<Vec<_>>();
+        let matches = matching_bindings(raw, project_id, environment)
+            .with_context(|| format!("select {MODULE_MIRROR_KEY} binding"))?;
         if matches.is_empty() {
             return Ok(None);
         }
-        matches.sort_unstable_by(|a, b| a.repository.cmp(&b.repository));
-        ensure!(
-            matches
-                .windows(2)
-                .all(|pair| pair[0].repository != pair[1].repository),
-            "duplicate {MODULE_MIRROR_KEY} repository"
-        );
         let root = catalog.to_owned();
         tokio::task::spawn_blocking(move || Self::prepare(&root, matches))
             .await?

@@ -61,6 +61,7 @@ impl ReleaseDetailSource for FakeDetails {
     async fn artifacts(&self, _: &str, _: &str) -> Option<Vec<Artifact>> {
         *self.artifact_calls.lock().unwrap() += 1;
         let artifact = |id: &str, created: &str, deployed: bool| Artifact {
+            proposed: false,
             artifact_id: id.into(),
             slug: format!("slug-{id}"),
             context: ArtifactContext {

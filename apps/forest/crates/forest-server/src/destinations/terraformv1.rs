@@ -9,12 +9,13 @@ use axum::{
 };
 use axum::{response::IntoResponse, routing::get};
 use forest_domain::native_route::{Route, bootstrap};
-use forest_domain::pr_preview::HubspotPreview;
+use forest_domain::pr_preview::PullRequestPreview;
 use forest_domain::terraform_state::{Operation, Scope};
 use forest_features::sagas::pr_preview_plan::PreviewReport;
 use forest_infrastructure::ports::terraform::reader::proposal::{Phase, Run as ProposalRun};
 use forest_infrastructure::ports::terraform::{
-    CATALOG, OpenTofu, PROFILE_KEY, approved_plan, read_plan, reader,
+    CATALOG, NORMAL_MODULE_CATALOG, NORMAL_MODULE_MIRROR_KEY, OpenTofu, PROFILE_KEY,
+    approved_plan_with_modules, read_plan_with_modules, reader, stage_normal_modules,
 };
 use forest_models::Destination;
 
@@ -29,6 +30,465 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing::Span;
+
+mod proposed {
+    use std::path::Path;
+
+    use forest_infrastructure::ports::terraform::use_disposable_backend;
+    use forest_persistence::repositories::pr_preview;
+    use sqlx::PgConnection;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const STATE_FILE: &str = "terraform.tfstate";
+    const MAX_PLAN_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+    pub(super) fn enabled(destination: &Destination) -> bool {
+        destination.metadata.contains_key("forest_github_source")
+    }
+
+    impl TerraformV1Destination {
+        pub(super) async fn github_execution(
+            &self,
+            release: &ReleaseItem,
+            destination: &Destination,
+        ) -> anyhow::Result<bool> {
+            if !enabled(destination) {
+                return Ok(false);
+            }
+            // Destination metadata is not authority to bypass the bootstrap worker.
+            // Only a trusted admission froze this destination on the plan stage.
+            let bound = forest_persistence::repositories::github_source::execution(
+                &self.tf_state.db,
+                release.id,
+                release.artifact,
+            )
+            .await?
+            .context("missing admitted GitHub Terraform release")?;
+            anyhow::ensure!(
+                bound.destination_id == release.destination_id,
+                "wrong GitHub destination"
+            );
+            Ok(true)
+        }
+
+        pub(super) async fn refuse_proposed_apply(
+            &self,
+            release: &ReleaseItem,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                self.preview_metadata(release).await?.is_none(),
+                "a proposed Terraform plan cannot deploy"
+            );
+            Ok(())
+        }
+
+        pub(super) async fn run_proposed_plan(
+            &self,
+            logger: &DestinationLogger,
+            release: &ReleaseItem,
+            destination: &Destination,
+            annotation: Uuid,
+            preview: &PullRequestPreview,
+        ) -> anyhow::Result<String> {
+            let job = release_jobs::current()
+                .context("proposed plan requires a leased job")?
+                .job;
+            job.check_leased(&mut *self.tf_state.db.acquire().await?)
+                .await?;
+            let result = self.proposed_summary(logger, release, destination).await;
+            let mut tx = self.tf_state.db.begin().await?;
+            job.check_leased(&mut tx).await?;
+            let result = match result {
+                Ok((version, summary)) => {
+                    match snapshot(&mut tx, release, destination, false).await {
+                        Ok((current, _)) if current == version => Ok(summary),
+                        Ok(_) => Err(failure(
+                            "stale",
+                            "Terraform state changed during the proposed plan",
+                        )),
+                        Err(_) => Err(failure("unavailable", "Terraform state unavailable")),
+                    }
+                }
+                Err(failure) => Err(failure),
+            };
+            match result {
+                Ok(summary) => {
+                    pr_preview::record_preview_ready(
+                        &mut *tx,
+                        annotation,
+                        &summary.summary_json,
+                        &summary.diff_json,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    self.emit_preview_event(release, destination, preview, "ready")
+                        .await;
+                    Ok(summary.totals)
+                }
+                Err(failure) => {
+                    let written = pr_preview::record_preview_failure_if_pending(
+                        &mut *tx,
+                        annotation,
+                        failure.code,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    if written {
+                        self.emit_preview_event(release, destination, preview, failure.code)
+                            .await;
+                    }
+                    Err(failure.error)
+                }
+            }
+        }
+
+        async fn proposed_summary(
+            &self,
+            logger: &DestinationLogger,
+            release: &ReleaseItem,
+            destination: &Destination,
+        ) -> Result<(i64, PreviewReport), PreviewPlanFailure> {
+            let staged = self.stage(release, destination).await.map_err(|_| {
+                failure("unavailable", "could not stage the proposed Terraform root")
+            })?;
+            // Staging is shared with saved plan/apply and module materialization.
+            // Seal its directory before placing a state copy or credentials in it.
+            let mut env = self
+                .validation_env(release, destination)
+                .await
+                .map_err(|_| failure("unavailable", "proposed Terraform engine unavailable"))?;
+            let result = async {
+                private_scratch(&staged.root, &mut env).await.map_err(|_| {
+                    failure("unavailable", "private Terraform workspace unavailable")
+                })?;
+                let mut conn = self
+                    .tf_state
+                    .db
+                    .acquire()
+                    .await
+                    .map_err(|_| failure("unavailable", "Terraform state unavailable"))?;
+                let (version, state) = snapshot(&mut conn, release, destination, true)
+                    .await
+                    .map_err(|_| failure("unavailable", "Terraform state unavailable"))?;
+                drop(conn);
+                let state = state.ok_or_else(|| {
+                    failure(
+                        "unavailable",
+                        "Terraform state exceeds the proposed plan size limit",
+                    )
+                })?;
+                let dir = &staged.dirs[0];
+                use_disposable_backend(dir).await.map_err(|_| {
+                    failure(
+                        "unavailable",
+                        "could not isolate the proposed Terraform backend",
+                    )
+                })?;
+                write_snapshot(dir, state.as_bytes()).await.map_err(|_| {
+                    failure(
+                        "unavailable",
+                        "could not stage a private Terraform snapshot",
+                    )
+                })?;
+                drop(state);
+                let plan = plan_on_snapshot(logger, destination, dir, &env)
+                    .await
+                    .map_err(|error| {
+                        if crate::release_drain::interruption(&error).is_some() {
+                            PreviewPlanFailure::new("unavailable", error)
+                        } else {
+                            failure("execution_failed", "proposed Terraform plan failed")
+                        }
+                    })?;
+                // Only the pilot has an approved display excerpt. Never publish
+                // arbitrary provider output from a proposed root.
+                let summary = self.preview_report(destination, &plan, "")?;
+                Ok((version, summary))
+            }
+            .await;
+            if let Err(e) = tokio::fs::remove_dir_all(&staged.root).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(failure(
+                    "unavailable",
+                    "could not remove the private Terraform workspace",
+                ));
+            }
+            result
+        }
+    }
+
+    fn failure(code: &'static str, message: &'static str) -> PreviewPlanFailure {
+        PreviewPlanFailure::new(code, anyhow::Error::msg(message))
+    }
+
+    /// Resolve the same locator as the ordinary backend without claiming shared
+    /// state or creating any binding. Read only the current head of this tenant's
+    /// bound plaintext scope. At publication, request the version only.
+    async fn snapshot(
+        conn: &mut PgConnection,
+        release: &ReleaseItem,
+        destination: &Destination,
+        content: bool,
+    ) -> anyhow::Result<(i64, Option<String>)> {
+        let project = release.project_id.to_string();
+        let legacy = TerraformStateStore::legacy_state_id(&destination.environment, &project);
+        let scoped = TerraformStateStore::destination_state_id(
+            &destination.environment,
+            &project,
+            &destination.name,
+        );
+        forest_persistence::repositories::github_source::state_head(
+            conn,
+            release.destination_id,
+            &destination.organisation,
+            &destination.name,
+            &destination.environment,
+            &project,
+            &legacy,
+            &scoped,
+            content,
+        )
+        .await
+    }
+
+    async fn private_scratch(root: &Path, env: &mut RunEnv) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        tokio::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).await?;
+        let scratch = root.join(".forest-proposed");
+        tokio::fs::create_dir(&scratch).await?;
+        for name in ["home", "tmp", "cache", "config", "data"] {
+            tokio::fs::create_dir(scratch.join(name)).await?;
+        }
+        env.scratch = Some(scratch);
+        Ok(())
+    }
+
+    async fn write_snapshot(dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        let mut state = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(STATE_FILE))
+            .await?;
+        state.write_all(bytes).await?;
+        state.flush().await?;
+        Ok(())
+    }
+
+    async fn plan_on_snapshot(
+        logger: &DestinationLogger,
+        destination: &Destination,
+        dir: &Path,
+        env: &RunEnv,
+    ) -> anyhow::Result<serde_json::Value> {
+        anyhow::ensure!(
+            tokio::fs::try_exists(dir.join(LOCK_FILE)).await?,
+            "missing provider lock"
+        );
+        let (code, _) = proposed_command(
+            logger,
+            destination,
+            dir,
+            env,
+            &["init", "-input=false", "-lockfile=readonly"],
+            false,
+        )
+        .await?;
+        anyhow::ensure!(code == 0, "proposed Terraform init failed");
+        let (code, _) = proposed_command(
+            logger,
+            destination,
+            dir,
+            env,
+            &[
+                "plan",
+                "-input=false",
+                "-lock=false",
+                "-detailed-exitcode",
+                "-out",
+                PLAN_FILE,
+            ],
+            false,
+        )
+        .await?;
+        anyhow::ensure!(matches!(code, 0 | 2), "proposed Terraform plan failed");
+        let (code, output) = proposed_command(
+            logger,
+            destination,
+            dir,
+            env,
+            &["show", "-json", PLAN_FILE],
+            true,
+        )
+        .await?;
+        anyhow::ensure!(code == 0, "proposed Terraform show failed");
+        serde_json::from_slice(&output).context("invalid proposed plan document")
+    }
+
+    async fn proposed_command(
+        logger: &DestinationLogger,
+        destination: &Destination,
+        dir: &Path,
+        env: &RunEnv,
+        args: &[&str],
+        capture: bool,
+    ) -> anyhow::Result<(i32, Vec<u8>)> {
+        crate::release_drain::ensure_not_interrupted()?;
+        let mut child = logged_command(logger, destination, dir, env, args)
+            .await
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(if capture {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()?;
+        let _group = ProcessGroupGuard {
+            pgid: child.id().and_then(|id| i32::try_from(id).ok()),
+        };
+        let output = child.stdout.take();
+        let (status, data) = tokio::try_join!(
+            async {
+                Ok::<_, anyhow::Error>(crate::release_drain::wait_interruptible(&mut child).await?)
+            },
+            async {
+                let mut data = Vec::new();
+                if let Some(output) = output {
+                    output
+                        .take(MAX_PLAN_JSON_BYTES + 1)
+                        .read_to_end(&mut data)
+                        .await?;
+                    anyhow::ensure!(
+                        data.len() as u64 <= MAX_PLAN_JSON_BYTES,
+                        "proposed plan JSON exceeds limit"
+                    );
+                }
+                Ok(data)
+            },
+        )?;
+        Ok((status.code().unwrap_or(-1), data))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::tests::{TERRAFORM_EXE_LOCK, destination_with};
+        use super::*;
+
+        #[tokio::test]
+        async fn proposed_plan_uses_the_copied_state_instead_of_the_artifacts_http_backend()
+        -> anyhow::Result<()> {
+            let _exe = TERRAFORM_EXE_LOCK.lock().await;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            tokio::fs::write(
+                dir.join("providers.tf"),
+                r#"
+    terraform {
+        backend "remote" { organization = "fixture" }
+    }
+    output "changed" { value = "after" }
+    "#,
+            )
+            .await?;
+            tokio::fs::write(
+                dir.join("forest_override.tf"),
+                r#"
+    terraform {
+        backend "http" { address = "http://127.0.0.1:1/not-a-backend" }
+    }
+    "#,
+            )
+            .await?;
+            let lock = "# no external providers\n";
+            tokio::fs::write(dir.join(LOCK_FILE), lock).await?;
+            let before = br#"{"version":4,"terraform_version":"1.13.11","serial":42,"lineage":"4a379b09-3b16-4291-b89f-8779b3c079d2","outputs":{"changed":{"value":"before","type":"string"}},"resources":[]}"#;
+            let mut env = RunEnv::default();
+            private_scratch(dir, &mut env).await?;
+            use_disposable_backend(dir).await?;
+            write_snapshot(dir, before).await?;
+            let plan = plan_on_snapshot(
+                &DestinationLogger::detached(),
+                &destination_with(&[]),
+                dir,
+                &env,
+            )
+            .await?;
+            assert_eq!(plan["output_changes"]["changed"]["before"], "before");
+            assert_eq!(plan["output_changes"]["changed"]["after"], "after");
+            assert_eq!(tokio::fs::read(dir.join(STATE_FILE)).await?, before);
+            assert_eq!(tokio::fs::read_to_string(dir.join(LOCK_FILE)).await?, lock);
+            assert!(write_snapshot(dir, b"cannot overwrite").await.is_err());
+            Ok(())
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn proposed_snapshot_requires_the_bound_tenant_and_reads_only_the_latest_head(
+            db: PgPool,
+        ) -> anyhow::Result<()> {
+            let mut destination = destination_with(&[("forest_github_source", "{}")]);
+            destination.organisation = "fixture".into();
+            let release = ReleaseItem {
+                id: Uuid::now_v7(),
+                release_intent_id: Uuid::now_v7(),
+                artifact: Uuid::now_v7(),
+                project_id: Uuid::now_v7(),
+                destination_id: Uuid::now_v7(),
+                status: "RUNNING".into(),
+                project: "fixture".into(),
+            };
+            let mut conn = db.acquire().await?;
+            sqlx::query("INSERT INTO organisations(id,name) VALUES(gen_random_uuid(),'fixture')")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("WITH e AS (
+                INSERT INTO environments(id,organisation,name) VALUES(gen_random_uuid(),'fixture',$2) RETURNING id
+            ) INSERT INTO destinations(id,name,environment,organisation,type_organisation,type_name,type_version,metadata,environment_id)
+              SELECT $1,$3,$2,'fixture','forest','terraform',1,
+                jsonb_build_object('forest_release_project_id',$4::uuid::text,'forest_github_source','{}'), e.id FROM e")
+                .bind(release.destination_id)
+                .bind(&destination.environment)
+                .bind(&destination.name)
+                .bind(release.project_id)
+                .execute(&mut *conn).await?;
+            let locator = TerraformStateStore::legacy_state_id(
+                &destination.environment,
+                &release.project_id.to_string(),
+            );
+            assert!(
+                snapshot(&mut conn, &release, &destination, true)
+                    .await
+                    .is_err()
+            );
+            sqlx::query("INSERT INTO terraform_state_bindings(state_id,organisation,destination) VALUES($1,'fixture',$2)")
+                .bind(&locator).bind(&destination.name)
+                .execute(&mut *conn).await?;
+            sqlx::query("INSERT INTO terraform_states(id,state_id,content) VALUES (10,$1,'{}'), (11,$1,'{\"serial\":11}')")
+                .bind(&locator).execute(&mut *conn).await?;
+            assert_eq!(
+                snapshot(&mut conn, &release, &destination, true).await?,
+                (11, Some("{\"serial\":11}".into()))
+            );
+            assert_eq!(
+                snapshot(&mut conn, &release, &destination, false).await?,
+                (11, None)
+            );
+            destination.organisation = "other-tenant".into();
+            assert!(
+                snapshot(&mut conn, &release, &destination, true)
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        }
+    }
+}
 
 use crate::{
     State,
@@ -2065,6 +2525,50 @@ struct Staged {
     _temp: crate::temp_dir::GuardedTempDirectory,
     root: std::path::PathBuf,
     dirs: Vec<std::path::PathBuf>,
+    modules: Option<String>,
+}
+
+impl Staged {
+    async fn with_module_mirror(
+        mut self,
+        release: &ReleaseItem,
+        destination: &Destination,
+    ) -> anyhow::Result<Self> {
+        let mirrored = match destination
+            .metadata
+            .get(NORMAL_MODULE_MIRROR_KEY)
+            .map(String::as_str)
+        {
+            None if !proposed::enabled(destination) => return Ok(self),
+            None => false,
+            Some("required") => true,
+            Some(_) => anyhow::bail!("{NORMAL_MODULE_MIRROR_KEY} must be required or unset"),
+        };
+        let environment = destination.environment.clone();
+        let (destination_id, project_id) = (release.destination_id, release.project_id);
+        // Keep the staging guard alive even if cancellation drops the async caller.
+        tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700))?;
+            }
+            if !mirrored {
+                forest_infrastructure::ports::terraform::require_local_modules(&self.dirs[0])?;
+                return Ok(self);
+            }
+            self.modules = Some(stage_normal_modules(
+                std::path::Path::new(NORMAL_MODULE_CATALOG),
+                &self.dirs[0],
+                destination_id,
+                project_id,
+                &environment,
+            )?);
+            Ok::<_, anyhow::Error>(self)
+        })
+        .await?
+        .context("stage approved Terraform modules")
+    }
 }
 
 fn staged_bytes<'a>(
@@ -2130,6 +2634,7 @@ struct RunEnv {
     backend: Vec<(&'static str, String)>,
     engine: Option<OpenTofu>,
     scratch: Option<std::path::PathBuf>,
+    modules: Option<String>,
 }
 
 const PLAN_FILE: &str = "forest.tfplan";
@@ -2279,6 +2784,16 @@ impl TerraformV1Destination {
             .await
             .context("get files for release")?;
 
+        if proposed::enabled(destination) && !decode_zip {
+            anyhow::ensure!(native, "missing verified GitHub deployment files");
+            anyhow::ensure!(
+                files.iter().all(|(path, _)| path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))),
+                "invalid GitHub deployment file path"
+            );
+        }
+
         for (path, content) in &files {
             let bytes = staged_bytes(path, content, native || decode_zip, native)?;
             let path = root.join(path);
@@ -2302,11 +2817,14 @@ impl TerraformV1Destination {
         let dirs = work_dirs(&root, destination, &files).await?;
         ensure_one_root(&dirs, destination)?;
 
-        Ok(Staged {
+        Staged {
             _temp: temp,
             root,
             dirs,
-        })
+            modules: None,
+        }
+        .with_module_mirror(release, destination)
+        .await
     }
 
     async fn refuse_without_approved_plan(&self, release: &ReleaseItem) -> anyhow::Result<()> {
@@ -2557,7 +3075,7 @@ impl TerraformV1Destination {
     async fn preview_metadata(
         &self,
         release: &ReleaseItem,
-    ) -> anyhow::Result<Option<(uuid::Uuid, HubspotPreview)>> {
+    ) -> anyhow::Result<Option<(uuid::Uuid, PullRequestPreview)>> {
         let Some((annotation_id, metadata)) =
             forest_persistence::repositories::pr_preview::release_preview_metadata(
                 &self.tf_state.db,
@@ -2569,7 +3087,7 @@ impl TerraformV1Destination {
         else {
             return Ok(None);
         };
-        match HubspotPreview::from_metadata(&metadata).map_err(anyhow::Error::msg)? {
+        match PullRequestPreview::from_metadata(&metadata).map_err(anyhow::Error::msg)? {
             Some(preview) => Ok(Some((annotation_id, preview))),
             None => Ok(None),
         }
@@ -2581,7 +3099,7 @@ impl TerraformV1Destination {
         release: &ReleaseItem,
         destination: &Destination,
         annotation_id: uuid::Uuid,
-        preview: &HubspotPreview,
+        preview: &PullRequestPreview,
     ) -> anyhow::Result<()> {
         preview
             .validate_route(
@@ -2636,7 +3154,7 @@ impl TerraformV1Destination {
         &self,
         release: &ReleaseItem,
         destination: &Destination,
-        preview: &HubspotPreview,
+        preview: &PullRequestPreview,
         state: &str,
     ) {
         self.events
@@ -2855,12 +3373,21 @@ impl TerraformV1Destination {
             .check_hubspot_preview_reader()
             .await
             .map_err(|e| PreviewPlanFailure::new("unavailable", anyhow::Error::new(e)))?;
+        self.preview_report(destination, &plan_json, &display)
+    }
+
+    fn preview_report(
+        &self,
+        destination: &Destination,
+        plan_json: &serde_json::Value,
+        display: &str,
+    ) -> Result<PreviewReport, PreviewPlanFailure> {
         let mut hash = <sha2::Sha256 as sha2::Digest>::new();
         sha2::Digest::update(&mut hash, b"forest/pr-preview-address/v1\0");
         sha2::Digest::update(&mut hash, destination.organisation.as_bytes());
         sha2::Digest::update(&mut hash, &self.preview_address_seed);
         let address_key: [u8; 32] = sha2::Digest::finalize(hash).into();
-        PreviewReport::from_plan(&plan_json, &address_key, &display).map_err(|code| {
+        PreviewReport::from_plan(plan_json, &address_key, display).map_err(|code| {
             PreviewPlanFailure::new(code, anyhow::anyhow!("preview plan summary unavailable"))
         })
     }
@@ -2872,10 +3399,11 @@ impl TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<String> {
         let destroy = self.plans.is_destroy_plan(release.id).await?;
-        let env = self
+        let mut env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
             .await?;
         let staged = self.stage(release, destination).await?;
+        env.modules = staged.modules;
         let (outputs, saved) = plan_roots(
             logger,
             destination,
@@ -2923,10 +3451,11 @@ impl TerraformV1Destination {
         destination: &Destination,
         saved: Vec<SavedPlan>,
     ) -> anyhow::Result<()> {
-        let env = self
+        let mut env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
             .await?;
         let staged = self.stage(release, destination).await?;
+        env.modules = staged.modules;
         let plans = stage_saved_roots(
             logger,
             destination,
@@ -3026,6 +3555,10 @@ impl TerraformV1Destination {
         destination: &Destination,
         mode: Mode,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !crate::secret_refs::has_phase_credentials(&destination.metadata),
+            "Terraform phase credentials require a saved plan from this release"
+        );
         let env = self
             .backend_env_clearing_stale_lock(logger, release, destination)
             .await?;
@@ -3179,9 +3712,13 @@ async fn plan_roots(
             other => anyhow::bail!("terraform plan failed: {other}"),
         };
 
-        let plan = read_plan(&dir.join(PLAN_FILE), env.engine.as_ref())
-            .await
-            .context("read the saved plan")?;
+        let plan = read_plan_with_modules(
+            &dir.join(PLAN_FILE),
+            env.engine.as_ref(),
+            env.modules.as_deref(),
+        )
+        .await
+        .context("read the saved plan")?;
         let lock_file = tokio::fs::read_to_string(dir.join(LOCK_FILE)).await;
         let lock_file = if env.engine.is_some() {
             Some(lock_file.context("read the pinned plan's provider lock")?)
@@ -3245,7 +3782,8 @@ async fn stage_saved_roots(
             .find(|p| p.work_dir == key)
             .expect("checked above");
 
-        let bytes = approved_plan(&plan.plan, env.engine.as_ref())?;
+        let bytes =
+            approved_plan_with_modules(&plan.plan, env.engine.as_ref(), env.modules.as_deref())?;
         if let Some(lock) = &plan.lock_file {
             tokio::fs::write(dir.join(LOCK_FILE), lock)
                 .await
@@ -3298,7 +3836,11 @@ async fn apply_staged_roots(
                      review the new plan"
             )
         })?;
-        refresh_state(logger, destination, dir, env, &key).await;
+        // Split destinations apply only the saved plan. A refresh would plan
+        // and apply new work under the deployment identity.
+        if !crate::secret_refs::has_phase_credentials(&destination.metadata) {
+            refresh_state(logger, destination, dir, env, &key).await;
+        }
     }
 
     Ok(())
@@ -4044,8 +4586,32 @@ async fn command(
     } else {
         tokio::process::Command::new(resolve_terraform_exe())
     };
-    cmd.env_clear().envs(inherited_env(std::env::vars()));
+    let split = crate::secret_refs::has_phase_credentials(&destination.metadata);
+    cmd.env_clear().envs(
+        inherited_env(std::env::vars())
+            .into_iter()
+            .filter(|(key, _)| {
+                !split
+                    || matches!(
+                        key.as_str(),
+                        "PATH" | "LANG" | "LC_ALL" | "TZ" | "SSL_CERT_FILE" | "SSL_CERT_DIR"
+                    )
+            }),
+    );
     http_backend_protocol(&mut cmd);
+    if split {
+        cmd.env("HOME", "/dev/null")
+            .env("XDG_CONFIG_HOME", "/dev/null")
+            .env("XDG_DATA_HOME", "/dev/null")
+            // With HOME/XDG disabled, the default config path can emit a
+            // warning on stdout even for `show -json`.
+            .env("TF_CLI_CONFIG_FILE", "/dev/null")
+            .env("AWS_CONFIG_FILE", "/dev/null")
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    }
     if let Some(scratch) = &tf_envs.scratch {
         cmd.env("HOME", scratch.join("home"))
             .env("TMPDIR", scratch.join("tmp"))
@@ -4067,10 +4633,18 @@ async fn command(
 
     configure_provider_installation(&mut cmd, path, tf_envs.scratch.is_some()).await;
 
-    cmd.envs(destination_aws_env(destination, std::env::vars()));
-    if let Some(aws_config) = write_aws_profile(path, destination).await {
-        cmd.env("AWS_CONFIG_FILE", &aws_config)
-            .env("AWS_PROFILE", "forest");
+    if split {
+        if let Some(region) = destination.metadata.get("aws_region") {
+            cmd.env("AWS_REGION", region)
+                .env("AWS_DEFAULT_REGION", region);
+        }
+        crate::secret_refs::set_phase_env(&mut cmd);
+    } else {
+        cmd.envs(destination_aws_env(destination, std::env::vars()));
+        if let Some(aws_config) = write_aws_profile(path, destination).await {
+            cmd.env("AWS_CONFIG_FILE", &aws_config)
+                .env("AWS_PROFILE", "forest");
+        }
     }
 
     if let Some(n) = parallelism(destination) {
@@ -4080,8 +4654,14 @@ async fn command(
     }
 
     for (k, v) in &destination.metadata {
-        if k != PROFILE_KEY {
-            cmd.env(format!("TF_VAR_{}", k), v);
+        if k != PROFILE_KEY
+            && k != NORMAL_MODULE_MIRROR_KEY
+            && (!split
+                || (!crate::secret_refs::phase_metadata_key(k)
+                    && k != "forest_github_source"
+                    && !k.starts_with("forest_native_")))
+        {
+            cmd.env(format!("TF_VAR_{k}"), v);
         }
     }
 
@@ -4336,15 +4916,26 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<()> {
         refuse_preview_execution(destination)?;
-        if !self
+        crate::secret_refs::require_phase(
+            &destination.metadata,
+            crate::secret_refs::TerraformPhase::Apply,
+        )?;
+        let github = self.github_execution(release, destination).await?;
+        if github {
+            self.refuse_proposed_apply(release).await?;
+        }
+        if self
             .plans
-            .load(release.release_intent_id, release.destination_id)
+            .has_saved(release.release_intent_id, release.destination_id)
             .await?
-            .is_empty()
         {
             logger.log_stdout("forest: applying the plan approved in this release's plan stage");
             return Ok(());
         }
+        anyhow::ensure!(
+            !github && !crate::secret_refs::has_phase_credentials(&destination.metadata),
+            "missing approved Terraform plan"
+        );
         anyhow::ensure!(
             !bootstrap::protected_project(release.project_id),
             "missing approved bootstrap plan"
@@ -4365,7 +4956,15 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<()> {
         refuse_preview_execution(destination)?;
-        if bootstrap::protected_project(release.project_id) {
+        crate::secret_refs::require_phase(
+            &destination.metadata,
+            crate::secret_refs::TerraformPhase::Apply,
+        )?;
+        let github = self.github_execution(release, destination).await?;
+        if github {
+            self.refuse_proposed_apply(release).await?;
+        }
+        if !github && bootstrap::protected_project(release.project_id) {
             self.proposal(release, destination, Phase::Apply).await?;
             return Ok(());
         }
@@ -4373,6 +4972,10 @@ impl DestinationEdge for TerraformV1Destination {
         let saved = self.plans.load(intent, dest).await?;
 
         if saved.is_empty() {
+            anyhow::ensure!(
+                !github && !crate::secret_refs::has_phase_credentials(&destination.metadata),
+                "missing approved Terraform plan"
+            );
             self.refuse_without_approved_plan(release).await?;
 
             return self
@@ -4411,6 +5014,13 @@ impl DestinationEdge for TerraformV1Destination {
     ) -> anyhow::Result<Option<usize>> {
         let (intent, dest) = (release.release_intent_id, release.destination_id);
         refuse_preview_execution(destination)?;
+        crate::secret_refs::require_phase(
+            &destination.metadata,
+            crate::secret_refs::TerraformPhase::Plan,
+        )?;
+        if self.github_execution(release, destination).await? {
+            self.refuse_proposed_apply(release).await?;
+        }
         anyhow::ensure!(
             !bootstrap::protected_project(release.project_id),
             "interrupted bootstrap apply requires reconciliation"
@@ -4455,20 +5065,23 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<Option<String>> {
         refuse_preview_execution(destination)?;
+        crate::secret_refs::require_phase(
+            &destination.metadata,
+            crate::secret_refs::TerraformPhase::Plan,
+        )?;
+        let github = self.github_execution(release, destination).await?;
         if let Some((annotation_id, preview)) = self.preview_metadata(release).await? {
-            preview
-                .validate_route(
-                    &destination.organisation,
-                    &release.project,
-                    &destination.name,
-                    &destination.environment,
-                )
-                .map_err(anyhow::Error::msg)?;
+            if github {
+                return self
+                    .run_proposed_plan(logger, release, destination, annotation_id, &preview)
+                    .await
+                    .map(Some);
+            }
             self.run_preview_plan(logger, release, destination, annotation_id, &preview)
                 .await?;
             return Ok(None);
         }
-        if bootstrap::protected_project(release.project_id) {
+        if !github && bootstrap::protected_project(release.project_id) {
             return self
                 .proposal(release, destination, Phase::Plan)
                 .await
@@ -4501,6 +5114,10 @@ impl DestinationEdge for TerraformV1Destination {
         destination: &Destination,
     ) -> anyhow::Result<Option<Vec<DriftReport>>> {
         refuse_preview_execution(destination)?;
+        crate::secret_refs::require_phase(
+            &destination.metadata,
+            crate::secret_refs::TerraformPhase::Plan,
+        )?;
         anyhow::ensure!(
             !bootstrap::protected_project(deployed.project_id),
             "bootstrap requires an explicit plan"
@@ -5458,7 +6075,7 @@ resource "terraform_data" "proof" {
     use forest_models::DestinationType;
     use std::collections::HashMap;
 
-    fn destination_with(metadata: &[(&str, &str)]) -> Destination {
+    pub(super) fn destination_with(metadata: &[(&str, &str)]) -> Destination {
         Destination {
             organisation: "understory".into(),
             name: "dev/eu-west-1/infrastructure-platform".into(),
@@ -5476,6 +6093,239 @@ resource "terraform_data" "proof" {
                 fields: vec![],
             },
         }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn terraform_phase_credentials_never_resolve_or_forward_the_other_phase(db: PgPool) {
+        use crate::{
+            secret_refs::{TerraformPhase, require_phase, resolve_for_phase},
+            secrets::{KeyConfig, SecretSettings, SecretStore},
+        };
+
+        const PLAN_ROLES: &str = r#"{"111111111111":"arn:aws:iam::111111111111:role/Plan"}"#;
+        const APPLY_ROLES: &str = r#"{"111111111111":"arn:aws:iam::111111111111:role/Apply"}"#;
+        let events = mire::EventStore::new(db.clone());
+        events.migrate().await.unwrap();
+        sqlx::query(
+            "INSERT INTO organisations (id, name) VALUES (gen_random_uuid(), 'understory')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let store = SecretStore::new(
+            db.clone(),
+            events,
+            Some(KeyConfig::Local {
+                master_key: zeroize::Zeroizing::new(vec![1; 32]),
+            }),
+        );
+        let mut destination = destination_with(&[
+            (
+                "forest_plan_secret",
+                "secret://understory/forest-iac-aws-plan",
+            ),
+            (
+                "forest_apply_secret",
+                "secret://understory/forest-iac-aws-apply",
+            ),
+            (
+                "forest_plan_provider_env",
+                r#"{"HUBSPOT_ACCESS_TOKEN":"secret://understory/plan-token"}"#,
+            ),
+            ("forest_plan_role_arns", PLAN_ROLES),
+            ("forest_apply_role_arns", APPLY_ROLES),
+            ("forest_github_source", "{}"),
+        ]);
+        destination.name = "aws".into();
+        let policy = format!("destination:{}", destination.name);
+        let set = |name, value, policy| {
+            store.set_with(
+                "understory",
+                name,
+                value,
+                SecretSettings {
+                    policy: Some(policy),
+                    ..Default::default()
+                },
+                "test",
+            )
+        };
+        set(
+            "forest-iac-aws-plan",
+            r#"{"access_key_id":"fake-plan-id","secret_access_key":"fake-plan-key"}"#,
+            vec![policy.clone()],
+        )
+        .await
+        .unwrap();
+        for wrong in [None, Some(TerraformPhase::Apply)] {
+            assert!(matches!(
+                store
+                    .resolve_for_terraform(
+                        "understory",
+                        "forest-iac-aws-plan",
+                        "wrong phase",
+                        "aws",
+                        wrong
+                    )
+                    .await,
+                Err(crate::secrets::SecretError::Denied { .. })
+            ));
+        }
+        assert!(matches!(
+            store
+                .resolve(
+                    "understory",
+                    "forest-iac-aws-plan",
+                    "ordinary metadata",
+                    &forest_models::secret_policy::SecretUse {
+                        destination: Some("aws".into()),
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(crate::secrets::SecretError::Denied { .. })
+        ));
+        set("plan-token", "fake-hubspot-token", vec![policy.clone()])
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = RunEnv::default();
+        for (phase, wrong, id, key, roles, token) in [
+            (
+                TerraformPhase::Plan,
+                TerraformPhase::Apply,
+                "fake-plan-id",
+                "fake-plan-key",
+                PLAN_ROLES,
+                Some("fake-hubspot-token"),
+            ),
+            (
+                TerraformPhase::Apply,
+                TerraformPhase::Plan,
+                "fake-apply-id",
+                "fake-apply-key",
+                APPLY_ROLES,
+                None,
+            ),
+        ] {
+            if phase == TerraformPhase::Apply {
+                // Refuse an overbroad grant, even though its policy includes this destination.
+                let value =
+                    r#"{"access_key_id":"fake-apply-id","secret_access_key":"fake-apply-key"}"#;
+                set(
+                    "forest-iac-aws-apply",
+                    value,
+                    vec![policy.clone(), "project:infra".into()],
+                )
+                .await
+                .unwrap();
+                let result =
+                    resolve_for_phase(&store, &mut destination, Some("infra"), "split:test", phase)
+                        .await;
+                assert!(matches!(result, Err(error) if error.to_string().contains("use policy")));
+                set(
+                    "forest-iac-aws-apply",
+                    r#"{"access_key_id":"fake-bad-json-value","secret_access_key":false}"#,
+                    vec![policy.clone()],
+                )
+                .await
+                .unwrap();
+                let result = resolve_for_phase(
+                    &store,
+                    &mut destination,
+                    Some("infra"),
+                    "split:malformed",
+                    phase,
+                )
+                .await;
+                assert!(
+                    matches!(result, Err(error) if error.to_string().contains("non-empty") && !error.to_string().contains("fake-bad-json-value"))
+                );
+                set("forest-iac-aws-apply", value, vec![policy.clone()])
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    store
+                        .resolve_for_terraform(
+                            "understory",
+                            "forest-iac-aws-apply",
+                            "wrong phase",
+                            "aws",
+                            Some(TerraformPhase::Plan)
+                        )
+                        .await,
+                    Err(crate::secrets::SecretError::Denied { .. })
+                ));
+                // Reconciliation or plan refs are no longer usable; deploy must not read them.
+                store
+                    .delete("understory", "forest-iac-aws-plan", "test")
+                    .await
+                    .unwrap();
+                store
+                    .delete("understory", "plan-token", "test")
+                    .await
+                    .unwrap();
+            }
+            if phase == TerraformPhase::Plan {
+                let name = std::mem::replace(&mut destination.name, "wrong-destination".into());
+                let result = resolve_for_phase(
+                    &store,
+                    &mut destination,
+                    Some("infra"),
+                    "split:wrong-destination",
+                    phase,
+                )
+                .await;
+                assert!(matches!(result, Err(error) if error.to_string().contains("use policy")));
+                destination.name = name;
+            }
+            let resolved =
+                resolve_for_phase(&store, &mut destination, Some("infra"), "split:test", phase)
+                    .await
+                    .unwrap();
+            assert_eq!(resolved.masks.apply(&format!("{id} {key}")), "*** ***");
+            resolved
+                .scope(async {
+                    require_phase(&destination.metadata, phase).unwrap();
+                    assert!(require_phase(&destination.metadata, wrong).is_err());
+                    let child = command(&destination, dir.path(), &env).await;
+                    let vars: BTreeMap<_, _> = child
+                        .as_std()
+                        .get_envs()
+                        .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
+                        .collect();
+                    assert!(vars.get("AWS_ACCESS_KEY_ID") == Some(&id));
+                    assert!(vars.get("AWS_SECRET_ACCESS_KEY") == Some(&key));
+                    assert!(vars.get("HUBSPOT_ACCESS_TOKEN").copied() == token);
+                    assert_eq!(vars.get("TF_VAR_forest_role_arns"), Some(&roles));
+                    assert_eq!(vars.get("AWS_EC2_METADATA_DISABLED"), Some(&"true"));
+                    assert_eq!(vars.get("AWS_SHARED_CREDENTIALS_FILE"), Some(&"/dev/null"));
+                    assert!(
+                        !vars
+                            .keys()
+                            .any(|name| name.starts_with("TF_VAR_forest_plan_")
+                                || name.starts_with("TF_VAR_forest_apply_")
+                                || name.starts_with("AWS_CONTAINER_")
+                                || matches!(
+                                    *name,
+                                    "TF_VAR_forest_github_source"
+                                        | "AWS_PROFILE"
+                                        | "AWS_SESSION_TOKEN"
+                                ))
+                    );
+                })
+                .await;
+            assert!(require_phase(&destination.metadata, phase).is_err());
+        }
+        let resolves: Vec<String> = sqlx::query_scalar(
+            "SELECT resource_id FROM org_events WHERE organisation = 'understory' AND action = 'resolved'
+             AND metadata->>'purpose' = 'split:test' ORDER BY sequence"
+        ).fetch_all(&db).await.unwrap();
+        assert_eq!(
+            resolves,
+            ["forest-iac-aws-plan", "plan-token", "forest-iac-aws-apply"]
+        );
     }
 
     #[test]
@@ -5724,6 +6574,49 @@ output "ok" { value = 1 }
         )
         .await
         .expect("a matching lock initialises");
+    }
+
+    #[tokio::test]
+    async fn saved_apply_refuses_to_change_or_drop_its_module_pins() {
+        let _exe = TERRAFORM_EXE_LOCK.lock().await;
+        require_terraform();
+        let logger = DestinationLogger::detached();
+        let destination = destination_with(&[(NORMAL_MODULE_MIRROR_KEY, "required")]);
+        let state = tempfile::tempdir().unwrap();
+        let (plan_root, plan_dirs) = lay_out(state.path(), "approved");
+        let mut env = RunEnv {
+            modules: Some("reviewed manifest".into()),
+            ..Default::default()
+        };
+        let (_, saved) = plan_roots(
+            &logger,
+            &destination,
+            &env,
+            plan_root.path(),
+            &plan_dirs,
+            false,
+        )
+        .await
+        .unwrap();
+
+        for modules in [Some("other manifest"), None, Some("reviewed manifest")] {
+            env.modules = modules.map(str::to_owned);
+            let (root, dirs) = lay_out(state.path(), "not the approved plan");
+            let result = apply_roots(&logger, &destination, &env, root.path(), &dirs, &saved).await;
+            if modules == Some("reviewed manifest") {
+                result.unwrap();
+                assert_eq!(state_output(state.path()).as_deref(), Some("approved"));
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("module mirror selection or pins changed")
+                );
+                assert!(!dirs[0].join(".terraform").exists(), "init ran");
+                assert_eq!(state_output(state.path()), None);
+            }
+        }
     }
 
     #[tokio::test]
@@ -6101,7 +6994,8 @@ output "ok" { value = 1 }
         assert!(dirs.is_empty(), "got: {dirs:?}");
     }
 
-    static TERRAFORM_EXE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static TERRAFORM_EXE_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     fn require_terraform() {
         let exe = resolve_terraform_exe();

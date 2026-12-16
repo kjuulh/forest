@@ -11,9 +11,20 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+mod local_backend;
 mod module_mirror;
 pub mod reader;
-pub use module_mirror::{MODULE_CATALOG, MODULE_MIRROR_KEY, ModuleMirror};
+pub use local_backend::use_disposable_backend;
+pub use module_mirror::{
+    MODULE_CATALOG, MODULE_MIRROR_KEY, ModuleMirror, NORMAL_MODULE_CATALOG,
+    NORMAL_MODULE_MIRROR_KEY, stage_normal_modules,
+};
+
+/// Check a GitHub deployment without a mirror before OpenTofu can fetch
+/// module code. Nested calls must stay inside the verified package too.
+pub fn require_local_modules(root: &Path) -> anyhow::Result<()> {
+    module_mirror::stage_modules(root, None)
+}
 
 pub const PROFILE_KEY: &str = "forest_opentofu_versions";
 pub const CATALOG: &str = "/usr/local/share/forest/opentofu/linux_amd64";
@@ -129,7 +140,10 @@ impl OpenTofu {
             return false;
         };
         let mut lines = report.lines();
-        lines.next().and_then(|line| line.strip_prefix("OpenTofu v")) == Some(version)
+        lines
+            .next()
+            .and_then(|line| line.strip_prefix("OpenTofu v"))
+            == Some(version)
             && lines.next() == Some("on linux_amd64")
     }
 
@@ -171,18 +185,35 @@ impl OpenTofu {
 // The policy digest already covers these bytes. Legacy plans stay byte-for-byte
 // unchanged. A catalog plan cannot be restored under a different or absent pin.
 const PLAN_PREFIX: &[u8] = b"forest-opentofu-v1\0";
+const MODULE_PLAN_PREFIX: &[u8] = b"forest-modules-v1\0";
 
 pub async fn read_plan(path: &Path, engine: Option<&OpenTofu>) -> anyhow::Result<Vec<u8>> {
-    let Some(engine) = engine else {
+    read_plan_with_modules(path, engine, None).await
+}
+
+pub async fn read_plan_with_modules(
+    path: &Path,
+    engine: Option<&OpenTofu>,
+    modules: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    let engine = engine.map(OpenTofu::identity);
+    if engine.is_none() && modules.is_none() {
         return Ok(tokio::fs::read(path).await?);
-    };
+    }
+    let bindings = [(MODULE_PLAN_PREFIX, modules), (PLAN_PREFIX, engine)];
+    let header_size: usize = bindings
+        .iter()
+        .filter_map(|(prefix, value)| Some(prefix.len() + value.as_ref()?.len() + 1))
+        .sum();
     let mut file = tokio::fs::File::open(path).await?;
-    let mut bytes = Vec::with_capacity(
-        PLAN_PREFIX.len() + engine.identity.len() + 1 + file.metadata().await?.len() as usize,
-    );
-    bytes.extend_from_slice(PLAN_PREFIX);
-    bytes.extend_from_slice(engine.identity.as_bytes());
-    bytes.push(0);
+    let mut bytes = Vec::with_capacity(header_size + file.metadata().await?.len() as usize);
+    for (prefix, value) in bindings {
+        if let Some(value) = value {
+            bytes.extend_from_slice(prefix);
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.push(0);
+        }
+    }
     file.read_to_end(&mut bytes).await?;
     Ok(bytes)
 }
@@ -196,6 +227,22 @@ pub fn approved_plan<'a>(bytes: &'a [u8], engine: Option<&OpenTofu>) -> anyhow::
             .context("OpenTofu version or digest changed; plan again"),
         _ => anyhow::bail!("OpenTofu selection changed; plan again"),
     }
+}
+
+pub fn approved_plan_with_modules<'a>(
+    bytes: &'a [u8],
+    engine: Option<&OpenTofu>,
+    modules: Option<&str>,
+) -> anyhow::Result<&'a [u8]> {
+    let plan = match (bytes.strip_prefix(MODULE_PLAN_PREFIX), modules) {
+        (None, None) => Some(bytes),
+        (Some(data), Some(modules)) => data
+            .strip_prefix(modules.as_bytes())
+            .and_then(|rest| rest.strip_prefix(&[0])),
+        _ => None,
+    }
+    .context("Terraform module mirror selection or pins changed; plan again")?;
+    approved_plan(plan, engine)
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT artifact_id AS \"upload!\" FROM (\n             SELECT artifact_id, pg_advisory_xact_lock(hashtextextended('forest:upload:' || artifact_id::text, 0))\n             FROM artifacts WHERE id = $1\n         ) locked",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "upload!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "artifact_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c0095d898f75423a20643109dc93c15e950a193e6657d705231cdd4a38dbcd3f"
+}

@@ -152,6 +152,23 @@ impl DestinationService for DestinationServer {
             .context("failed to find destination implementation")
             .to_internal_error()?;
 
+        crate::secret_refs::validate_phase_metadata(
+            &req.organisation,
+            (&dest_type.organisation, &dest_type.name, dest_type.version),
+            &req.metadata,
+            &req.sensitive_keys,
+        )
+        .map_err(tonic::Status::invalid_argument)?;
+        if crate::secret_refs::has_phase_credentials(&req.metadata) {
+            authorize::require_org_access(
+                &self.state.db,
+                &actor,
+                &req.organisation,
+                authorize::OrgRole::Admin,
+            )
+            .await?;
+        }
+
         dest_svc
             .validate_metadata(&req.metadata)
             .await
@@ -244,6 +261,8 @@ impl DestinationService for DestinationServer {
                 .context("get destination")
                 .to_internal_error()?
                 .ok_or_else(|| tonic::Status::not_found("destination not found"))?;
+            let had_phase_credentials =
+                crate::secret_refs::has_phase_credentials(&existing.metadata);
             let effective = if req.merge_metadata {
                 let mut merged = existing.metadata;
                 merged.extend(req.metadata.clone());
@@ -251,6 +270,34 @@ impl DestinationService for DestinationServer {
             } else {
                 req.metadata.clone()
             };
+            if had_phase_credentials
+                || crate::secret_refs::has_phase_credentials(&effective)
+                || effective.contains_key(forest_domain::github_source::CONFIG)
+            {
+                authorize::require_org_access(
+                    &self.state.db,
+                    &actor,
+                    &req.organisation,
+                    authorize::OrgRole::Admin,
+                )
+                .await?;
+                release_project(&effective)?;
+                crate::secret_refs::validate_phase_metadata(
+                    &req.organisation,
+                    (
+                        &existing.type_organisation,
+                        &existing.type_name,
+                        existing.type_version as usize,
+                    ),
+                    &effective,
+                    if req.set_sensitive_keys {
+                        &req.sensitive_keys
+                    } else {
+                        &existing.sensitive_keys
+                    },
+                )
+                .map_err(tonic::Status::invalid_argument)?;
+            }
             require_admin_for_restricted_secrets(
                 &self.state,
                 &actor,
@@ -314,6 +361,24 @@ impl DestinationService for DestinationServer {
             authorize::OrgRole::Member,
         )
         .await?;
+
+        if let Some(existing) = self
+            .state
+            .destination_aggregate_service()
+            .get_by_name(&req.organisation, &req.name)
+            .await
+            .context("get destination")
+            .to_internal_error()?
+            && crate::secret_refs::has_phase_credentials(&existing.metadata)
+        {
+            authorize::require_org_access(
+                &self.state.db,
+                &actor,
+                &req.organisation,
+                authorize::OrgRole::Admin,
+            )
+            .await?;
+        }
 
         self.state
             .destination_aggregate_service()

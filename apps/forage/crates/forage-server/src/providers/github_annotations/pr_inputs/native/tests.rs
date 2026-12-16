@@ -1,0 +1,120 @@
+use super::*;
+
+const SHA: &str = "1123456789abcdef0123456789abcdef01234567";
+
+fn tree(extra: &[(&str, &str, &str)]) -> Tree {
+    Tree {
+        sha: SHA.into(),
+        truncated: false,
+        tree: [
+            ("main.tf", "blob", "100644"),
+            (LOCK, "blob", "100644"),
+            ("asset.zip", "blob", "100644"),
+            ("excluded/other.tf", "blob", "100644"),
+            ("scripts/run.sh", "blob", "100755"),
+            ("module/local.tftpl", "blob", "100644"),
+            ("private.tfvars", "blob", "100644"),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|(path, kind, mode)| TreeEntry {
+            path: path.into(),
+            kind: kind.into(),
+            mode: mode.into(),
+            sha: SHA.into(),
+        })
+        .collect(),
+    }
+}
+
+#[test]
+fn a_pull_request_cannot_choose_its_own_provider_lock() {
+    let id = parse_sha(SHA).unwrap();
+    let mut base = tree(&[]);
+    assert!(matches_protected_lock(&base, id, id).unwrap());
+    let other = parse_sha(&"e".repeat(40)).unwrap();
+    assert!(!matches_protected_lock(&base, id, other).unwrap());
+    assert!(matches_protected_lock(&base, other, id).is_err());
+    base.tree.retain(|entry| entry.path != LOCK);
+    assert!(!matches_protected_lock(&base, id, id).unwrap());
+}
+
+#[test]
+fn packages_only_tracked_configuration_and_reviewed_assets() {
+    let files = select_files(
+        tree(&[]),
+        parse_sha(SHA).unwrap(),
+        &["asset.zip".into(), "scripts/run.sh".into()],
+        Some("excluded"),
+    )
+    .unwrap();
+    assert_eq!(
+        files.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            LOCK,
+            "asset.zip",
+            "main.tf",
+            "module/local.tftpl",
+            "scripts/run.sh"
+        ]
+    );
+}
+
+#[test]
+fn an_incomplete_or_substituted_source_is_never_packaged() {
+    let id = parse_sha(SHA).unwrap();
+    for offending in [
+        ("forest/config.json", "blob", "100644"),
+        ("link.tf", "blob", "120000"),
+        ("module.tf", "commit", "160000"),
+        ("MAIN.tf", "blob", "100644"),
+        ("../escape.tf", "blob", "100644"),
+        ("secrets.tfvars.tf", "blob", "100644"),
+    ] {
+        assert!(select_files(tree(&[offending]), id, &[], None).is_err());
+    }
+    let mut incomplete = tree(&[]);
+    incomplete.truncated = true;
+    assert!(select_files(incomplete, id, &[], None).is_err());
+    assert!(select_files(tree(&[]), id, &["missing.zip".into()], None).is_err());
+    let mut without_lock = tree(&[]);
+    without_lock.tree.retain(|entry| entry.path != LOCK);
+    assert!(select_files(without_lock, id, &[], None).is_err());
+}
+
+#[test]
+fn protected_branch_and_merge_parent_checks_refuse_stale_revisions() {
+    let live = parse_sha(SHA).unwrap();
+    let head = parse_sha("a123456789abcdef0123456789abcdef01234567").unwrap();
+    let commit = Commit {
+        sha: SHA.into(),
+        tree: ObjectId { sha: SHA.into() },
+        parents: [head, live]
+            .into_iter()
+            .map(|sha| ObjectId {
+                sha: sha.as_str().into(),
+            })
+            .collect(),
+    };
+    assert!(!commit.has_parents(live, head).unwrap());
+    assert!(commit.has_parents(head, live).unwrap());
+    for (name, protected) in [("main", false), ("other", true)] {
+        let branch = Branch {
+            name: name.into(),
+            protected,
+            commit: ObjectId { sha: SHA.into() },
+        };
+        assert!(branch.protected_tip("main").unwrap().is_none());
+    }
+    let branch = Branch {
+        name: "main".into(),
+        protected: true,
+        commit: ObjectId { sha: SHA.into() },
+    };
+    assert!(
+        branch
+            .protected_tip("main")
+            .unwrap()
+            .is_some_and(|sha| sha == live)
+    );
+}

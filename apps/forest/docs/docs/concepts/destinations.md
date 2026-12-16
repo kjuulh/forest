@@ -61,6 +61,19 @@ AWS access comes from the destination's metadata:
 
 A destination with none of these gets no AWS credentials. Through v0.3.19, every run inherited the server's whole environment, including its AWS identity. A destination that relied on that now needs `aws_role_arn`, or `aws_credentials = "server"`.
 
+### Separate plan and apply credentials
+
+A plan can run before anyone approves the Terraform code. Give it a
+read-only identity; reserve the write identity for deploying a saved plan.
+[Terraform phase credentials](../reference/organisation-secrets.md#terraform-phase-credentials)
+describes the opt-in settings. Existing destinations keep their current
+authentication until they opt in.
+
+This separates the credentials Forest gives each command. It is not a
+sandbox: it does not stop Terraform code accessing credentials or services
+that it can reach outside its process environment. Split destinations skip
+the best-effort refresh after apply so deploy performs only the saved plan.
+
 ## Terraform engine
 
 The embedded runner normally uses the server's default executable. After v0.3.21,
@@ -80,6 +93,20 @@ the pin requires a fresh plan.
 Upgrade every replica before setting a binding. Older servers ignore the
 selector. Verify `forest: verified engine` and the expected version and
 digest in the log. Drain pending plans before rolling back.
+
+## Terraform module sources
+
+The [optional module mirror](../reference/configuration-files.md#terraform-module-mirror)
+lets operators approve exact Git commits for a destination and project.
+Provider lock files do not pin Terraform modules. The embedded worker stages
+only the approved module trees and makes Terraform resolve them as local
+paths. It never authenticates to GitHub. A proposed plan can use the same
+approved module sources as a normal plan, but cannot add a new module pin.
+
+The mirror is not a sandbox. Terraform and its providers run with the
+worker's filesystem access. Only install it on workers whose jobs are all
+trusted with the mirrored source. See [Mirror private Terraform
+modules](../guides/mirror-terraform-modules.md) to prepare and mount a bundle.
 
 ## Terraform lock files
 
@@ -130,9 +157,19 @@ never returns to plaintext if its settings are unavailable.
 
 Generate one with `openssl rand -base64 32`.
 
+### Proposed plans
+
+A proposed GitHub release plans against a disposable copy of the destination's
+state. It does not get a Forest backend credential or lock shared state. Its
+visible result omits resource values and raw addresses. A merge creates a
+separate release with a fresh plan, not an approval of the preview.
+See [Proposed Terraform plans](../reference/configuration-files.md#proposed-terraform-plans)
+for requirements and limits. The copy is private to the worker user; it is not
+a sandbox for untrusted code.
+
 ### State locks
 
-Terraform locks the state for every plan and apply. Since forest-server after
+Ordinary Terraform releases lock the state for plans and applies. Since forest-server after
 v0.3.18 the backend keeps what Terraform sends with the lock (ID, operation,
 who, version, created) and who took it: an in-process release and the server
 replica running it, a remote runner and its release, or the person or app

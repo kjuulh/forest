@@ -4,7 +4,7 @@ use hcl::edit::structure::Body;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{ModuleMirror, fixture::*, stage_modules};
+use super::{ModuleMirror, fixture::*, stage_modules, stage_normal_modules};
 
 fn installed(file: &Path) -> std::path::PathBuf {
     let body: Body = fs::read_to_string(file).unwrap().parse().unwrap();
@@ -147,6 +147,48 @@ async fn jobs_sharing_an_object_store_do_not_share_tag_bindings() {
     assert!(second.stage(job(V1).path()).is_err());
 }
 
+#[test]
+fn normal_mirrors_are_granted_by_destination_project_and_environment() {
+    let (bundle, mut bindings) = fixture("");
+    let catalog = tempfile::tempdir().unwrap();
+    let destination = Uuid::now_v7();
+    let path = catalog.path().join(destination.to_string());
+    fs::rename(bundle.path(), &path).unwrap();
+    let write = |bindings: &serde_json::Value| {
+        fs::write(path.join("bindings.json"), bindings.to_string()).unwrap();
+    };
+    write(&bindings);
+    let load = |dest, project, env, root: &Path| {
+        stage_normal_modules(catalog.path(), root, dest, project, env)
+    };
+    for (dest, project, env) in [
+        (Uuid::now_v7(), Uuid::nil(), "test"),
+        (destination, Uuid::now_v7(), "test"),
+        (destination, Uuid::nil(), "other"),
+    ] {
+        let staged = job(V1);
+        assert!(load(dest, project, env, staged.path()).is_err());
+        assert!(!staged.path().join(".forest-modules").exists());
+    }
+    let stage = |staged: &tempfile::TempDir| load(destination, Uuid::nil(), "test", staged.path());
+    let original = job(V1);
+    let identity = stage(&original).unwrap();
+    let contents = |root: &tempfile::TempDir| {
+        fs::read_to_string(installed(&root.path().join("main.tf")).join("main.tf")).unwrap()
+    };
+    assert!(contents(&original).contains("value = 1"));
+
+    let commit = bindings[0]["pins"][1]["commit"].clone();
+    bindings[0]["pins"][0]["commit"] = commit;
+    write(&bindings);
+    let changed = job(V1);
+    assert_ne!(stage(&changed).unwrap(), identity);
+    assert!(contents(&changed).contains("value = 2"));
+
+    fs::remove_file(path.join("bindings.json")).unwrap();
+    assert!(stage(&job(V1)).is_err());
+}
+
 #[tokio::test]
 async fn refuses_missing_or_ambiguous_pins_and_non_commits() {
     let (root, bindings) = fixture("");
@@ -171,22 +213,26 @@ async fn refuses_missing_or_ambiguous_pins_and_non_commits() {
 
 #[tokio::test]
 #[ignore = "requires OpenTofu on PATH"]
-async fn tofu_installs_both_module_versions_offline() {
+async fn tofu_plans_and_applies_pinned_module_versions_offline() {
     let (root, mut bindings) = fixture(REGISTRY);
     registry(&root, &mut bindings);
     let mirror = select(&root, &bindings).await.unwrap();
-    let job = job(V1);
-    fs::write(job.path().join("second.tf"), format!("module \"two\" {{ source = \"{V2}\" }}\noutput \"versions\" {{ value = module.one.version * 10 + module.two.version }}\n")).unwrap();
-    mirror.stage(job.path()).unwrap();
+    let prepare = || {
+        let staged = job(V1);
+        fs::write(staged.path().join("second.tf"), format!("module \"two\" {{ source = \"{V2}\" }}\noutput \"versions\" {{ value = module.one.version * 10 + module.two.version }}\n")).unwrap();
+        mirror.stage(staged.path()).unwrap();
+        staged
+    };
+    let (plan, deploy) = (prepare(), prepare());
     drop(root);
-    let tofu = |args: &[&str]| {
+    let tofu = |dir: &Path, args: &[&str]| {
         let output = Command::new("tofu")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", job.path())
+            .env("HOME", dir)
             .env("CHECKPOINT_DISABLE", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
-            .current_dir(job.path())
+            .current_dir(dir)
             .args(args)
             .output()
             .unwrap();
@@ -197,7 +243,37 @@ async fn tofu_installs_both_module_versions_offline() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    tofu(&["init", "-backend=false", "-input=false", "-no-color"]);
-    let plan = tofu(&["plan", "-refresh=false", "-input=false", "-no-color"]);
-    assert!(plan.contains("versions = 12"), "{plan}");
+    let init = &["init", "-backend=false", "-input=false", "-no-color"];
+    tofu(plan.path(), init);
+    let output = tofu(
+        plan.path(),
+        &[
+            "plan",
+            "-refresh=false",
+            "-input=false",
+            "-no-color",
+            "-out=plan",
+        ],
+    );
+    assert!(output.contains("versions = 12"), "{output}");
+
+    let saved = super::super::read_plan_with_modules(
+        &plan.path().join("plan"),
+        None,
+        Some(mirror.identity()),
+    )
+    .await
+    .unwrap();
+    let approved =
+        super::super::approved_plan_with_modules(&saved, None, Some(mirror.identity())).unwrap();
+    fs::write(deploy.path().join("plan"), approved).unwrap();
+    tofu(deploy.path(), init);
+    tofu(
+        deploy.path(),
+        &["apply", "-input=false", "-no-color", "plan"],
+    );
+    assert_eq!(
+        tofu(deploy.path(), &["output", "-raw", "versions"]).trim(),
+        "12"
+    );
 }

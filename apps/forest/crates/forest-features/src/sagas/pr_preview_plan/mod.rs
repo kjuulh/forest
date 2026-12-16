@@ -11,6 +11,7 @@ pub struct PreviewReport {
     pub summary_json: String,
     pub diff_json: String,
     pub resources: String,
+    pub totals: String,
 }
 
 impl PreviewReport {
@@ -26,7 +27,12 @@ impl PreviewReport {
         let diff = PreviewDiff::from_masked_plan(masked_display, plan, |block| {
             resources.push_str(block);
         });
+        let counts = summary.counts();
         Ok(Self {
+            totals: format!(
+                "Proposed plan: {} to add, {} to change, {} to destroy. Replacements: {}. Imports: {}.",
+                counts.added, counts.changed, counts.destroyed, counts.replaced, counts.imported,
+            ),
             summary_json: serde_json::to_string(&summary)
                 .map_err(|_| FAILURE_UNSUPPORTED_SUMMARY)?,
             diff_json: serde_json::to_string(&diff).map_err(|_| FAILURE_UNSUPPORTED_SUMMARY)?,
@@ -51,6 +57,10 @@ mod tests {
         });
         let display = "OpenTofu will perform the following actions:\n\n  # example.name will be updated in-place\n  ~ resource \"example\" \"name\" {\n      ~ password = (sensitive value)\n      ~ label = \"old\" -> \"new\"\n    }\n\nPlan: 1 to change.\n";
         let report = PreviewReport::from_plan(&plan, &[42; 32], display).unwrap();
+        assert_eq!(
+            report.totals,
+            "Proposed plan: 0 to add, 1 to change, 0 to destroy. Replacements: 0. Imports: 1."
+        );
         let excerpt = PreviewDiff::read(&report.diff_json).unwrap();
         assert_eq!(excerpt.text(), report.resources);
         assert!(excerpt.text().contains("label = \"old\" -> \"new\""));

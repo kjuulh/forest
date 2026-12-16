@@ -15,6 +15,7 @@ mod device_login;
 mod email_verification;
 mod event_sinks;
 mod fixtures;
+mod github_source;
 mod global_tools_flow;
 mod integration_events;
 mod intent_access;

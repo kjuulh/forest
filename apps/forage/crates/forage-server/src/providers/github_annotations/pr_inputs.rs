@@ -11,6 +11,7 @@ const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
 pub mod hubspot_plan_source;
+pub(crate) mod native;
 
 pub enum ManifestRead {
     Unavailable(ManifestUnavailable),
@@ -307,9 +308,14 @@ impl Tree {
 }
 
 impl Blob {
-    fn decode(mut self, sha: CommitSha) -> Result<String, GitHubAnnotationError> {
+    fn decode(self, sha: CommitSha) -> Result<String, GitHubAnnotationError> {
+        String::from_utf8(self.decode_bytes(sha, MAX_MANIFEST_BYTES)?)
+            .map_err(|_| GitHubAnnotationError::InvalidResponse)
+    }
+
+    fn decode_bytes(mut self, sha: CommitSha, limit: usize) -> Result<Vec<u8>, GitHubAnnotationError> {
         check_sha(&self.sha, sha)?;
-        if self.encoding != "base64" || self.size > MAX_MANIFEST_BYTES {
+        if self.encoding != "base64" || self.size > limit {
             return Err(GitHubAnnotationError::InvalidResponse);
         }
         self.content.retain(|ch| !matches!(ch, '\r' | '\n'));
@@ -322,7 +328,7 @@ impl Blob {
         if bytes.len() != self.size {
             return Err(GitHubAnnotationError::InvalidResponse);
         }
-        String::from_utf8(bytes).map_err(|_| GitHubAnnotationError::InvalidResponse)
+        Ok(bytes)
     }
 }
 

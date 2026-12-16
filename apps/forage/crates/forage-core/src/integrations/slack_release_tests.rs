@@ -338,6 +338,7 @@ fn plan_summary_reads_terraform_output() {
 
 fn artifact(id: &str, created: &str, title: &str, deployed: bool) -> Artifact {
     Artifact {
+        proposed: false,
         artifact_id: id.into(),
         slug: format!("slug-{id}"),
         context: ArtifactContext {

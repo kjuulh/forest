@@ -134,13 +134,40 @@ impl ArtifactStagingRegistry {
         Ok(self.execution_deployment(release, artifact, env).await?.0)
     }
 
-    /// Only a verified native deployment can opt into decoding opaque inputs.
+    /// Opaque inputs require a verified deployment inventory.
     pub(crate) async fn execution_deployment(
         &self,
         release: uuid::Uuid,
         artifact: uuid::Uuid,
         env: &str,
     ) -> anyhow::Result<(Vec<(PathBuf, String)>, bool)> {
+        if let Some(bound) =
+            forest_persistence::repositories::github_source::execution(&self.db, release, artifact)
+                .await?
+        {
+            anyhow::ensure!(
+                env == bound.deployment.environment,
+                "wrong GitHub deployment environment"
+            );
+            let files = self
+                .read_artifact_files(&artifact, Some("deployment"), true)
+                .await?;
+            bound.deployment.verify_files(files.iter().map(|f| {
+                (
+                    f.file_name.as_str(),
+                    f.env.as_str(),
+                    f.destination.as_str(),
+                    f.content.as_str(),
+                )
+            }))?;
+            return Ok((
+                files
+                    .into_iter()
+                    .map(|f| (PathBuf::from(f.file_name), f.content))
+                    .collect(),
+                true,
+            ));
+        }
         let (project, receipt) =
             forest_persistence::native_route::execution_receipt(&self.db, release, artifact)
                 .await?;

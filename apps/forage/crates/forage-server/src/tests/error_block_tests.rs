@@ -16,6 +16,7 @@ const SHORT_ERROR: &str = "upstream stage failed";
 fn failed_pipeline_fixture() -> MockPlatformBehavior {
     MockPlatformBehavior {
         get_artifact_by_slug_result: Some(Ok(Artifact {
+            proposed: false,
             artifact_id: "art-fail".into(),
             slug: "my-api-fail".into(),
             context: ArtifactContext {

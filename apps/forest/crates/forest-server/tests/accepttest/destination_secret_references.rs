@@ -1219,6 +1219,93 @@ async fn a_double_star_selector_covers_destination_names_with_slashes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn terraform_phase_credentials_refuse_a_direct_deploy_before_resolving_either_key() {
+    let org = an_org().await;
+    let destination = "split-prod";
+    let artifact = org
+        .upload(vec![(
+            destination.into(),
+            format!(
+                "{}/{destination}/forest/terraform@1/main.tf",
+                org.environment
+            ),
+            ROOT.into(),
+        )])
+        .await;
+    let project: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM projects WHERE organisation = $1 AND project = 'secret-refs'",
+    )
+    .bind(&org.name)
+    .fetch_one(&org.fx.db)
+    .await
+    .unwrap();
+    let metadata = HashMap::from([
+        ("forest_release_project_id".into(), project.to_string()),
+        (
+            "forest_plan_secret".into(),
+            format!("secret://{}/not-set-plan", org.name),
+        ),
+        (
+            "forest_apply_secret".into(),
+            format!("secret://{}/not-set-apply", org.name),
+        ),
+    ]);
+    org.create_destination(destination, terraform_type(), metadata, vec![])
+        .await
+        .unwrap();
+
+    let update = UpdateDestinationRequest {
+        organisation: org.name.clone(),
+        name: destination.into(),
+        metadata: HashMap::from([("aws_credentials".into(), "server".into())]),
+        merge_metadata: true,
+        ..Default::default()
+    };
+    let err = org
+        .fx
+        .destinations()
+        .update_destination(authed(&org.admin, update.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    let err = org
+        .fx
+        .destinations()
+        .update_destination(authed(
+            &org.member,
+            UpdateDestinationRequest {
+                metadata: HashMap::new(),
+                merge_metadata: false,
+                ..update
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let denied = org
+        .fx
+        .destinations()
+        .delete_destination(authed(
+            &org.member,
+            DeleteDestinationRequest {
+                organisation: org.name.clone(),
+                name: destination.into(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+    let intent = org.release(&artifact, destination).await;
+    let (status, error) = org.wait_terminal(intent).await;
+    assert_eq!(status, "FAILED");
+    assert!(error.is_some_and(|error| error.contains("require a saved plan")));
+    assert!(org.states().await.is_empty());
+    assert!(org.resolves().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_member_cannot_change_a_destination_that_refers_to_a_restricted_secret() {
     let org = an_org().await;
     org.set_secret("restricted", VALUE).await;

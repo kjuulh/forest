@@ -280,6 +280,9 @@ forest release create --environment <ENV> [OPTIONS]
 | `--environment` or `--destination` | skipped, so they can't race the direct release | that target |
 | either, plus `--skip-commit` | evaluated | whatever a matching trigger starts |
 
+After v0.3.24, the server refuses approval of a proposed pull request release
+even if its pipeline has changed. Its plan is not a deployment candidate.
+
 Prefer trigger-to-pipeline release for environment ordering and plan approval.
 Inspect triggers, the whole pipeline and policies first. Released v0.3.16
 servers lack pipeline branch-restriction checks, and their soak can count plans

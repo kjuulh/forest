@@ -1237,6 +1237,42 @@ async fn github_installation_webhooks_suspend_and_remove_the_connection() {
     );
 }
 
+#[tokio::test]
+async fn github_source_intake_rejects_unsigned_and_tampered_deliveries_before_parsing() {
+    let providers = FakeProviders::start().await;
+    let github = Arc::new(providers.github_app(HOOK));
+    let integrations = Arc::new(InMemoryIntegrationStore::new());
+    let forest = crate::forest_client::GrpcForestClient::connect_lazy("http://127.0.0.1:1")
+        .unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgresql://127.0.0.1:1/unused")
+        .unwrap();
+    let mut state = crate::state::AppState::new(
+        make_templates(),
+        Arc::new(MockForestClient::new()),
+        Arc::new(MockPlatformClient::new()),
+        Arc::new(InMemorySessionStore::new()),
+    )
+    .with_github_app(github.clone());
+    state.github_native = Some(Arc::new(crate::github_native::Producer {
+        github,
+        integrations,
+        forest: Arc::new(forest),
+        events: mire::EventStore::new(pool),
+    }));
+    let app = crate::build_router(state);
+    let mut unsigned = github_hook("push", "bad JSON", HOOK);
+    unsigned.headers_mut().remove("x-hub-signature-256");
+    assert_eq!(send(&app, unsigned).await.0, StatusCode::UNAUTHORIZED);
+    let mut tampered = github_hook("push", "{}", HOOK);
+    *tampered.body_mut() = Body::from("bad JSON");
+    assert_eq!(send(&app, tampered).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        send(&app, github_hook("push", "bad JSON", HOOK)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 // --- review regressions ----------------------------------------------------
 
 #[tokio::test]

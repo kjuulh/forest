@@ -9,6 +9,438 @@ use crate::{
     secrets::{SecretError, SecretStore},
 };
 
+mod terraform {
+    use std::{borrow::Cow, collections::BTreeMap};
+
+    use super::{HashMap, Masks, Resolved, SecretReference, SecretStore, Zeroizing, resolve_error};
+
+    const PLAN: PhaseKeys = PhaseKeys {
+        aws: "forest_plan_secret",
+        providers: "forest_plan_provider_env",
+        roles: "forest_plan_role_arns",
+    };
+    const APPLY: PhaseKeys = PhaseKeys {
+        aws: "forest_apply_secret",
+        providers: "forest_apply_provider_env",
+        roles: "forest_apply_role_arns",
+    };
+    const PROVIDER_ENV: &[&str] = &[
+        "ALGOLIA_API_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "HUBSPOT_ACCESS_TOKEN",
+        "MAILGUN_API_KEY",
+        "VERCEL_API_TOKEN",
+    ];
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum TerraformPhase {
+        Plan,
+        Apply,
+    }
+
+    struct PhaseKeys {
+        aws: &'static str,
+        providers: &'static str,
+        roles: &'static str,
+    }
+
+    struct PhaseRefs<'a> {
+        keys: &'a PhaseKeys,
+        aws: Option<SecretReference>,
+        providers: Vec<(&'static str, SecretReference)>,
+        roles: Option<&'a str>,
+    }
+
+    impl PhaseRefs<'_> {
+        fn refs(&self) -> impl Iterator<Item = &SecretReference> {
+            self.aws.iter().chain(self.providers.iter().map(|(_, r)| r))
+        }
+    }
+
+    pub(crate) fn phase_metadata_key(key: &str) -> bool {
+        [&PLAN, &APPLY]
+            .iter()
+            .any(|phase| key == phase.aws || key == phase.providers || key == phase.roles)
+    }
+
+    pub(crate) fn has_phase_credentials(metadata: &HashMap<String, String>) -> bool {
+        metadata.keys().any(|key| phase_metadata_key(key))
+    }
+
+    fn whole_ref(organisation: &str, key: &str, value: &str) -> Result<SecretReference, String> {
+        SecretReference::parse(value)
+            .and_then(Result::ok)
+            .filter(|reference| reference.key.is_none() && reference.organisation == organisation)
+            .ok_or_else(|| {
+                format!(
+                    "metadata key '{key}' requires a whole same-organisation secret:// reference"
+                )
+            })
+    }
+
+    fn string_map(key: &str, value: &str) -> Result<BTreeMap<String, String>, String> {
+        serde_json::from_str(value)
+            .map_err(|_| format!("metadata key '{key}' must be a JSON object with string values"))
+    }
+
+    fn parse_phase<'a>(
+        organisation: &str,
+        metadata: &'a HashMap<String, String>,
+        keys: &'a PhaseKeys,
+    ) -> Result<PhaseRefs<'a>, String> {
+        let aws = metadata
+            .get(keys.aws)
+            .map(|value| whole_ref(organisation, keys.aws, value))
+            .transpose()?;
+        let mut providers = Vec::new();
+        if let Some(value) = metadata.get(keys.providers) {
+            for (env, value) in string_map(keys.providers, value)? {
+                let env = PROVIDER_ENV
+                    .iter()
+                    .copied()
+                    .find(|name| *name == env)
+                    .ok_or_else(|| {
+                        format!(
+                            "metadata key '{}' contains an unsupported provider environment name",
+                            keys.providers
+                        )
+                    })?;
+                providers.push((env, whole_ref(organisation, keys.providers, &value)?));
+            }
+        }
+        let roles = metadata.get(keys.roles).map(String::as_str);
+        if let Some(roles) = roles {
+            if aws.is_none()
+                || string_map(keys.roles, roles)?.iter().any(|(account, arn)| {
+                    account.is_empty()
+                        || arn.trim().is_empty()
+                        || arn.contains('\0')
+                        || SecretReference::is_reference(arn)
+                })
+            {
+                return Err(format!(
+                    "metadata key '{}' requires an AWS secret and a literal role map",
+                    keys.roles
+                ));
+            }
+        }
+        if aws.is_none() && providers.is_empty() {
+            return Err(format!(
+                "configure '{}' or '{}' for each Terraform phase",
+                keys.aws, keys.providers
+            ));
+        }
+        Ok(PhaseRefs {
+            keys,
+            aws,
+            providers,
+            roles,
+        })
+    }
+
+    fn parse<'a>(
+        organisation: &str,
+        kind: (&str, &str, usize),
+        metadata: &'a HashMap<String, String>,
+    ) -> Result<[PhaseRefs<'a>; 2], String> {
+        if kind != ("forest", "terraform", 1) {
+            return Err("Terraform phase credentials require forest/terraform@1".into());
+        }
+        if metadata.contains_key(forest_infrastructure::ports::terraform::reader::KEY) {
+            return Err(
+                "Terraform phase credentials cannot be combined with native preview metadata"
+                    .into(),
+            );
+        }
+        for (key, value) in metadata {
+            if !phase_metadata_key(key)
+                && (SecretReference::is_reference(value)
+                    || (key.to_ascii_lowercase().starts_with("aws_") && key != "aws_region")
+                    || key == "forest_role_arns"
+                    || forest_models::sensitive_key::looks_sensitive(key))
+            {
+                return Err(format!(
+                    "metadata key '{key}' cannot be combined with Terraform phase credentials"
+                ));
+            }
+        }
+        let plan = parse_phase(organisation, metadata, &PLAN)?;
+        let apply = parse_phase(organisation, metadata, &APPLY)?;
+        if plan.aws.is_some() != apply.aws.is_some() {
+            return Err("forest_plan_secret and forest_apply_secret must be set together".into());
+        }
+        if plan
+            .refs()
+            .any(|plan| apply.refs().any(|apply| plan == apply))
+        {
+            return Err("Terraform plan and apply must reference different secrets".into());
+        }
+        Ok([plan, apply])
+    }
+
+    pub(crate) fn validate_phase_metadata(
+        organisation: &str,
+        kind: (&str, &str, usize),
+        metadata: &HashMap<String, String>,
+        sensitive_keys: &[String],
+    ) -> Result<(), String> {
+        if has_phase_credentials(metadata)
+            || metadata.contains_key(forest_domain::github_source::CONFIG)
+        {
+            if !metadata.contains_key(crate::services::destination_selector::RELEASE_PROJECT) {
+                return Err("Terraform phase credentials require forest_release_project_id".into());
+            }
+            if sensitive_keys.iter().any(|key| metadata.contains_key(key)) {
+                return Err("Terraform phase credential destinations do not accept sensitive metadata; use phase secret references".into());
+            }
+            parse(organisation, kind, metadata)?;
+        }
+        Ok(())
+    }
+
+    pub(super) struct PhaseEnvironment {
+        phase: TerraformPhase,
+        env: Vec<(&'static str, Zeroizing<String>)>,
+        roles: Option<String>,
+    }
+
+    tokio::task_local! {
+        static PHASE_ENV: PhaseEnvironment;
+    }
+
+    impl PhaseEnvironment {
+        pub(super) async fn scope<T>(self, work: impl Future<Output = T>) -> T {
+            PHASE_ENV.scope(self, work).await
+        }
+    }
+
+    pub(crate) fn require_phase(
+        metadata: &HashMap<String, String>,
+        phase: TerraformPhase,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !has_phase_credentials(metadata)
+                || PHASE_ENV
+                    .try_with(|env| env.phase == phase)
+                    .unwrap_or_default(),
+            "Terraform credentials were not resolved for this phase"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn set_phase_env(command: &mut tokio::process::Command) {
+        let _ = PHASE_ENV.try_with(|phase| {
+            command.envs(phase.env.iter().map(|(key, value)| (*key, value.as_str())));
+            if let Some(roles) = &phase.roles {
+                command.env("TF_VAR_forest_role_arns", roles);
+            }
+        });
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AwsCredentials<'a> {
+        #[serde(borrow)]
+        access_key_id: Cow<'a, str>,
+        #[serde(borrow)]
+        secret_access_key: Cow<'a, str>,
+    }
+
+    fn valid_env_value(value: &str) -> bool {
+        !value.trim().is_empty() && !value.contains('\0')
+    }
+
+    pub(crate) async fn resolve_for_phase(
+        store: &SecretStore,
+        destination: &mut forest_models::Destination,
+        project: Option<&str>,
+        purpose: &str,
+        phase: TerraformPhase,
+    ) -> anyhow::Result<Resolved> {
+        if !has_phase_credentials(&destination.metadata) {
+            return super::resolve_destination(store, destination, project, purpose).await;
+        }
+        let kind = &destination.destination_type;
+        let [plan, apply] = parse(
+            &destination.organisation,
+            (&kind.organisation, &kind.name, kind.version),
+            &destination.metadata,
+        )
+        .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !destination
+                .sensitive_keys
+                .iter()
+                .any(|key| destination.metadata.contains_key(key)),
+            "Terraform phase credential destinations do not accept sensitive metadata"
+        );
+        let active = match phase {
+            TerraformPhase::Plan => plan,
+            TerraformPhase::Apply => apply,
+        };
+        let mut resolved = Resolved::default();
+        let mut env =
+            Vec::with_capacity(active.providers.len() + 2 * usize::from(active.aws.is_some()));
+        if let Some(reference) = active.aws {
+            let secret = store
+                .resolve_for_terraform(
+                    &destination.organisation,
+                    &reference.name,
+                    purpose,
+                    &destination.name,
+                    destination
+                        .metadata
+                        .contains_key(forest_domain::github_source::CONFIG)
+                        .then_some(phase),
+                )
+                .await
+                .map_err(|error| resolve_error(active.keys.aws, &reference, error))?;
+            let aws: AwsCredentials<'_> = serde_json::from_str(&secret.value).ok()
+                .filter(|aws: &AwsCredentials<'_>| valid_env_value(&aws.access_key_id) && valid_env_value(&aws.secret_access_key))
+                .ok_or_else(|| anyhow::anyhow!("metadata key '{}' requires a JSON object with non-empty access_key_id and secret_access_key strings", active.keys.aws))?;
+            env.push((
+                "AWS_ACCESS_KEY_ID",
+                Zeroizing::new(aws.access_key_id.into_owned()),
+            ));
+            env.push((
+                "AWS_SECRET_ACCESS_KEY",
+                Zeroizing::new(aws.secret_access_key.into_owned()),
+            ));
+            resolved
+                .used
+                .push((active.keys.aws.to_owned(), reference, secret.version));
+        }
+        for (key, reference) in active.providers {
+            let secret = store
+                .resolve_for_terraform(
+                    &destination.organisation,
+                    &reference.name,
+                    purpose,
+                    &destination.name,
+                    None,
+                )
+                .await
+                .map_err(|error| resolve_error(active.keys.providers, &reference, error))?;
+            anyhow::ensure!(
+                valid_env_value(&secret.value),
+                "metadata key '{}' requires a non-empty environment value without NUL",
+                active.keys.providers
+            );
+            resolved.used.push((
+                format!("{} ({key})", active.keys.providers),
+                reference,
+                secret.version,
+            ));
+            env.push((key, secret.value));
+        }
+        resolved.masks = Masks::new(env.iter().map(|(_, value)| value.clone()));
+        resolved.phase = Some(PhaseEnvironment {
+            phase,
+            env,
+            roles: active.roles.map(str::to_owned),
+        });
+        Ok(resolved)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const KIND: (&str, &str, usize) = ("forest", "terraform", 1);
+
+        #[test]
+        fn ambiguous_or_unscoped_terraform_credentials_are_rejected() {
+            let config: HashMap<String, String> = [
+                (
+                    "forest_release_project_id",
+                    "23a6f987-0851-4d1f-be43-d2343a28754c",
+                ),
+                (PLAN.aws, "secret://example/plan"),
+                (APPLY.aws, "secret://example/apply"),
+                (
+                    PLAN.roles,
+                    r#"{"example":"arn:aws:iam::111111111111:role/Plan"}"#,
+                ),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+            assert!(validate_phase_metadata("example", KIND, &config, &[]).is_ok());
+            assert!(
+                validate_phase_metadata("example", ("forest", "flux", 1), &config, &[]).is_err()
+            );
+            assert!(validate_phase_metadata("example", KIND, &config, &[PLAN.aws.into()]).is_err());
+            for (key, value) in [
+                (PLAN.aws, "secret://example/apply"),
+                (PLAN.aws, "secret://other/plan"),
+                (PLAN.aws, "secret://example/plan#access_key_id"),
+                (PLAN.aws, "raw-key"),
+                (
+                    PLAN.aws,
+                    "secret://example/accidentally-pasted-private-value!",
+                ),
+                (PLAN.roles, "secret://example/roles"),
+                (PLAN.roles, r#"{"account":false}"#),
+                (PLAN.roles, r#"{"account":"secret://example/roles"}"#),
+                (
+                    PLAN.providers,
+                    r#"{"LD_PRELOAD":"secret://example/danger"}"#,
+                ),
+                (
+                    PLAN.providers,
+                    r#"{"HUBSPOT_ACCESS_TOKEN":"secret://example/apply"}"#,
+                ),
+                ("aws_credentials", "server"),
+                ("aws_access_key_id", "bogus-key"),
+                ("forest_role_arns", "{}"),
+                ("alias", "secret://example/apply"),
+                (
+                    forest_infrastructure::ports::terraform::reader::KEY,
+                    "required",
+                ),
+            ] {
+                let mut invalid = config.clone();
+                invalid.insert(key.into(), value.into());
+                let error = validate_phase_metadata("example", KIND, &invalid, &[]).expect_err(key);
+                assert!(!error.contains("accidentally-pasted-private-value"));
+            }
+            let mut missing = config.clone();
+            missing.remove(APPLY.aws);
+            assert!(validate_phase_metadata("example", KIND, &missing, &[]).is_err());
+            let mut unowned = config;
+            unowned.remove(crate::services::destination_selector::RELEASE_PROJECT);
+            assert!(validate_phase_metadata("example", KIND, &unowned, &[]).is_err());
+        }
+
+        #[test]
+        fn both_phases_can_use_provider_tokens_without_aws_keys() {
+            let metadata = [
+                (
+                    "forest_release_project_id",
+                    "23a6f987-0851-4d1f-be43-d2343a28754c",
+                ),
+                (
+                    PLAN.providers,
+                    r#"{"CLOUDFLARE_API_TOKEN":"secret://example/read"}"#,
+                ),
+                (
+                    APPLY.providers,
+                    r#"{"CLOUDFLARE_API_TOKEN":"secret://example/write"}"#,
+                ),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+            assert!(validate_phase_metadata("example", KIND, &metadata, &[]).is_ok());
+        }
+    }
+}
+
+pub(crate) use terraform::{
+    TerraformPhase, has_phase_credentials, phase_metadata_key, require_phase, resolve_for_phase,
+    set_phase_env, validate_phase_metadata,
+};
+
 const MASK: &str = "***";
 const MIN_MASKED_LINE: usize = 4;
 
@@ -51,10 +483,21 @@ impl Masks {
     }
 }
 
+#[derive(Default)]
 pub struct Resolved {
     pub masks: Masks,
     pub keys: Vec<String>,
     used: Vec<(String, SecretReference, i64)>,
+    phase: Option<terraform::PhaseEnvironment>,
+}
+
+impl Resolved {
+    pub(crate) async fn scope<T>(self, work: impl Future<Output = T>) -> T {
+        match self.phase {
+            Some(phase) => phase.scope(work).await,
+            None => work.await,
+        }
+    }
 }
 
 pub fn log_used(logger: &DestinationLogger, resolved: &Resolved) {
@@ -74,7 +517,9 @@ pub fn validate_metadata(
     let mut keys: Vec<&String> = metadata.keys().collect();
     keys.sort();
     for key in keys {
-        reference_for(organisation, key, &metadata[key])?;
+        if !phase_metadata_key(key) {
+            reference_for(organisation, key, &metadata[key])?;
+        }
     }
     Ok(())
 }
@@ -158,7 +603,7 @@ pub async fn resolve_hubspot_preview(
     store: &SecretStore,
     destination: &mut Destination,
     project: &str,
-    preview: &forest_domain::pr_preview::HubspotPreview,
+    preview: &forest_domain::pr_preview::PullRequestPreview,
     purpose: &str,
 ) -> anyhow::Result<Resolved> {
     preview
@@ -211,6 +656,7 @@ pub async fn resolve_hubspot_preview(
         masks: Masks::new([secret.value]),
         keys: vec!["hubspot_access_token".to_string()],
         used,
+        ..Default::default()
     })
 }
 
@@ -223,13 +669,13 @@ pub async fn resolve_destination(
     project: Option<&str>,
     purpose: &str,
 ) -> anyhow::Result<Resolved> {
+    anyhow::ensure!(
+        !has_phase_credentials(&destination.metadata),
+        "Terraform phase credential resolution requires an explicit execution phase"
+    );
     if destination.metadata.contains_key(reader::KEY) {
         validate_preview(destination)?;
-        return Ok(Resolved {
-            masks: Masks::default(),
-            keys: vec![],
-            used: vec![],
-        });
+        return Ok(Resolved::default());
     }
     let used_by = SecretUse {
         destination: Some(destination.name.clone()),
@@ -273,6 +719,7 @@ pub async fn resolve_destination(
         masks: Masks::new(values),
         keys,
         used,
+        ..Default::default()
     })
 }
 

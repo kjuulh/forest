@@ -103,6 +103,7 @@ pub(super) fn stage(root: &Path, snapshots: &[Snapshot]) -> anyhow::Result<()> {
                 let destination = root.join(&package);
                 if !destination.try_exists()? {
                     snapshot.materialize(&destination)?;
+                    check_source(&destination)?;
                 }
                 let directory = PathBuf::from(&package);
                 pending.push(Step::Enter(Module {

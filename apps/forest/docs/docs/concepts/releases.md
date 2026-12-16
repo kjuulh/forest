@@ -29,6 +29,14 @@ A release can also stay **Queued** while a [soak-time policy](policies.md) for i
 
 Forest enforces a **partial unique index**: only one release can be in-flight per project+destination at a time.
 
+## Proposed releases
+
+A proposal previews a change without reusing its plan to deploy. It is
+recorded on the immutable release annotation, so changing a project’s
+pipeline does not turn a proposal into a normal release. A release created
+for the merged commit is separate and has its own plan. See the [Forage
+display reference](../reference/release-intent-reads.md#proposed-releases-in-forage).
+
 ## The Three Steps
 
 ### 1. Annotate

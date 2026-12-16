@@ -28,6 +28,11 @@ pub(crate) fn scope_for_execution(
     {
         return Err("native preview requires its owning project pin");
     }
+    if crate::secret_refs::has_phase_credentials(&dest.metadata)
+        && !dest.metadata.contains_key(RELEASE_PROJECT)
+    {
+        return Err("Terraform phase credentials require forest_release_project_id");
+    }
     if let Some(owner) = dest.metadata.remove(RELEASE_PROJECT)
         && project
             .hyphenated()

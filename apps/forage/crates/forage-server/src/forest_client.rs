@@ -199,9 +199,82 @@ impl GrpcForestClient {
         Ok(response.into_inner().artifact)
     }
 
+    pub(crate) async fn github_source_destinations(
+        &self,
+        organisation: &str,
+    ) -> anyhow::Result<Vec<forage_grpc::Destination>> {
+        let request = service_request(self.github_source_token()?, forage_grpc::GetDestinationsRequest {
+            organisation: organisation.into(),
+        }).map_err(anyhow::Error::msg)?;
+        match self.dest_client().get_destinations(request).await {
+            Ok(response) => Ok(response.into_inner().destinations),
+            Err(status) if matches!(status.code(), tonic::Code::NotFound | tonic::Code::PermissionDenied) => Ok(Vec::new()),
+            Err(status) => anyhow::bail!("read GitHub source destinations: {}", status.code()),
+        }
+    }
+
+    pub(crate) async fn github_source_dispatch(
+        &self,
+        organisation: &str,
+        project: &str,
+    ) -> anyhow::Result<Option<(String, Vec<forage_grpc::ReleasePipeline>)>> {
+        let token = self.github_source_token()?;
+        let request = service_request(token, forage_grpc::GetProjectRequest {
+            organisation: organisation.into(),
+            project: project.into(),
+        }).map_err(anyhow::Error::msg)?;
+        let response = match self.release_client().get_project(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) if matches!(status.code(), tonic::Code::NotFound | tonic::Code::PermissionDenied) => return Ok(None),
+            Err(status) => anyhow::bail!("read GitHub source project: {}", status.code()),
+        };
+        let Some(project) = response.project.filter(|p| p.organisation == organisation && p.project == project) else {
+            return Ok(None);
+        };
+        let request = service_request(token, forage_grpc::ListReleasePipelinesRequest {
+            project: Some(project),
+        }).map_err(anyhow::Error::msg)?;
+        match self.pipeline_client().list_release_pipelines(request).await {
+            Ok(pipelines) => Ok(Some((response.project_id, pipelines.into_inner().pipelines))),
+            Err(status) if matches!(status.code(), tonic::Code::NotFound | tonic::Code::PermissionDenied) => Ok(None),
+            Err(status) => anyhow::bail!("read GitHub source pipelines: {}", status.code()),
+        }
+    }
+
+    pub(crate) async fn annotate_github_source(
+        &self,
+        annotation: forage_grpc::AnnotateReleaseRequest,
+    ) -> anyhow::Result<()> {
+        let request = service_request(self.github_source_token()?, annotation).map_err(anyhow::Error::msg)?;
+        match self.release_client().annotate_release(request).await {
+            Ok(_) => Ok(()),
+            Err(status) if matches!(status.code(), tonic::Code::InvalidArgument | tonic::Code::NotFound | tonic::Code::PermissionDenied) => {
+                tracing::warn!(code = %status.code(), "Forest refused the signed GitHub source");
+                Ok(())
+            }
+            Err(status) => anyhow::bail!("annotate signed GitHub source: {}", status.code()),
+        }
+    }
+
+    fn github_source_token(&self) -> anyhow::Result<&str> {
+        self.service_account_key().ok_or_else(|| anyhow::anyhow!("GitHub source requires a Forest service account"))
+    }
+
     pub(crate) async fn upload_preview_files(
         &self,
         files: &[(String, String)],
+    ) -> Result<String, String> {
+        self.upload_deployment_files(files.iter().map(|(name, content)| forage_grpc::UploadArtifactRequest {
+            file_name: name.clone(),
+            file_content: content.clone(),
+            category: "deployment".into(),
+            ..Default::default()
+        }).collect()).await
+    }
+
+    pub(crate) async fn upload_deployment_files(
+        &self,
+        files: Vec<forage_grpc::UploadArtifactRequest>,
     ) -> Result<String, String> {
         let token = self
             .service_account_key()
@@ -216,30 +289,13 @@ impl GrpcForestClient {
             .map_err(|e| format!("gRPC begin_upload_artifact: {}", e.code()))?
             .into_inner()
             .upload_id;
-        let (tx, rx) = tokio::sync::mpsc::channel(files.len().max(1) + 1);
-        for (file_name, file_content) in files {
-            tx.send(forage_grpc::UploadArtifactRequest {
-                upload_id: upload_id.clone(),
-                env: String::new(),
-                destination: String::new(),
-                file_name: file_name.clone(),
-                file_content: file_content.clone(),
-                category: "deployment".into(),
-            })
-            .await
-            .map_err(|_| "preview upload channel closed".to_owned())?;
-        }
-        drop(tx);
-        let mut request = Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
-        request.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {token}")
-                .parse()
-                .map_err(|_| "invalid Forest service token".to_owned())?,
-        );
-        request.set_timeout(FOREST_CALL_DEADLINE);
+        let staging_id = upload_id.clone();
+        let stream = tokio_stream::iter(files.into_iter().map(move |mut file| {
+            file.upload_id.clone_from(&staging_id);
+            file
+        }));
         client
-            .upload_artifact(request)
+            .upload_artifact(service_request(token, stream)?)
             .await
             .map_err(|e| format!("gRPC upload_artifact: {}", e.code()))?;
         let committed = client
@@ -1458,6 +1514,7 @@ fn convert_artifact(a: forage_grpc::Artifact) -> Artifact {
     Artifact {
         artifact_id: a.artifact_id,
         slug: a.slug,
+        proposed: a.metadata.contains_key("forest_pr_preview"),
         context: ArtifactContext {
             title: ctx.title,
             description: if ctx.description.as_deref() == Some("") {
@@ -5068,6 +5125,23 @@ mod tests {
             context: ctx,
             created_at: "2026-01-01".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_persisted_preview_marker_makes_an_artifact_proposed() {
+        let mut artifact = make_artifact("preview", None);
+        artifact.source = Some(forage_grpc::Source {
+            source_type: Some("github_pr_preview".into()),
+            ..Default::default()
+        });
+        assert!(!convert_artifact(artifact.clone()).proposed);
+
+        for marker in ["hubspot", "native", ""] {
+            artifact
+                .metadata
+                .insert("forest_pr_preview".into(), marker.into());
+            assert!(convert_artifact(artifact.clone()).proposed);
         }
     }
 
