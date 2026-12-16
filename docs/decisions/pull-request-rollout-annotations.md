@@ -1,11 +1,11 @@
 ---
 type: Decision
 title: Pull requests show the resolved rollout and follow their plans and applies
-description: Forest resolves the merge rollout with its release resolver, and Forage keeps one GitHub check per PR revision and one sticky comment with value-free plans, approvals and apply outcomes.
+description: Forest resolves the merge rollout and Forage keeps one GitHub check per PR revision and one sticky comment with plan summaries, approvals and apply outcomes.
 resource: https://github.com/understory-io/forest/tree/main/apps/forage/crates/forage-core/src/integrations
 tags: [github, pull-requests, pipelines, plans, approvals, security]
 status: stable
-generated: { by: claude-code/openai-codex-gpt-6.1-sol, at: 2026-12-15T13:38:27Z }
+generated: { by: claude-code/openai-codex-gpt-6.3-astra, at: 2026-12-16T09:41:00Z }
 sources:
   - id: github-checks
     title: GitHub REST check runs
@@ -73,7 +73,9 @@ A PR plan is a dedicated **plan-only preview execution**, pinned to candidate/ba
 
 Opt-in requires a trusted repository, registered native root/component path and a trusted commit/actor policy. No privileged `pull_request_target` checkout. Forks, unknown repositories, untrusted authors or unreviewed privilege-changing code get no plan job, provider credentials or state. Same-repository code can exfiltrate through providers/data sources: isolation alone is not trust. Use approved pinned components/modules/providers and phase-approved credentials, normally read-only. An explicitly approved write-capable plan credential (the HubSpot pilot is one) remains a root-specific recorded exception, never a default or permission to apply. Run without inherited service/cloud identity, writable shared caches or GitHub token. Dedicated workers and egress isolation are the default outside explicit exceptions. On 15 December Kasper accepted normal Forest workers, existing egress and plaintext state/saved-plan storage for the enumerated plaintext-intake pilot scopes; those gates are not prerequisites for those scopes. This exception does not authorise another repository, untrusted code, broader credentials, plan promotion or a token in a saved plan. Provider env auth/ephemeral variables keep tokens out of saved previews, with a value-free absence check. An untrusted PR gets only independently public-safe routing or a generic “preview requires trust”.
 
-Create a typed, value-free publication summary in Forest and make it the only input accepted by the GitHub renderer:
+**Private HubSpot preview exception (16 December 2026, Kasper).** For this enrolled repository only, include the changed resource blocks from the successful OpenTofu plan display. This overrides the value-free rule below for non-sensitive resource attributes and static resource names. The engine hides sensitive paths; Forest masks the plan grant, quoted import IDs and repeated sensitive strings. This does not protect unmarked secrets or deliberate disclosure by trusted PR authors. Do not copy raw address comments, outputs, diagnostics or JSON values. Keep the unshortened redacted blocks in the authenticated run logs and a separate 4 KiB per-resource, 12 KiB total excerpt on the annotation. Neither is an applicable plan. Events remain value-free. The opaque summary still supplies all counts.
+
+Outside that exception, create a typed, value-free publication summary in Forest and make it the only input accepted by the GitHub renderer:
 - Counts, action kinds, safe/redacted addresses, exact stage/intent IDs, stable error codes, approval audit identity and authenticated links only.
 - Never `before`/`after` values, outputs, import IDs, provider diagnostics, raw stdout/stderr, plan text, secrets, state bodies, resource attributes or arbitrary failure messages. “Plan failed; inspect Forest” plus a safe error category satisfies the failure summary when no safe message exists.
 - Address strings are data too: Terraform `for_each` keys and import-derived IDs can contain secrets even when Terraform marks nothing sensitive. Existing policy-plan and change-evidence reducers retain raw addresses and are **not export-safe**. Add the public allowlist at their structured-extraction seam, without treating either existing payload as sanitised. The PR brief requires hashing secret-valued identifiers; the pilot notes add token-free saved-plan requirements, not an existing hash implementation. Replace string instance keys with stable opaque digests; if other address segments cannot be established safe, hash/omit them or publish counts only. Key fingerprints per organisation to resist dictionary disclosure. Never include a raw identifier beside its digest. Import-only no-op actions remain in the summary.

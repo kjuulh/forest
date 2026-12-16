@@ -11,6 +11,7 @@ use axum::{response::IntoResponse, routing::get};
 use forest_domain::native_route::{Route, bootstrap};
 use forest_domain::pr_preview::HubspotPreview;
 use forest_domain::terraform_state::{Operation, Scope};
+use forest_features::sagas::pr_preview_plan::PreviewReport;
 use forest_infrastructure::ports::terraform::reader::proposal::{Phase, Run as ProposalRun};
 use forest_infrastructure::ports::terraform::{
     CATALOG, OpenTofu, PROFILE_KEY, approved_plan, read_plan, reader,
@@ -2598,13 +2599,17 @@ impl TerraformV1Destination {
             "preview destination contains an unresolved secret reference"
         );
         match self.preview_plan(logger, release, destination).await {
-            Ok(summary_json) => {
+            Ok(report) => {
                 forest_persistence::repositories::pr_preview::set_preview_plan_ready(
                     &self.tf_state.db,
                     annotation_id,
-                    &summary_json,
+                    &report.summary_json,
+                    &report.diff_json,
                 )
                 .await?;
+                for line in report.resources.lines() {
+                    logger.log_stdout(line);
+                }
                 self.emit_preview_event(release, destination, preview, "ready")
                     .await;
                 Ok(())
@@ -2656,7 +2661,7 @@ impl TerraformV1Destination {
         logger: &DestinationLogger,
         release: &ReleaseItem,
         destination: &Destination,
-    ) -> Result<String, PreviewPlanFailure> {
+    ) -> Result<PreviewReport, PreviewPlanFailure> {
         use forest_persistence::native_route::hubspot_state;
 
         let current = hubspot_state::read_current_pilot_snapshot(
@@ -2714,7 +2719,7 @@ impl TerraformV1Destination {
         base: &std::path::Path,
         state: &[u8],
         pin: &forest_persistence::native_route::hubspot_state::Pin,
-    ) -> Result<String, PreviewPlanFailure> {
+    ) -> Result<PreviewReport, PreviewPlanFailure> {
         use forest_infrastructure::ports::terraform::reader::hubspot;
         use forest_persistence::native_route::hubspot_state;
 
@@ -2822,7 +2827,7 @@ impl TerraformV1Destination {
             "-out",
             PLAN_FILE,
         ];
-        let (code, _) = run_command_status(logger, destination, &work, &env, &args)
+        let (code, display) = run_command_status(logger, destination, &work, &env, &args)
             .await
             .map_err(|e| PreviewPlanFailure::new("execution_failed", e))?;
         match code {
@@ -2855,15 +2860,9 @@ impl TerraformV1Destination {
         sha2::Digest::update(&mut hash, destination.organisation.as_bytes());
         sha2::Digest::update(&mut hash, &self.preview_address_seed);
         let address_key: [u8; 32] = sha2::Digest::finalize(hash).into();
-        let summary_json =
-            forest_features::sagas::pr_preview_plan::opaque_summary_json(&plan_json, &address_key)
-                .map_err(|_| {
-                    PreviewPlanFailure::new(
-                        "unsupported_summary",
-                        anyhow::anyhow!("preview plan summary unavailable"),
-                    )
-                })?;
-        Ok(summary_json)
+        PreviewReport::from_plan(&plan_json, &address_key, &display).map_err(|code| {
+            PreviewPlanFailure::new(code, anyhow::anyhow!("preview plan summary unavailable"))
+        })
     }
 
     async fn plan_and_save(

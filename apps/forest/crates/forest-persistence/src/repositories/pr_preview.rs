@@ -50,18 +50,21 @@ pub async fn set_preview_plan_ready(
     pool: &PgPool,
     annotation_id: Uuid,
     summary_json: &str,
+    diff_json: &str,
 ) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE annotations
          SET metadata = (metadata - 'forest_pr_plan_failure')
              || jsonb_build_object(
                     'forest_pr_plan_state', 'ready',
-                    'forest_pr_plan_summary', $2
+                    'forest_pr_plan_summary', $2,
+                    'forest_pr_plan_diff', $3
                 )
          WHERE id = $1",
     )
     .bind(annotation_id)
     .bind(summary_json)
+    .bind(diff_json)
     .execute(pool)
     .await?;
     Ok(())
@@ -74,7 +77,7 @@ pub async fn set_preview_plan_failed(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE annotations
-         SET metadata = (metadata - 'forest_pr_plan_summary')
+         SET metadata = (metadata - 'forest_pr_plan_summary' - 'forest_pr_plan_diff')
              || jsonb_build_object(
                     'forest_pr_plan_state', 'failed',
                     'forest_pr_plan_failure', $2
@@ -97,7 +100,7 @@ pub async fn fail_preview_plan_if_pending(
 ) -> anyhow::Result<bool> {
     let result = sqlx::query(
         "UPDATE annotations
-         SET metadata = (metadata - 'forest_pr_plan_summary')
+         SET metadata = (metadata - 'forest_pr_plan_summary' - 'forest_pr_plan_diff')
              || jsonb_build_object(
                     'forest_pr_plan_state', 'failed',
                     'forest_pr_plan_failure', $2

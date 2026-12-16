@@ -3,6 +3,7 @@
 //! opaque because even Terraform instance keys can contain credentials.
 
 pub mod apply;
+pub mod preview;
 mod worker_wire;
 pub use worker_wire::read_opaque_worker_summary;
 

@@ -23,10 +23,23 @@ pub const NUMBER_KEY: &str = "forest_pr_number";
 pub const TARGET_BRANCH_KEY: &str = "forest_pr_target_branch";
 pub const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
 pub const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
+pub const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
 pub const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
 
 pub const PLAN_STATE_READY: &str = "ready";
 pub const PLAN_STATE_FAILED: &str = "failed";
+
+/// Only a worker or the server's terminal failure path can supply preview results.
+pub fn strip_plan_results(metadata: &mut HashMap<String, String>) {
+    for key in [
+        PLAN_STATE_KEY,
+        PLAN_SUMMARY_KEY,
+        PLAN_DIFF_KEY,
+        PLAN_FAILURE_KEY,
+    ] {
+        metadata.remove(key);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubspotPreview {
@@ -180,6 +193,16 @@ mod tests {
             (NUMBER_KEY.into(), "59".into()),
             (TARGET_BRANCH_KEY.into(), "main".into()),
         ])
+    }
+
+    #[test]
+    fn callers_cannot_seed_a_preview_result_on_an_annotation() {
+        let mut input = metadata();
+        for field in ["state", "summary", "diff", "failure"] {
+            input.insert(format!("forest_pr_plan_{field}"), "forged".into());
+        }
+        strip_plan_results(&mut input);
+        assert_eq!(input, metadata());
     }
 
     #[test]

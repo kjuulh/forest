@@ -171,13 +171,7 @@ impl ReleaseRegistry {
         deployment_items: &[forest_domain::direct_route::DeploymentItem],
     ) -> anyhow::Result<ReleaseAnnotation> {
         let mut metadata = metadata.clone();
-        for key in [
-            forest_domain::pr_preview::PLAN_STATE_KEY,
-            forest_domain::pr_preview::PLAN_SUMMARY_KEY,
-            forest_domain::pr_preview::PLAN_FAILURE_KEY,
-        ] {
-            metadata.remove(key);
-        }
+        forest_domain::pr_preview::strip_plan_results(&mut metadata);
         let metadata = serde_json::to_value(metadata)?;
         let deployment_items = serde_json::to_value(deployment_items)?;
         let source = serde_json::to_value(source)?;
