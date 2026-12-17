@@ -5,8 +5,6 @@ forest-server/src/checks.rs
 forest-server/src/destinations/in_process_backend.rs
 forest-server/src/destinations/terraform_plans.rs
 forest-server/src/destinations/terraformv1.rs
-forest-server/src/event_sinks.rs
-forest-server/src/event_sinks/projection.rs
 forest-server/src/grpc/approvals.rs
 forest-server/src/grpc/apps.rs
 forest-server/src/grpc/auth_layer.rs

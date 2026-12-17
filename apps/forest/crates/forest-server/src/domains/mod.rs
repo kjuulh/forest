@@ -4,7 +4,6 @@ pub mod approval_notification;
 pub mod component;
 pub mod destination;
 pub mod device_login;
-pub mod event_sink;
 pub mod org_secret;
 pub mod policy_decision;
 pub mod release_integration;

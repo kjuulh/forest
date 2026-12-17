@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE event_sinks\n                   SET sink = $3, credential = $4, projects = $5, environments = $6,\n                       event_types = $7, mapping = $8, enabled = $9, updated_at = $10,\n                       updated_by = $11, stream_version = $12\n                   WHERE organisation = $1 AND name = $2 AND stream_version < $12",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Text",
+        "Bool",
+        "Timestamptz",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bf0b8d2ccdf0b41f407932c44963697509a62fbe808f8b2463c453a915103aa1"
+}

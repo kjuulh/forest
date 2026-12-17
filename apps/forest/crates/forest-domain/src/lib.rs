@@ -11,6 +11,7 @@
 
 pub mod approvers;
 pub mod direct_route;
+pub mod event_sinks;
 pub mod identity;
 pub mod org_presets;
 pub mod organisation_domains;

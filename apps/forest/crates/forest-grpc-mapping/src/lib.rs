@@ -9,6 +9,7 @@
 
 pub mod environments;
 pub mod error;
+pub mod event_sinks;
 pub mod organisations;
 pub mod policy_scripts;
 pub mod projection_settings;

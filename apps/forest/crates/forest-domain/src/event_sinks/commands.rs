@@ -1,129 +1,12 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+
+use super::events::{Definition, EventSinkEvent, Filters};
+use super::mapping::compile;
+use super::{EventSink, EventSinkStatus};
 
 pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_FILTER_ENTRIES: usize = 100;
 pub const MAX_FILTER_CHARS: usize = 128;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Filters {
-    #[serde(default)]
-    pub projects: Vec<String>,
-    #[serde(default)]
-    pub environments: Vec<String>,
-    #[serde(default)]
-    pub event_types: Vec<String>,
-}
-
-impl Filters {
-    pub fn matches(&self, project: &str, environment: &str, event_type: &str) -> bool {
-        list_matches(&self.projects, project, false)
-            && list_matches(&self.environments, environment, false)
-            && list_matches(&self.event_types, event_type, true)
-    }
-}
-
-fn list_matches(list: &[String], value: &str, globs: bool) -> bool {
-    list.is_empty()
-        || list.iter().any(|want| match want.strip_suffix('*') {
-            Some(prefix) if globs && prefix.ends_with('.') => value.starts_with(prefix),
-            _ => want == value,
-        })
-}
-
-/// Holds no secret material: `credential` names an organisation secret.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Definition {
-    pub sink: String,
-    #[serde(default)]
-    pub credential: Option<String>,
-    #[serde(default)]
-    pub filters: Filters,
-    pub mapping: String,
-    pub enabled: bool,
-}
-
-/// One organisation event sink. Events carry the whole definition, never a
-/// change to it, so replay converges. The stream grows only when a definition
-/// actually changes (an unchanged update records nothing), which is a handful
-/// of edits over a sink's life, so it has no snapshot.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, mire::EventData)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[mire(entity = "forest-event-sink")]
-pub enum EventSinkEvent {
-    Created {
-        id: String,
-        organisation: String,
-        name: String,
-        definition: Definition,
-        #[serde(default)]
-        imported: bool,
-        created_by: String,
-        at: DateTime<Utc>,
-    },
-    Configured {
-        definition: Definition,
-        by: String,
-        at: DateTime<Utc>,
-    },
-    Deleted {
-        id: String,
-        by: String,
-        at: DateTime<Utc>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EventSinkStatus {
-    #[default]
-    NonExistent,
-    Active,
-    Deleted,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct EventSink {
-    pub status: EventSinkStatus,
-    pub id: String,
-    pub definition: Definition,
-    /// Every id this name has had, so a repeated import of a sink that was
-    /// deleted since stays deleted.
-    pub ids: Vec<String>,
-}
-
-impl mire::Aggregate for EventSink {
-    type Event = EventSinkEvent;
-
-    fn stream_category() -> &'static str {
-        "forest-event-sink"
-    }
-
-    fn apply(&mut self, event: &EventSinkEvent) {
-        match event {
-            EventSinkEvent::Created { id, definition, .. } => {
-                self.status = EventSinkStatus::Active;
-                self.id = id.clone();
-                self.definition = definition.clone();
-                if !self.ids.contains(id) {
-                    self.ids.push(id.clone());
-                }
-            }
-            EventSinkEvent::Configured { definition, .. } => {
-                self.definition = definition.clone();
-            }
-            EventSinkEvent::Deleted { .. } => {
-                self.status = EventSinkStatus::Deleted;
-                self.definition = Definition::default();
-            }
-        }
-    }
-}
-
-/// Organisation names and sink names both exclude '/', so the id is
-/// injective.
-pub fn stream_id(organisation: &str, name: &str) -> String {
-    format!("{organisation}/{name}")
-}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EventSinkError {
@@ -152,6 +35,15 @@ pub fn validate_name(name: &str) -> Result<(), EventSinkError> {
     }
 }
 
+/// The secret-name rule `forest-models` also carries. The domain owns the rules a definition is
+/// validated against but cannot depend on `forest-models`, so the same check lives here too.
+fn is_valid_secret_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// Trims every value, drops empty ones and duplicates, and checks the shape
 /// the delivery side relies on. The mapping is compiled separately.
 pub fn normalise(mut definition: Definition) -> Result<Definition, EventSinkError> {
@@ -166,7 +58,7 @@ pub fn normalise(mut definition: Definition) -> Result<Definition, EventSinkErro
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty());
     if let Some(credential) = &definition.credential
-        && !forest_models::secret_reference::is_valid_secret_name(credential)
+        && !is_valid_secret_name(credential)
     {
         return Err(EventSinkError::Invalid(
             "a credential is the name of an organisation secret: 1-128 characters of A-Z, a-z, \
@@ -356,6 +248,12 @@ impl mire::Command for EventSinkCommand {
     }
 }
 
-#[cfg(test)]
-#[path = "event_sink_tests.rs"]
-mod tests;
+/// Normalised and compiled: the two pure checks a command runs before it writes. The credential's
+/// existence is a port read the command performs after this, because a secret lives outside the
+/// domain.
+pub fn prepare_definition(definition: Definition) -> Result<Definition, EventSinkError> {
+    let definition = normalise(definition)?;
+    compile(&definition.mapping)
+        .map_err(|e| EventSinkError::Invalid(format!("the mapping does not compile: {e}")))?;
+    Ok(definition)
+}

@@ -93,6 +93,46 @@ impl CommandPipeline {
         Ok(Outcome::Recorded(state))
     }
 
+    /// Records events already decided on a root the caller loaded, without loading it again.
+    ///
+    /// `state` and `version` are the root the decision was made against; `version` is the
+    /// optimistic expected version, so a concurrent write surfaces as `PipelineError::Store`'s
+    /// concurrency conflict. An empty decision is the no-op `Outcome::Unchanged` and opens no
+    /// transaction, and a refusal comes back as `Outcome::Refused`. Otherwise one transaction
+    /// saves the events and runs the inline projection on each before committing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_loaded_in<A, E>(
+        &self,
+        command: &'static str,
+        name: &str,
+        partition_key: Option<&str>,
+        state: A,
+        version: i64,
+        decided: Result<Vec<A::Event>, E>,
+        project: impl TransactionalEventHandler<Aggregate = A>,
+    ) -> Result<Outcome<A, E>, PipelineError>
+    where
+        A: Aggregate,
+        A::Event: Clone,
+    {
+        let _ = (command, partition_key);
+
+        let events = match decided {
+            Ok(events) if events.is_empty() => return Ok(Outcome::Unchanged(state)),
+            Ok(events) => events,
+            Err(refused) => return Ok(Outcome::Refused(refused)),
+        };
+        let root = AggregateRoot::from_snapshot(
+            format!("{}-{}", A::stream_category(), name),
+            state,
+            version,
+        );
+        let mut batch = self.batch().await?;
+        let state = batch.append(root, events, project).await?;
+        batch.commit().await?;
+        Ok(Outcome::Recorded(state))
+    }
+
     pub async fn batch(&self) -> Result<CommandBatch<'_>, PipelineError> {
         Ok(CommandBatch {
             scope: self.store().begin_transaction().await?,

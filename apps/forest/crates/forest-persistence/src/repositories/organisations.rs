@@ -20,8 +20,7 @@ pub trait OrganisationReads: Send + Sync {
     async fn exists(&self, organisation: &str) -> anyhow::Result<bool>;
 }
 
-/// The existence check a store runs before it writes. One copy, but one error type per store: the
-/// copies in `secrets.rs` and `event_sinks.rs` stay until their own slices.
+/// The existence check a store runs before it writes.
 #[derive(Clone)]
 pub struct Organisations(Arc<dyn OrganisationReads>);
 

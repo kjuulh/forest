@@ -3,12 +3,14 @@
 
 pub mod evaluate_triggers;
 pub mod get_environment;
+pub mod get_event_sink;
 pub mod get_organisation;
 pub mod get_policy_script;
 pub mod get_projection_settings;
 pub mod get_visibility;
 pub mod list_allowed_domains;
 pub mod list_environments;
+pub mod list_event_sinks;
 pub mod list_join_offers;
 pub mod list_members;
 pub mod list_my_organisations;
@@ -17,7 +19,9 @@ pub mod list_triggers;
 pub mod search_organisations;
 
 pub use evaluate_triggers::*;
+pub use get_event_sink::*;
 pub use get_policy_script::*;
 pub use get_projection_settings::*;
+pub use list_event_sinks::*;
 pub use list_policy_scripts::*;
 pub use list_triggers::*;

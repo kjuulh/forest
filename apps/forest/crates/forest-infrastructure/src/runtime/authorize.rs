@@ -19,6 +19,10 @@ pub trait AuthorizePort: Send + Sync {
     /// `extract_actor` returns.
     fn actor(&self, extensions: &Extensions) -> Result<Actor, Status>;
 
+    /// `unauthenticated_actor(request).require_authenticated()?`: the `authentication required`
+    /// status when no actor is present.
+    fn require_authenticated(&self, extensions: &Extensions) -> Result<(), Status>;
+
     /// `require_policy_admin`: an App token is refused before the organisation admin check.
     async fn require_policy_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
 
@@ -31,6 +35,12 @@ pub trait AuthorizePort: Send + Sync {
 
     /// `require_org_access(.., OrgRole::Member)`.
     async fn require_org_member(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
+
+    /// `require_org_access(.., OrgRole::Admin)`.
+    async fn require_org_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
+
+    /// Refuses everything but a service-account actor.
+    async fn require_service_account(&self, actor: &Actor) -> Result<(), Status>;
 
     async fn require_org_member_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), Status>;
     async fn require_org_admin_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), Status>;
@@ -55,6 +65,10 @@ impl Authorizer {
         self.0.actor(extensions)
     }
 
+    pub fn require_authenticated(&self, extensions: &Extensions) -> Result<(), Status> {
+        self.0.require_authenticated(extensions)
+    }
+
     pub async fn require_policy_admin(
         &self,
         actor: &Actor,
@@ -77,6 +91,14 @@ impl Authorizer {
         organisation: &str,
     ) -> Result<(), Status> {
         self.0.require_org_member(actor, organisation).await
+    }
+
+    pub async fn require_org_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status> {
+        self.0.require_org_admin(actor, organisation).await
+    }
+
+    pub async fn require_service_account(&self, actor: &Actor) -> Result<(), Status> {
+        self.0.require_service_account(actor).await
     }
 
     pub async fn require_org_member_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), Status> {

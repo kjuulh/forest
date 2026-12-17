@@ -1,8 +1,9 @@
 use anyhow::Context;
-use mire::{Aggregate, HandledEvent, TransactionalEventHandler};
 use sqlx::PgConnection;
 
 use forest_domain::policies::script::{PolicyScript, PolicyScriptEvent};
+
+use super::stream_parts;
 
 /// The single definition of what a policy-script event means for the `policy_scripts` and
 /// `policy_script_versions` read models, and the mire handler that runs it. A `ProjectionRunner`
@@ -17,7 +18,7 @@ impl PolicyScriptRows {
         stream_version: i64,
         conn: &mut PgConnection,
     ) -> anyhow::Result<()> {
-        let (organisation, name) = Self::stream_parts(stream_id)?;
+        let (organisation, name) = stream_parts::<PolicyScript>(stream_id, "policy")?;
         match event {
             PolicyScriptEvent::Published {
                 version,
@@ -88,38 +89,6 @@ impl PolicyScriptRows {
         }
         Ok(())
     }
-
-    /// `forest-policy-script-<organisation>/<name>` back to its two parts. Organisation and policy
-    /// names both exclude '/', so the id is injective and the first '/' separates them.
-    fn stream_parts(stream_id: &str) -> anyhow::Result<(&str, &str)> {
-        let id = stream_id
-            .strip_prefix(PolicyScript::stream_category())
-            .and_then(|rest| rest.strip_prefix('-'))
-            .with_context(|| {
-                format!(
-                    "{stream_id} is not a {} stream",
-                    PolicyScript::stream_category()
-                )
-            })?;
-        id.split_once('/')
-            .with_context(|| format!("{stream_id} names no organisation and policy"))
-    }
 }
 
-impl TransactionalEventHandler for PolicyScriptRows {
-    type Aggregate = PolicyScript;
-
-    async fn handle(
-        &self,
-        event: HandledEvent<PolicyScriptEvent>,
-        conn: &mut PgConnection,
-    ) -> anyhow::Result<()> {
-        Self::apply(
-            &event.event,
-            event.stream_id(),
-            event.stream_version(),
-            conn,
-        )
-        .await
-    }
-}
+projection_handler!(PolicyScriptRows, PolicyScript, PolicyScriptEvent);

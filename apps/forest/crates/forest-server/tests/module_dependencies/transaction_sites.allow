@@ -3,7 +3,6 @@
 forest-server/src/bin/forest-event-migration.rs
 forest-server/src/destinations/terraform_plans.rs
 forest-server/src/destinations/terraformv1.rs
-forest-server/src/event_sinks.rs
 forest-server/src/event_store.rs
 forest-server/src/grpc/release.rs
 forest-server/src/infrastructure/runtime/release_intent_projection.rs

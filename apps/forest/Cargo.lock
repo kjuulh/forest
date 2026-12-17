@@ -1941,6 +1941,7 @@ dependencies = [
  "forest-policy",
  "mire",
  "regex",
+ "rhai",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2126,8 +2127,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "mire",
+ "serde",
  "sqlx",
  "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]

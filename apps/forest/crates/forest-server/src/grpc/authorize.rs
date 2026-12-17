@@ -694,6 +694,12 @@ impl AuthorizePort for ServerAuthorizer {
         actor_from_extensions(extensions)
     }
 
+    fn require_authenticated(&self, extensions: &http::Extensions) -> Result<(), tonic::Status> {
+        UnauthenticatedActor(extensions.get::<Actor>().cloned())
+            .require_authenticated()
+            .map(|_| ())
+    }
+
     async fn require_policy_admin(
         &self,
         actor: &Actor,
@@ -748,5 +754,21 @@ impl AuthorizePort for ServerAuthorizer {
             .user_id
             .parse()
             .map_err(|_| tonic::Status::internal("invalid user_id in token"))
+    }
+
+    async fn require_org_admin(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<(), tonic::Status> {
+        require_org_access(&self.db, actor, organisation, OrgRole::Admin)
+            .await
+            .map(|_| ())
+    }
+
+    async fn require_service_account(&self, actor: &Actor) -> Result<(), tonic::Status> {
+        AuthenticatedActor(actor.clone())
+            .require_service_account()
+            .map(|_| ())
     }
 }

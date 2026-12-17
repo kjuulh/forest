@@ -29,8 +29,6 @@ forest-server/src/domains/approval_tests.rs
 forest-server/src/domains/component.rs
 forest-server/src/domains/destination.rs
 forest-server/src/domains/device_login.rs
-forest-server/src/domains/event_sink.rs
-forest-server/src/domains/event_sink_tests.rs
 forest-server/src/domains/mod.rs
 forest-server/src/domains/org_secret.rs
 forest-server/src/domains/org_secret_tests.rs
@@ -41,9 +39,6 @@ forest-server/src/domains/release_intent_display.rs
 forest-server/src/domains/release_job.rs
 forest-server/src/domains/release_job_tests.rs
 forest-server/src/domains/release_policy.rs
-forest-server/src/event_sinks.rs
-forest-server/src/event_sinks/mapping.rs
-forest-server/src/event_sinks/projection.rs
 forest-server/src/event_store.rs
 forest-server/src/features/get_release_intent/rpc.rs
 forest-server/src/grpc/approvals.rs

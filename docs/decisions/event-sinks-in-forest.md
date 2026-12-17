@@ -2,7 +2,7 @@
 type: Decision
 title: Event sinks are owned by Forest
 description: Organisation event sink definitions are a forest-server mire aggregate behind an EventSinkService gRPC API, so Terraform can manage them; Forage reads them from Forest and keeps delivery, preview and the delivery log for now.
-resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-server/src/domains/event_sink.rs
+resource: https://github.com/understory-io/forest/blob/main/apps/forest/crates/forest-domain/src/event_sinks/mod.rs
 tags: [integrations, event-sinks, forage, forest-server, mire, terraform]
 status: stable
 generated: { by: claude-code/claude-opus-5-5, at: 2026-12-03T22:00:00Z }
@@ -18,10 +18,11 @@ Kasper decided (3 December 2026) that sink definitions move into Forest. He also
 
 ## Decision
 
-- **Aggregate.** `forest-event-sink` (`apps/forest/crates/forest-server/src/domains/event_sink.rs`), one stream per `<organisation>/<name>`. Both names exclude `/`, so the id is injective.
+- **Aggregate.** `forest-event-sink` (`apps/forest/crates/forest-domain/src/event_sinks/mod.rs`), one stream per `<organisation>/<name>`. Both names exclude `/`, so the id is injective.
   - The events are `Created`, `Configured` and `Deleted`. `Created` and `Configured` carry the whole definition, never a change to it: sink kind, credential name, filters, Rhai mapping, enabled.
   - An unchanged update records nothing, so the stream grows only with real edits. It has no snapshot.
   - The read model is `event_sinks`. A deleted sink keeps its row, so its id stays reserved.
+  - Writes go through `forest-features` commands and `forest-pipeline`'s `record_in`, with `apps/forest/crates/forest-persistence/src/projections/event_sinks.rs` applying each event inline in the same transaction.
 - **API.** `EventSinkService` (`apps/forest/interface/proto/forest/v1/event_sinks.proto`).
   - Create, update and delete need an organisation admin. Get and list need a member. Service accounts and app tokens follow the usual rules in `grpc/authorize.rs`.
   - Create is idempotent for an identical definition, and a different one is `ALREADY_EXISTS`. Update takes partial fields and an optional `expected_revision`; a stale revision is `ABORTED`. Concurrent writers are rejected by optimistic concurrency and never retried.
@@ -29,7 +30,7 @@ Kasper decided (3 December 2026) that sink definitions move into Forest. He also
 - **Validation lives in Forest.** On every write Forest checks:
   - the name and sink-kind grammar;
   - the filters: trimmed and de-duplicated, with `*` allowed only as a trailing `.*` on event types;
-  - that the mapping compiles, with the same Rhai limits Forage runs it under (`event_sinks/mapping.rs`);
+  - that the mapping compiles, with the same Rhai limits Forage runs it under (`apps/forest/crates/forest-domain/src/event_sinks/mapping.rs`);
   - that the credential names an existing secret of the organisation.
 
   Writes are admin-only, so the restricted-secret rule destinations apply (`require_admin_for_restricted_secrets`) is always met.

@@ -5,12 +5,14 @@ use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
 mod environments;
+mod event_sinks;
 mod github_pr_observations;
 mod organisations;
 mod policy_scripts;
 mod projection_settings;
 
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
+pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
 pub use organisations::{OrganisationDirectoryState, OrganisationFeatures};
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
@@ -263,14 +265,6 @@ impl State {
 
     pub(crate) fn try_acquire_validation_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.validation_slots.clone().try_acquire_owned().ok()
-    }
-
-    pub fn event_sinks(&self) -> crate::event_sinks::EventSinkStore {
-        crate::event_sinks::EventSinkStore::new(
-            self.db.clone(),
-            self.event_store.clone(),
-            self.secret_store.clone(),
-        )
     }
 
     pub async fn new(config: Config) -> anyhow::Result<Self> {

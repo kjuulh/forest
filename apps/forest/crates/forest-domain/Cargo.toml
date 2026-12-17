@@ -11,6 +11,7 @@ forest-manifest.workspace = true
 forest-policy.workspace = true
 mire = { workspace = true, features = ["derive"] }
 regex = "1.12.2"
+rhai = { version = "1.27", features = ["sync", "no_module"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

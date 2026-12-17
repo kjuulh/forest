@@ -5,6 +5,8 @@ use chrono::{DateTime, Utc};
 use forest_models::SecretReference;
 use sqlx::{PgConnection, PgPool};
 
+use forest_persistence::repositories::event_sinks::{EventSinks, PgEventSinks};
+
 use super::{SecretMetadata, SecretUsage, SecretVersion};
 use crate::domains::org_secret::OrgSecretEvent;
 
@@ -336,7 +338,8 @@ pub async fn used_by(
             });
         }
     }
-    for (secret, sink) in crate::event_sinks::projection::credential_uses(db, organisation).await? {
+    let event_sinks = EventSinks::new(PgEventSinks::new(db.clone()));
+    for (secret, sink) in event_sinks.credential_uses(organisation).await? {
         uses.entry(secret).or_default().push(SecretUsage {
             kind: "event_sink",
             name: sink,
