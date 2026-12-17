@@ -1046,9 +1046,15 @@ async fn a_destination_that_saves_no_plans_never_waits() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn held_plans_cannot_crowd_other_releases_out_of_the_sweep() -> anyhow::Result<()> {
-    let s = Scene::new().await?;
-    let other = Scene::with_type("forest", "kubernetes").await?;
+#[sqlx::test(migrations = "./migrations")]
+async fn held_plans_cannot_crowd_other_releases_out_of_the_sweep(
+    db: sqlx::PgPool,
+) -> anyhow::Result<()> {
+    // Keep both projects in the same global sweep, without other tests or the
+    // live scheduler competing for its slots.
+    let f = isolated_fixture(db, None).await?;
+    let s = Scene::in_fixture(f.clone(), "forest", "terraform").await?;
+    let other = Scene::in_fixture(f, "forest", "kubernetes").await?;
 
     let a = s.intent(stage_states(approved(), "PENDING")).await;
     s.release(a, "plan-prod", "plan", "SUCCEEDED", -7200).await;
@@ -1856,10 +1862,6 @@ async fn plan_waits_for_outstanding_plan() -> anyhow::Result<()> {
     a_destination_that_saves_no_plans_never_waits()
         .await
         .context("a destination that saves no plans never waits")?;
-
-    held_plans_cannot_crowd_other_releases_out_of_the_sweep()
-        .await
-        .context("held plans cannot crowd other releases out of the sweep")?;
 
     parked_no_op_plans_never_hold_a_new_plan()
         .await
