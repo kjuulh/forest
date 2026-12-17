@@ -1,4 +1,5 @@
 use anyhow::Context;
+use forest_domain::artifacts::parse_items;
 use forest_domain::direct_route::{
     self, DeploymentItem, SelectionNotice, selects, widened_by_new_destination,
 };
@@ -26,8 +27,6 @@ pub(crate) fn scope_for_execution(
     }
     Ok(())
 }
-
-const ITEM_RECORD_SUFFIX: &str = "forest/config.json";
 
 const MAX_SERIALIZED_BYTES: usize = 256 * 1024;
 
@@ -203,67 +202,6 @@ pub fn log_selection(notice: SelectionNotice<'_>) {
             "not scheduled: this project declares nothing for the environment and renders nothing of this destination's type"
         ),
     }
-}
-
-pub struct ParsedItem {
-    pub root: std::path::PathBuf,
-    pub item: DeploymentItem,
-}
-
-pub fn parse_items(files: &[(std::path::PathBuf, String)]) -> anyhow::Result<Vec<ParsedItem>> {
-    let mut parsed = Vec::new();
-
-    for (path, content) in files {
-        if !path.ends_with(ITEM_RECORD_SUFFIX) {
-            continue;
-        }
-
-        let item: DeploymentItem = serde_json::from_str(content)
-            .with_context(|| format!("parse the deployment item recorded at {}", path.display()))?;
-
-        if item.env.is_empty() || item.destination.is_empty() {
-            anyhow::bail!(
-                "the deployment item recorded at {} names no {}",
-                path.display(),
-                if item.env.is_empty() {
-                    "environment"
-                } else {
-                    "destination"
-                },
-            );
-        }
-
-        let root = path
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
-
-        parsed.push(ParsedItem { root, item });
-    }
-
-    parsed.sort_by_key(|p| std::cmp::Reverse(p.root.components().count()));
-    Ok(parsed)
-}
-
-pub fn attribute_files<'a>(
-    files: &'a [(std::path::PathBuf, String)],
-    items: &[ParsedItem],
-) -> Vec<(&'a str, String, String)> {
-    let mut attributed = Vec::new();
-
-    for (path, _) in files {
-        let Some(found) = items.iter().find(|p| path.starts_with(&p.root)) else {
-            continue;
-        };
-        let Some(name) = path.to_str() else {
-            continue;
-        };
-
-        attributed.push((name, found.item.env.clone(), found.item.destination.clone()));
-    }
-
-    attributed
 }
 
 #[cfg(test)]

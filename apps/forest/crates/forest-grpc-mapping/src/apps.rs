@@ -39,8 +39,7 @@ pub fn owner(result: anyhow::Result<Option<Uuid>>) -> Result<Uuid, Status> {
 
 /// The legacy `GrpcErrorExt` fallback; its release-specific branches do not apply to apps.
 pub fn to_status(e: anyhow::Error) -> Status {
-    tracing::error!(target: "forest_server::grpc::artifacts", error = %e, "grpc internal error: {e:#}");
-    Status::internal(e.to_string())
+    crate::error::legacy_internal_status(e)
 }
 
 pub fn app_token_expiry(

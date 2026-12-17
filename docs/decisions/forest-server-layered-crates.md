@@ -34,6 +34,8 @@ Event subscriptions move the same way: create, update, delete and list become co
 
 Notification preferences and listing follow the same plain-SQL path. The `Notifications` repository also serves release-path inserts and the existing server-side `ListenNotifications` stream.
 
+ArtifactService delegates all five RPCs to features. `Artifacts` owns staging and file SQL; the artifact object port uses the S3 client in infrastructure. Release annotation and execution share the same artifact file reader as the RPCs.
+
 Organisation rule sets reuse the existing SQL store and preset reconciliation rather than changing the write path. Their RPCs share release-stage wire mapping with project pipelines and use the same approver-membership repository as project policies and pipelines.
 
 Project policy CRUD uses the existing aggregate and inline projection through the pipeline. Its list and write responses share the policy read model; evaluation and external release approvals stay on the release path.

@@ -36,6 +36,8 @@ pub trait AuthorizePort: Send + Sync {
     /// `require_org_access(.., OrgRole::Member)`.
     async fn require_org_member(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
 
+    async fn require_artifact_access(&self, actor: &Actor, artifact: Uuid) -> Result<(), Status>;
+
     /// App tokens may only read notifications from their own organisation.
     async fn require_notification_organisation(
         &self,
@@ -110,6 +112,14 @@ impl Authorizer {
         name: &str,
     ) -> Result<(), Status> {
         self.0.require_subscription_name_access(actor, name)
+    }
+
+    pub async fn require_artifact_access(
+        &self,
+        actor: &Actor,
+        artifact: Uuid,
+    ) -> Result<(), Status> {
+        self.0.require_artifact_access(actor, artifact).await
     }
 
     pub async fn require_org_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status> {

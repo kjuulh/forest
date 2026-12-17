@@ -10,6 +10,7 @@ use axum::{
 use axum::{response::IntoResponse, routing::get};
 use forest_domain::pr_preview::PullRequestPreview;
 use forest_domain::terraform_state::{Operation, Scope};
+use forest_features::queries::get_stored_artifact::StoredArtifactFiles;
 use forest_features::sagas::pr_preview_plan::PreviewReport;
 use forest_infrastructure::ports::terraform::{
     CATALOG, NORMAL_MODULE_CATALOG, NORMAL_MODULE_MIRROR_KEY, OpenTofu, PROFILE_KEY,
@@ -761,7 +762,6 @@ use crate::{
         terraform_plans::{SavedPlan, TerraformPlanStore},
     },
     services::{
-        artifact_staging_registry::ArtifactStagingRegistry,
         change_evidence,
         event_bus::{EventBus, EventPayload},
         integration_events::IntegrationEvents,
@@ -1850,7 +1850,7 @@ impl PreviewPlanFailure {
 
 pub struct TerraformV1Destination {
     pub temp: TempDirectories,
-    pub artifact_files: ArtifactStagingRegistry,
+    pub artifact_files: StoredArtifactFiles,
     pub tf_state: TerraformStateStore,
     pub plans: TerraformPlanStore,
     pub integration_events: IntegrationEvents,
@@ -1864,11 +1864,9 @@ async fn work_dirs(
     destination: &Destination,
     files: &[(std::path::PathBuf, String)],
 ) -> anyhow::Result<Vec<std::path::PathBuf>> {
-    use crate::services::destination_selector;
-
     let destination_type = destination.destination_type.qualified();
 
-    let items = match destination_selector::parse_items(files) {
+    let items = match forest_domain::artifacts::parse_items(files) {
         Ok(items) => items,
         Err(e) => {
             tracing::warn!("could not read this release's deployment items: {e:#}");

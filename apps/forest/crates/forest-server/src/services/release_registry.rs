@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use forest_domain::{
-    direct_route::{ReleaseRefused, TERRAFORM},
+    direct_route::{ReleaseNotFound, ReleaseRefused, TERRAFORM},
     pr_preview::MARKER_KEY,
     projects::{ProjectMetadata, ProjectRecord},
     release_pipelines::{PipelineStages, StageType, init_stage_states},
@@ -14,17 +14,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{
-    State,
-    actor::Actor,
-    services::{artifact_staging_registry::ArtifactID, destination_selector},
-};
-
-/// What a caller asked for doesn't exist. The gRPC layer answers it with
-/// NOT_FOUND, so a mistyped slug or project is not reported as a server fault.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct NotFound(pub String);
+use crate::{State, actor::Actor, services::destination_selector};
 
 #[derive(Clone)]
 pub struct ReleaseRegistry {
@@ -64,7 +54,7 @@ impl ReleaseRegistry {
     #[allow(clippy::too_many_arguments)]
     pub async fn annotate(
         &self,
-        artifact_id: &ArtifactID,
+        artifact_id: &Uuid,
         slug: &str,
         metadata: &HashMap<String, String>,
         source: &Source,
@@ -223,7 +213,7 @@ impl ReleaseRegistry {
 
     pub async fn release(
         &self,
-        artifact_id: &ArtifactID,
+        artifact_id: &Uuid,
         destinations: Vec<String>,
         environments: Vec<String>,
         actor: &Actor,
@@ -248,7 +238,7 @@ impl ReleaseRegistry {
 
     pub async fn release_validation(
         &self,
-        artifact_id: &ArtifactID,
+        artifact_id: &Uuid,
         destinations: Vec<String>,
         environments: Vec<String>,
         actor: &Actor,
@@ -272,7 +262,7 @@ impl ReleaseRegistry {
     #[allow(clippy::too_many_arguments)]
     async fn release_inner(
         &self,
-        artifact_id: &ArtifactID,
+        artifact_id: &Uuid,
         destinations: Vec<String>,
         environments: Vec<String>,
         actor: &Actor,
@@ -554,23 +544,23 @@ impl ReleaseRegistry {
         )
         .map_err(|error| -> anyhow::Error {
             match error {
-                DirectRouteError::MissingNamed(missing) => NotFound(format!(
+                DirectRouteError::MissingNamed(missing) => ReleaseNotFound(format!(
                     "no destination named {} in organisation {organisation}",
                     missing.join(", ")
                 ))
                 .into(),
-                DirectRouteError::NoCandidates => NotFound(format!(
+                DirectRouteError::NoCandidates => ReleaseNotFound(format!(
                     "found no destinations in organisation {organisation} for requested environment"
                 ))
                 .into(),
-                DirectRouteError::NoDeclaredMatch(message) => NotFound(message).into(),
+                DirectRouteError::NoDeclaredMatch(message) => ReleaseNotFound(message).into(),
             }
         })
     }
 
     pub async fn release_failed(
         &self,
-        artifact_id: &ArtifactID,
+        artifact_id: &Uuid,
         destinations: Vec<String>,
         environments: Vec<String>,
         actor: &Actor,
@@ -688,7 +678,7 @@ impl ReleaseRegistry {
     #[allow(clippy::too_many_arguments)]
     async fn release_with_pipeline(
         &self,
-        artifact_id: &ArtifactID,
+        artifact_id: &Uuid,
         annotation_id: &Uuid,
         project_id: &Uuid,
         organisation: &str,
@@ -851,7 +841,7 @@ impl ReleaseRegistry {
         .context("get annotation (db)")?;
 
         let Some(rec) = rec else {
-            return Err(NotFound(format!("no release has the slug '{slug}'")).into());
+            return Err(ReleaseNotFound(format!("no release has the slug '{slug}'")).into());
         };
 
         Ok(ReleaseAnnotation {
@@ -1058,7 +1048,7 @@ impl ReleaseRegistry {
         .fetch_optional(&self.db)
         .await
         .context("get project id (db)")?
-        .ok_or_else(|| NotFound(format!("project not found: {organisation}/{project}")))?;
+        .ok_or_else(|| ReleaseNotFound(format!("project not found: {organisation}/{project}")))?;
 
         Ok(rec.id)
     }

@@ -1,6 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::Context;
+use forest_features::queries::get_stored_artifact::StoredArtifactFiles;
 use forest_grpc_interface::provider::{
     DescribeRequest, DescribeResponse, Destination as ProviderDestination, ExecuteRequest,
     Release as ProviderRelease, ReleaseMode,
@@ -11,7 +12,6 @@ use forest_models::Destination;
 use crate::{
     destinations::{DestinationEdge, DestinationIndex, logger::DestinationLogger},
     services::{
-        artifact_staging_registry::ArtifactStagingRegistry,
         release_registry::ReleaseItem,
         release_token_registry::{ReleaseTokenRegistry, ReleaseTokenScope},
     },
@@ -52,7 +52,7 @@ pub fn metadata_schema() -> Vec<forest_models::MetadataFieldSchema> {
 }
 
 pub struct GenericV1Destination {
-    pub artifact_files: ArtifactStagingRegistry,
+    pub artifact_files: StoredArtifactFiles,
     pub db: sqlx::PgPool,
     pub nats: async_nats::Client,
     pub release_tokens: ReleaseTokenRegistry,

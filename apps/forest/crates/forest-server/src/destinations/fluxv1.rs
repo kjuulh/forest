@@ -1,16 +1,14 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
+use forest_features::queries::get_stored_artifact::StoredArtifactFiles;
 use forest_models::Destination;
 use forest_runner::destinations::fluxv1::{FluxV1Handler, Mode, ReconcileOutcome};
 use sqlx::PgPool;
 
 use crate::{
     destinations::{DestinationEdge, DestinationIndex, logger::DestinationLogger},
-    services::{
-        artifact_staging_registry::ArtifactStagingRegistry, release_registry::ReleaseItem,
-        release_signals,
-    },
+    services::{release_registry::ReleaseItem, release_signals},
     temp_dir::TempDirectories,
 };
 
@@ -18,7 +16,7 @@ use super::in_process_backend::InProcessBackend;
 
 pub struct FluxV1Destination {
     pub temp: TempDirectories,
-    pub artifact_files: ArtifactStagingRegistry,
+    pub artifact_files: StoredArtifactFiles,
     pub db: PgPool,
     pub nats: async_nats::Client,
 }

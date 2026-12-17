@@ -7,7 +7,6 @@ pub mod policy;
 pub mod approval_notifications;
 pub mod approvals;
 pub mod artifact_registry;
-pub mod artifact_staging_registry;
 pub mod change_evidence;
 pub mod destination_aggregate;
 pub mod destination_registry;

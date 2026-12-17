@@ -43,6 +43,9 @@ struct UnusedAuth;
 
 #[async_trait::async_trait]
 impl AuthorizePort for UnusedAuth {
+    async fn require_artifact_access(&self, _: &Actor, _: Uuid) -> Result<(), Status> {
+        unreachable!()
+    }
     fn actor(&self, _extensions: &axum::http::Extensions) -> Result<Actor, Status> {
         Err(Status::unauthenticated("unused"))
     }

@@ -143,7 +143,7 @@ fn grpc_dir() -> PathBuf {
 fn is_service_file(name: &str) -> bool {
     !matches!(
         name,
-        "mod.rs" | "auth_layer.rs" | "authorize.rs" | "error.rs" | "log_layer.rs" | "artifacts.rs"
+        "mod.rs" | "auth_layer.rs" | "authorize.rs" | "error.rs" | "log_layer.rs"
     )
 }
 
@@ -294,6 +294,12 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn every_feature_entry_authorizes_before_it_works() {
     const EXEMPT_FEATURES: &[(&str, &str)] = &[
+        // Requires a caller identity, not an organisation or resource role.
+        ("commands/begin_upload_artifact/grpc.rs", "grpc"),
+        // Required authentication at ingress; each message selects staging by upload ID.
+        ("commands/upload_artifact/grpc.rs", "grpc"),
+        // Required authentication at ingress; the upload ID selects staging to commit.
+        ("commands/commit_artifact/grpc.rs", "grpc"),
         // self-scoped via AppClaims.user_id; service re-checks eligibility
         ("commands/accept_join_offer/grpc.rs", "grpc"),
         // scoped via organisation_id in request — handler must enforce

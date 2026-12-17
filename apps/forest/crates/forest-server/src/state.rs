@@ -1,11 +1,14 @@
 use anyhow::Context;
-use forest_infrastructure::ports::dns::DnsResolver;
+use forest_infrastructure::ports::{
+    artifact_objects::ArtifactObjects, dns::DnsResolver, object_store::ObjectStore,
+};
 use forest_persistence::repositories::notifications::{Notifications, PgNotifications};
 use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
 mod apps;
+mod artifacts;
 mod environments;
 mod event_sinks;
 mod event_subscriptions;
@@ -19,6 +22,8 @@ mod projection_settings;
 mod release_pipelines;
 
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
+pub use artifacts::StoredArtifactFilesState;
+pub(crate) use artifacts::{ArtifactFeatures, ArtifactFeaturesState};
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use event_subscriptions::{EventSubscriptionFeatures, EventSubscriptionFeaturesState};
@@ -80,10 +85,11 @@ const MAX_CONCURRENT_VALIDATIONS: usize = 2;
 pub struct State {
     pub db: PgPool,
     notifications: Notifications,
+    artifact_objects: ArtifactObjects,
     pub nats: async_nats::Client,
     pub temp_cleanup: TaskTracker,
     pub event_store: EventStore,
-    pub object_store: crate::object_store::ObjectStore,
+    pub object_store: ObjectStore,
     pub dns_resolver: std::sync::Arc<dyn DnsResolver>,
     pub secret_store: crate::secrets::SecretStore,
     pub(crate) projections: crate::observability::projection_freshness::ProjectionRegistry,
@@ -294,8 +300,8 @@ impl State {
             .await
             .context("failed to connect to NATS")?;
 
-        let object_store = crate::object_store::ObjectStore::from_env()
-            .context("failed to initialize S3 object store")?;
+        let object_store =
+            ObjectStore::from_env().context("failed to initialize S3 object store")?;
 
         let dns_resolver: std::sync::Arc<dyn DnsResolver> = std::sync::Arc::new(
             crate::dns::HickoryResolver::from_system()
@@ -311,6 +317,7 @@ impl State {
         Ok(Self {
             db: pool.clone(),
             notifications: Notifications::new(PgNotifications::new(pool.clone())),
+            artifact_objects: ArtifactObjects::new(object_store.clone()),
             nats,
             temp_cleanup: TaskTracker::new(),
             event_store,
@@ -348,8 +355,8 @@ impl State {
             .await
             .context("failed to connect to NATS")?;
 
-        let object_store = crate::object_store::ObjectStore::from_env()
-            .context("failed to initialize S3 object store")?;
+        let object_store =
+            ObjectStore::from_env().context("failed to initialize S3 object store")?;
 
         let secret_store = crate::secrets::SecretStore::new(
             pool.clone(),
@@ -360,6 +367,7 @@ impl State {
         Ok(Self {
             db: pool.clone(),
             notifications: Notifications::new(PgNotifications::new(pool.clone())),
+            artifact_objects: ArtifactObjects::new(object_store.clone()),
             nats,
             temp_cleanup: TaskTracker::new(),
             event_store,

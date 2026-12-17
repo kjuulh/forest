@@ -6,14 +6,13 @@ use forest_grpc_interface::{
     UploadArtifactRequest, app_service_client::AppServiceClient,
 };
 use forest_server::{
+    StoredArtifactFilesState,
     destinations::{
         terraform_plans::{SavedPlan, TerraformPlanStore},
         terraformv1::saved_plans_digest,
     },
     intent_coordinator,
-    services::{
-        artifact_staging_registry::ArtifactStagingRegistryState, release_policy::ReleasePolicies,
-    },
+    services::release_policy::ReleasePolicies,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -76,7 +75,7 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
         sqlx::query("INSERT INTO release_pipelines(id,project_id,name,stages) VALUES(gen_random_uuid(),$1,$2,$3)")
             .bind(project).bind(name).bind(stages).execute(&db).await?;
     }
-    let registry = fixture.state.artifact_staging_registry();
+    let registry = fixture.state.stored_artifact_files();
     let mut client = fixture.releases();
     let mut uploader = fixture.artifacts();
     let member = fixture

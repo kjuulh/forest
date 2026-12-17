@@ -690,6 +690,14 @@ impl ServerAuthorizer {
 
 #[async_trait::async_trait]
 impl AuthorizePort for ServerAuthorizer {
+    async fn require_artifact_access(
+        &self,
+        actor: &Actor,
+        artifact: Uuid,
+    ) -> Result<(), tonic::Status> {
+        require_artifact_access(&self.db, actor, artifact).await
+    }
+
     fn actor(&self, extensions: &http::Extensions) -> Result<Actor, tonic::Status> {
         actor_from_extensions(extensions)
     }

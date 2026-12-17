@@ -8,7 +8,7 @@ use axum::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::object_store::ObjectStore;
+use forest_infrastructure::ports::object_store::ObjectStore;
 
 pub fn oci_routes(object_store: ObjectStore) -> Router {
     Router::new()

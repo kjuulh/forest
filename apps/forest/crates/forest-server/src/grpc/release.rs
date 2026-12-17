@@ -28,11 +28,13 @@ use forest_features::{EvaluateTriggers, UpdateProject};
 use forest_grpc_mapping::projects as projects_wire;
 use forest_persistence::repositories::notifications::ReleaseContext as NotifReleaseContext;
 
+use forest_grpc_mapping::error::GrpcErrorExt;
+
 use crate::{
     actor::Actor,
     destination_services::DestinationServicesState,
     destinations::logger::DestinationLogger,
-    grpc::{artifacts::GrpcErrorExt, authorize},
+    grpc::authorize,
     persistence::projections::release_intent_lookup::last_notice,
     queries::get_release_intent::committed_receipt,
     queries::release_intent_display::{
@@ -40,7 +42,6 @@ use crate::{
         release_policy_blocker, show_plan_wait, stage_def_to_type_fields, stage_status_to_proto,
     },
     services::{
-        artifact_staging_registry::ArtifactStagingRegistryState,
         destination_registry::DestinationRegistryState,
         event_bus::{EventBusState, EventPayload},
         policy::PolicyRegistryState,
@@ -55,7 +56,10 @@ use crate::{
         },
         users::UserServiceState,
     },
-    state::{NotificationsState, OrgRuleSetsState, ReleasePipelinesState, State},
+    state::{
+        NotificationsState, OrgRuleSetsState, ReleasePipelinesState, State,
+        StoredArtifactFilesState,
+    },
 };
 
 pub struct ReleaseServer {
@@ -274,7 +278,7 @@ impl ReleaseService for ReleaseServer {
 
         let deployment_files = self
             .state
-            .artifact_staging_registry()
+            .stored_artifact_files()
             .get_artifact_files(&artifact_id, Some("deployment"))
             .await
             .context("read the deployment files for this artifact")

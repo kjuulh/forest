@@ -81,7 +81,6 @@ forest-server/src/lifecycle.rs
 forest-server/src/native_credentials.rs
 forest-server/src/native_credentials/requirements.rs
 forest-server/src/oauth_reaper.rs
-forest-server/src/object_store.rs
 forest-server/src/observability/projection_freshness.rs
 forest-server/src/oci_registry.rs
 forest-server/src/persistence/projections/release_intent_lookup.rs
@@ -115,7 +114,6 @@ forest-server/src/services/approval_notifications.rs
 forest-server/src/services/approvals.rs
 forest-server/src/services/approvals_tests.rs
 forest-server/src/services/artifact_registry.rs
-forest-server/src/services/artifact_staging_registry.rs
 forest-server/src/services/change_evidence.rs
 forest-server/src/services/change_evidence_tests.rs
 forest-server/src/services/component_aggregate.rs

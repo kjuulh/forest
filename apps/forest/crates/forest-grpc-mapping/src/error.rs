@@ -1,6 +1,29 @@
 use forest_persistence::repositories::{approvers::ApproverCheckError, error::DbError};
 use tonic::Status;
 
+pub trait GrpcErrorExt<T> {
+    #[allow(clippy::result_large_err)]
+    fn to_internal_error(self) -> Result<T, tonic::Status>;
+}
+
+impl<T> GrpcErrorExt<T> for anyhow::Result<T> {
+    fn to_internal_error(self) -> Result<T, tonic::Status> {
+        self.map_err(|e| {
+            if let Some(refused) = e.downcast_ref::<forest_domain::direct_route::ReleaseRefused>() {
+                return tonic::Status::failed_precondition(refused.to_string());
+            }
+            if let Some(not_found) = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<forest_domain::direct_route::ReleaseNotFound>())
+            {
+                tracing::debug!(target: "forest_server::grpc::artifacts", "grpc not found: {e:#}");
+                return tonic::Status::not_found(not_found.to_string());
+            }
+            legacy_internal_status(e)
+        })
+    }
+}
+
 pub fn database_status(err: &anyhow::Error) -> Option<Status> {
     Some(match err.downcast_ref::<DbError>()? {
         DbError::AlreadyExists(msg) => Status::already_exists(msg.as_str()),

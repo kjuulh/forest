@@ -10,6 +10,10 @@ pub const TERRAFORM: &str = "forest/terraform@1";
 #[error("release_refused: {0}")]
 pub struct ReleaseRefused(pub &'static str);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ReleaseNotFound(pub String);
+
 #[cfg(test)]
 mod tests;
 

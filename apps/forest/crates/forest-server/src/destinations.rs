@@ -14,10 +14,10 @@ use crate::{
         terraformv1::{TerraformStateStoreState, TerraformV1Destination},
     },
     services::{
-        artifact_staging_registry::ArtifactStagingRegistryState, event_bus::EventBusState,
-        release_logs_registry::ReleaseLogsRegistry, release_registry::ReleaseItem,
-        release_token_registry::ReleaseTokenRegistryState,
+        event_bus::EventBusState, release_logs_registry::ReleaseLogsRegistry,
+        release_registry::ReleaseItem, release_token_registry::ReleaseTokenRegistryState,
     },
+    state::StoredArtifactFilesState,
     temp_dir::TempDirectoriesState,
 };
 
@@ -55,7 +55,7 @@ impl DestinationService {
         Self::new(
             FluxV1Destination {
                 temp: state.temp_directories(),
-                artifact_files: state.artifact_staging_registry(),
+                artifact_files: state.stored_artifact_files(),
                 db: state.db.clone(),
                 nats: state.nats.clone(),
             },
@@ -74,7 +74,7 @@ impl DestinationService {
     pub fn new_generic_v1(state: &State, release_logs_registry: ReleaseLogsRegistry) -> Self {
         Self::new(
             GenericV1Destination {
-                artifact_files: state.artifact_staging_registry(),
+                artifact_files: state.stored_artifact_files(),
                 db: state.db.clone(),
                 nats: state.nats.clone(),
                 release_tokens: state.release_token_registry(),
@@ -92,7 +92,7 @@ impl DestinationService {
         Self::new(
             TerraformV1Destination {
                 temp: state.temp_directories(),
-                artifact_files: state.artifact_staging_registry(),
+                artifact_files: state.stored_artifact_files(),
                 tf_state: state.terraform_state_store(),
                 plans: terraform_plans::TerraformPlanStore::new(state.db.clone()),
                 integration_events: crate::services::integration_events::IntegrationEvents::new(

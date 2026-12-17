@@ -5,7 +5,9 @@ use notmad::{Component, ComponentInfo, MadError};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::{object_store::ObjectStore, webhooks};
+use forest_infrastructure::ports::object_store::ObjectStore;
+
+use crate::webhooks;
 
 pub struct ServeHttp {
     pub host: SocketAddr,

@@ -8,6 +8,7 @@
 //! no business logic: a conversion that decides something belongs in the domain instead.
 
 pub mod apps;
+pub mod artifacts;
 pub mod environments;
 pub mod error;
 pub mod event_sinks;

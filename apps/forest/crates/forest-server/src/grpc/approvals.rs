@@ -5,9 +5,11 @@ use forest_grpc_interface::{approval_service_server::ApprovalService, *};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+use forest_grpc_mapping::error::GrpcErrorExt;
+
 use crate::{
     domains::approval_notification::RecordNotification,
-    grpc::{artifacts::GrpcErrorExt, authorize},
+    grpc::authorize,
     services::approval_notifications::{self, Notification, Recorded},
     services::release_owner,
     state::State,

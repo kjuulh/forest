@@ -87,6 +87,7 @@ The event log is append-only and replayed forever. **Secrets, credentials, ciphe
 | Table | Why it is not a stream |
 |---|---|
 | `org_secret_values` | Secret material that must be destroyable |
+| `artifact_staging`, `artifacts`, `artifact_files`, `blob_storage` | The existing upload registry and PostgreSQL copy of artifact bodies. The `Artifacts` repository retains separate statements; S3 writes and their compensating deletes stay outside PostgreSQL. |
 | `environments` | Existing SQL registry and source of truth for environment CRUD; moving it into the layer crates preserves its statements and transaction boundaries without introducing a stream |
 | `organisations`, `organisation_members`, `organisation_allowed_domains` | Existing SQL registry and source of truth for organisation identity, access and allowed domains. `OrganisationDirectory` keeps its statements and transaction boundaries without introducing a stream |
 | `org_events` | The existing per-organisation feed and audit log behind durable subscriptions. It is append-only already, and secret use (`resolved`) is audited here rather than growing an aggregate stream per use |

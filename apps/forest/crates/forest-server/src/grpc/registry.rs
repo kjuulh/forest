@@ -21,13 +21,13 @@ use crate::{
 const DOWNLOAD_CHUNK_SIZE: usize = 1024 * 1024;
 
 fn chunked_download(
-    bytes: crate::object_store::ByteStream,
+    bytes: forest_infrastructure::ports::object_store::ByteStream,
     chunk_size: usize,
     start: u64,
     artifact: BinaryArtifact,
 ) -> impl Stream<Item = std::result::Result<DownloadBinaryResponse, tonic::Status>> + Send {
     struct Cursor {
-        bytes: crate::object_store::ByteStream,
+        bytes: forest_infrastructure::ports::object_store::ByteStream,
         buffer: Vec<u8>,
         offset: u64,
         artifact: Option<BinaryArtifact>,
@@ -890,13 +890,16 @@ mod component_publish_scope_tests {
 mod download_chunking_tests {
     use super::*;
 
-    fn stream_of(parts: Vec<Vec<u8>>) -> crate::object_store::ByteStream {
+    fn stream_of(parts: Vec<Vec<u8>>) -> forest_infrastructure::ports::object_store::ByteStream {
         Box::pin(futures::stream::iter(
             parts.into_iter().map(|p| Ok(bytes::Bytes::from(p))),
         ))
     }
 
-    fn failing_stream(parts: Vec<Vec<u8>>, error: &'static str) -> crate::object_store::ByteStream {
+    fn failing_stream(
+        parts: Vec<Vec<u8>>,
+        error: &'static str,
+    ) -> forest_infrastructure::ports::object_store::ByteStream {
         let ok = parts
             .into_iter()
             .map(|p| Ok(bytes::Bytes::from(p)))
@@ -916,7 +919,7 @@ mod download_chunking_tests {
     }
 
     fn chunked(
-        bytes: crate::object_store::ByteStream,
+        bytes: forest_infrastructure::ports::object_store::ByteStream,
         chunk_size: usize,
     ) -> impl Stream<Item = std::result::Result<DownloadBinaryResponse, tonic::Status>> {
         chunked_download(bytes, chunk_size, 0, artifact())

@@ -164,7 +164,7 @@ fn extract_host(url: &str) -> Option<String> {
 
 async fn load_component_readme(
     db: &sqlx::PgPool,
-    object_store: &crate::object_store::ObjectStore,
+    object_store: &forest_infrastructure::ports::object_store::ObjectStore,
     organisation: &str,
     name: &str,
     version: &str,
@@ -193,7 +193,12 @@ async fn load_component_readme(
         None => return Ok(String::new()),
     };
 
-    let s3_key = crate::object_store::keys::component_file(organisation, name, version, &file_path);
+    let s3_key = forest_infrastructure::ports::object_store::keys::component_file(
+        organisation,
+        name,
+        version,
+        &file_path,
+    );
     const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     const MAX_README_BYTES: usize = 1024 * 1024;
     let fetch = object_store.get(&s3_key);
@@ -233,14 +238,14 @@ struct UploadInfo {
 pub struct ComponentService {
     event_store: EventStore,
     db: PgPool,
-    object_store: crate::object_store::ObjectStore,
+    object_store: forest_infrastructure::ports::object_store::ObjectStore,
 }
 
 impl ComponentService {
     pub fn new(
         event_store: EventStore,
         db: PgPool,
-        object_store: crate::object_store::ObjectStore,
+        object_store: forest_infrastructure::ports::object_store::ObjectStore,
     ) -> Self {
         Self {
             event_store,
@@ -314,7 +319,7 @@ impl ComponentService {
                 .await
                 .context("resolve version from staging")?;
 
-        let s3_key = crate::object_store::keys::component_file(
+        let s3_key = forest_infrastructure::ports::object_store::keys::component_file(
             &info.organisation,
             &info.name,
             &version,
@@ -580,7 +585,9 @@ impl ComponentService {
                 let org: String = comp.get("organisation");
                 let name: String = comp.get("name");
                 let ver: String = comp.get("version");
-                let s3_key = crate::object_store::keys::component_file(&org, &name, &ver, &path);
+                let s3_key = forest_infrastructure::ports::object_store::keys::component_file(
+                    &org, &name, &ver, &path,
+                );
 
                 if let Ok(content) = self.object_store.get(&s3_key).await {
                     files.push((path, content));
@@ -678,7 +685,9 @@ impl ComponentService {
 
         for row in rows {
             let path: String = row.get("file_path");
-            let s3_key = crate::object_store::keys::component_file(&org, &name, &version, &path);
+            let s3_key = forest_infrastructure::ports::object_store::keys::component_file(
+                &org, &name, &version, &path,
+            );
 
             match self.object_store.get(&s3_key).await {
                 Ok(content) => {
@@ -717,7 +726,7 @@ impl ComponentService {
                 .await
                 .context("resolve version from staging")?;
 
-        let s3_key = crate::object_store::keys::component_binary(
+        let s3_key = forest_infrastructure::ports::object_store::keys::component_binary(
             &info.organisation,
             &info.name,
             &version,
@@ -997,7 +1006,13 @@ impl ComponentService {
         id: &BinaryId<'_>,
         range: BinaryRange,
         expected_sha256: Option<&str>,
-    ) -> Result<(BinaryArtifact, crate::object_store::ByteStream), DownloadBinaryError> {
+    ) -> Result<
+        (
+            BinaryArtifact,
+            forest_infrastructure::ports::object_store::ByteStream,
+        ),
+        DownloadBinaryError,
+    > {
         let BinaryId {
             organisation,
             name,

@@ -49,7 +49,7 @@ use crate::services::{
     policy::PolicyRegistryState, release_registry::ReleaseRegistryState, users::UserServiceState,
 };
 use crate::state::{
-    AppFeaturesState, EnvironmentFeaturesState, EventSinkFeaturesState,
+    AppFeaturesState, ArtifactFeaturesState, EnvironmentFeaturesState, EventSinkFeaturesState,
     EventSubscriptionFeaturesState, NotificationFeaturesState, NotificationsState,
     OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
     PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
@@ -123,7 +123,7 @@ impl GrpcServer {
                 state: self.state.clone(),
             }))
             .add_service(ArtifactServiceServer::new(ArtifactServer {
-                state: self.state.clone(),
+                features: self.state.artifact_features(),
             }))
             .add_service(ReleaseServiceServer::new(ReleaseServer {
                 state: self.state.clone(),

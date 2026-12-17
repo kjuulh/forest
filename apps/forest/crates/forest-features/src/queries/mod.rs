@@ -3,12 +3,15 @@
 
 pub mod evaluate_triggers;
 pub mod get_app;
+pub mod get_artifact_files;
+pub mod get_artifact_spec;
 pub mod get_environment;
 pub mod get_event_sink;
 pub mod get_notification_preferences;
 pub mod get_organisation;
 pub mod get_policy_script;
 pub mod get_projection_settings;
+pub mod get_stored_artifact;
 pub mod get_user_notification_preferences;
 pub mod get_visibility;
 pub mod list_allowed_domains;

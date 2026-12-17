@@ -2,9 +2,11 @@ use anyhow::Context;
 use forest_grpc_interface::{destination_service_server::DestinationService, *};
 use tonic::Response;
 
+use forest_grpc_mapping::error::GrpcErrorExt;
+
 use crate::{
     destination_services::DestinationServicesState,
-    grpc::{artifacts::GrpcErrorExt, authorize},
+    grpc::authorize,
     services::{
         destination_aggregate::DestinationAggregateServiceState,
         event_bus::{EventBusState, EventPayload},

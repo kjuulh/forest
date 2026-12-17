@@ -11,6 +11,7 @@
 
 pub mod approvers;
 pub mod apps;
+pub mod artifacts;
 pub mod direct_route;
 pub mod event_sinks;
 pub mod identity;

@@ -4,10 +4,12 @@ use forest_domain::terraform_state::Scope;
 use forest_grpc_interface::{terraform_state_service_server::TerraformStateService, *};
 use tonic::Response;
 
+use forest_grpc_mapping::error::GrpcErrorExt;
+
 use crate::{
     actor::Actor,
     destinations::terraformv1::{StateLookupError, TerraformStateStore, TerraformStateStoreState},
-    grpc::{artifacts::GrpcErrorExt, authorize},
+    grpc::authorize,
     services::event_bus::{EventBusState, EventPayload},
     state::State,
 };

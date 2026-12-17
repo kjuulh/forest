@@ -13,7 +13,6 @@ use crate::{
     grpc::authorize,
     runner_manager::{DestinationCapability, RunnerManager},
     services::{
-        artifact_staging_registry::ArtifactStagingRegistryState,
         destination_registry::DestinationRegistryState,
         release_event_store::{EventPayload, ReleaseEventStoreState, ReleaseEventType},
         release_finalizer,
@@ -21,7 +20,7 @@ use crate::{
         release_registry::ReleaseRegistryState,
         release_token_registry::ReleaseTokenRegistryState,
     },
-    state::{NotificationsState, State},
+    state::{NotificationsState, State, StoredArtifactFilesState},
 };
 
 pub struct RunnerServer {
@@ -259,7 +258,7 @@ impl RunnerService for RunnerServer {
                 tonic::Status::unauthenticated("invalid, expired, or revoked release token")
             })?;
 
-        let artifact_registry = self.state.artifact_staging_registry();
+        let artifact_registry = self.state.stored_artifact_files();
         let files = artifact_registry
             .execution_files(scope.release_id, scope.artifact_id, &scope.environment)
             .await
@@ -309,7 +308,7 @@ impl RunnerService for RunnerServer {
                 tonic::Status::unauthenticated("invalid, expired, or revoked release token")
             })?;
 
-        let artifact_registry = self.state.artifact_staging_registry();
+        let artifact_registry = self.state.stored_artifact_files();
         let files = artifact_registry
             .get_spec_files(&scope.artifact_id)
             .await

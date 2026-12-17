@@ -80,7 +80,6 @@ serde_yaml = "0.9"
 hex = "0.4"
 async-nats.workspace = true
 mire-async-nats = { package = "async-nats", version = "0.53" }
-rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustls-tls", "fail-on-err"] }
 tar = "0.4"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 

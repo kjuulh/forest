@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::Context;
+use forest_features::queries::get_stored_artifact::StoredArtifactFiles;
 use forest_runner::backend::{
     DestinationBackend, DestinationConfig, ProjectInfo, ReleaseAnnotation,
 };
@@ -9,12 +10,11 @@ use sqlx::PgPool;
 
 use crate::{
     destinations::logger::DestinationLogger,
-    services::artifact_staging_registry::ArtifactStagingRegistry,
     temp_dir::{GuardedTempDirectory, TempDirectories},
 };
 
 pub struct InProcessBackend {
-    artifact_files: ArtifactStagingRegistry,
+    artifact_files: StoredArtifactFiles,
     db: PgPool,
     logger: DestinationLogger,
     temp: TempDirectories,
@@ -27,7 +27,7 @@ pub struct InProcessBackend {
 
 impl InProcessBackend {
     pub fn new(
-        artifact_files: ArtifactStagingRegistry,
+        artifact_files: StoredArtifactFiles,
         db: PgPool,
         logger: DestinationLogger,
         temp: TempDirectories,

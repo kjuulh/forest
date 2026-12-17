@@ -4,6 +4,8 @@
 pub mod accept_join_offer;
 pub mod add_allowed_domain;
 pub mod add_member;
+pub mod begin_upload_artifact;
+pub mod commit_artifact;
 
 use forest_domain::event_sinks::{self, Definition};
 use forest_infrastructure::ports::secret_refs::SecretRefs;
@@ -70,6 +72,7 @@ pub mod update_policy;
 pub mod update_project;
 pub mod update_release_pipeline;
 pub mod update_trigger;
+pub mod upload_artifact;
 pub mod verify_allowed_domain;
 pub mod write_preset_policy;
 

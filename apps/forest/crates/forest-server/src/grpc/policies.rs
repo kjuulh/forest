@@ -3,9 +3,11 @@ use forest_domain::policies::config::PolicyType;
 use forest_grpc_interface::{policy_service_server::PolicyService, *};
 use tonic::Response;
 
+use forest_grpc_mapping::error::GrpcErrorExt;
+
 use crate::{
     actor::Actor,
-    grpc::{artifacts::GrpcErrorExt, authorize},
+    grpc::authorize,
     services::{
         policy::{self as policy_svc, PolicyRegistry},
         release_registry::ReleaseRegistry,
