@@ -1,6 +1,7 @@
 //! Packages opted-in GitHub sources for ordinary Forest release annotation.
 
 mod intake;
+mod reconcile;
 mod release;
 pub(crate) mod rollout;
 mod route;
@@ -14,12 +15,16 @@ use std::sync::Arc;
 use forage_core::integrations::github_pr::{CommitSha, PrTarget};
 use forage_core::integrations::{IntegrationConfig, IntegrationError, IntegrationStore};
 use forage_grpc::Destination;
+use notmad::{Component, ComponentInfo, MadError};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::forest_client::GrpcForestClient;
 use crate::providers::GitHubApp;
 use crate::providers::github_annotations::GitHubAnnotationError;
 use crate::providers::github_annotations::pr_inputs::native::PrRevision;
 use intake::{Intent, Observation};
+pub(crate) use reconcile::Reconciler;
 use route::Route;
 
 pub(crate) enum IngestError {
@@ -49,6 +54,28 @@ pub(crate) struct Producer {
     pub(crate) github: Arc<GitHubApp>,
     pub(crate) integrations: Arc<dyn IntegrationStore>,
     pub(crate) forest: Arc<GrpcForestClient>,
+    pub(crate) tasks: TaskTracker,
+}
+
+pub(crate) struct Drain(pub(crate) Arc<Producer>);
+
+impl Component for Drain {
+    fn info(&self) -> ComponentInfo {
+        "forage/github-source-drain".into()
+    }
+
+    async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
+        cancel.cancelled().await;
+        self.0.tasks.close();
+        if !self.0.tasks.is_empty() {
+            tracing::info!(
+                in_flight = self.0.tasks.len(),
+                "waiting for GitHub sources before shutdown"
+            );
+        }
+        self.0.tasks.wait().await;
+        Ok(())
+    }
 }
 
 impl Producer {
@@ -63,8 +90,11 @@ impl Producer {
         };
         // GitHub closes webhook requests after ten seconds. Keep packaging a
         // large root even if the request ends before the annotation is ready.
+        if self.tasks.is_closed() {
+            return Err(IngestError::Unavailable);
+        }
         let producer = self.clone();
-        let task = tokio::spawn(async move {
+        let task = self.tasks.spawn(async move {
             match producer.produce(&observed).await {
                 Ok(()) => Ok(()),
                 Err(error) if error.downcast_ref().is_some_and(permanent_github_refusal) => {

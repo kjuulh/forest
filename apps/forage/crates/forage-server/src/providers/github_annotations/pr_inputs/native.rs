@@ -30,6 +30,24 @@ pub(crate) enum PrRevision {
 }
 
 #[derive(Deserialize)]
+struct Activity {
+    before: String,
+    after: String,
+    activity_type: String,
+    actor: Option<ActivityActor>,
+}
+
+#[derive(Deserialize)]
+struct ActivityActor {
+    login: String,
+}
+
+pub(crate) struct TipPush {
+    pub before: CommitSha,
+    pub actor: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Comparison {
     status: String,
 }
@@ -375,6 +393,34 @@ impl NativeContents<'_> {
             result => result?,
         };
         live.protected_tip(branch)
+    }
+
+    /// The branch's newest activity, when it is a non-forced update to `tip`.
+    pub(crate) async fn tip_push(
+        &self,
+        branch: &str,
+        tip: CommitSha,
+    ) -> Result<Option<TipPush>, GitHubAnnotationError> {
+        let activity: Vec<Activity> = self
+            .0
+            .get_pr_object(&format!(
+                "activity?ref={}&per_page=1",
+                urlencoding::encode(&format!("refs/heads/{branch}"))
+            ))
+            .await?;
+        let Some(newest) = activity.into_iter().next() else {
+            return Ok(None);
+        };
+        if !matches!(newest.activity_type.as_str(), "push" | "pr_merge" | "merge_queue_merge")
+            || parse_sha(&newest.after)? != tip
+            || newest.before.bytes().all(|b| b == b'0')
+        {
+            return Ok(None);
+        }
+        Ok(Some(TipPush {
+            before: parse_sha(&newest.before)?,
+            actor: newest.actor.map(|actor| actor.login),
+        }))
     }
 
     /// `revision` requires an actual two-parent test merge, not a head SHA or cached candidate.

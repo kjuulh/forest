@@ -429,11 +429,15 @@ async fn main() -> anyhow::Result<()> {
         &health_db,
         forest_client.service_account_key(),
     ) && !github.webhook_secret.is_empty() {
-        state.github_native = Some(Arc::new(github_native::Producer {
+        let producer = Arc::new(github_native::Producer {
             github: github.clone(),
             integrations: integrations.clone(),
             forest: forest_client.clone(),
-        }));
+            tasks: tokio_util::task::TaskTracker::new(),
+        });
+        mad.add(github_native::Drain(producer.clone()));
+        mad.add(github_native::Reconciler(producer.clone()));
+        state.github_native = Some(producer);
         let origin = forage_core::integrations::github_pr::ForestOrigin::new(&forage_host)
             .map_err(|error| {
                 anyhow::anyhow!("FORAGE_HOST is not a valid Forest origin: {error}")
@@ -643,7 +647,8 @@ async fn main() -> anyhow::Result<()> {
     };
     mad.add(serve_http::ServeHttp { addr, mode });
 
-    mad.cancellation(Some(Duration::from_secs(10)))
+    // Below the task's stop timeout, so in-flight GitHub sources finish first.
+    mad.cancellation(Some(Duration::from_secs(100)))
         .run()
         .await?;
 

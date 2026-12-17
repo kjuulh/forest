@@ -37,7 +37,7 @@ moka = { version = "0.12", features = ["future"] }
 clap = { version = "4", features = ["derive", "env"] }
 notmad = "0.11"
 nostatus = "0.1.0"
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 reqwest = { version = "0.12", features = ["json"] }
 rand = "0.9"
 zeroize = { version = "1.8", features = ["serde"] }

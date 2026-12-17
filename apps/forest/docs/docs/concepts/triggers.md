@@ -32,6 +32,14 @@ creates a separate release only while the signed commit is the protected
 branch's tip. A merge never promotes the proposed plan into a deploy. The
 protected-branch release makes its own plan and waits for approval.
 
+GitHub does not retry a failed webhook delivery, so after v0.3.25 (server-side)
+Forage also checks every opted-in branch once a minute. When a branch was
+released before and its tip has had no release for three minutes, Forage
+looks up the tip in GitHub's repository activity. If a normal push or merge
+(not a forced push) produced it, Forage releases that tip as if its push had
+arrived. It logs `GitHub push produced no release; releasing the branch tip`
+and counts it in the `forage.github.push_reconciled` metric.
+
 After v0.3.25 (server-side) a new preview starts when the pull request is
 opened, reopened, edited, marked ready for review, or gets new commits,
 including an empty commit. If GitHub has not computed the test merge yet,

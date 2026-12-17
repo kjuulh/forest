@@ -1255,6 +1255,7 @@ async fn github_source_intake_rejects_unsigned_and_tampered_deliveries_before_pa
         github,
         integrations,
         forest: Arc::new(forest),
+        tasks: tokio_util::task::TaskTracker::new(),
     }));
     let app = crate::build_router(state);
     let mut unsigned = github_hook("push", "bad JSON", HOOK);
