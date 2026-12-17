@@ -247,9 +247,12 @@ impl SchedulerInner {
              WHERE me.release_id = $1
                AND ma.metadata ? 'forest_pr_preview'
                AND a.metadata ? 'forest_pr_preview'
-               AND a.metadata->>'forest_pr_number' = ma.metadata->>'forest_pr_number'
                AND (rs.release_id = me.release_id
-                    OR rs.status IN ('QUEUED', 'ASSIGNED', 'RUNNING'))
+                    OR (rs.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')
+                        AND a.metadata->>'forest_pr_number' = ma.metadata->>'forest_pr_number'
+                        AND lower(a.ref->>'repo_url') = lower(ma.ref->>'repo_url')
+                        AND (a.ref->>'commit_sha' = ma.ref->>'commit_sha'
+                             OR (a.actor_type = 'service_account' AND ma.actor_type = 'service_account'))))
              ORDER BY rs.queued_at DESC, rs.release_id DESC",
         )
         .bind(release_id)

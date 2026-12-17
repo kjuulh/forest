@@ -593,6 +593,50 @@ on the annotation stays the actor — the credential that actually made the call
 and that is what an audit should read.
 :::
 
+## Preview a prepared change
+
+Use the CLI and server support after v0.3.25; check that
+`forest release annotate --help` lists `--proposal`. Run the same preparation
+and `--set` overrides as the merge job, but submit the artifact for a plan
+instead of annotating it as `ci`. OpenTofu runs in Forest, not in Actions.
+
+In Forest, enable a pipeline with a **plan** stage for the destination's
+environment. Add a trigger with `use_pipeline: true`, that environment, the
+source-type pattern `^github_pull_request$`, and a branch pattern matching the
+PR's **base** branch (e.g. `^main$`). Keep the existing `^ci$` merge trigger
+and pipeline separate. Use the usual destination plan credentials. For GitHub
+checks and comments, connect the repository through the organisation's
+[GitHub App installation](../reference/integration-events.md#github-pr-rollout-status).
+Do not set `forest_github_source` on these destinations: the CLI, not the
+webhook, supplies the artifact.
+
+In a GitHub Actions workflow triggered by `pull_request`, use a job like this.
+Pin the CLI version that includes `--proposal` in `FOREST_CLI_VERSION`.
+Use an organisation app token or a member token that can upload and annotate
+releases; a read-only OAuth scope does not grant those permissions.
+
+```yaml
+jobs:
+  preview:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: understory-io/forest/.github/actions/setup-forest@v0.3.25
+        with:
+          version: ${{ vars.FOREST_CLI_VERSION }}
+          gh-token: ${{ secrets.GO_PRIVATE_MODULES_PAT }}
+          token: ${{ secrets.FOREST_TOKEN }}
+      - run: forest release prepare
+      - run: forest release annotate --proposal --detect --context-title "Pull request preview"
+```
+
+The default checkout builds the PR test merge. `--detect` reads the PR from the
+event; Forest records the commit actually checked out. Don't switch this job to
+`pull_request_target`: it runs preparation with CI credentials. Use the same
+two commands locally, without `--detect` if there is no event. A matching trigger
+still starts a plan; without a PR, read it with `forest release show <slug>`.
+
 ## Release Context
 
 The annotation captures rich metadata about the CI context:

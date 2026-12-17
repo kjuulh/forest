@@ -249,7 +249,8 @@ branch, and all its destinations set `forest_merge_auto_approval` to
 `on-merge`. Forage checks recent closed pull requests on the target branch
 if the commit association has not appeared yet. Without a verified merge the
 plan waits for manual approval. Only service-account releases may run on a
-GitHub App destination.
+GitHub App destination. For a component destination without `forest_github_source`,
+use a [prepared proposal](../guides/ci-cd.md#preview-a-prepared-change) instead.
 
 Reopening or editing an open pull request, or marking it ready for review,
 starts a fresh proposal for its current head even if the commit has not changed.

@@ -36,6 +36,7 @@ pub async fn previous_revision(
     sqlx::query_scalar(
         "SELECT slug FROM annotations
          WHERE project_id = $1 AND source->>'source_type' = $2
+           AND actor_type = 'service_account'
            AND ($5::text IS NOT NULL OR ref->>'commit_sha' = $3->>'commit_sha')
            AND ref->>'commit_branch' = $3->>'commit_branch'
            AND lower(ref->>'repo_url') = lower($3->>'repo_url')

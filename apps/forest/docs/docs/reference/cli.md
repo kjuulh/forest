@@ -214,18 +214,24 @@ forest release annotate [OPTIONS]
 | `--context-title` | Release title (required) |
 | `--context-description` | Release description |
 | `--context-web` | Web link to the change |
-| `--context-pr` | Pull request link |
-| `--commit-sha` | Commit SHA (auto-detected from git HEAD) |
-| `--commit-branch` | Source branch (auto-detected from git) |
+| `--context-pr` | Pull request link, or positive PR number for a proposal |
+| `--commit-sha` | Commit SHA (defaults to the checked-out Git HEAD) |
+| `--commit-branch` | Branch (defaults to the PR base branch for detected proposals, otherwise the checked-out branch) |
+| `--repo-url` | Repository URL (for proposals, defaults to the detected PR base repository or Git's `origin`) |
 | `--commit-message` | Commit message |
-| `--source-type` | Source type (e.g., `ci`, `manual`) |
+| `--source-type` | Source type (e.g., `ci`, `manual`, `github_pull_request`); `github_push` is service-account only |
+| `--proposal` | After v0.3.25. Annotate the prepared files as `github_pull_request`. A matching trigger can plan but cannot deploy. Cannot be combined with `--source-type`. |
 | `--source-username` | Attribute to a specific user |
 | `--source-email` | That user's email |
-| `--detect` | Work the release author out of the CI environment ([guide](../guides/ci-cd.md#who-a-release-is-attributed-to)) |
+| `--detect` | Detect the author; for proposals, also read the PR number and base repository and branch from the GitHub Actions event when present. Explicit flags win. |
 | `--run-url` | Link to CI run |
 | `--metadata` | Key-value metadata (repeatable) |
 | `--annotation-only` | Record the artifact without evaluating automatic triggers. |
 | `--native-zip PATH=SHA256` | After v0.3.24. Requires `--annotation-only`. Repeat once per independently staged native ZIP. `PATH` is the exact path under `.forest/deployment/`, including `ENV/^DESTINATION$/forest/terraform@1/`; `SHA256` is the lowercase digest of the original bytes. Omitted, duplicate, missing, oversized or mismatched ZIP inputs fail. This does not select files from the checkout or from a local preview. See [native file rules](configuration-files.md#native-opentofu-root). |
+
+A proposal needs no PR number. Without one it remains plan-only but Forage
+does not publish it to GitHub. See [preview a prepared
+change](../guides/ci-cd.md#preview-a-prepared-change).
 
 ### `forest release release`
 

@@ -4,7 +4,6 @@ use forage_core::platform::{PipelineRunStageState, ReleaseStepState};
 use forage_grpc::{Destination, DestinationType, Project, Ref, Source};
 use serde_json::json;
 
-use super::super::release::PLAN_STATE_KEY;
 use super::super::route::{PR_NUMBER, PUSH};
 use super::*;
 
@@ -94,6 +93,25 @@ fn target(route: &Route<'_>, number: u64) -> PrTarget {
         .unwrap()
 }
 
+const PROJECT: PreviewProject<'_> = PreviewProject {
+    organisation: "tenant",
+    name: "infra-ledger",
+};
+
+const LEDGER: PreviewScope<'_> = PreviewScope {
+    environment: "staging",
+    destination: "ledger",
+};
+
+fn render_fixture<'t>(target: &'t PrTarget, a: &Artifact) -> RenderedAnnotation<'t> {
+    let output = PreviewOutput::read(a, None, LEDGER);
+    let project = PROJECT.reference().unwrap();
+    let plan = output
+        .plan(project, ForestId::new(&a.slug).unwrap())
+        .unwrap();
+    render_proposal(&origin(), project, target, &[plan]).unwrap()
+}
+
 fn origin() -> ForestOrigin {
     ForestOrigin::new("https://forest.example")
         .unwrap()
@@ -148,8 +166,8 @@ fn forest_events_name_a_release_never_a_repository() {
         )),
         Some(Wake::Preview {
             number: 712,
-            environment: "staging",
-            destination: "ledger"
+            scope: LEDGER,
+            annotation_id: None,
         })
     );
     for (resource, action, id) in [
@@ -168,10 +186,8 @@ fn forest_events_name_a_release_never_a_repository() {
 
 #[test]
 fn only_an_admitted_proposal_of_this_source_selects_a_pull_request() {
-    let destination = destination();
-    let route = configured(&destination);
     let ours = proposed("a", 712, MERGE);
-    let found = proposal(&route, &ours).unwrap();
+    let found = proposal(PROJECT, &ours).unwrap();
     assert_eq!((found.number, found.candidate.as_str()), (712, MERGE));
 
     let altered = |key: &str, value: Option<&str>| {
@@ -195,35 +211,176 @@ fn only_an_admitted_proposal_of_this_source_selects_a_pull_request() {
             ..ours.clone()
         },
     ] {
-        assert!(proposal(&route, &other).is_none());
+        assert!(proposal(PROJECT, &other).is_none());
     }
-    assert!(proposal(&route, &annotation("p", PUSH, MERGE)).is_none());
+    assert!(proposal(PROJECT, &annotation("p", PUSH, MERGE)).is_none());
     let mut foreign = ours.clone();
-    foreign.r#ref.as_mut().unwrap().repo_url = Some("https://github.com/other/infra-ledger".into());
-    assert!(proposal(&route, &foreign).is_none());
-    let mut other_branch = ours.clone();
-    other_branch.r#ref.as_mut().unwrap().branch = Some("release".into());
-    assert!(proposal(&route, &other_branch).is_none());
+    foreign.project.as_mut().unwrap().organisation = "another-tenant".into();
+    assert!(proposal(PROJECT, &foreign).is_none());
+    let mut without_repo = ours.clone();
+    without_repo.r#ref.as_mut().unwrap().repo_url = None;
+    assert!(proposal(PROJECT, &without_repo).is_none());
     let mut invalid_sha = ours;
     invalid_sha.r#ref.as_mut().unwrap().commit_sha = "not-a-commit".into();
-    assert!(proposal(&route, &invalid_sha).is_none());
+    assert!(proposal(PROJECT, &invalid_sha).is_none());
 }
 
 #[test]
-fn a_late_result_for_an_older_candidate_cannot_replace_the_newest_proposal() {
-    let destination = destination();
-    let route = configured(&destination);
+fn late_stale_uploads_do_not_hide_current_plans_from_separate_annotations() {
+    let mut other_repo = proposed("other-repo", 712, HEAD);
+    other_repo.r#ref.as_mut().unwrap().repo_url = Some("https://github.com/owner/other".into());
+    let mut new = proposed("new", 712, MERGE);
+    new.r#ref.as_mut().unwrap().repo_url = Some("git@github.com:Owner/INFRA-LEDGER.git".into());
     let newest_first = [
+        other_repo,
         proposed("other-pr", 713, MERGE),
-        proposed("new", 712, MERGE),
+        proposed("late-stale", 712, BASE),
+        new,
+        proposed("head", 712, HEAD),
+        proposed("previous", 712, MERGE),
         proposed("old", 712, BASE),
     ];
-    let newest = newest_proposal(&route, &newest_first, 712).unwrap();
-    assert_eq!(
-        (newest.annotation.id.as_str(), newest.candidate.as_str()),
-        ("new", MERGE)
+    let plan = [
+        ("environment", "staging"),
+        ("destination", "ledger"),
+        ("annotation_id", "old"),
+    ];
+    let event = event(
+        "github_pr_observation",
+        "preview_plan_updated",
+        "712",
+        &plan,
     );
-    assert!(newest_proposal(&route, &newest_first, 714).is_none());
+    let Some(Wake::Preview {
+        number,
+        annotation_id: Some(id),
+        ..
+    }) = wake(&event)
+    else {
+        panic!("preview event lost its annotation identity");
+    };
+    let seed = preview_event_proposal(PROJECT, &newest_first, id, number).unwrap();
+    let another = PreviewScope {
+        environment: "staging",
+        destination: "another",
+    };
+    let intent = |annotation: &Artifact, scope: PreviewScope<'_>| {
+        let mut i = pipeline(&[]);
+        i.artifact_id = annotation.artifact_id.clone();
+        i.steps.push(ReleaseStepState {
+            release_id: annotation.id.clone(),
+            destination_name: scope.destination.into(),
+            environment: scope.environment.into(),
+            status: "SUCCEEDED".into(),
+            stage_id: None,
+            queued_at: None,
+            assigned_at: None,
+            started_at: None,
+            completed_at: None,
+            error_message: None,
+        });
+        i
+    };
+    let intents = [
+        intent(&newest_first[2], LEDGER),
+        intent(&newest_first[3], LEDGER),
+        intent(&newest_first[4], another),
+        intent(&newest_first[5], LEDGER),
+        intent(&newest_first[0], LEDGER),
+        intent(&newest_first[1], LEDGER),
+    ];
+    let current = || {
+        newest_first
+            .iter()
+            .filter_map(|a| proposal(PROJECT, a))
+            .filter(|p| {
+                same_pull("https://github.com", &seed, p)
+                    && current_proposal(
+                        p,
+                        CommitSha::parse(HEAD).unwrap(),
+                        Some(CommitSha::parse(MERGE).unwrap()),
+                    )
+            })
+    };
+    let assert_winners = |intents, hint| {
+        let winners = latest_preview_plans(PROJECT, current(), intents, Some(hint), |_, _| true);
+        assert_eq!(winners.len(), 2);
+        assert_eq!(winners[&LEDGER].id, "new");
+        assert_eq!(winners[&another].id, "head");
+    };
+    let reversed: Vec<_> = intents.iter().rev().cloned().collect();
+    assert_winners(&intents[..], ("head", another));
+    assert_winners(&reversed, ("new", LEDGER));
+    assert!(preview_event_proposal(PROJECT, &newest_first, id, 713).is_none());
+    assert!(preview_event_proposal(PROJECT, &newest_first, "missing", number).is_none());
+}
+
+#[test]
+fn a_ready_destination_cannot_pass_a_different_destinations_required_check() {
+    let dest = destination();
+    let target = target(&configured(&dest), 712);
+    let mut annotation = proposed("prepared", 712, HEAD);
+    let another = PreviewScope {
+        environment: "staging",
+        destination: "another",
+    };
+    annotation
+        .metadata
+        .insert(PLAN_STATE_KEY.into(), "ready".into());
+    annotation
+        .metadata
+        .insert(PLAN_SUMMARY_KEY.into(), counts("update"));
+    let stored = json!({"staging": {"ledger": {"state": "ready", "summary": counts("update")}}});
+    annotation
+        .metadata
+        .insert(PLAN_RESULTS_KEY.into(), stored.to_string());
+    let proposed = proposal(PROJECT, &annotation).unwrap();
+    let mut intent = pipeline(&[]);
+    intent.artifact_id = annotation.artifact_id.clone();
+    intent.steps = ["ledger", "another", "ledger"]
+        .map(|name| ReleaseStepState {
+            release_id: format!("step-{name}"),
+            stage_id: None,
+            destination_name: name.into(),
+            environment: "staging".into(),
+            status: "PENDING".into(),
+            queued_at: None,
+            assigned_at: None,
+            started_at: None,
+            completed_at: None,
+            error_message: None,
+        })
+        .into();
+    let intents = [intent];
+    let scopes = preview_scopes(PROJECT, &proposed, &intents, Some(LEDGER));
+    assert_eq!(scopes, [another, LEDGER]);
+
+    let project = PROJECT.reference().unwrap();
+    let release = ForestId::new(&annotation.slug).unwrap();
+    let results = scoped_preview_results(&annotation);
+    let outputs: Vec<_> = scopes
+        .into_iter()
+        .map(|scope| PreviewOutput::read(&annotation, results.as_ref(), scope))
+        .collect();
+    let plans: Vec<_> = outputs
+        .iter()
+        .map(|output| output.plan(project, release).unwrap())
+        .collect();
+    let pending = render_proposal(&origin(), project, &target, &plans[..1]).unwrap();
+    assert_eq!(
+        preview_gate_status(pending.check_state()),
+        ("in_progress", None)
+    );
+    let ready = render_proposal(&origin(), project, &target, &plans[1..]).unwrap();
+    assert_eq!(
+        preview_gate_status(ready.check_state()),
+        ("completed", Some("success"))
+    );
+    let comment = render_proposal(&origin(), project, &target, &plans).unwrap();
+    assert_eq!(comment.check_state(), CheckState::InProgress);
+    for dest in ["ledger", "another"] {
+        assert!(comment.comment_body().contains(dest));
+    }
 }
 
 #[test]
@@ -233,13 +390,13 @@ fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
     let target = target(&route, 712);
     let mut a = proposed("a", 712, HEAD);
 
-    let pending = render_proposal(&origin(), &route, &target, &a).unwrap();
+    let pending = render_fixture(&target, &a);
     assert_eq!(pending.check_state(), CheckState::InProgress);
     assert_eq!(pending.check_title(), "Preview pending");
 
     a.metadata.insert(PLAN_STATE_KEY.into(), "ready".into());
     a.metadata.insert(PLAN_SUMMARY_KEY.into(), counts("update"));
-    let ready = render_proposal(&origin(), &route, &target, &a).unwrap();
+    let ready = render_fixture(&target, &a);
     assert_eq!(
         ready.check_state(),
         CheckState::Completed(CheckConclusion::Success)
@@ -259,7 +416,7 @@ fn a_proposal_publishes_counts_and_its_own_run_without_plan_text() {
         "forest_pr_plan_failure".into(),
         "Error: no file exists at ./data/policy.json".into(),
     );
-    let failed = render_proposal(&origin(), &route, &target, &a).unwrap();
+    let failed = render_fixture(&target, &a);
     assert_eq!(
         failed.check_state(),
         CheckState::Completed(CheckConclusion::Failure)
@@ -290,7 +447,7 @@ fn the_required_check_only_passes_when_a_plan_is_ready() {
         proposal
             .metadata
             .insert("forest_pr_plan_failure".into(), failure.into());
-        let rendered = render_proposal(&origin(), &route, &target, &proposal).unwrap();
+        let rendered = render_fixture(&target, &proposal);
         assert_eq!(
             preview_gate_status(rendered.check_state()),
             expected,
@@ -305,10 +462,7 @@ fn pipeline_images_serve_any_configured_destination_but_only_one() {
     let route = configured(&destination);
     let target = target(&route, 712);
     let a = proposed("a", 712, HEAD);
-    let body = render_proposal(&origin(), &route, &target, &a)
-        .unwrap()
-        .comment_body()
-        .to_owned();
+    let body = render_fixture(&target, &a).comment_body().to_owned();
     let image = body
         .split("/github/rollout/v1/")
         .nth(1)
@@ -404,6 +558,11 @@ fn a_release_names_its_repository_only_on_the_configured_github_host() {
         "https://github.com/owner",
         "https://github.com/owner/infra-ledger/tree/main",
         "https://github.com//infra-ledger",
+        "https://github.com/owner/..",
+        "https://github.com/../infra-ledger",
+        "https://github.com/owner/infra-ledger?other=value",
+        "https://github.com/owner/infra-ledger#fragment",
+        "https://github.com/owner/%2fother",
         "",
     ] {
         assert_eq!(name(url), None, "{url}");

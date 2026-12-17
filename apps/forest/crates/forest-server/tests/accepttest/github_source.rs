@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use forest_grpc_interface::{
     AnnotateReleaseRequest, ArtifactContext, BeginUploadArtifactRequest, CommitArtifactRequest,
-    Project, Ref, Source, UploadArtifactRequest,
+    CreateAppRequest, CreateAppTokenRequest, Project, Ref, RegisterRequest, Source,
+    UploadArtifactRequest, app_service_client::AppServiceClient,
 };
 use forest_server::{
     destinations::{
@@ -20,13 +21,14 @@ use uuid::Uuid;
 use super::fixtures::{RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, isolated_fixture};
 
 fn signed<T>(body: T) -> tonic::Request<T> {
+    authenticated(RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, body)
+}
+
+fn authenticated<T>(token: &str, body: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(body);
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY}")
-            .parse()
-            .unwrap(),
-    );
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
     request
 }
 
@@ -77,6 +79,18 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
     let registry = fixture.state.artifact_staging_registry();
     let mut client = fixture.releases();
     let mut uploader = fixture.artifacts();
+    let member = fixture
+        .users()
+        .register(RegisterRequest {
+            username: "preview-author".into(),
+            email: "preview-author@example.com".into(),
+            password: "TestPassword123!".into(),
+        })
+        .await?
+        .into_inner()
+        .tokens
+        .unwrap()
+        .access_token;
     for (revision, branch, title, proposed, start, event) in [
         (
             "a",
@@ -118,7 +132,62 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
         ),
         ("e", "main", "Docs: shared pipeline", true, true, None),
         ("4", "main", "Docs: competing plans", false, true, None),
+        (
+            "5",
+            "main",
+            "Docs: prepared local preview",
+            true,
+            true,
+            None,
+        ),
+        ("6", "main", "Docs: prepared CI preview", true, true, None),
     ] {
+        let local = revision == "5";
+        if local {
+            sqlx::query("UPDATE destinations SET metadata = '{}' WHERE id = $1")
+                .bind(destination)
+                .execute(&db)
+                .await?;
+        }
+        let app_token;
+        let token = match revision {
+            "5" => member.as_str(),
+            "6" => {
+                let org_id: Uuid =
+                    sqlx::query_scalar("SELECT id FROM organisations WHERE name = 'tools'")
+                        .fetch_one(&db)
+                        .await?;
+                let mut apps = AppServiceClient::new(fixture.channel.clone());
+                let app = apps
+                    .create_app(authenticated(
+                        &member,
+                        CreateAppRequest {
+                            organisation_id: org_id.to_string(),
+                            name: "preview CI".into(),
+                            description: String::new(),
+                            permissions: vec![],
+                        },
+                    ))
+                    .await?
+                    .into_inner()
+                    .app
+                    .unwrap();
+                app_token = apps
+                    .create_app_token(authenticated(
+                        &member,
+                        CreateAppTokenRequest {
+                            app_id: app.app_id,
+                            name: "preview CI".into(),
+                            expires_in_seconds: 3600,
+                        },
+                    ))
+                    .await?
+                    .into_inner()
+                    .raw_token;
+                app_token.as_str()
+            }
+            _ => RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY,
+        };
         if revision == "f" {
             sqlx::query("UPDATE destinations SET metadata = metadata || '{\"forest_merge_auto_approval\":\"on-merge\"}' WHERE id=$1")
                 .bind(destination).execute(&db).await?;
@@ -135,7 +204,7 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
                 .await?;
         }
         let upload_id = uploader
-            .begin_upload_artifact(signed(BeginUploadArtifactRequest {}))
+            .begin_upload_artifact(authenticated(token, BeginUploadArtifactRequest {}))
             .await?
             .into_inner()
             .upload_id;
@@ -151,17 +220,17 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
             category: "deployment".into(),
         });
         uploader
-            .upload_artifact(signed(tokio_stream::iter(files)))
+            .upload_artifact(authenticated(token, tokio_stream::iter(files)))
             .await?;
         let artifact = Uuid::parse_str(
             &uploader
-                .commit_artifact(signed(CommitArtifactRequest { upload_id }))
+                .commit_artifact(authenticated(token, CommitArtifactRequest { upload_id }))
                 .await?
                 .into_inner()
                 .artifact_id,
         )?;
         let mut metadata = HashMap::new();
-        if proposed {
+        if proposed && !local {
             metadata.insert("forest_pr_number".into(), "7".into());
         } else if matches!(revision, "d" | "f" | "2" | "3" | "4") {
             metadata.insert("forest.pr.number".into(), "7".into());
@@ -214,13 +283,67 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
             first.annotation_only = true;
             client.annotate_release(signed(first)).await?;
         }
-        let mut other = fixture.releases();
-        let (one, two) = tokio::join!(
-            client.annotate_release(signed(req.clone())),
-            other.annotate_release(signed(req.clone())),
-        );
-        let annotation = one?.into_inner().artifact.unwrap();
-        assert_eq!(two?.into_inner().artifact.unwrap().id, annotation.id);
+        let annotation = if local {
+            assert_eq!(
+                client
+                    .annotate_release(authenticated(token, req.clone()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            sqlx::query(
+                "INSERT INTO organisation_members (organisation_id, user_id, role)
+                         SELECT o.id, u.id, 'member' FROM organisations o, users u
+                         WHERE o.name='tools' AND u.username='preview-author'",
+            )
+            .execute(&db)
+            .await?;
+            let mut push = req.clone();
+            push.source.as_mut().unwrap().source_type = Some("github_push".into());
+            assert_eq!(
+                client
+                    .annotate_release(authenticated(token, push))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            let annotation = client
+                .annotate_release(authenticated(token, req.clone()))
+                .await?
+                .into_inner()
+                .artifact
+                .unwrap();
+            assert!(!annotation.metadata.contains_key("forest_pr_number"));
+            annotation
+        } else if revision == "6" {
+            let mut push = req.clone();
+            push.source.as_mut().unwrap().source_type = Some("github_push".into());
+            assert_eq!(
+                client
+                    .annotate_release(authenticated(token, push))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            client
+                .annotate_release(authenticated(token, req.clone()))
+                .await?
+                .into_inner()
+                .artifact
+                .unwrap()
+        } else {
+            let mut other = fixture.releases();
+            let (one, two) = tokio::join!(
+                client.annotate_release(signed(req.clone())),
+                other.annotate_release(signed(req.clone())),
+            );
+            let annotation = one?.into_inner().artifact.unwrap();
+            assert_eq!(two?.into_inner().artifact.unwrap().id, annotation.id);
+            annotation
+        };
         assert_eq!(
             annotation.metadata.contains_key("forest_pr_preview"),
             proposed
@@ -256,6 +379,26 @@ async fn github_annotations_follow_triggers_and_only_safe_opted_in_merges_auto_a
                 .iter()
                 .any(|(path, content)| path.ends_with("main.tf") && content == "# comment only")
         );
+        if local {
+            use forest_persistence::repositories::pr_preview::{
+                record_preview_failure_if_pending, record_preview_ready,
+            };
+            let id = Uuid::parse_str(&annotation.id)?;
+            record_preview_ready(&db, id, "live", "edge", "edge summary", "edge diff").await?;
+            assert!(
+                record_preview_failure_if_pending(&db, id, "live", "second", "execution_failed")
+                    .await?
+            );
+            assert!(!record_preview_failure_if_pending(&db, id, "live", "edge", "stale").await?);
+            let results: Value = sqlx::query_scalar(
+                "SELECT (metadata->>'forest_pr_plan_results')::jsonb FROM annotations WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await?;
+            assert_eq!(results["live"]["edge"]["summary"], "edge summary");
+            assert_eq!(results["live"]["second"]["failure"], "execution_failed");
+        }
         if revision == "d" {
             // Neither the branch text nor a trusted caller releasing a member's
             // annotation is sufficient to use the destination's credentials.

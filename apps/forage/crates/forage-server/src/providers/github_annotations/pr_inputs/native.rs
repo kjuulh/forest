@@ -231,7 +231,90 @@ impl PullRequest {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PreparedPreviewPull {
+    pub head: CommitSha,
+    pub branch: String,
+    /// Rechecking the same pair does not require rereading the immutable commit.
+    pub test_merge: Option<(CommitSha, CommitSha)>,
+}
+
 impl GitHubApp {
+    /// Resolve a prepared proposal against the named pull under the repository's
+    /// installation. A fork head is valid for publication: we do not read or
+    /// execute it here, and all writes remain in the base repository.
+    pub(crate) async fn prepared_preview_pull(
+        &self,
+        repository: &RepositoryTarget,
+        number: u64,
+        candidate: CommitSha,
+    ) -> Result<Option<PreparedPreviewPull>, GitHubAnnotationError> {
+        let session = self
+            .repository_session(repository, Permission::PullRequestsRead)
+            .await?;
+        let pr: PullRequest = match session.get_pr_object(&format!("pulls/{number}")).await {
+            Err(GitHubAnnotationError::Rejected(StatusCode::NOT_FOUND)) => return Ok(None),
+            result => result?,
+        };
+        if pr.number != number || !has_repo(&pr.base, repository.repository_id()) {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        if pr.state != "open" || pr.merged == Some(true) {
+            return Ok(None);
+        }
+        let head = parse_sha(&pr.head.sha)?;
+        let test_merge = if pr.mergeable == Some(false) {
+            None
+        } else {
+            pr.merge_commit_sha
+                .as_deref()
+                .map(|sha| {
+                    Ok::<_, GitHubAnnotationError>((parse_sha(sha)?, parse_sha(&pr.base.sha)?))
+                })
+                .transpose()?
+        };
+        if candidate != head && test_merge.is_none_or(|(merge, _)| candidate != merge) {
+            return Ok(None);
+        }
+        if pr.base.git_ref.is_empty()
+            || pr.base.git_ref.len() > 1024
+            || pr.base.git_ref.chars().any(char::is_control)
+        {
+            return Err(GitHubAnnotationError::InvalidResponse);
+        }
+        Ok(Some(PreparedPreviewPull {
+            head,
+            branch: pr.base.git_ref,
+            test_merge,
+        }))
+    }
+
+    /// The PR endpoint can briefly name the previous test merge. Check both
+    /// parents before trusting it; an exact PR head needs no contents access.
+    pub(crate) async fn prepared_preview_has_parents(
+        &self,
+        repository: &RepositoryTarget,
+        candidate: CommitSha,
+        pull: &PreparedPreviewPull,
+    ) -> Result<bool, GitHubAnnotationError> {
+        if candidate == pull.head {
+            return Ok(true);
+        }
+        let Some((merge, base)) = pull.test_merge else {
+            return Ok(false);
+        };
+        if candidate != merge {
+            return Ok(false);
+        }
+        let session = self
+            .repository_session(repository, Permission::ContentsRead)
+            .await?;
+        match session.git_commit(candidate).await {
+            Err(GitHubAnnotationError::Rejected(StatusCode::NOT_FOUND)) => Ok(false),
+            commit => commit?.has_parents(base, pull.head),
+        }
+    }
+
     pub(crate) async fn native_preview_head(
         &self,
         repository: &RepositoryTarget,
@@ -411,8 +494,10 @@ impl NativeContents<'_> {
         let Some(newest) = activity.into_iter().next() else {
             return Ok(None);
         };
-        if !matches!(newest.activity_type.as_str(), "push" | "pr_merge" | "merge_queue_merge")
-            || parse_sha(&newest.after)? != tip
+        if !matches!(
+            newest.activity_type.as_str(),
+            "push" | "pr_merge" | "merge_queue_merge"
+        ) || parse_sha(&newest.after)? != tip
             || newest.before.bytes().all(|b| b == b'0')
         {
             return Ok(None);

@@ -124,7 +124,7 @@ pub(super) fn author_from_event(event: &serde_json::Value) -> Option<Author> {
     None
 }
 
-async fn author_from_event_file(path: &str) -> Option<Author> {
+async fn read_event_file(path: &str) -> Option<serde_json::Value> {
     let raw = match tokio::fs::read_to_string(path).await {
         Ok(raw) => raw,
         Err(e) => {
@@ -134,7 +134,7 @@ async fn author_from_event_file(path: &str) -> Option<Author> {
     };
 
     match serde_json::from_str::<serde_json::Value>(&raw) {
-        Ok(event) => author_from_event(&event),
+        Ok(event) => Some(event),
         Err(e) => {
             tracing::debug!("GITHUB_EVENT_PATH ({path}) is not valid JSON: {e}");
             None
@@ -142,9 +142,9 @@ async fn author_from_event_file(path: &str) -> Option<Author> {
     }
 }
 
-async fn github_event_author() -> Option<Author> {
+pub(super) async fn github_event() -> Option<serde_json::Value> {
     let path = env_non_empty("GITHUB_EVENT_PATH")?;
-    author_from_event_file(&path).await
+    read_event_file(&path).await
 }
 
 pub(super) fn assemble(
@@ -194,9 +194,8 @@ pub(super) fn assemble(
     ]
 }
 
-async fn candidates(state: &State) -> Vec<Candidate> {
-    let (event, commit_name, commit_email, config_name, config_email) = tokio::join!(
-        github_event_author(),
+async fn candidates(state: &State, event: Option<Author>) -> Vec<Candidate> {
+    let (commit_name, commit_email, config_name, config_email) = tokio::join!(
         git_output(&["log", "-1", "--format=%an"]),
         git_output(&["log", "-1", "--format=%ae"]),
         git_output(&["config", "user.name"]),
@@ -254,6 +253,7 @@ pub(super) async fn resolve(
     username: Option<String>,
     email: Option<String>,
     detect: bool,
+    github_event: Option<&serde_json::Value>,
 ) -> Attribution {
     if !detect || username.is_some() || email.is_some() {
         return Attribution {
@@ -263,7 +263,7 @@ pub(super) async fn resolve(
         };
     }
 
-    let detected = choose(&candidates(state).await);
+    let detected = choose(&candidates(state, github_event.and_then(author_from_event)).await);
 
     match detected.origin {
         Some(origin) => tracing::info!(
@@ -594,8 +594,10 @@ mod tests {
         )
         .expect("write event");
 
-        let author = author_from_event_file(&path.to_string_lossy())
+        let author = read_event_file(&path.to_string_lossy())
             .await
+            .as_ref()
+            .and_then(author_from_event)
             .expect("event file names an author");
 
         assert_eq!(author.username.as_deref(), Some("dentych"));
@@ -604,15 +606,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_or_broken_event_file_is_not_fatal() {
-        assert_eq!(
-            author_from_event_file("/nonexistent/event.json").await,
-            None
-        );
+        assert_eq!(read_event_file("/nonexistent/event.json").await, None);
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("truncated.json");
         std::fs::write(&path, r#"{"head_commit":{"author":{"userna"#).expect("write");
 
-        assert_eq!(author_from_event_file(&path.to_string_lossy()).await, None);
+        assert_eq!(read_event_file(&path.to_string_lossy()).await, None);
     }
 }

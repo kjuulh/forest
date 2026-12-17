@@ -260,9 +260,15 @@ pub(crate) async fn mark_preview_failed(
     else {
         return;
     };
-    match forest_persistence::repositories::pr_preview::fail_preview_plan_if_pending(
+    let (environment, destination) = match destination_registry.get(&release.destination_id).await {
+        Ok(Some(dest)) => (dest.environment, dest.name),
+        _ => return,
+    };
+    match forest_persistence::repositories::pr_preview::record_preview_failure_if_pending(
         &release_event_store.db,
         annotation_id,
+        &environment,
+        &destination,
         code,
     )
     .await
@@ -274,15 +280,14 @@ pub(crate) async fn mark_preview_failed(
             return;
         }
     }
+    let Some(number) = preview.number else {
+        return;
+    };
     let Ok((organisation, project)) = release_registry
         .get_project_context(&release.project_id)
         .await
     else {
         return;
-    };
-    let (environment, destination) = match destination_registry.get(&release.destination_id).await {
-        Ok(Some(dest)) => (dest.environment, dest.name),
-        _ => return,
     };
     event_bus
         .emit(OrgEventPayload {
@@ -290,8 +295,14 @@ pub(crate) async fn mark_preview_failed(
             project: project.clone(),
             resource_type: "github_pr_observation",
             action: "preview_plan_updated",
-            resource_id: preview.number.clone(),
-            metadata: preview.event_metadata(&project, &environment, &destination, code),
+            resource_id: number.to_string(),
+            metadata: preview.event_metadata(
+                annotation_id.to_string(),
+                &project,
+                &environment,
+                &destination,
+                code,
+            ),
         })
         .await;
 }

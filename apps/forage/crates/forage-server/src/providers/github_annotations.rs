@@ -157,11 +157,24 @@ impl GitHubApp {
         rerun: Option<NonZeroU64>,
         guard: impl Fn() -> F,
     ) -> Result<(), GitHubAnnotationError> {
-        self.upsert_guarded_pr_check(target, rendered, rerun, async || guard().await)
-            .await?;
+        let check = self
+            .upsert_guarded_pr_check(target, rendered, rerun, async || guard().await)
+            .await;
+        match check {
+            Ok(_) => {}
+            Err(
+                GitHubAnnotationError::CompletedCheck | GitHubAnnotationError::PermissionDenied,
+            ) if rendered.phase() == CheckPhase::Preview => {}
+            Err(error) => return Err(error),
+        }
+        // A preview can gain another destination after its informational check
+        // has completed. Its sticky comment remains mutable.
         self.upsert_guarded_pr_comment(target, rendered, async || guard().await)
             .await?;
-        Ok(())
+        match check {
+            Err(GitHubAnnotationError::CompletedCheck) => Ok(()),
+            result => result.map(|_| ()),
+        }
     }
 
     /// Check consent and the target after all provider lookups, just before
@@ -281,6 +294,17 @@ impl GitHubApp {
         sha: CommitSha,
         check: &CommitCheck<'_>,
     ) -> Result<(), GitHubAnnotationError> {
+        self.upsert_guarded_commit_check(repository, sha, check, async || Ok(true))
+            .await
+    }
+
+    pub(crate) async fn upsert_guarded_commit_check(
+        &self,
+        repository: &RepositoryTarget,
+        sha: CommitSha,
+        check: &CommitCheck<'_>,
+        before_write: impl AsyncFnOnce() -> Result<bool, GitHubAnnotationError>,
+    ) -> Result<(), GitHubAnnotationError> {
         let session = self
             .repository_session(repository, Permission::ChecksWrite)
             .await?;
@@ -323,6 +347,9 @@ impl GitHubApp {
                 StatusCode::CREATED,
             ),
         };
+        if !before_write().await? {
+            return Err(GitHubAnnotationError::StalePublication);
+        }
         let _: CheckRun = mutate(request, status).await?;
         Ok(())
     }

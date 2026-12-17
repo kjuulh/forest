@@ -149,55 +149,78 @@ pub async fn record_release_plan(
 pub async fn record_preview_ready<'a>(
     executor: impl sqlx::PgExecutor<'a>,
     annotation_id: Uuid,
+    environment: &str,
+    destination: &str,
     summary_json: &str,
     diff_json: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "UPDATE annotations
-         SET metadata = (metadata - 'forest_pr_plan_failure')
-             || jsonb_build_object(
-                    'forest_pr_plan_state', 'ready',
-                    'forest_pr_plan_summary', $2,
-                    'forest_pr_plan_diff', $3
-                )
-         WHERE id = $1",
+) -> sqlx::Result<()> {
+    record_preview_result(
+        executor,
+        annotation_id,
+        environment,
+        destination,
+        serde_json::json!({"state": "ready", "summary": summary_json, "diff": diff_json}),
+        false,
     )
-    .bind(annotation_id)
-    .bind(summary_json)
-    .bind(diff_json)
-    .execute(executor)
     .await?;
     Ok(())
 }
 
-/// Record a terminal failure only while no plan result has been stored.
-/// Returns false when the destination already recorded or published a result.
-pub async fn fail_preview_plan_if_pending(
-    pool: &PgPool,
-    annotation_id: Uuid,
-    reason: &str,
-) -> anyhow::Result<bool> {
-    record_preview_failure_if_pending(pool, annotation_id, reason).await
-}
-
+/// A terminal failure must not overwrite this destination's published plan.
 pub async fn record_preview_failure_if_pending<'a>(
     executor: impl sqlx::PgExecutor<'a>,
     annotation_id: Uuid,
+    environment: &str,
+    destination: &str,
     reason: &str,
-) -> anyhow::Result<bool> {
+) -> sqlx::Result<bool> {
+    record_preview_result(
+        executor,
+        annotation_id,
+        environment,
+        destination,
+        serde_json::json!({"state": "failed", "failure": reason}),
+        true,
+    )
+    .await
+}
+
+async fn record_preview_result<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
+    annotation_id: Uuid,
+    environment: &str,
+    destination: &str,
+    outcome: serde_json::Value,
+    pending_only: bool,
+) -> sqlx::Result<bool> {
+    // Metadata values are strings on the wire. Merge on the locked annotation
+    // row so concurrent destinations cannot overwrite one another's outcomes.
     let result = sqlx::query(
         "UPDATE annotations
-         SET metadata = (metadata - 'forest_pr_plan_summary' - 'forest_pr_plan_diff')
-             || jsonb_build_object(
-                    'forest_pr_plan_state', 'failed',
-                    'forest_pr_plan_failure', $2
-                )
-         WHERE id = $1
-           AND metadata ? 'forest_pr_preview'
-           AND NOT (metadata ? 'forest_pr_plan_state')",
+         SET metadata = (metadata - 'forest_pr_plan_state' - 'forest_pr_plan_summary'
+                                  - 'forest_pr_plan_diff' - 'forest_pr_plan_failure')
+             || jsonb_strip_nulls(jsonb_build_object(
+                    'forest_pr_plan_state', $4::jsonb->>'state',
+                    'forest_pr_plan_summary', $4::jsonb->>'summary',
+                    'forest_pr_plan_diff', $4::jsonb->>'diff',
+                    'forest_pr_plan_failure', $4::jsonb->>'failure',
+                    'forest_pr_plan_results', jsonb_set(
+                        COALESCE((metadata->>'forest_pr_plan_results')::jsonb, '{}'),
+                        ARRAY[$2::text],
+                        COALESCE((metadata->>'forest_pr_plan_results')::jsonb->$2::text, '{}')
+                            || jsonb_build_object($3::text, $4::jsonb)
+                    )::text
+                ))
+         WHERE id = $1 AND metadata ? 'forest_pr_preview'
+           AND (NOT $5::boolean OR CASE WHEN metadata ? 'forest_pr_plan_results'
+                THEN (metadata->>'forest_pr_plan_results')::jsonb #> ARRAY[$2::text, $3::text] IS NULL
+                ELSE NOT (metadata ? 'forest_pr_plan_state') END)",
     )
     .bind(annotation_id)
-    .bind(reason)
+    .bind(environment)
+    .bind(destination)
+    .bind(outcome)
+    .bind(pending_only)
     .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)
@@ -225,7 +248,9 @@ pub async fn state_head(
            FROM terraform_states WHERE state_id = $6 ORDER BY id DESC LIMIT 1
          ) s ON true
          WHERE d.id = $1 AND d.organisation = $2 AND d.name = $3
-           AND d.environment = $4 AND d.metadata ->> 'forest_release_project_id' = $5
+           AND d.environment = $4
+           AND (d.metadata->>'forest_release_project_id' = $5
+                OR NOT (d.metadata ? 'forest_release_project_id' OR d.metadata ? 'forest_github_source'))
            AND (b.organisation IS NULL OR b.organisation = d.organisation)
            AND (($6 = $7) = (b.destination IS NULL OR b.destination = d.name))",
     )

@@ -25,6 +25,15 @@ is plan-only. A successful proposed plan has no approval decision. Neither a
 pipeline edit nor a second annotation of its upload can promote it. Use a fresh
 release of the merge commit, never `release approve` on the preview.
 
+For component projects, use `release annotate --proposal` (detect it in
+`--help`, after v0.3.25). Match `^github_pull_request$` and the PR base branch
+with a `use_pipeline: true` trigger targeting the plan environment. Enable a
+pipeline with a plan stage for that environment; a plan-only pipeline is
+preferred. Keep the ordinary `^ci$` merge trigger separate. No
+`forest_github_source` is needed for prepared uploads. The commands and
+GitHub Actions example are in
+`apps/forest/docs/docs/guides/ci-cd.md#preview-a-prepared-change`.
+
 After v0.3.25 (server-side), proposed releases do not queue behind other
 releases for their destination. Each plans read-only on a copy of the latest
 state version (no state lock), so several previews and the destination's real
@@ -32,6 +41,8 @@ release run at once, bounded only by the worker's Terraform slots. Only real
 releases keep per-destination order and the state lock. A newer preview of the
 same pull request on the same destination cancels the older one, queued or
 running, with `superseded by release <slug>, a newer preview of this pull request`.
+Prepared proposals only cancel a preview of the same commit; an older CI job
+can upload late, and Forage publishes only plans of the current head or test merge.
 
 After v0.3.25, Forest passes `-concise` to OpenTofu plans and applies (OpenTofu
 1.7 and newer). OpenTofu 1.10 and newer omit per-resource progress from PR

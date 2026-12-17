@@ -11,6 +11,7 @@ pub const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
 pub const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
 pub const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
 pub const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
+pub const PLAN_RESULTS_KEY: &str = "forest_pr_plan_results";
 
 /// Only a worker or the server's terminal failure path can supply preview results.
 pub fn strip_plan_results(metadata: &mut HashMap<String, String>) {
@@ -19,6 +20,7 @@ pub fn strip_plan_results(metadata: &mut HashMap<String, String>) {
         PLAN_SUMMARY_KEY,
         PLAN_DIFF_KEY,
         PLAN_FAILURE_KEY,
+        PLAN_RESULTS_KEY,
     ] {
         metadata.remove(key);
     }
@@ -26,7 +28,7 @@ pub fn strip_plan_results(metadata: &mut HashMap<String, String>) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestPreview {
-    pub number: String,
+    pub number: Option<NonZeroU64>,
 }
 
 impl PullRequestPreview {
@@ -37,21 +39,24 @@ impl PullRequestPreview {
         }
         let number = metadata
             .get(NUMBER_KEY)
-            .and_then(|n| n.parse::<NonZeroU64>().ok())
-            .ok_or_else(|| format!("a pull request requires a positive {NUMBER_KEY}"))?;
-        Ok(Some(Self {
-            number: number.to_string(),
-        }))
+            .map(|n| {
+                n.parse::<NonZeroU64>()
+                    .map_err(|_| format!("{NUMBER_KEY} must be a positive pull request number"))
+            })
+            .transpose()?;
+        Ok(Some(Self { number }))
     }
 
     pub fn event_metadata(
         &self,
+        annotation_id: String,
         project: &str,
         environment: &str,
         destination: &str,
         state: &str,
     ) -> BTreeMap<String, String> {
         BTreeMap::from([
+            ("annotation_id".into(), annotation_id),
             ("project".into(), project.into()),
             ("environment".into(), environment.into()),
             ("destination".into(), destination.into()),
@@ -74,7 +79,7 @@ mod tests {
     #[test]
     fn callers_cannot_seed_a_preview_result_on_an_annotation() {
         let mut input = metadata();
-        for field in ["state", "summary", "diff", "failure"] {
+        for field in ["state", "summary", "diff", "failure", "results"] {
             input.insert(format!("forest_pr_plan_{field}"), "forged".into());
         }
         strip_plan_results(&mut input);
@@ -87,14 +92,19 @@ mod tests {
     }
 
     #[test]
-    fn proposals_need_only_a_positive_pull_request_number() {
+    fn proposals_can_omit_the_pr_but_reject_invalid_numbers() {
         let mut input = metadata();
         assert_eq!(
             PullRequestPreview::from_metadata(&input)
                 .unwrap()
                 .unwrap()
                 .number,
-            "4"
+            NonZeroU64::new(4)
+        );
+        input.remove(NUMBER_KEY);
+        assert_eq!(
+            PullRequestPreview::from_metadata(&input),
+            Ok(Some(PullRequestPreview { number: None }))
         );
         for invalid in ["0", "", "pr", "-1"] {
             input.insert(NUMBER_KEY.into(), invalid.into());

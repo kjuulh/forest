@@ -194,21 +194,23 @@ impl ReleaseService for ReleaseServer {
             }
         }
 
-        use forest_domain::pr_preview::{MARKER_KEY, MARKER_VALUE, PullRequestPreview};
+        use forest_domain::pr_preview::{MARKER_KEY, MARKER_VALUE, NUMBER_KEY, PullRequestPreview};
         let kind = source.source_type.as_deref();
-        if matches!(kind, Some("github_push" | "github_pull_request"))
-            && !matches!(actor, Actor::ServiceAccount { .. })
-        {
+        if kind == Some("github_push") && !matches!(actor, Actor::ServiceAccount { .. }) {
             return Err(tonic::Status::permission_denied(
-                "GitHub annotations require a service account",
+                "GitHub push annotations require a service account",
             ));
         }
         // Persist the proposal before evaluating triggers: even an unmatched
         // or blocked annotation must never become an ordinary upload.
         if kind == Some("github_pull_request") {
             req.metadata.insert(MARKER_KEY.into(), MARKER_VALUE.into());
-            PullRequestPreview::from_metadata(&req.metadata)
-                .map_err(tonic::Status::invalid_argument)?;
+            if let Some(number) = PullRequestPreview::from_metadata(&req.metadata)
+                .map_err(tonic::Status::invalid_argument)?
+                .and_then(|preview| preview.number)
+            {
+                req.metadata.insert(NUMBER_KEY.into(), number.to_string());
+            }
         } else if req.metadata.contains_key(MARKER_KEY) {
             return Err(tonic::Status::invalid_argument(
                 "reserved pull request marker",

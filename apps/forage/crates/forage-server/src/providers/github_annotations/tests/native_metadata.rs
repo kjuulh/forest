@@ -175,7 +175,10 @@ async fn a_fresh_merge_can_be_verified_before_github_indexes_the_commit_associat
     for (records, expected) in [
         (json!([pull(4, SHA, "main", 93)]), Some(4)),
         (json!(unrelated), None),
-        (json!([pull(4, SHA, "main", 93), pull(5, SHA, "main", 93)]), None),
+        (
+            json!([pull(4, SHA, "main", 93), pull(5, SHA, "main", 93)]),
+            None,
+        ),
     ] {
         let found = merged_pull_request(vec![
             mint_scoped("pull_requests", "read"),
@@ -230,6 +233,117 @@ async fn a_refused_pull_request_lookup_names_nobody_and_only_a_retryable_failure
         limited,
         Err(GitHubAnnotationError::RateLimited(_))
     ));
+}
+
+fn open_pull(head: &str, base: &str, merge: &str, status: StatusCode) -> Step {
+    Step::json(
+        Method::GET,
+        "/repos/acme/demo/pulls/42",
+        status,
+        json!({
+            "number":42, "state":"open", "mergeable":true, "merge_commit_sha":merge,
+            "base":{"ref":"main","sha":base,"repo":{"id":93}},
+            "head":{"ref":"topic","sha":head,"repo":{"id":94}}
+        }),
+    )
+    .bearer(PR_READ_TOKEN)
+}
+
+#[tokio::test]
+async fn a_prepared_proposal_uses_the_current_head_even_when_it_is_from_a_fork() {
+    let fake = FakeGitHub::start(|_| {
+        vec![
+            mint_scoped("pull_requests", "read"),
+            open_pull(SHA, PARENT, MERGE, StatusCode::OK),
+            mint_scoped("pull_requests", "read"),
+            open_pull(EARLIER_BASE, PARENT, MERGE, StatusCode::OK),
+        ]
+    })
+    .await;
+    let target = target();
+    let repository = target.repository();
+    let pull = fake
+        .app
+        .prepared_preview_pull(repository, 42, sha(SHA))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pull.head, sha(SHA));
+    assert_eq!(pull.branch, "main");
+    assert!(
+        fake.app
+            .prepared_preview_has_parents(repository, sha(SHA), &pull)
+            .await
+            .unwrap()
+    );
+    assert!(
+        fake.app
+            .prepared_preview_pull(repository, 42, sha(SHA))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fake.finished();
+}
+
+#[tokio::test]
+async fn a_prepared_proposal_rejects_a_missing_pull_and_a_cached_merge_of_either_parent() {
+    let missing = FakeGitHub::start(|_| {
+        vec![
+            mint_scoped("pull_requests", "read"),
+            open_pull(SHA, PARENT, MERGE, StatusCode::NOT_FOUND),
+        ]
+    })
+    .await;
+    let target = target();
+    let repository = target.repository();
+    assert!(
+        missing
+            .app
+            .prepared_preview_pull(repository, 42, sha(SHA))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    missing.finished();
+
+    for (first, second, current) in [
+        (PARENT, SHA, true),
+        (EARLIER_BASE, SHA, false),
+        (PARENT, EARLIER_BASE, false),
+    ] {
+        let fake = FakeGitHub::start(|_| {
+            vec![
+                mint_scoped("pull_requests", "read"),
+                open_pull(SHA, PARENT, MERGE, StatusCode::OK),
+                mint_scoped("contents", "read"),
+                Step::json(
+                    Method::GET,
+                    format!("/repos/acme/demo/git/commits/{MERGE}"),
+                    StatusCode::OK,
+                    json!({"sha":MERGE,"tree":{"sha":TREE},
+                        "parents":[{"sha":first},{"sha":second}]}),
+                )
+                .bearer(CONTENTS_TOKEN),
+            ]
+        })
+        .await;
+        let pull = fake
+            .app
+            .prepared_preview_pull(repository, 42, sha(MERGE))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pull.head, sha(SHA));
+        assert_eq!(
+            fake.app
+                .prepared_preview_has_parents(repository, sha(MERGE), &pull)
+                .await
+                .unwrap(),
+            current,
+        );
+        fake.finished();
+    }
 }
 
 #[tokio::test]

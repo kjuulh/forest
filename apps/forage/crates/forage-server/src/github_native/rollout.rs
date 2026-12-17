@@ -1,31 +1,37 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forage_core::integrations::github_pr::{
     AnnotationView, CheckConclusion, CheckState, CommitSha, ForestId, ForestOrigin, Label,
-    MergeState, PlanView, PrTarget, PreviewPlan, ProjectRef, ReleaseCheck, ReleaseStage,
-    RenderError, RenderedAnnotation, RepositoryTarget, Rollout, Scope, StageStatus, release_link,
-    render, render_release_check,
+    MergeState, PlanView, PrTarget, PreviewPlan, PreviewState, ProjectRef, ReleaseCheck,
+    ReleaseStage, RenderError, RenderedAnnotation, RepositoryTarget, Rollout, Scope, StageStatus,
+    release_link, render, render_release_check,
 };
-use forage_core::integrations::{IntegrationConfig, IntegrationStore, IntegrationType};
+use forage_core::integrations::{
+    Integration, IntegrationConfig, IntegrationStore, IntegrationType,
+};
 use forage_core::platform::ReleaseIntentState;
-use forage_grpc::{Artifact, OrgEvent};
+use forage_grpc::{Artifact, Destination, OrgEvent};
 use forest_plan_summary::{preview::PreviewDiff, read_opaque_worker_summary};
 use futures_util::future::BoxFuture;
 use notmad::{Component, ComponentInfo, MadError};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::release::{MARKER_KEY, PLAN_DIFF_KEY, PLAN_SUMMARY_KEY, plan_outcome, saved_step};
+use super::release::{
+    MARKER_KEY, PLAN_DIFF_KEY, PLAN_FAILURE_KEY, PLAN_RESULTS_KEY, PLAN_STATE_KEY,
+    PLAN_SUMMARY_KEY, plan_outcome, saved_step,
+};
 use super::route::{PREVIEW, Route};
-use super::wire::{annotation_pr_number, matching_ref};
+use super::wire::{annotation_pr_number, matching_ref, native_proposal};
 use crate::durable_subscription::{DurableSubscription, run_reconnecting};
 use crate::forest_client::GrpcForestClient;
 use crate::providers::GitHubApp;
+use crate::providers::github_annotations::pr_inputs::native::PreparedPreviewPull;
 use crate::providers::github_annotations::{CommitCheck, CommitDeployment, GitHubAnnotationError};
 
 const SUBSCRIPTION: DurableSubscription = DurableSubscription {
@@ -52,13 +58,28 @@ pub(crate) struct Publisher {
     failing: Mutex<HashMap<String, (i64, u32)>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PreviewScope<'a> {
+    environment: &'a str,
+    destination: &'a str,
+}
+
+impl<'a> From<&'a Route<'_>> for PreviewScope<'a> {
+    fn from(route: &'a Route<'_>) -> Self {
+        Self {
+            environment: route.environment,
+            destination: route.destination,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Wake<'a> {
     Intent(&'a str),
     Preview {
         number: u64,
-        environment: &'a str,
-        destination: &'a str,
+        scope: PreviewScope<'a>,
+        annotation_id: Option<&'a str>,
     },
 }
 
@@ -74,10 +95,28 @@ fn wake(event: &OrgEvent) -> Option<Wake<'_>> {
         ("approval", _) => intent(event.metadata.get("intent_id")?),
         ("github_pr_observation", "preview_plan_updated") => Some(Wake::Preview {
             number: event.resource_id.parse().ok().filter(|n| *n != 0)?,
-            environment: event.metadata.get("environment")?,
-            destination: event.metadata.get("destination")?,
+            scope: PreviewScope {
+                environment: event.metadata.get("environment")?,
+                destination: event.metadata.get("destination")?,
+            },
+            annotation_id: event.metadata.get("annotation_id").map(String::as_str),
         }),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreviewProject<'a> {
+    organisation: &'a str,
+    name: &'a str,
+}
+
+impl<'a> PreviewProject<'a> {
+    fn reference(self) -> Result<ProjectRef<'a>, RenderError> {
+        Ok(ProjectRef {
+            organisation: ForestId::new(self.organisation)?,
+            project: ForestId::new(self.name)?,
+        })
     }
 }
 
@@ -85,19 +124,25 @@ struct Proposal<'a> {
     annotation: &'a Artifact,
     number: u64,
     candidate: CommitSha,
+    repo_url: &'a str,
 }
 
-fn proposal<'a>(route: &Route<'_>, annotation: &'a Artifact) -> Option<Proposal<'a>> {
+fn proposal<'a>(project: PreviewProject<'_>, annotation: &'a Artifact) -> Option<Proposal<'a>> {
     if annotation.metadata.get(MARKER_KEY).map(String::as_str) != Some("proposed")
         || source_type(annotation) != Some(PREVIEW)
+        || !annotation
+            .project
+            .as_ref()
+            .is_some_and(|p| p.organisation == project.organisation && p.project == project.name)
     {
         return None;
     }
-    let reference = matching_ref(route, annotation)?;
+    let reference = annotation.r#ref.as_ref()?;
     Some(Proposal {
         annotation,
         number: annotation_pr_number(annotation)?,
         candidate: CommitSha::parse(&reference.commit_sha).ok()?,
+        repo_url: reference.repo_url.as_deref()?,
     })
 }
 
@@ -105,15 +150,90 @@ fn source_type(annotation: &Artifact) -> Option<&str> {
     annotation.source.as_ref()?.source_type.as_deref()
 }
 
-fn newest_proposal<'a>(
-    route: &Route<'_>,
+fn preview_event_proposal<'a>(
+    project: PreviewProject<'_>,
     annotations: &'a [Artifact],
+    annotation_id: &str,
     number: u64,
 ) -> Option<Proposal<'a>> {
-    annotations
-        .iter()
-        .filter_map(|a| proposal(route, a))
-        .find(|p| p.number == number)
+    let annotation = annotations.iter().find(|a| a.id == annotation_id)?;
+    proposal(project, annotation).filter(|proposal| proposal.number == number)
+}
+
+fn current_proposal(proposal: &Proposal<'_>, head: CommitSha, merge: Option<CommitSha>) -> bool {
+    merge == Some(proposal.candidate)
+        || (!native_proposal(proposal.annotation) && proposal.candidate == head)
+}
+
+/// A PR number is scoped to its repository; annotations may use different URL spellings.
+fn same_pull(web_base: &str, a: &Proposal<'_>, b: &Proposal<'_>) -> bool {
+    a.number == b.number
+        && proposal_repository(web_base, a).is_some_and(|(owner, name)| {
+            proposal_repository(web_base, b)
+                .is_some_and(|(o, n)| owner.eq_ignore_ascii_case(o) && name.eq_ignore_ascii_case(n))
+        })
+}
+
+/// Forest returns annotations newest first. An annotation without a plan for
+/// a destination must not replace another annotation's plan for that destination.
+fn latest_preview_plans<'a>(
+    project: PreviewProject<'_>,
+    candidates: impl IntoIterator<Item = Proposal<'a>>,
+    intents: &'a [ReleaseIntentState],
+    hint: Option<(&str, PreviewScope<'a>)>,
+    allows: impl Fn(&Proposal<'_>, PreviewScope<'_>) -> bool,
+) -> BTreeMap<PreviewScope<'a>, &'a Artifact> {
+    let mut plans = BTreeMap::new();
+    for candidate in candidates {
+        let hint = hint
+            .filter(|(id, _)| *id == candidate.annotation.id)
+            .map(|(_, scope)| scope);
+        let mut scopes = preview_scopes(project, &candidate, intents, hint);
+        // Only a legacy result event can attribute an old scalar when the
+        // annotation covers more than one destination.
+        if scopes.len() > 1
+            && candidate.annotation.metadata.contains_key(PLAN_STATE_KEY)
+            && !candidate.annotation.metadata.contains_key(PLAN_RESULTS_KEY)
+        {
+            scopes.retain(|scope| hint == Some(*scope));
+        }
+        for scope in scopes {
+            if allows(&candidate, scope) {
+                plans.entry(scope).or_insert(candidate.annotation);
+            }
+        }
+    }
+    plans
+}
+
+fn preview_scopes<'a>(
+    project: PreviewProject<'_>,
+    proposed: &Proposal<'_>,
+    intents: &'a [ReleaseIntentState],
+    hint: Option<PreviewScope<'a>>,
+) -> Vec<PreviewScope<'a>> {
+    let mut scopes = Vec::new();
+    if let Some(intent) = newest_run(project.name, proposed.annotation, intents) {
+        scopes.extend(intent.steps.iter().map(|step| PreviewScope {
+            environment: &step.environment,
+            destination: &step.destination_name,
+        }));
+    }
+    scopes.extend(hint);
+    scopes.sort_unstable();
+    scopes.dedup();
+    scopes
+}
+
+fn proposal_repository<'a>(web_base: &str, proposed: &Proposal<'a>) -> Option<(&'a str, &'a str)> {
+    // The native producer uses this canonical URL in its reference. Its
+    // configured repository ID and installation still govern publication.
+    let web_base = if native_proposal(proposed.annotation) {
+        "https://github.com"
+    } else {
+        web_base
+    };
+    repository_name(web_base, proposed.repo_url)
 }
 
 fn repository_name<'a>(web_base: &str, url: &'a str) -> Option<(&'a str, &'a str)> {
@@ -131,7 +251,57 @@ fn repository_name<'a>(web_base: &str, url: &'a str) -> Option<(&'a str, &'a str
         })?;
     let path = path.strip_suffix('/').unwrap_or(path);
     let (owner, name) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
-    (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then_some((owner, name))
+    let segment = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 100
+            && !matches!(value, "." | "..")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (segment(owner) && segment(name)).then_some((owner, name))
+}
+
+fn enabled_installation(
+    integrations: &[Integration],
+    owner: &str,
+    configured: Option<i64>,
+) -> Option<i64> {
+    let mut matching = integrations
+        .iter()
+        .filter(|i| i.enabled)
+        .filter_map(|i| match &i.config {
+            IntegrationConfig::GitHub {
+                installation_id,
+                suspended: false,
+                account_login,
+                ..
+            } if account_login.eq_ignore_ascii_case(owner)
+                && configured.is_none_or(|id| id == *installation_id) =>
+            {
+                Some(*installation_id)
+            }
+            _ => None,
+        });
+    let installation = matching.next()?;
+    matching
+        .all(|id| id == installation)
+        .then_some(installation)
+}
+
+fn configured_routes<'a>(
+    destinations: &'a [Destination],
+    integrations: &'a [Integration],
+    project: PreviewProject<'a>,
+) -> impl Iterator<Item = Route<'a>> + 'a {
+    destinations
+        .iter()
+        .filter_map(move |destination| {
+            Route::configured(destination, project.organisation, |owner, configured| {
+                enabled_installation(integrations, owner, configured)
+            })
+        })
+        .filter(move |route| route.project_name() == project.name)
 }
 
 fn stage_status(status: &str, approval: Option<&str>) -> StageStatus {
@@ -257,9 +427,7 @@ struct PhaseCheck<'a> {
 
 fn superseded_reason(intent: &ReleaseIntentState) -> Option<&str> {
     fn named(reason: &Option<String>) -> Option<&str> {
-        reason
-            .as_deref()
-            .filter(|r| r.starts_with("superseded"))
+        reason.as_deref().filter(|r| r.starts_with("superseded"))
     }
     intent
         .stages
@@ -502,48 +670,124 @@ fn render_released<'t>(
     )?))
 }
 
+fn scoped_preview_results(annotation: &Artifact) -> Option<serde_json::Value> {
+    annotation.metadata.get(PLAN_RESULTS_KEY).map(|json| {
+        // Invalid or missing entries in the scoped map must not pick up a
+        // scalar result from a different destination.
+        serde_json::from_str(json).unwrap_or_default()
+    })
+}
+
+struct PreviewOutput<'a> {
+    scope: PreviewScope<'a>,
+    state: Option<&'a str>,
+    failure: Option<&'a str>,
+    summary: Option<forest_plan_summary::PublicPlanSummary>,
+    diff: Option<PreviewDiff>,
+}
+
+impl<'a> PreviewOutput<'a> {
+    fn read(
+        annotation: &'a Artifact,
+        scoped: Option<&'a serde_json::Value>,
+        scope: PreviewScope<'a>,
+    ) -> Self {
+        let field = |key: &str, legacy: &str| match scoped {
+            Some(results) => results[scope.environment][scope.destination][key].as_str(),
+            None => annotation.metadata.get(legacy).map(String::as_str),
+        };
+        Self {
+            scope,
+            state: field("state", PLAN_STATE_KEY),
+            failure: field("failure", PLAN_FAILURE_KEY),
+            summary: field("summary", PLAN_SUMMARY_KEY)
+                .and_then(|value| read_opaque_worker_summary(value.as_bytes()).ok()),
+            diff: field("diff", PLAN_DIFF_KEY).and_then(PreviewDiff::read),
+        }
+    }
+
+    fn plan(
+        &self,
+        project: ProjectRef<'a>,
+        release: ForestId<'a>,
+    ) -> Result<(PreviewState, PreviewPlan<'_>), RenderError> {
+        let (state, plan) = plan_outcome(self.state, self.failure, self.summary.as_ref());
+        Ok((
+            state,
+            PreviewPlan {
+                scope: Scope {
+                    project,
+                    environment: Label::new(self.scope.environment)?,
+                    destination: Label::new(self.scope.destination)?,
+                    root: Some(Label::new(".")?),
+                },
+                release,
+                plan,
+                diff: self.diff.as_ref(),
+            },
+        ))
+    }
+}
+
+fn preview_state(plans: &[(PreviewState, PreviewPlan<'_>)]) -> PreviewState {
+    // Don't seal the informational check while any destination is still planning.
+    plans
+        .iter()
+        .map(|(state, _)| *state)
+        .max_by_key(|state| match state {
+            PreviewState::Pending => 4,
+            PreviewState::Failed => 3,
+            PreviewState::Unavailable => 2,
+            PreviewState::Stale => 1,
+            PreviewState::Ready => 0,
+        })
+        .unwrap_or(PreviewState::Ready)
+}
+
 fn render_proposal<'t>(
     origin: &ForestOrigin,
-    route: &Route<'_>,
+    project: ProjectRef<'_>,
     target: &'t PrTarget,
-    annotation: &Artifact,
+    plans: &[(PreviewState, PreviewPlan<'_>)],
 ) -> anyhow::Result<RenderedAnnotation<'t>> {
-    let metadata = &annotation.metadata;
-    let summary = metadata
-        .get(PLAN_SUMMARY_KEY)
-        .and_then(|value| read_opaque_worker_summary(value.as_bytes()).ok());
-    let (state, plan) = plan_outcome(metadata, summary.as_ref());
-    let project = ProjectRef {
-        organisation: ForestId::new(route.organisation)?,
-        project: ForestId::new(route.project_name())?,
+    let state = preview_state(plans);
+    let buffer;
+    let plans = if let [(_, plan)] = plans {
+        std::slice::from_ref(plan)
+    } else {
+        buffer = plans.iter().map(|(_, plan)| *plan).collect::<Vec<_>>();
+        &buffer
     };
-    let scope = Scope {
-        project,
-        environment: Label::new(route.environment)?,
-        destination: Label::new(route.destination)?,
-        root: Some(Label::new(".")?),
-    };
-    let diff = metadata
-        .get(PLAN_DIFF_KEY)
-        .and_then(|json| PreviewDiff::read(json));
-    let plans = [PreviewPlan {
-        scope,
-        release: ForestId::new(&annotation.slug)?,
-        plan,
-        diff: diff.as_ref(),
-    }];
     Ok(render(
         target,
         &AnnotationView::Trusted {
             origin,
             project,
             route: None,
-            rollout: Rollout::Open {
-                state,
-                plans: &plans,
-            },
+            rollout: Rollout::Open { state, plans },
         },
     )?)
+}
+
+enum PreviewPull<'a> {
+    Native { head: CommitSha, branch: &'a str },
+    Prepared(PreparedPreviewPull),
+}
+
+impl PreviewPull<'_> {
+    fn head(&self) -> CommitSha {
+        match self {
+            Self::Native { head, .. } => *head,
+            Self::Prepared(pull) => pull.head,
+        }
+    }
+
+    fn branch(&self) -> &str {
+        match self {
+            Self::Native { branch, .. } => branch,
+            Self::Prepared(pull) => &pull.branch,
+        }
+    }
 }
 
 fn preview_gate_status(state: CheckState) -> (&'static str, Option<&'static str>) {
@@ -620,7 +864,13 @@ impl Publisher {
         let Some((owner, name)) = repository_name(&self.github.web_base, url) else {
             return Ok(None);
         };
-        let key = format!("{organisation}/{owner}/{name}").to_ascii_lowercase();
+        let integrations = self.integrations.list_integrations(organisation).await?;
+        let Some(installation) =
+            enabled_installation(&integrations, owner, None).and_then(|id| u64::try_from(id).ok())
+        else {
+            return Ok(None);
+        };
+        let key = format!("{installation}/{owner}/{name}").to_ascii_lowercase();
         if let Some(known) = self
             .repositories
             .lock()
@@ -629,26 +879,6 @@ impl Publisher {
         {
             return Ok(Some(known.clone()));
         }
-        let installation = self
-            .integrations
-            .list_integrations(organisation)
-            .await?
-            .into_iter()
-            .filter(|i| i.enabled)
-            .find_map(|i| match i.config {
-                IntegrationConfig::GitHub {
-                    installation_id,
-                    suspended: false,
-                    account_login,
-                    ..
-                } if account_login.eq_ignore_ascii_case(owner) => {
-                    u64::try_from(installation_id).ok()
-                }
-                _ => None,
-            });
-        let Some(installation) = installation else {
-            return Ok(None);
-        };
         let found = self
             .github
             .installation_repository(installation, owner, name)
@@ -725,51 +955,29 @@ impl Publisher {
         project: &str,
         wake: Wake<'_>,
     ) -> anyhow::Result<()> {
-        let destinations = self.forest.github_source_destinations(organisation).await?;
-        let installations = self.integrations.list_integrations(organisation).await?;
-        let routes: Vec<Route<'_>> = destinations
-            .iter()
-            .filter_map(|d| {
-                Route::configured(d, organisation, |owner, configured| {
-                    let mut matching = installations.iter().filter(|i| i.enabled).filter_map(|i| {
-                        match &i.config {
-                            IntegrationConfig::GitHub {
-                                installation_id,
-                                suspended: false,
-                                account_login,
-                                ..
-                            } if account_login.eq_ignore_ascii_case(owner)
-                                && configured.is_none_or(|id| id == *installation_id) =>
-                            {
-                                Some(*installation_id)
-                            }
-                            _ => None,
-                        }
-                    });
-                    let installation = matching.next()?;
-                    matching
-                        .all(|id| id == installation)
-                        .then_some(installation)
-                })
-            })
-            .filter(|route| route.project_name() == project)
-            .collect();
+        let project = PreviewProject {
+            organisation,
+            name: project,
+        };
         let annotations = self
             .forest
-            .project_annotations(organisation, project)
+            .project_annotations(organisation, project.name)
             .await
             .map_err(anyhow::Error::msg)?;
         let id = match wake {
             Wake::Preview {
                 number,
-                environment,
-                destination,
+                scope,
+                annotation_id,
             } => {
-                for route in routes
-                    .iter()
-                    .filter(|r| r.destination == destination && r.environment == environment)
-                {
-                    self.publish_proposal(route, &annotations, number).await?;
+                let seed = if let Some(id) = annotation_id {
+                    preview_event_proposal(project, &annotations, id, number)
+                } else {
+                    self.legacy_preview_proposal(project, &annotations, scope, number)
+                        .await?
+                };
+                if let Some(seed) = seed {
+                    self.publish_proposal(project, seed, Some(scope)).await?;
                 }
                 return Ok(());
             }
@@ -777,12 +985,12 @@ impl Publisher {
         };
         let intents = self
             .forest
-            .get_release_intent_states_for_notifications(self.token()?, organisation, project)
+            .get_release_intent_states_for_notifications(self.token()?, organisation, project.name)
             .await
             .map_err(anyhow::Error::msg)?;
         let Some(intent) = intents
             .iter()
-            .find(|i| i.release_intent_id == id && i.project == project)
+            .find(|i| i.release_intent_id == id && i.project == project.name)
         else {
             return Ok(());
         };
@@ -790,20 +998,11 @@ impl Publisher {
             .iter()
             .filter(|a| a.artifact_id == intent.artifact_id)
         {
-            if source_type(annotation) == Some(PREVIEW) {
-                let proposed = routes
-                    .iter()
-                    .filter(|route| {
-                        intent.steps.iter().any(|step| {
-                            step.destination_name == route.destination
-                                && step.environment == route.environment
-                        })
-                    })
-                    .find_map(|route| Some((route, proposal(route, annotation)?.number)));
-                if let Some((route, number)) = proposed {
-                    self.publish_proposal(route, &annotations, number).await?;
-                }
-            } else if !annotation.metadata.contains_key(MARKER_KEY) {
+            if let Some(seed) = proposal(project, annotation) {
+                self.publish_proposal(project, seed, None).await?;
+            } else if source_type(annotation) != Some(PREVIEW)
+                && !annotation.metadata.contains_key(MARKER_KEY)
+            {
                 self.publish_release(organisation, &intents, annotation)
                     .await?;
             }
@@ -811,86 +1010,270 @@ impl Publisher {
         Ok(())
     }
 
+    async fn legacy_preview_proposal<'a>(
+        &self,
+        project: PreviewProject<'_>,
+        annotations: &'a [Artifact],
+        scope: PreviewScope<'_>,
+        number: u64,
+    ) -> anyhow::Result<Option<Proposal<'a>>> {
+        let destinations = self
+            .forest
+            .github_source_destinations(project.organisation)
+            .await?;
+        let installations = self
+            .integrations
+            .list_integrations(project.organisation)
+            .await?;
+        Ok(configured_routes(&destinations, &installations, project)
+            .find(|route| PreviewScope::from(route) == scope)
+            .and_then(|route| {
+                annotations
+                    .iter()
+                    .filter(|a| native_proposal(a) && matching_ref(&route, a).is_some())
+                    .filter_map(|a| proposal(project, a))
+                    .find(|p| p.number == number)
+            }))
+    }
+
     async fn publish_proposal(
         &self,
-        route: &Route<'_>,
-        annotations: &[Artifact],
-        number: u64,
+        project: PreviewProject<'_>,
+        seed: Proposal<'_>,
+        hint: Option<PreviewScope<'_>>,
     ) -> anyhow::Result<()> {
-        let Some(proposed) = newest_proposal(route, annotations, number) else {
-            return Ok(());
+        let destinations = self
+            .forest
+            .github_source_destinations(project.organisation)
+            .await?;
+        let installations = self
+            .integrations
+            .list_integrations(project.organisation)
+            .await?;
+        let routes: Vec<_> = configured_routes(&destinations, &installations, project).collect();
+        let (repository, native_branch) = if native_proposal(seed.annotation) {
+            let Some(route) = routes.iter().find(|route| {
+                hint.is_none_or(|scope| PreviewScope::from(*route) == scope)
+                    && matching_ref(route, seed.annotation).is_some()
+            }) else {
+                return Ok(());
+            };
+            (route.repository.clone(), Some(route.branch()))
+        } else {
+            let Some(repository) = self
+                .named_repository(project.organisation, seed.repo_url)
+                .await?
+            else {
+                return Ok(());
+            };
+            (repository, None)
         };
         if !self
-            .binding_is_live(route.organisation, &route.repository)
+            .binding_is_live(project.organisation, &repository)
             .await?
         {
             return Ok(());
         }
-        let candidate = proposed.candidate;
-        let live_head = || {
-            self.github
-                .native_preview_head(&route.repository, number, route.branch(), candidate)
+        let number = seed.number;
+        let candidate = seed.candidate;
+        let pull = if let Some(branch) = native_branch {
+            let Some(head) = self
+                .github
+                .native_preview_head(&repository, number, branch, candidate)
+                .await?
+            else {
+                return Ok(());
+            };
+            if !self
+                .github
+                .native_preview_has_head(&repository, candidate, head)
+                .await?
+            {
+                return Ok(());
+            }
+            PreviewPull::Native { head, branch }
+        } else {
+            let Some(pull) = self
+                .github
+                .prepared_preview_pull(&repository, number, candidate)
+                .await?
+            else {
+                return Ok(());
+            };
+            if !self
+                .github
+                .prepared_preview_has_parents(&repository, candidate, &pull)
+                .await?
+            {
+                return Ok(());
+            }
+            PreviewPull::Prepared(pull)
         };
-        let Some(current_head) = live_head().await? else {
-            return Ok(());
-        };
-        if !self
-            .github
-            .native_preview_has_head(&route.repository, candidate, current_head)
-            .await?
-        {
-            return Ok(());
-        }
         let target = PrTarget::new(
-            route.repository.clone(),
+            repository.clone(),
             number,
-            current_head.as_str().into(),
+            pull.head().as_str().into(),
             GENERATION,
         )?
-        .for_project(route.project_name())?;
-        let open = || async { Ok(live_head().await? == Some(current_head)) };
-        let rendered = render_proposal(&self.origin, route, &target, proposed.annotation)?;
+        .for_project(project.name)?;
         let _writer = self.lock_pull(&target).await?;
-        if !open().await?
-            || !self
-                .binding_is_live(route.organisation, &route.repository)
-                .await?
-        {
+        // Reselect both revision and per-destination winner under the writer
+        // lock. A stale upload can arrive later than the current GitHub head.
+        let latest = self
+            .forest
+            .project_annotations(project.organisation, project.name)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let intents = self
+            .forest
+            .get_release_intent_states_for_notifications(
+                self.token()?,
+                project.organisation,
+                project.name,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let candidates: Vec<_> = latest
+            .iter()
+            .filter_map(|a| proposal(project, a))
+            .filter(|p| same_pull(&self.github.web_base, &seed, p))
+            .collect();
+        let merge = match &pull {
+            PreviewPull::Native { .. } => Some(candidate),
+            PreviewPull::Prepared(pull) => match pull.test_merge {
+                Some((merge, _)) if merge == candidate => Some(merge),
+                Some((merge, _))
+                    if candidates.iter().any(|p| p.candidate == merge)
+                        && self
+                            .github
+                            .prepared_preview_has_parents(&repository, merge, pull)
+                            .await? =>
+                {
+                    Some(merge)
+                }
+                _ => None,
+            },
+        };
+        let winners = latest_preview_plans(
+            project,
+            candidates
+                .into_iter()
+                .filter(|p| current_proposal(p, pull.head(), merge)),
+            &intents,
+            hint.map(|scope| (seed.annotation.id.as_str(), scope)),
+            |candidate, scope| {
+                !native_proposal(candidate.annotation)
+                    || routes.iter().any(|route| {
+                        route.repository == repository
+                            && route.branch() == pull.branch()
+                            && PreviewScope::from(route) == scope
+                            && matching_ref(route, candidate.annotation).is_some()
+                    })
+            },
+        );
+        if winners.is_empty() {
             return Ok(());
         }
-        let Some(details_url) = rendered.details_url() else {
-            return Ok(());
+        let open = || async {
+            Ok(match &pull {
+                PreviewPull::Native { head, branch } => {
+                    self.github
+                        .native_preview_head(&repository, number, branch, candidate)
+                        .await?
+                        == Some(*head)
+                }
+                PreviewPull::Prepared(pull) => self
+                    .github
+                    .prepared_preview_pull(&repository, number, candidate)
+                    .await?
+                    .is_some_and(|current| {
+                        current.head == pull.head
+                            && current.branch == pull.branch
+                            && (merge.is_none() || current.test_merge == pull.test_merge)
+                    }),
+            })
         };
-        let (status, conclusion) = preview_gate_status(rendered.check_state());
-        // GitHub rulesets expect an App check on the PR head. We plan the
-        // verified test merge, and strict branch rules keep that head current.
-        let gate = self
-            .github
-            .upsert_commit_check(
-                &route.repository,
-                current_head,
-                &CommitCheck {
-                    name: &format!("Forest preview / {} ({})", route.destination, route.branch()),
-                    external_id: &format!(
-                        "forest/preview/{}/{}/{}/{}",
-                        route.organisation,
-                        route.destination,
-                        route.branch(),
-                        number
-                    ),
-                    status,
-                    conclusion,
-                    title: rendered.check_title(),
-                    summary: rendered.check_summary(),
-                    details_url,
-                },
-            )
-            .await;
-        // These use different GitHub permissions. A failed comment must not
-        // suppress the required check, and a failed check must not hide the plan.
-        let rollout = self.publish(route.organisation, &target, &rendered, open).await;
-        gate?;
-        rollout
+        let mut results = HashMap::new();
+        for annotation in winners.values() {
+            results
+                .entry(annotation.id.as_str())
+                .or_insert_with(|| scoped_preview_results(annotation));
+        }
+        let reference = project.reference()?;
+        let outputs = winners
+            .iter()
+            .map(|(scope, annotation)| {
+                PreviewOutput::read(annotation, results[annotation.id.as_str()].as_ref(), *scope)
+            })
+            .collect::<Vec<_>>();
+        let plans = outputs
+            .iter()
+            .zip(winners.values())
+            .map(|(output, a)| output.plan(reference, ForestId::new(&a.slug)?))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rendered = render_proposal(&self.origin, reference, &target, &plans)?;
+        let guard = || async {
+            Ok(open().await?
+                && self
+                    .binding_is_live(project.organisation, &repository)
+                    .await
+                    .map_err(|_| GitHubAnnotationError::Transport)?)
+        };
+
+        let mut error = None;
+        for (plan, scope) in plans.iter().zip(winners.keys()) {
+            let gate_render;
+            let gate = if plans.len() == 1 {
+                &rendered
+            } else {
+                gate_render =
+                    render_proposal(&self.origin, reference, &target, std::slice::from_ref(plan))?;
+                &gate_render
+            };
+            let Some(details_url) = gate.details_url() else {
+                continue;
+            };
+            let (status, conclusion) = preview_gate_status(gate.check_state());
+            let branch = pull.branch();
+            let destination = scope.destination;
+            // Keep the ruleset check on the verified PR head even when the
+            // plan used the synthetic test merge.
+            let result = self
+                .github
+                .upsert_guarded_commit_check(
+                    &repository,
+                    pull.head(),
+                    &CommitCheck {
+                        name: &format!("Forest preview / {destination} ({branch})"),
+                        external_id: &format!(
+                            "forest/preview/{}/{destination}/{branch}/{number}",
+                            project.organisation,
+                        ),
+                        status,
+                        conclusion,
+                        title: gate.check_title(),
+                        summary: gate.check_summary(),
+                        details_url,
+                    },
+                    guard,
+                )
+                .await;
+            match result {
+                Ok(()) => {}
+                Err(GitHubAnnotationError::StalePublication) => return Ok(()),
+                Err(rate @ GitHubAnnotationError::RateLimited(_)) => return Err(rate.into()),
+                Err(next) => keep_publish_error(&mut error, next.into()),
+            }
+        }
+        // The checks and sticky comment use different permissions: one
+        // denied mutation must not suppress the other destinations or comment.
+        if let Err(next) = self
+            .publish(project.organisation, &target, &rendered, open)
+            .await
+        {
+            keep_publish_error(&mut error, next);
+        }
+        error.map_or(Ok(()), Err)
     }
 
     async fn merged_pull(
@@ -1197,6 +1580,17 @@ impl Publisher {
             target.number()
         ))
         .await
+    }
+}
+
+fn keep_publish_error(error: &mut Option<anyhow::Error>, next: anyhow::Error) {
+    if error.as_ref().is_none_or(permanent)
+        || matches!(
+            next.downcast_ref(),
+            Some(GitHubAnnotationError::RateLimited(_))
+        )
+    {
+        *error = Some(next);
     }
 }
 

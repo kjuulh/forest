@@ -11,6 +11,8 @@ use tabled::Tabled;
 use crate::{grpc::GrpcClientState, models::source::Source, state::State};
 
 pub(crate) const DEPLOYMENT_DIR: &str = ".forest/deployment";
+const PROPOSAL_SOURCE: &str = "github_pull_request";
+const PR_NUMBER: &str = "forest_pr_number";
 
 pub(super) async fn git_output(args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new("git")
@@ -159,9 +161,14 @@ pub struct AnnotateCommand {
     #[arg(long = "source-type")]
     source_type: Option<String>,
 
+    /// Upload a plan-only proposal. With --detect, use the GitHub pull request context if present.
+    #[arg(long, conflicts_with = "source_type")]
+    proposal: bool,
+
     #[arg(long = "run-url")]
     run_url: Option<String>,
 
+    /// Pull request URL (or positive number for a proposal).
     #[arg(long = "context-pr")]
     context_pr: Option<String>,
 
@@ -228,6 +235,12 @@ impl AnnotateCommand {
 
         sync_project_metadata(state, &organisation, &project_name).await;
 
+        let source_type = if self.proposal {
+            Some(PROPOSAL_SOURCE.into())
+        } else {
+            self.source_type.clone()
+        };
+        let proposed = source_type.as_deref() == Some(PROPOSAL_SOURCE);
         let annotated = annotate(
             state,
             &AnnotateParams {
@@ -241,7 +254,7 @@ impl AnnotateCommand {
                 project_name,
                 commit_sha: self.commit_sha.clone(),
                 commit_branch: self.commit_branch.clone(),
-                source_type: self.source_type.clone(),
+                source_type,
                 run_url: self.run_url.clone(),
                 context_pr: self.context_pr.clone(),
                 commit_message: self.commit_message.clone(),
@@ -264,7 +277,11 @@ impl AnnotateCommand {
         );
 
         eprintln!();
-        eprintln!("$ forest release {slug} --destination <prod/k8s/eu-west-1/001>");
+        if proposed {
+            eprintln!("$ forest release show {slug}");
+        } else {
+            eprintln!("$ forest release {slug} --destination <prod/k8s/eu-west-1/001>");
+        }
 
         Ok(())
     }
@@ -342,7 +359,69 @@ pub struct AnnotatedRelease {
     pub artifact_id: String,
 }
 
+fn pr_number(value: &str) -> Option<std::num::NonZeroU64> {
+    let value = value.trim().trim_end_matches('/');
+    let number = value
+        .rsplit_once("/pull/")
+        .map_or(value, |(_, number)| number);
+    number.parse().ok()
+}
+
+struct GitHubPullRequest<'a> {
+    number: std::num::NonZeroU64,
+    url: Option<&'a str>,
+    branch: Option<&'a str>,
+    repo_url: Option<&'a str>,
+}
+
+impl<'a> GitHubPullRequest<'a> {
+    fn from_event(event: &'a serde_json::Value) -> Option<Self> {
+        let pr = event.get("pull_request")?.as_object()?;
+        let number = pr
+            .get("number")
+            .or_else(|| event.get("number"))?
+            .as_u64()?
+            .try_into()
+            .ok()?;
+        let base = pr.get("base");
+        Some(Self {
+            number,
+            url: pr.get("html_url").and_then(serde_json::Value::as_str),
+            branch: base
+                .and_then(|base| base.get("ref"))
+                .and_then(serde_json::Value::as_str),
+            repo_url: base
+                .and_then(|base| base.pointer("/repo/html_url"))
+                .and_then(serde_json::Value::as_str),
+        })
+    }
+}
+
 pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<AnnotatedRelease> {
+    let proposed = params.source_type.as_deref() == Some(PROPOSAL_SOURCE);
+    let explicit_pr_number = if proposed {
+        params
+            .context_pr
+            .as_deref()
+            .map(|value| {
+                pr_number(value)
+                    .context("--context-pr must be a GitHub pull request URL or a positive number")
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let event = if params.detect {
+        super::detect::github_event().await
+    } else {
+        None
+    };
+    let pr = if proposed {
+        event.as_ref().and_then(GitHubPullRequest::from_event)
+    } else {
+        None
+    };
+
     let grpc = state.grpc_client();
     ensure!(
         params.native_zip.is_empty() || params.annotation_only,
@@ -465,11 +544,16 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
         );
     }
 
+    if let Some(number) = explicit_pr_number.or_else(|| pr.as_ref().map(|pr| pr.number)) {
+        metadata.insert(PR_NUMBER.into(), number.to_string());
+    }
+
     let attribution = super::detect::resolve(
         state,
         params.source_username.clone(),
         params.source_email.clone(),
         params.detect,
+        event.as_ref(),
     )
     .await;
 
@@ -488,7 +572,10 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
         title: params.context_title.clone(),
         description: params.context_description.clone(),
         web: params.context_web.clone(),
-        pr: params.context_pr.clone(),
+        pr: params
+            .context_pr
+            .clone()
+            .or_else(|| pr.as_ref()?.url.map(str::to_owned)),
     };
     let project = crate::models::project::Project {
         organisation: params.organisation.clone(),
@@ -497,22 +584,42 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
 
     let commit_sha = match params.commit_sha.clone() {
         Some(sha) => sha,
-        None => git_output(&["rev-parse", "HEAD"])
-            .await
-            .context("--commit-sha is required (not in a git repository, or git not found)")?,
+        None => match git_output(&["rev-parse", "HEAD"]).await {
+            Some(sha) => sha,
+            None if proposed => std::env::var("GITHUB_SHA").unwrap_or_default(),
+            None => anyhow::bail!(
+                "--commit-sha is required (not in a git repository, or git not found)"
+            ),
+        },
     };
 
-    let commit_branch = match params.commit_branch.clone() {
+    let commit_branch = match params
+        .commit_branch
+        .clone()
+        .or_else(|| pr.as_ref()?.branch.map(str::to_owned))
+    {
         Some(branch) => Some(branch),
         None => git_output(&["branch", "--show-current"]).await,
     };
 
+    let mut repo_url = params.repo_url.clone();
+    if proposed && repo_url.is_none() {
+        repo_url = params
+            .context_pr
+            .as_deref()
+            .and_then(|url| url.rsplit_once("/pull/"))
+            .map(|(repo, _)| repo.to_owned())
+            .or_else(|| pr.as_ref()?.repo_url.map(str::to_owned));
+        if repo_url.is_none() {
+            repo_url = git_output(&["remote", "get-url", "origin"]).await;
+        }
+    }
     let reference = crate::models::reference::Reference {
         commit_sha,
         commit_branch,
         commit_message: params.commit_message.clone(),
         version: params.version.clone(),
-        repo_url: params.repo_url.clone(),
+        repo_url,
     };
 
     let slug = grpc
@@ -537,6 +644,35 @@ pub async fn annotate(state: &State, params: &AnnotateParams) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_detects_the_base_repo_and_branch_and_accepts_explicit_pr_numbers() {
+        let event = serde_json::json!({
+            "number": 12,
+            "pull_request": {
+                "html_url": "https://github.com/acme/infra/pull/12",
+                "head": { "ref": "feature" },
+                "base": { "ref": "main", "repo": { "html_url": "https://github.com/acme/infra" } }
+            }
+        });
+        let detected = GitHubPullRequest::from_event(&event).unwrap();
+        assert_eq!(detected.number.get(), 12);
+        assert_eq!(detected.branch, Some("main"));
+        assert_eq!(detected.repo_url, Some("https://github.com/acme/infra"));
+        assert_eq!(pr_number(detected.url.unwrap()), Some(detected.number));
+        assert_eq!(pr_number("45").unwrap().get(), 45);
+        assert!(pr_number("0").is_none());
+        assert!(pr_number("https://github.com/acme/infra/issues/45").is_none());
+        assert!(GitHubPullRequest::from_event(&serde_json::json!({"number": 22})).is_none());
+        let partial = serde_json::json!({"pull_request": {"number": 12}});
+        assert_eq!(
+            GitHubPullRequest::from_event(&partial)
+                .unwrap()
+                .number
+                .get(),
+            12
+        );
+    }
 
     #[tokio::test]
     async fn staged_zip_upload_requires_an_exact_matching_pin_and_round_trips_bytes() {

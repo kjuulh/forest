@@ -124,12 +124,14 @@ mod proposed {
                     pr_preview::record_preview_ready(
                         &mut *tx,
                         annotation,
+                        &destination.environment,
+                        &destination.name,
                         &summary.summary_json,
                         &summary.diff_json,
                     )
                     .await?;
                     tx.commit().await?;
-                    self.emit_preview_event(release, destination, preview, "ready")
+                    self.emit_preview_event(release, destination, annotation, preview, "ready")
                         .await;
                     Ok(format!(
                         "{NATIVE_PLAN_PREFIX}{}\n\n{display}",
@@ -140,13 +142,21 @@ mod proposed {
                     let written = pr_preview::record_preview_failure_if_pending(
                         &mut *tx,
                         annotation,
+                        &destination.environment,
+                        &destination.name,
                         failure.code,
                     )
                     .await?;
                     tx.commit().await?;
                     if written {
-                        self.emit_preview_event(release, destination, preview, failure.code)
-                            .await;
+                        self.emit_preview_event(
+                            release,
+                            destination,
+                            annotation,
+                            preview,
+                            failure.code,
+                        )
+                        .await;
                     }
                     Err(failure.error)
                 }
@@ -161,7 +171,7 @@ mod proposed {
         ) -> Result<(Option<i64>, PreviewReport, String), PreviewPlanFailure> {
             let started = Instant::now();
             let staged = self
-                .stage_source(release, destination, false)
+                .stage_source(release, destination, !enabled(destination))
                 .await
                 .map_err(|_| {
                     failure("unavailable", "could not stage the proposed Terraform root")
@@ -318,19 +328,20 @@ mod proposed {
         dir: &Path,
         env: &RunEnv,
     ) -> anyhow::Result<(serde_json::Value, String)> {
-        anyhow::ensure!(
-            tokio::fs::try_exists(dir.join(LOCK_FILE)).await?,
-            "missing provider lock"
-        );
-        let (code, errors) = proposed_command(
-            logger,
-            destination,
-            dir,
-            env,
-            &["init", "-input=false", "-lockfile=readonly", "-json"],
-            Output::Errors,
-        )
-        .await?;
+        let readonly = tokio::fs::try_exists(dir.join(LOCK_FILE)).await?;
+        if !readonly {
+            anyhow::ensure!(
+                !enabled(destination)
+                    && env.engine.is_none()
+                    && lock_file_policy(destination)? != LockFilePolicy::Require,
+                "missing provider lock"
+            );
+            logger.log_stderr("forest: warning: this Terraform root has no provider lock file");
+        }
+        let args = ["init", "-input=false", "-json", "-lockfile=readonly"];
+        let args = if readonly { &args[..] } else { &args[..3] };
+        let (code, errors) =
+            proposed_command(logger, destination, dir, env, args, Output::Errors).await?;
         step_succeeded(logger, "init", code == 0, &errors)?;
         let started = Instant::now();
         let (code, display) = run_logged(
@@ -516,7 +527,7 @@ mod proposed {
         }
 
         #[tokio::test]
-        async fn an_unseeded_proposed_plan_creates_resources_without_creating_state()
+        async fn an_unseeded_component_preview_without_a_lock_plans_without_creating_state()
         -> anyhow::Result<()> {
             let _exe = TERRAFORM_EXE_LOCK.lock().await;
             let temp = tempfile::tempdir()?;
@@ -526,7 +537,6 @@ mod proposed {
                 r#"resource "terraform_data" "first" { input = "new root" }"#,
             )
             .await?;
-            tokio::fs::write(dir.join(LOCK_FILE), "# no external providers\n").await?;
             let mut env = RunEnv::default();
             private_scratch(dir, &mut env).await?;
             use_disposable_backend(dir).await?;
@@ -697,6 +707,16 @@ mod proposed {
             assert_eq!(
                 snapshot(&mut conn, &release, &destination, true).await?,
                 (Some(12), Some("{\"serial\":12}".into()))
+            );
+            sqlx::query("UPDATE destinations SET metadata = '{}' WHERE id = $1")
+                .bind(release.destination_id)
+                .execute(&mut *conn)
+                .await?;
+            destination.metadata.clear();
+            assert_eq!(
+                snapshot(&mut conn, &release, &destination, true).await?,
+                (Some(12), Some("{\"serial\":12}".into())),
+                "a component destination without a project pin uses the same project's state"
             );
             let mut release = release;
             let destination_id = release.destination_id;
@@ -2316,17 +2336,22 @@ impl TerraformV1Destination {
         &self,
         release: &ReleaseItem,
         destination: &Destination,
+        annotation_id: uuid::Uuid,
         preview: &PullRequestPreview,
         state: &str,
     ) {
+        let Some(number) = preview.number else {
+            return;
+        };
         self.events
             .emit(EventPayload {
                 organisation: destination.organisation.clone(),
                 project: release.project.clone(),
                 resource_type: "github_pr_observation",
                 action: "preview_plan_updated",
-                resource_id: preview.number.clone(),
+                resource_id: number.to_string(),
                 metadata: preview.event_metadata(
+                    annotation_id.to_string(),
                     &release.project,
                     &destination.environment,
                     &destination.name,

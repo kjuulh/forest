@@ -78,6 +78,12 @@ impl ReleaseRegistry {
         let mut metadata = metadata.clone();
         forest_domain::pr_preview::strip_plan_results(&mut metadata);
         let proposed = metadata.contains_key(MARKER_KEY);
+        if proposed {
+            metadata.insert(
+                forest_domain::pr_preview::PLAN_RESULTS_KEY.into(),
+                "{}".into(),
+            );
+        }
         let metadata = serde_json::to_value(metadata)?;
         let deployment_items = serde_json::to_value(deployment_items)?;
         let source = serde_json::to_value(source)?;
@@ -126,7 +132,13 @@ impl ReleaseRegistry {
             }
         };
 
-        if let Some(kind @ ("github_push" | "github_pull_request")) = source["source_type"].as_str()
+        // Native webhook redeliveries can reuse a revision. An org member's
+        // prepared upload may differ even when its recorded commit is the same.
+        if matches!(actor, Actor::ServiceAccount { .. })
+            && let Some(kind @ ("github_push" | "github_pull_request")) =
+                source["source_type"].as_str()
+            && (kind == "github_push"
+                || metadata[forest_domain::pr_preview::NUMBER_KEY].is_string())
             && let Some(previous) = release_intents::previous_revision(
                 &mut tx,
                 project_id,

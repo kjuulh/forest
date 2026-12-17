@@ -37,6 +37,13 @@ pipeline does not turn a proposal into a normal release. A release created
 for the merged commit is separate and has its own plan. See the [Forage
 display reference](../reference/release-intent-reads.md#proposed-releases-in-forage).
 
+A GitHub webhook can create a proposal from a repository snapshot. A
+component project needs its rendered deployment files instead: its CI job
+or an organisation member prepares them and submits the upload as a
+proposal. Both routes run the same Forest plan stage. A proposal with no
+pull request is visible in Forest only. See [Preview a prepared
+change](../guides/ci-cd.md#preview-a-prepared-change).
+
 ## The Three Steps
 
 ### 1. Annotate

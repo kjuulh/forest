@@ -1,7 +1,5 @@
 //! Only a successful plan step on this release can supply its plan display.
 
-use std::collections::HashMap;
-
 use forage_core::integrations::github_pr::{FailureReason, PlanView, PreviewState};
 use forage_core::platform::{ReleaseIntentState, ReleaseStepState};
 use forage_grpc::Artifact;
@@ -10,7 +8,8 @@ pub(super) const MARKER_KEY: &str = "forest_pr_preview";
 pub(super) const PLAN_STATE_KEY: &str = "forest_pr_plan_state";
 pub(super) const PLAN_SUMMARY_KEY: &str = "forest_pr_plan_summary";
 pub(super) const PLAN_DIFF_KEY: &str = "forest_pr_plan_diff";
-const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
+pub(super) const PLAN_FAILURE_KEY: &str = "forest_pr_plan_failure";
+pub(super) const PLAN_RESULTS_KEY: &str = "forest_pr_plan_results";
 
 pub(super) fn saved_step<'a>(
     annotation: &Artifact,
@@ -36,16 +35,17 @@ pub(super) fn saved_step<'a>(
 }
 
 pub(super) fn plan_outcome<'a>(
-    metadata: &HashMap<String, String>,
+    state: Option<&str>,
+    failure: Option<&str>,
     summary: Option<&'a forest_plan_summary::PublicPlanSummary>,
 ) -> (PreviewState, PlanView<'a>) {
-    match (metadata.get(PLAN_STATE_KEY).map(String::as_str), summary) {
+    match (state, summary) {
         (Some("ready"), Some(summary)) => (PreviewState::Ready, PlanView::Ready(summary)),
         (Some("ready"), None) => (
             PreviewState::Failed,
             PlanView::Failed(FailureReason::UnsupportedSummary),
         ),
-        (Some("failed"), _) => match metadata.get(PLAN_FAILURE_KEY).map(String::as_str) {
+        (Some("failed"), _) => match failure {
             Some("unsupported_summary") => (
                 PreviewState::Failed,
                 PlanView::Failed(FailureReason::UnsupportedSummary),

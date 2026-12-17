@@ -11,6 +11,16 @@ use crate::providers::github_annotations::pr_inputs::native::{Account, CommitDet
 use super::route::{PR_NUMBER, PREVIEW, PUSH, Route};
 
 const PR_EVENT: &str = "forest_pr_event_fingerprint";
+const OBSERVED_PR_NUMBER: &str = "forest.pr.number";
+
+/// The webhook producer records the observed PR separately from the proposal
+/// number. A prepared proposal must not be resumed as a native upload.
+pub(super) fn native_proposal(annotation: &Artifact) -> bool {
+    annotation
+        .metadata
+        .get(OBSERVED_PR_NUMBER)
+        .is_some_and(|number| annotation.metadata.get(PR_NUMBER) == Some(number))
+}
 
 /// The ordinary project annotation lookup already scopes the result to the project.
 pub(super) fn previous_annotation<'a>(
@@ -31,7 +41,8 @@ pub(super) fn previous_annotation<'a>(
                 .is_some_and(|r| refresh_event.is_some() || r.commit_sha == sha.as_str())
             && match pull_number {
                 Some(number) => {
-                    annotation_pr_number(annotation) == Some(number)
+                    native_proposal(annotation)
+                        && annotation_pr_number(annotation) == Some(number)
                         && annotation.metadata.get(PR_EVENT).map(String::as_str) == refresh_event
                 }
                 None => true,
@@ -134,6 +145,7 @@ pub(super) fn annotation(
     );
     let (source, context, version) = if let Some(number) = pull_number {
         metadata.insert(PR_NUMBER.into(), number.to_string());
+        metadata.insert(OBSERVED_PR_NUMBER.into(), number.to_string());
         if let Some(event) = &details.refresh_event {
             metadata.insert(PR_EVENT.into(), event.clone());
         }
@@ -303,8 +315,10 @@ fn display_metadata(
                 before.map(|before| before.as_str().to_owned()),
             ),
             (
-                "forest.pr.number",
-                pull_request.map(|pr| pr.number.to_string()),
+                OBSERVED_PR_NUMBER,
+                pull_request
+                    .filter(|_| !preview)
+                    .map(|pr| pr.number.to_string()),
             ),
             (
                 "forest.pr.title",

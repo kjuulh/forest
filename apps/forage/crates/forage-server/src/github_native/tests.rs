@@ -589,6 +589,9 @@ fn a_retry_matches_only_the_same_project_repository_branch_sha_source_and_pr() {
             .is_some()
     };
     assert!(matches(&existing, sha, Some(712)));
+    let mut cli = existing.clone();
+    cli.metadata.remove("forest.pr.number");
+    assert!(!matches(&cli, sha, Some(712)));
     assert!(!matches(&existing, sha, Some(713)));
     assert!(!matches(&existing, sha, None));
     assert!(!matches(

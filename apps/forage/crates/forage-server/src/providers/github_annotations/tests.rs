@@ -597,6 +597,82 @@ async fn a_second_attempt_cannot_reopen_the_original_deployment_check() {
 }
 
 #[tokio::test]
+async fn a_preview_destination_can_update_the_comment_after_the_information_check_completed() {
+    use forage_core::integrations::github_pr::{PlanView, PreviewPlan, PreviewState, Scope};
+
+    let target = target();
+    let project = ProjectRef {
+        organisation: ForestId::new("org").unwrap(),
+        project: ForestId::new("project").unwrap(),
+    };
+    let plan = |destination| PreviewPlan {
+        scope: Scope {
+            project,
+            environment: Label::new("staging").unwrap(),
+            destination: Label::new(destination).unwrap(),
+            root: None,
+        },
+        release: ForestId::new("preview-release").unwrap(),
+        plan: PlanView::Pending,
+        diff: None,
+    };
+    let summary = forest_plan_summary::summarize_plan(
+        &json!({"format_version":"1.2","configuration":{},"planned_values":{},"resource_changes":[]}),
+        &[1; 32],
+        &Default::default(),
+    )
+    .unwrap();
+    let primary = PreviewPlan {
+        plan: PlanView::Ready(&summary),
+        ..plan("ledger")
+    };
+    let view = |state, plans| {
+        render(
+            &target,
+            &AnnotationView::Trusted {
+                origin: &ForestOrigin::new("https://forest.example").unwrap(),
+                project,
+                route: None,
+                rollout: Rollout::Open { state, plans },
+            },
+        )
+        .unwrap()
+    };
+    let first = [primary];
+    let expanded = [primary, plan("warehouse")];
+    let complete = view(PreviewState::Ready, &first);
+    let next = view(PreviewState::Pending, &expanded);
+    let mut run = with_output(
+        check(55, APP_ID, SHA, &target.external_id(), Some("success")),
+        &complete,
+    );
+    run["details_url"] = json!(next.details_url());
+    let fake = FakeGitHub::start(|base| {
+        vec![
+            mint("checks"),
+            list_checks(json!([run])),
+            mint("pull_requests"),
+            list_comments(
+                1,
+                json!([comment(base, 42, 4, Some(APP_ID), complete.comment_body())]),
+            ),
+            Step::json(
+                Method::PATCH,
+                "/repos/acme/demo/issues/comments/4",
+                StatusCode::OK,
+                comment(base, 42, 4, Some(APP_ID), next.comment_body()),
+            ),
+        ]
+    })
+    .await;
+    fake.app
+        .publish_rollout(&target, &next, None, || async { Ok(true) })
+        .await
+        .unwrap();
+    fake.finished();
+}
+
+#[tokio::test]
 async fn check_updates_this_app_and_generation_then_does_not_reopen_it() {
     let target = target();
     let rendered = render(&target, &AnnotationView::Untrusted).unwrap();
