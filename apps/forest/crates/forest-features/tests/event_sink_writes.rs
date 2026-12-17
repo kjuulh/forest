@@ -71,6 +71,10 @@ impl AuthorizePort for UnusedAuth {
         Ok(())
     }
 
+    fn require_subscription_name_access(&self, _actor: &Actor, _name: &str) -> Result<(), Status> {
+        Ok(())
+    }
+
     async fn require_org_admin(&self, _actor: &Actor, _organisation: &str) -> Result<(), Status> {
         Ok(())
     }

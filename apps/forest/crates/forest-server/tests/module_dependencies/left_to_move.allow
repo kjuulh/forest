@@ -125,7 +125,6 @@ forest-server/src/services/destination_registry.rs
 forest-server/src/services/destination_selector.rs
 forest-server/src/services/device_login_aggregate.rs
 forest-server/src/services/event_bus.rs
-forest-server/src/services/event_subscription.rs
 forest-server/src/services/integration_events.rs
 forest-server/src/services/notification_registry.rs
 forest-server/src/services/oauth_apps.rs

@@ -107,6 +107,8 @@ OrgRuleSetService delegates its create, update, delete and list RPCs to features
 
 PolicyService builds create, update, delete and list features at the mount. Its evaluation and external approval RPCs still run in forest-server because they belong to the release path.
 
+EventSubscriptionService delegates its create, update, delete and list RPCs to features built at the mount, all reading and writing the `EventSubscriptions` repository. EventService stays in forest-server: its streaming and acknowledgement RPCs call that repository for durable lookup and acknowledgement rather than the old server-local registry.
+
 ## What still has to move
 
 The layout is enforced before the code is in it. `forest-server/src` still holds every module the design maps into the crates, and `left_to_move.allow` names its files: everything but the composition files, 168 rows of them. The pilot deleted three of them (the policy-script domain, service and projection files), and with them two `sql_sites` rows (`services/policy_scripts.rs` and `grpc/secrets.rs`, whose query moved to `actor_labels.rs`) and one `transaction_sites` row; the trigger slice deleted two more (the trigger domain and its aggregate service) and one `sql_sites` row, while `grpc/triggers.rs` keeps its row as a delegating file under `grpc/`. Every list only ever loses rows. The five scans name the individual files that hold tonic, the generated types, SQL, a transaction or `es_*` SQL. Each change that moves a slice deletes the rows it emptied.

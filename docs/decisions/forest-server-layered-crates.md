@@ -30,6 +30,8 @@ Apps follow the [legacy aggregate write path](/decisions/forest-legacy-aggregate
 
 Existing plain-SQL registries move without introducing an aggregate or a pipeline write. Environments and the organisation directory use cloneable repositories over traits in `forest-persistence/src/repositories/`; command and query features call them directly. The RPC entries keep the original authorization order and status mapping. An existing event emission still runs after the SQL succeeds through the existing event port, not from the repository.
 
+Event subscriptions move the same way: create, update, delete and list become command and query features over the `EventSubscriptions` repository, keeping the reserved-name gate before the organisation-member gate. EventService stays in forest-server and calls the same repository for its durable lookup and acknowledgement instead of the old server-local registry.
+
 Organisation rule sets reuse the existing SQL store and preset reconciliation rather than changing the write path. Their RPCs share release-stage wire mapping with project pipelines and use the same approver-membership repository as project policies and pipelines.
 
 Project policy CRUD uses the existing aggregate and inline projection through the pipeline. Its list and write responses share the policy read model; evaluation and external release approvals stay on the release path.

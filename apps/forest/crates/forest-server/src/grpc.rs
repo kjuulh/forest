@@ -49,10 +49,10 @@ use crate::services::{
     policy::PolicyRegistryState, release_registry::ReleaseRegistryState, users::UserServiceState,
 };
 use crate::state::{
-    AppFeaturesState, EnvironmentFeaturesState, EventSinkFeaturesState, OrgRuleFeaturesState,
-    OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH, PolicyFeaturesState,
-    PolicyScriptFeaturesState, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
-    TriggerFeaturesState,
+    AppFeaturesState, EnvironmentFeaturesState, EventSinkFeaturesState,
+    EventSubscriptionFeaturesState, OrgRuleFeaturesState, OrganisationDirectoryState,
+    PROJECTION_SETTINGS_AUTH, PolicyFeaturesState, PolicyScriptFeaturesState,
+    ProjectionSettingsFeatures, ProjectionSettingsFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -203,7 +203,7 @@ impl GrpcServer {
             }))
             .add_service(EventSubscriptionServiceServer::new(
                 event_subscriptions::EventSubscriptionsServer {
-                    state: self.state.clone(),
+                    features: self.state.event_subscription_features(),
                 },
             ))
             .add_service(RunnerServiceServer::new(runner::RunnerServer {

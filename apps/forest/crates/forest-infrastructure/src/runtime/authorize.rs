@@ -36,6 +36,9 @@ pub trait AuthorizePort: Send + Sync {
     /// `require_org_access(.., OrgRole::Member)`.
     async fn require_org_member(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
 
+    /// `require_subscription_name_access`: a `forage-` name is reserved for the service account.
+    fn require_subscription_name_access(&self, actor: &Actor, name: &str) -> Result<(), Status>;
+
     /// `require_org_access(.., OrgRole::Admin)`.
     async fn require_org_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
 
@@ -92,6 +95,14 @@ impl Authorizer {
         organisation: &str,
     ) -> Result<(), Status> {
         self.0.require_org_member(actor, organisation).await
+    }
+
+    pub fn require_subscription_name_access(
+        &self,
+        actor: &Actor,
+        name: &str,
+    ) -> Result<(), Status> {
+        self.0.require_subscription_name_access(actor, name)
     }
 
     pub async fn require_org_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status> {

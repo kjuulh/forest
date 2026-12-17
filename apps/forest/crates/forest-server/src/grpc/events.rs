@@ -11,10 +11,9 @@ use crate::grpc::authorize;
 use crate::{
     services::{
         event_bus::{EventBusState, OrgEventRow},
-        event_subscription::EventSubscriptionRegistryState,
         integration_events,
     },
-    state::State,
+    state::{EventSubscriptionFeaturesState, State},
 };
 
 pub struct EventsServer {
@@ -214,7 +213,7 @@ impl EventService for EventsServer {
 
         let sub = self
             .state
-            .event_subscription_registry()
+            .event_subscriptions()
             .get(&req.organisation, &req.subscription_name)
             .await
             .map_err(|e| Status::internal(format!("failed to load subscription: {e:#}")))?
@@ -282,7 +281,7 @@ impl EventService for EventsServer {
 
         let cursor = self
             .state
-            .event_subscription_registry()
+            .event_subscriptions()
             .acknowledge(&req.organisation, &req.subscription_name, req.sequence)
             .await
             .map_err(|e| Status::internal(format!("failed to acknowledge: {e:#}")))?;

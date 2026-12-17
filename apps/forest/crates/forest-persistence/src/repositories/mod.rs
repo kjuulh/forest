@@ -47,6 +47,7 @@ pub mod apps;
 pub mod environments;
 pub mod error;
 pub mod event_sinks;
+pub mod event_subscriptions;
 pub mod github_pr_observations;
 pub mod org_presets;
 pub mod organisation_directory;

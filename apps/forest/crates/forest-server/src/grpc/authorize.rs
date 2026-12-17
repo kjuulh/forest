@@ -726,6 +726,14 @@ impl AuthorizePort for ServerAuthorizer {
             .map(|_| ())
     }
 
+    fn require_subscription_name_access(
+        &self,
+        actor: &Actor,
+        name: &str,
+    ) -> Result<(), tonic::Status> {
+        require_subscription_name_access(actor, name)
+    }
+
     async fn require_org_member_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), tonic::Status> {
         require_org_access_by_id(&self.db, actor, id, OrgRole::Member)
             .await
