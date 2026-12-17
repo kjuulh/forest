@@ -13,6 +13,8 @@ pub mod approvers;
 pub mod direct_route;
 pub mod identity;
 pub mod org_presets;
+pub mod organisation_domains;
+pub mod organisation_members;
 pub mod pipeline_graph;
 pub mod policies;
 pub mod pr_preview;

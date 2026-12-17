@@ -85,42 +85,6 @@ const EXEMPT: &[(&str, &str)] = &[
         "RFC 8628: device_code is the bearer; auth happens out-of-band in browser",
     ),
     (
-        "organisations.rs::create_organisation",
-        "anyone authenticated may create their own org",
-    ),
-    (
-        "organisations.rs::get_organisation",
-        "public org lookup — names are public",
-    ),
-    (
-        "organisations.rs::search_organisations",
-        "public org search",
-    ),
-    (
-        "organisations.rs::list_my_organisations",
-        "scoped to caller via AppClaims.user_id",
-    ),
-    (
-        "organisations.rs::add_member",
-        "scoped via organisation_id in request — handler must enforce",
-    ),
-    (
-        "organisations.rs::remove_member",
-        "scoped via organisation_id in request — handler must enforce",
-    ),
-    (
-        "organisations.rs::update_member_role",
-        "scoped via organisation_id in request — handler must enforce",
-    ),
-    (
-        "organisations.rs::list_join_offers",
-        "self-scoped via AppClaims.user_id",
-    ),
-    (
-        "organisations.rs::accept_join_offer",
-        "self-scoped via AppClaims.user_id; service re-checks eligibility",
-    ),
-    (
         "notifications.rs::get_notification_preferences",
         "self-scoped",
     ),
@@ -341,7 +305,26 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 /// A feature that is deliberately open adds an entry to `EXEMPT_FEATURES` with its reason.
 #[test]
 fn every_feature_entry_authorizes_before_it_works() {
-    const EXEMPT_FEATURES: &[(&str, &str)] = &[];
+    const EXEMPT_FEATURES: &[(&str, &str)] = &[
+        // self-scoped via AppClaims.user_id; service re-checks eligibility
+        ("commands/accept_join_offer/grpc.rs", "grpc"),
+        // scoped via organisation_id in request — handler must enforce
+        ("commands/add_member/grpc.rs", "grpc"),
+        // anyone authenticated may create their own org
+        ("commands/create_organisation/grpc.rs", "grpc"),
+        // scoped via organisation_id in request — handler must enforce
+        ("commands/remove_member/grpc.rs", "grpc"),
+        // scoped via organisation_id in request — handler must enforce
+        ("commands/update_member_role/grpc.rs", "grpc"),
+        // public org lookup — names are public
+        ("queries/get_organisation/grpc.rs", "grpc"),
+        // self-scoped via AppClaims.user_id
+        ("queries/list_join_offers/grpc.rs", "grpc"),
+        // scoped to caller via AppClaims.user_id
+        ("queries/list_my_organisations/grpc.rs", "grpc"),
+        // public org search
+        ("queries/search_organisations/grpc.rs", "grpc"),
+    ];
 
     let mut missing = Vec::new();
     for path in rust_files(&features_dir()) {

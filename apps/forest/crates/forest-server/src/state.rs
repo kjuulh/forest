@@ -1,15 +1,18 @@
 use anyhow::Context;
+use forest_infrastructure::ports::dns::DnsResolver;
 use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
 mod environments;
 mod github_pr_observations;
+mod organisations;
 mod policy_scripts;
 mod projection_settings;
 
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
+pub use organisations::{OrganisationDirectoryState, OrganisationFeatures};
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
@@ -62,7 +65,7 @@ pub struct State {
     pub temp_cleanup: TaskTracker,
     pub event_store: EventStore,
     pub object_store: crate::object_store::ObjectStore,
-    pub dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
+    pub dns_resolver: std::sync::Arc<dyn DnsResolver>,
     pub secret_store: crate::secrets::SecretStore,
     pub(crate) projections: crate::observability::projection_freshness::ProjectionRegistry,
     in_process_disabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -283,7 +286,7 @@ impl State {
         let object_store = crate::object_store::ObjectStore::from_env()
             .context("failed to initialize S3 object store")?;
 
-        let dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver> = std::sync::Arc::new(
+        let dns_resolver: std::sync::Arc<dyn DnsResolver> = std::sync::Arc::new(
             crate::dns::HickoryResolver::from_system()
                 .context("failed to initialize DNS resolver")?,
         );
@@ -314,7 +317,7 @@ impl State {
 
     pub async fn new_with_dns(
         config: Config,
-        dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
+        dns_resolver: std::sync::Arc<dyn DnsResolver>,
     ) -> anyhow::Result<Self> {
         let pool = connect_and_migrate().await?;
         Self::with_migrated_pool(config, dns_resolver, pool).await
@@ -323,7 +326,7 @@ impl State {
     /// Compose server services on an already migrated database, including isolated test databases.
     pub async fn with_migrated_pool(
         config: Config,
-        dns_resolver: std::sync::Arc<dyn crate::dns::DnsResolver>,
+        dns_resolver: std::sync::Arc<dyn DnsResolver>,
         pool: PgPool,
     ) -> anyhow::Result<Self> {
         let event_store = EventStore::new(pool.clone());

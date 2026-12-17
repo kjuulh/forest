@@ -8,6 +8,8 @@
 //! no business logic: a conversion that decides something belongs in the domain instead.
 
 pub mod environments;
+pub mod error;
+pub mod organisations;
 pub mod policy_scripts;
 pub mod projection_settings;
 pub mod projects;

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::Extensions;
 use tonic::Status;
+use uuid::Uuid;
 
 use forest_domain::identity::Actor;
 
@@ -30,6 +31,16 @@ pub trait AuthorizePort: Send + Sync {
 
     /// `require_org_access(.., OrgRole::Member)`.
     async fn require_org_member(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
+
+    async fn require_org_member_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), Status>;
+    async fn require_org_admin_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), Status>;
+    async fn can_change_visibility(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<bool, Status>;
+
+    fn claims_user(&self, extensions: &Extensions) -> Result<Uuid, Status>;
 }
 
 #[derive(Clone)]
@@ -66,6 +77,44 @@ impl Authorizer {
         organisation: &str,
     ) -> Result<(), Status> {
         self.0.require_org_member(actor, organisation).await
+    }
+
+    pub async fn require_org_member_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), Status> {
+        self.0.require_org_member_by_id(actor, id).await
+    }
+
+    pub async fn require_org_admin_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), Status> {
+        self.0.require_org_admin_by_id(actor, id).await
+    }
+
+    pub async fn can_change_visibility(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<bool, Status> {
+        self.0.can_change_visibility(actor, organisation).await
+    }
+
+    pub fn require_domain_user(&self, actor: Actor, refusal: &'static str) -> Result<Uuid, Status> {
+        match actor {
+            Actor::User { user_id } => Ok(user_id),
+            _ => Err(Status::permission_denied(refusal)),
+        }
+    }
+
+    pub fn user_claims(&self) -> UserClaimsAuthorizer {
+        UserClaimsAuthorizer(self.0.clone())
+    }
+}
+
+/// Legacy user RPCs require `AppClaims` from a verified user access token.
+/// A PAT supplies an actor without those claims and receives `missing auth context`.
+#[derive(Clone)]
+pub struct UserClaimsAuthorizer(Arc<dyn AuthorizePort>);
+
+impl UserClaimsAuthorizer {
+    pub fn actor(&self, extensions: &Extensions) -> Result<Uuid, Status> {
+        self.0.claims_user(extensions)
     }
 }
 

@@ -4,8 +4,7 @@ use anyhow::Context;
 use forest_features::commands::record_github_pr_observation::RecordGithubPrObservation;
 use forest_persistence::repositories::github_pr_observations::RepositoryScope;
 
-use super::State;
-use crate::repositories::organisations::OrganisationRepositoryState;
+use super::{OrganisationDirectoryState, State};
 
 #[derive(Clone, Debug)]
 pub struct GithubPrObservationScope {
@@ -58,8 +57,8 @@ impl State {
             return Ok(None);
         };
         let org = self
-            .organisation_repository()
-            .get_organisation_by_name(&self.db, &binding.organisation)
+            .organisation_directory()
+            .get_by_name(&binding.organisation)
             .await
             .context("resolve organisation for FOREST_GITHUB_PR_OBSERVATION_SCOPE")?
             .context("FOREST_GITHUB_PR_OBSERVATION_SCOPE names an unregistered organisation")?;

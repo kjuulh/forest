@@ -719,4 +719,34 @@ impl AuthorizePort for ServerAuthorizer {
             .await
             .map(|_| ())
     }
+
+    async fn require_org_member_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), tonic::Status> {
+        require_org_access_by_id(&self.db, actor, id, OrgRole::Member)
+            .await
+            .map(|_| ())
+    }
+
+    async fn require_org_admin_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), tonic::Status> {
+        require_org_access_by_id(&self.db, actor, id, OrgRole::Admin)
+            .await
+            .map(|_| ())
+    }
+
+    async fn can_change_visibility(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<bool, tonic::Status> {
+        can_change_visibility(&self.db, actor, organisation).await
+    }
+
+    fn claims_user(&self, extensions: &http::Extensions) -> Result<Uuid, tonic::Status> {
+        let claims = extensions
+            .get::<crate::tokens::AppClaims>()
+            .ok_or_else(|| tonic::Status::unauthenticated("missing auth context"))?;
+        claims
+            .user_id
+            .parse()
+            .map_err(|_| tonic::Status::internal("invalid user_id in token"))
+    }
 }

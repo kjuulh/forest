@@ -11,7 +11,6 @@ forest-server/src/grpc/approvals.rs
 forest-server/src/grpc/apps.rs
 forest-server/src/grpc/auth_layer.rs
 forest-server/src/grpc/authorize.rs
-forest-server/src/grpc/organisations.rs
 forest-server/src/grpc/registry.rs
 forest-server/src/grpc/release.rs
 forest-server/src/grpc/release_drift.rs
@@ -30,7 +29,6 @@ forest-server/src/replicas.rs
 forest-server/src/repositories/components.rs
 forest-server/src/repositories/files.rs
 forest-server/src/repositories/oauth_apps.rs
-forest-server/src/repositories/organisations.rs
 forest-server/src/repositories/staging.rs
 forest-server/src/repositories/users.rs
 forest-server/src/scheduler.rs

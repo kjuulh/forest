@@ -1,8 +1,8 @@
 use sqlx::{PgExecutor, PgPool, Postgres};
 use uuid::Uuid;
 
-use super::error::DbError;
 use crate::state::State;
+use forest_persistence::repositories::error::DbError;
 
 pub struct UserRepository {
     db: PgPool,

@@ -4,7 +4,9 @@ use anyhow::Context;
 use forest_models::{Destination, DestinationType};
 use uuid::Uuid;
 
-use crate::{State, repositories::error::DbError};
+use forest_persistence::repositories::error::DbError;
+
+use crate::State;
 
 #[derive(Clone)]
 pub struct DestinationRegistry {

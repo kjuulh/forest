@@ -2,11 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-
-#[async_trait]
-pub trait DnsResolver: Send + Sync {
-    async fn lookup_txt(&self, name: &str) -> anyhow::Result<Vec<String>>;
-}
+use forest_infrastructure::ports::dns::DnsResolver;
 
 pub struct HickoryResolver {
     inner: hickory_resolver::TokioAsyncResolver,

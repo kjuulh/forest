@@ -11,11 +11,10 @@ use crate::{
     services::{
         app_aggregate::AppAggregateServiceState,
         device_login_aggregate::{DeviceLoginAggregateServiceState, DeviceLoginPollOutcome},
-        organisations::OrganisationServiceState,
         registration_policy::RegistrationPolicyState,
         users::UserServiceState,
     },
-    state::State,
+    state::{OrganisationDirectoryState, State},
     tokens::TokenServiceState,
 };
 
@@ -1418,8 +1417,8 @@ impl UsersServer {
             .ok_or_else(|| tonic::Status::unauthenticated("user no longer exists"))?;
         let organisations = self
             .state
-            .organisation_service()
-            .list_my_organisations(user_id, None)
+            .organisation_directory()
+            .list_for_user(user_id, None)
             .await
             .map_err(error::to_status)?
             .into_iter()
@@ -1463,8 +1462,8 @@ impl UsersServer {
         }
         let organisation = self
             .state
-            .organisation_service()
-            .get_organisation_by_id(organisation_id)
+            .organisation_directory()
+            .get_by_id(organisation_id)
             .await
             .map_err(error::to_status)?
             .ok_or_else(|| tonic::Status::unauthenticated("organisation no longer exists"))?;

@@ -46,8 +46,9 @@ use forest_release_intents_proto::forest::v1 as connect_wire;
 
 use crate::queries::get_release_intent::ReleaseIntentQueryState;
 use crate::state::{
-    EnvironmentFeaturesState, PROJECTION_SETTINGS_AUTH, PolicyScriptFeaturesState,
-    ProjectionSettingsFeatures, ProjectionSettingsFeaturesState, TriggerFeaturesState,
+    EnvironmentFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
+    PolicyScriptFeaturesState, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
+    TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -142,7 +143,7 @@ impl GrpcServer {
                 state: self.state.clone(),
             }))
             .add_service(OrganisationServiceServer::new(OrganisationsServer {
-                state: self.state.clone(),
+                features: self.state.organisation_features(),
             }))
             .add_service(OAuthAppsServiceServer::new(oauth_apps::OAuthAppsServer {
                 state: self.state.clone(),

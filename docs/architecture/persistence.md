@@ -84,6 +84,7 @@ The event log is append-only and replayed forever. **Secrets, credentials, ciphe
 |---|---|
 | `org_secret_values` | Secret material that must be destroyable |
 | `environments` | Existing SQL registry and source of truth for environment CRUD; moving it into the layer crates preserves its statements and transaction boundaries without introducing a stream |
+| `organisations`, `organisation_members`, `organisation_allowed_domains` | Existing SQL registry and source of truth for organisation identity, access and allowed domains. `OrganisationDirectory` keeps its statements and transaction boundaries without introducing a stream |
 | `org_events` | The existing per-organisation feed and audit log behind durable subscriptions. It is append-only already, and secret use (`resolved`) is audited here rather than growing an aggregate stream per use |
 | Lease and claim columns (`event_deliveries.leased_until`) | Ephemeral queue mechanics on a projection; not rebuilt from events |
 | `release_jobs.leased_until` and the watchdog's guarded expiry `UPDATE` | A release job's lease, moved by heartbeats without an event. The expiry marks the row before the `Interrupted` event is projected, in the same transaction. A rebuild derives the lease from the claim time, so rebuild only with no job claimed |

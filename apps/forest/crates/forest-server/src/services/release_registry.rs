@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use crate::repositories::error::DbError;
 use anyhow::Context;
 use forest_domain::{
     direct_route::{ReleaseRefused, TERRAFORM},
@@ -9,6 +8,7 @@ use forest_domain::{
     release_pipelines::{PipelineStages, StageType, init_stage_states},
 };
 use forest_models::{Destination, OrganisationName, ProjectName, ReleaseStatus};
+use forest_persistence::repositories::error::DbError;
 use forest_persistence::repositories::{pr_preview, release_intents};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};

@@ -1,15 +1,14 @@
+use forest_persistence::repositories::organisation_directory::OrganisationDirectory;
 use sha2::Digest;
 use uuid::Uuid;
 
 use crate::{
     State,
     repositories::oauth_apps::{OAuthAppRepository, OAuthAppRepositoryState, OAuthAppRow},
-    services::{
-        device_login_aggregate::{
-            DeviceLoginAggregateService, DeviceLoginPollOutcome, InitiatedDeviceGrant,
-        },
-        organisations::{OrganisationService, OrganisationServiceState},
+    services::device_login_aggregate::{
+        DeviceLoginAggregateService, DeviceLoginPollOutcome, InitiatedDeviceGrant,
     },
+    state::OrganisationDirectoryState,
 };
 
 pub const ALLOWED_SCOPES: &[&str] = &[
@@ -216,7 +215,7 @@ pub struct OAuthAppInput {
 
 pub struct OAuthAppService {
     repo: OAuthAppRepository,
-    organisations: OrganisationService,
+    organisations: OrganisationDirectory,
 }
 
 impl OAuthAppService {
@@ -673,11 +672,11 @@ impl OAuthAppService {
         };
         let organisations = self
             .organisations
-            .list_my_organisations(row.user_id, None)
+            .list_for_user(row.user_id, None)
             .await?
             .into_iter()
             .map(|o| UserOrganisation {
-                organisation_id: o.organisation_id,
+                organisation_id: o.id,
                 name: o.name,
             })
             .collect();
@@ -1286,7 +1285,7 @@ impl OAuthAppServiceState for State {
     fn oauth_app_service(&self) -> OAuthAppService {
         OAuthAppService {
             repo: self.oauth_app_repository(),
-            organisations: self.organisation_service(),
+            organisations: self.organisation_directory(),
         }
     }
 }

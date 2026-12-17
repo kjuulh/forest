@@ -18,7 +18,6 @@ forest-server/src/secrets.rs
 forest-server/src/services/approval_notifications.rs
 forest-server/src/services/approvals.rs
 forest-server/src/services/integration_events.rs
-forest-server/src/services/organisations.rs
 forest-server/src/services/plan_guard.rs
 forest-server/src/services/policy_decisions.rs
 forest-server/src/services/release_event_store.rs
