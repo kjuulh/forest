@@ -686,6 +686,23 @@ impl ServerAuthorizer {
 
 #[async_trait::async_trait]
 impl AuthorizePort for ServerAuthorizer {
+    async fn require_intent_access(
+        &self,
+        actor: &Actor,
+        intent_id: Uuid,
+    ) -> Result<(), tonic::Status> {
+        require_intent_access(&self.db, actor, intent_id).await
+    }
+
+    async fn require_intent_in_project(
+        &self,
+        intent_id: Uuid,
+        organisation: &str,
+        project: &str,
+    ) -> Result<(), tonic::Status> {
+        require_intent_in_project(&self.db, intent_id, organisation, project).await
+    }
+
     async fn require_artifact_access(
         &self,
         actor: &Actor,

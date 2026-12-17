@@ -42,6 +42,15 @@ pub trait AuthorizePort: Send + Sync {
 
     async fn require_artifact_access(&self, actor: &Actor, artifact: Uuid) -> Result<(), Status>;
 
+    async fn require_intent_access(&self, actor: &Actor, intent_id: Uuid) -> Result<(), Status>;
+
+    async fn require_intent_in_project(
+        &self,
+        intent_id: Uuid,
+        organisation: &str,
+        project: &str,
+    ) -> Result<(), Status>;
+
     async fn require_component_read(
         &self,
         actor: &Actor,
@@ -171,6 +180,25 @@ impl Authorizer {
         artifact: Uuid,
     ) -> Result<(), Status> {
         self.0.require_artifact_access(actor, artifact).await
+    }
+
+    pub async fn require_intent_access(
+        &self,
+        actor: &Actor,
+        intent_id: Uuid,
+    ) -> Result<(), Status> {
+        self.0.require_intent_access(actor, intent_id).await
+    }
+
+    pub async fn require_intent_in_project(
+        &self,
+        intent_id: Uuid,
+        organisation: &str,
+        project: &str,
+    ) -> Result<(), Status> {
+        self.0
+            .require_intent_in_project(intent_id, organisation, project)
+            .await
     }
 
     pub async fn require_org_admin(&self, actor: &Actor, organisation: &str) -> Result<(), Status> {

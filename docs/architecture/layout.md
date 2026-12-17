@@ -115,6 +115,8 @@ EventSubscriptionService delegates its create, update, delete and list RPCs to f
 
 NotificationService delegates its preference and list RPCs to features built at the mount. `ListenNotifications` keeps its polling loop in forest-server and reads the same `Notifications` repository that release-path producers write to.
 
+ReleaseHealthService builds its report, get and watch features at the mount. `ReleaseHealth` owns the observation SQL, including the upsert used by the scheduler to seed pending health. Reports and seeds publish through the same NATS adapter only after the upsert succeeds. Watch follows the live subscription with no observation read or replay.
+
 ReleasePipelineService delegates its create, update, delete and list RPCs to features built at the mount over the existing release-pipelines repository behind a trait. The release path reads that same repository for `for_release`.
 
 ArtifactService builds its upload, commit and read features at the mount. `forest-persistence/src/repositories/artifacts/` owns the staging SQL; `forest-infrastructure/src/ports/` owns the S3 adapter. The artifact RPCs and the release path share a file reader that tries the current object key, then the legacy key, then the PostgreSQL blob.

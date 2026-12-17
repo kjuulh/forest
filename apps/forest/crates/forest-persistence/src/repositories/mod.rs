@@ -63,6 +63,7 @@ pub mod projects;
 pub mod registry;
 pub mod registry_writes;
 pub mod release_ancestry;
+pub mod release_health;
 pub mod release_intents;
 pub mod release_pipelines;
 pub mod triggers;

@@ -53,8 +53,8 @@ use crate::state::{
     EventSinkFeaturesState, EventSubscriptionFeaturesState, NotificationFeaturesState,
     NotificationsState, OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
     PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
-    ProjectionSettingsFeaturesState, RegistryFeaturesState, ReleasePipelineFeaturesState,
-    TriggerFeaturesState,
+    ProjectionSettingsFeaturesState, RegistryFeaturesState, ReleaseHealthState,
+    ReleasePipelineFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -217,7 +217,7 @@ impl GrpcServer {
             }))
             .add_service(ReleaseHealthServiceServer::new(
                 release_health::ReleaseHealthServer {
-                    state: self.state.clone(),
+                    features: self.state.release_health_features(),
                 },
             ))
             .add_service(SignalServiceServer::new(release_signals::SignalServer {

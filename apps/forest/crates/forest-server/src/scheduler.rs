@@ -3,9 +3,12 @@ use forest_domain::policies::config::PolicyType;
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
+use forest_features::RecordReleaseHealth;
 use forest_grpc_interface::{DestinationInfo, ReleaseArtifactStore, ReleaseMode, WorkAssignment};
 use forest_models::ReleaseStatus;
-use forest_persistence::repositories::{destinations::Destinations, notifications::Notifications};
+use forest_persistence::repositories::{
+    destinations::Destinations, notifications::Notifications, release_health::HealthTarget,
+};
 use futures::StreamExt;
 use notmad::{Component, ComponentInfo, MadError};
 use tokio_util::sync::CancellationToken;
@@ -43,7 +46,7 @@ use crate::{
             ReleaseTokenRegistry, ReleaseTokenRegistryState, ReleaseTokenScope,
         },
     },
-    state::{DestinationsState, NotificationsState},
+    state::{DestinationsState, NotificationsState, ReleaseHealthState},
 };
 
 #[derive(Clone)]
@@ -52,6 +55,7 @@ struct SchedulerInner {
     release_log_registry: ReleaseLogsRegistry,
     destination_registry: Destinations,
     notification_registry: Notifications,
+    record_release_health: RecordReleaseHealth,
     destinations: DestinationServices,
     runner_manager: RunnerManager,
     release_token_registry: ReleaseTokenRegistry,
@@ -89,6 +93,7 @@ impl Scheduler {
                 destinations: state.destination_services(),
                 destination_registry: state.destination_reads(),
                 notification_registry: state.notifications(),
+                record_release_health: state.record_release_health(),
                 runner_manager,
                 release_token_registry: state.release_token_registry(),
                 release_event_store: state.release_event_store(),
@@ -878,16 +883,14 @@ impl SchedulerInner {
                 dest_svc.prepare(&logger, &release_item, &dest).await?;
                 dest_svc.release(&logger, &release_item, &dest).await?;
 
-                if let Err(e) = crate::services::release_health::seed_pending(
-                    &self.release_event_store.db,
-                    &self.nats,
-                    release_item.release_intent_id,
-                    release_item.id,
-                    &dest.name,
-                    &dest.environment,
-                    &dest.organisation,
-                    &release_item.project,
-                )
+                if let Err(e) = self.record_release_health.seed_pending(&HealthTarget {
+                    release_intent_id: release_item.release_intent_id,
+                    release_id: release_item.id,
+                    destination_name: &dest.name,
+                    environment: &dest.environment,
+                    organisation: &dest.organisation,
+                    project: &release_item.project,
+                })
                 .await
                 {
                     tracing::warn!(%release_id, error = %e, "failed to seed health observation");
@@ -1030,16 +1033,14 @@ impl SchedulerInner {
                             dest_svc.release(&logger, &release_item, &dest).await?;
                         }
 
-                        if let Err(e) = crate::services::release_health::seed_pending(
-                            &self.release_event_store.db,
-                            &self.nats,
-                            release_item.release_intent_id,
-                            release_item.id,
-                            &dest.name,
-                            &dest.environment,
-                            &dest.organisation,
-                            &release_item.project,
-                        )
+                        if let Err(e) = self.record_release_health.seed_pending(&HealthTarget {
+                            release_intent_id: release_item.release_intent_id,
+                            release_id: release_item.id,
+                            destination_name: &dest.name,
+                            environment: &dest.environment,
+                            organisation: &dest.organisation,
+                            project: &release_item.project,
+                        })
                         .await
                         {
                             tracing::warn!(%release_id, error = %e, "failed to seed health observation");

@@ -37,7 +37,6 @@ forest-server/src/services/plan_guard.rs
 forest-server/src/services/policy.rs
 forest-server/src/services/policy_decisions.rs
 forest-server/src/services/release_event_store.rs
-forest-server/src/services/release_health.rs
 forest-server/src/services/release_jobs.rs
 forest-server/src/services/release_jobs_tests.rs
 forest-server/src/services/release_logs_registry.rs

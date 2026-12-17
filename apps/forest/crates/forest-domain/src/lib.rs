@@ -27,6 +27,7 @@ pub mod pr_publication;
 pub mod preset_selection;
 pub mod projects;
 pub mod provider_env;
+pub mod release_health;
 pub mod release_logs;
 pub mod release_pipelines;
 pub mod release_signals;

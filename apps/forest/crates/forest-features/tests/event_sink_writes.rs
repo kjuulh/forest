@@ -43,6 +43,14 @@ struct UnusedAuth;
 
 #[async_trait::async_trait]
 impl AuthorizePort for UnusedAuth {
+    async fn require_intent_access(&self, _: &Actor, _: Uuid) -> Result<(), Status> {
+        unreachable!()
+    }
+
+    async fn require_intent_in_project(&self, _: Uuid, _: &str, _: &str) -> Result<(), Status> {
+        unreachable!()
+    }
+
     async fn require_artifact_access(&self, _: &Actor, _: Uuid) -> Result<(), Status> {
         unreachable!()
     }

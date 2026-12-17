@@ -34,6 +34,8 @@ Event subscriptions move the same way: create, update, delete and list become co
 
 Notification preferences and listing follow the same plain-SQL path. The `Notifications` repository also serves release-path inserts and the existing server-side `ListenNotifications` stream.
 
+Release health observations follow the plain-SQL path too. Reporting and scheduler seeding share the observation write and its post-write NATS publication. The watch feature subscribes to those same live updates.
+
 ArtifactService delegates all five RPCs to features. `Artifacts` owns staging and file SQL; the artifact object port uses the S3 client in infrastructure. Release annotation and execution share the same artifact file reader as the RPCs.
 
 Destination values and the secret-reference grammar belong to `forest-domain` so read models can use them without importing protobuf. `forest-models` re-exports the values; its wire helpers reuse the same metadata redaction as the domain values.

@@ -2,7 +2,10 @@ use anyhow::Context;
 use forest_infrastructure::ports::{
     artifact_objects::ArtifactObjects, dns::DnsResolver, object_store::ObjectStore,
 };
-use forest_persistence::repositories::notifications::{Notifications, PgNotifications};
+use forest_persistence::repositories::{
+    notifications::{Notifications, PgNotifications},
+    release_health::{PgReleaseHealth, ReleaseHealth},
+};
 use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
@@ -21,6 +24,7 @@ mod policies;
 mod policy_scripts;
 mod projection_settings;
 mod registry;
+mod release_health;
 mod release_pipelines;
 
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
@@ -41,6 +45,7 @@ pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
 };
 pub(crate) use registry::{RegistryFeatures, RegistryFeaturesState};
+pub(crate) use release_health::{ReleaseHealthFeatures, ReleaseHealthState};
 pub(crate) use release_pipelines::{
     ReleasePipelineFeatures, ReleasePipelineFeaturesState, ReleasePipelinesState,
 };
@@ -89,6 +94,7 @@ const MAX_CONCURRENT_VALIDATIONS: usize = 2;
 pub struct State {
     pub db: PgPool,
     notifications: Notifications,
+    release_health: ReleaseHealth,
     artifact_objects: ArtifactObjects,
     pub nats: async_nats::Client,
     pub temp_cleanup: TaskTracker,
@@ -321,6 +327,7 @@ impl State {
         Ok(Self {
             db: pool.clone(),
             notifications: Notifications::new(PgNotifications::new(pool.clone())),
+            release_health: ReleaseHealth::new(PgReleaseHealth::new(pool.clone())),
             artifact_objects: ArtifactObjects::new(object_store.clone()),
             nats,
             temp_cleanup: TaskTracker::new(),
@@ -371,6 +378,7 @@ impl State {
         Ok(Self {
             db: pool.clone(),
             notifications: Notifications::new(PgNotifications::new(pool.clone())),
+            release_health: ReleaseHealth::new(PgReleaseHealth::new(pool.clone())),
             artifact_objects: ArtifactObjects::new(object_store.clone()),
             nats,
             temp_cleanup: TaskTracker::new(),

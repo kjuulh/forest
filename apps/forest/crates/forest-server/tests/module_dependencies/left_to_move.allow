@@ -123,7 +123,6 @@ forest-server/src/services/registration_policy.rs
 forest-server/src/services/release_author.rs
 forest-server/src/services/release_event_store.rs
 forest-server/src/services/release_finalizer.rs
-forest-server/src/services/release_health.rs
 forest-server/src/services/release_jobs.rs
 forest-server/src/services/release_jobs_tests.rs
 forest-server/src/services/release_logs_registry.rs
