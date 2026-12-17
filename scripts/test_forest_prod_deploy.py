@@ -139,10 +139,10 @@ class ForestPromotionTests(unittest.TestCase):
             with self.subTest(svc=svc), patch.object(deploy, "service", return_value=svc), \
                     patch.object(deploy, "primary_tasks", return_value=[task()]):
                 if svc["deployments"][0]["id"] == NEW_ID:
-                    deploy.confirm_dev(NEW, REPO + DIGEST, RUNTIME, NEW_ID)
+                    deploy.confirm_dev(REPO + DIGEST, RUNTIME, NEW_ID)
                 else:
                     with self.assertRaisesRegex(deploy.DeployError, "no longer serves the candidate"):
-                        deploy.confirm_dev(NEW, REPO + DIGEST, RUNTIME, NEW_ID)
+                        deploy.confirm_dev(REPO + DIGEST, RUNTIME, NEW_ID)
 
     def test_healthy_candidate_requires_three_consecutive_readiness_probes(self):
         with patch.object(deploy, "service", return_value=state(NEW, NEW_ID)), \

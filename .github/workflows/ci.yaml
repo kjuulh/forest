@@ -976,12 +976,11 @@ jobs:
         env:
           AWS_REGION: eu-west-1
           ECS_CLUSTER: infrastructure-platform
-          REVISION: ${{ needs.deploy-dev.outputs.forest_dev_revision }}
           DEPLOYMENT: ${{ needs.deploy-dev.outputs.forest_dev_deployment }}
           IMAGE: ${{ needs.deploy-dev.outputs.forest_verified_image }}
           RUNTIME: ${{ needs.resolve-images.outputs.forest_runtime }}
         run: |
-          python3 scripts/forest_prod_deploy.py confirm-dev "$REVISION" "$IMAGE" "$RUNTIME" "$DEPLOYMENT"
+          python3 scripts/forest_prod_deploy.py confirm-dev "$IMAGE" "$RUNTIME" "$DEPLOYMENT"
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
 
   deploy-prod:

@@ -146,13 +146,13 @@ def healthy_candidate(svc, deployment, image_digest, runtime):
             and all(t["healthStatus"] == "HEALTHY" for t in tasks))
 
 
-def dev_candidate(revision, image_digest, runtime):
+def dev_candidate(image_digest, runtime, *, revision=None):
     svc = service()
     deployment = primary(svc)
-    if deployment["taskDefinition"] != revision:
+    if revision is not None and deployment["taskDefinition"] != revision:
         return None
     if deployment["rolloutState"] == "FAILED":
-        raise DeployError(f"ECS reported a failed deployment of {revision}")
+        raise DeployError(f"ECS reported a failed deployment of {deployment['taskDefinition']}")
     if (svc["runningCount"] != svc["desiredCount"] or svc["pendingCount"] != 0
             or any(d["runningCount"] or d["pendingCount"]
                    for d in svc["deployments"] if d["status"] != "PRIMARY")):
@@ -168,12 +168,14 @@ def verify_dev(revision, image, runtime):
         raise DeployError("Dev task definition does not pin the candidate image")
     image_digest = image.split("@")[1]
     return until(f"the exact Forest dev candidate on {revision}",
-                 lambda: dev_candidate(revision, image_digest, runtime), interval=5, log=sys.stderr)
+                 lambda: dev_candidate(image_digest, runtime, revision=revision), interval=5, log=sys.stderr)
 
 
-def confirm_dev(revision, image, runtime, deployment_id):
+def confirm_dev(image, runtime, deployment_id):
+    # The ECS deployment ID binds its immutable task definition without passing
+    # a task-definition ARN through GitHub's secret-filtered workflow outputs.
     if (not deployment_id or not pinned_image(image) or not DIGEST.fullmatch(runtime)
-            or dev_candidate(revision, image.split("@")[1], runtime) != deployment_id):
+            or dev_candidate(image.split("@")[1], runtime) != deployment_id):
         raise DeployError("Forest dev no longer serves the candidate verified before the public probes")
 
 
@@ -319,7 +321,9 @@ def main():
     subcommands.add_parser("preflight")
     for mode in ("verify-dev", "confirm-dev", "promote"):
         command = subcommands.add_parser(mode)
-        for arg in ("revision", "image", "runtime"):
+        if mode != "confirm-dev":
+            command.add_argument("revision")
+        for arg in ("image", "runtime"):
             command.add_argument(arg)
         if mode == "confirm-dev":
             command.add_argument("deployment_id")
@@ -332,7 +336,7 @@ def main():
     elif args.mode == "verify-dev":
         print(verify_dev(args.revision, args.image, args.runtime))
     elif args.mode == "confirm-dev":
-        confirm_dev(args.revision, args.image, args.runtime, args.deployment_id)
+        confirm_dev(args.image, args.runtime, args.deployment_id)
     else:
         promote(args.revision, args.image, args.runtime, args.previous, args.previous_id, args.previous_digest)
 
