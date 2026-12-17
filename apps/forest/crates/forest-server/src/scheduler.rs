@@ -470,7 +470,7 @@ impl SchedulerInner {
             let reason = format!("blocked by policy '{}': {}", eval.policy_name, eval.reason);
             return self.reject_queued(release_id, reason).await;
         }
-        for eval in evaluations.iter().filter(|_| retry.is_none()) {
+        for eval in evaluations.iter().filter(|_| retry.is_none() && !preview) {
             if !eval.passed && eval.policy_type == PolicyType::SoakTime {
                 tracing::debug!(
                     %release_id,

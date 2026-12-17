@@ -766,9 +766,12 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                     continue;
                 }
 
-                let soak_blocked =
+                let soak_blocked = if proposed {
+                    None
+                } else {
                     check_soak_time_policies(tx, &intent.project_id, &intent.artifact, environment)
-                        .await?;
+                        .await?
+                };
 
                 if let Some(reason) = soak_blocked {
                     tracing::debug!(

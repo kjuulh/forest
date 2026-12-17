@@ -43,6 +43,8 @@ same pull request on the same destination cancels the older one, queued or
 running, with `superseded by release <slug>, a newer preview of this pull request`.
 Prepared proposals only cancel a preview of the same commit; an older CI job
 can upload late, and Forage publishes only plans of the current head or test merge.
+After v0.3.26, soak-time policies do not hold proposals (they never deploy);
+branch restrictions still do.
 
 After v0.3.25, Forest passes `-concise` to OpenTofu plans and applies (OpenTofu
 1.7 and newer). OpenTofu 1.10 and newer omit per-resource progress from PR
