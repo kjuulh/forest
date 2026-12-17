@@ -2054,6 +2054,7 @@ dependencies = [
  "forest-release-intents-proto",
  "futures",
  "hcl-rs",
+ "hex",
  "http 1.4.0",
  "http-body-util",
  "libc",
@@ -2074,6 +2075,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "zip",
 ]
 
 [[package]]

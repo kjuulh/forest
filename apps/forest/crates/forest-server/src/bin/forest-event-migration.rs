@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use forest_domain::{apps::AppEvent, policies::aggregate::PolicyEvent, triggers::TriggerEvent};
-use forest_server::domains::{
-    component::ComponentEvent, destination::DestinationEvent, device_login::DeviceGrantEvent,
+use forest_domain::{
+    apps::AppEvent, components::ComponentEvent, policies::aggregate::PolicyEvent,
+    triggers::TriggerEvent,
 };
+use forest_server::domains::{destination::DestinationEvent, device_login::DeviceGrantEvent};
 use futures::TryStreamExt;
 use mire::{EventData, EventStore};
 use serde::Serialize;

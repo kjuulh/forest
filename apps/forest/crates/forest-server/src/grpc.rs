@@ -121,7 +121,6 @@ impl GrpcServer {
                 state: self.state.clone(),
             }))
             .add_service(RegistryServiceServer::new(RegistryServer {
-                state: self.state.clone(),
                 features: self.state.registry_features(),
             }))
             .add_service(ArtifactServiceServer::new(ArtifactServer {

@@ -8,7 +8,6 @@ forest-server/src/destinations/terraformv1.rs
 forest-server/src/grpc/approvals.rs
 forest-server/src/grpc/auth_layer.rs
 forest-server/src/grpc/authorize.rs
-forest-server/src/grpc/registry.rs
 forest-server/src/grpc/release.rs
 forest-server/src/grpc/release_drift.rs
 forest-server/src/grpc/runner.rs
@@ -23,16 +22,13 @@ forest-server/src/persistence/repositories/release_intent_display_capture.rs
 forest-server/src/persistence/repositories/release_intents.rs
 forest-server/src/queries/release_intent_display.rs
 forest-server/src/replicas.rs
-forest-server/src/repositories/files.rs
 forest-server/src/repositories/oauth_apps.rs
-forest-server/src/repositories/staging.rs
 forest-server/src/repositories/users.rs
 forest-server/src/scheduler.rs
 forest-server/src/secrets.rs
 forest-server/src/secrets/projection.rs
 forest-server/src/services/approval_notifications.rs
 forest-server/src/services/approvals.rs
-forest-server/src/services/component_aggregate.rs
 forest-server/src/services/destination_aggregate.rs
 forest-server/src/services/destination_registry.rs
 forest-server/src/services/destination_selector.rs

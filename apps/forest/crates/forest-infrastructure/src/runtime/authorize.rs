@@ -7,6 +7,10 @@ use uuid::Uuid;
 
 use forest_domain::identity::Actor;
 
+pub const SCOPE_COMPONENTS_PUBLISH: &str = "components:publish";
+
+pub type AuthorizationResult = Result<(), Status>;
+
 /// What a feature may ask about who is calling. The server implements it by delegating to
 /// `grpc/authorize.rs` so the status codes, messages and App-token branches stay where they are.
 ///
@@ -102,6 +106,15 @@ impl Authorizer {
         self.0
             .require_component_read(actor, organisation, name)
             .await
+    }
+
+    pub async fn require_component_publish(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> AuthorizationResult {
+        self.require_org_member(actor, organisation).await?;
+        require_component_publish_scope(actor)
     }
 
     pub async fn require_org_read(&self, actor: &Actor, organisation: &str) -> Result<(), Status> {
@@ -262,4 +275,59 @@ pub fn audit_visibility_change(actor: &Actor, organisation: &str, target: &str, 
         visibility,
         "visibility changed"
     );
+}
+
+fn require_component_publish_scope(actor: &Actor) -> Result<(), Status> {
+    if let Actor::App {
+        scopes: Some(scopes),
+        ..
+    } = actor
+        && !scopes.iter().any(|scope| scope == SCOPE_COMPONENTS_PUBLISH)
+    {
+        return Err(Status::permission_denied(format!(
+            "token lacks the {SCOPE_COMPONENTS_PUBLISH} scope"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod component_publish_scope_tests {
+    use super::{Actor, SCOPE_COMPONENTS_PUBLISH, require_component_publish_scope};
+    use uuid::Uuid;
+
+    fn app(scopes: Option<Vec<&str>>) -> Actor {
+        Actor::App {
+            app_id: Uuid::now_v7(),
+            organisation_id: Uuid::now_v7(),
+            scopes: scopes.map(|s| s.into_iter().map(str::to_owned).collect()),
+        }
+    }
+
+    #[test]
+    fn a_client_token_without_the_publish_grant_cannot_change_the_registry() {
+        let err = require_component_publish_scope(&app(Some(vec!["directory:read"]))).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[test]
+    fn a_client_token_with_no_scopes_at_all_cannot_change_the_registry() {
+        assert!(require_component_publish_scope(&app(Some(vec![]))).is_err());
+    }
+
+    #[test]
+    fn a_client_token_with_the_publish_grant_can() {
+        assert!(
+            require_component_publish_scope(&app(Some(vec![
+                "directory:read",
+                SCOPE_COMPONENTS_PUBLISH
+            ])))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_legacy_app_token_keeps_its_access() {
+        assert!(require_component_publish_scope(&app(None)).is_ok());
+    }
 }

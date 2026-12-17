@@ -1,3 +1,4 @@
+use forest_infrastructure::runtime::authorize::SCOPE_COMPONENTS_PUBLISH;
 use forest_persistence::repositories::organisation_directory::OrganisationDirectory;
 use sha2::Digest;
 use uuid::Uuid;
@@ -29,8 +30,6 @@ pub const SCOPE_DATAGATEWAY_APPLY: &str = "datagateway:apply";
 pub const SCOPE_DATAGATEWAY_READ: &str = "datagateway:read";
 
 pub const SCOPE_DIRECTORY_READ: &str = "directory:read";
-
-pub const SCOPE_COMPONENTS_PUBLISH: &str = "components:publish";
 
 pub const SCOPE_RELEASES_READ: &str = "releases:read";
 

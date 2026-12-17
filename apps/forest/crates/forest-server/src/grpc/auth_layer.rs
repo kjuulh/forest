@@ -4,6 +4,7 @@ use std::{
 };
 
 use connectrpc::{ConnectError, ErrorCode};
+use forest_infrastructure::runtime::authorize::SCOPE_COMPONENTS_PUBLISH;
 use forest_release_intents_proto::forest::v1::{
     GITHUB_PR_OBSERVATION_SERVICE_SERVICE_NAME, PROJECTION_SETTINGS_SERVICE_SERVICE_NAME,
 };
@@ -13,7 +14,7 @@ use tower::{Layer, Service};
 
 use crate::{
     actor::Actor,
-    services::oauth_apps::{OAuthAppServiceState, SCOPE_COMPONENTS_PUBLISH, SCOPE_RELEASES_READ},
+    services::oauth_apps::{OAuthAppServiceState, SCOPE_RELEASES_READ},
     state::State,
     tokens::{AccessToken, TokenServiceState},
 };

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use forest_grpc_interface as pb;
 use forest_persistence::repositories::registry::{
     BinaryArtifact, ComponentVersion, ComponentVersionInfo, DetailMetadata, DownloadBinaryError,
@@ -5,8 +6,67 @@ use forest_persistence::repositories::registry::{
 };
 use serde_json::Value;
 use tonic::Status;
+use uuid::Uuid;
 
 pub use crate::error::internal_message_status as internal_status;
+
+pub fn upload_context(value: &str) -> Result<Uuid, Status> {
+    value
+        .parse()
+        .map_err(|_| Status::invalid_argument("invalid upload_context UUID"))
+}
+
+pub fn upload_context_detailed(value: &str) -> Result<Uuid, Status> {
+    value
+        .parse()
+        .context("invalid upload_context UUID")
+        .map_err(|e| Status::invalid_argument(e.to_string()))
+}
+
+pub fn staged_organisation(
+    result: Result<Option<String>, impl std::fmt::Display>,
+) -> Result<String, Status> {
+    result
+        .map_err(|e| Status::internal(format!("failed to resolve upload: {e}")))?
+        .ok_or_else(|| Status::not_found("upload not found or already committed"))
+}
+
+pub fn unpublish_reason(req: &pb::UnpublishVersionRequest) -> Option<&str> {
+    (!req.reason.is_empty()).then_some(req.reason.as_str())
+}
+
+pub fn upload_started(id: Uuid) -> pb::BeginUploadResponse {
+    pb::BeginUploadResponse {
+        upload_context: id.to_string(),
+    }
+}
+
+pub fn version_unpublished(unpublished: bool) -> pb::UnpublishVersionResponse {
+    pb::UnpublishVersionResponse { unpublished }
+}
+
+pub fn binary_uploaded(size_bytes: u64) -> pb::UploadBinaryResponse {
+    pb::UploadBinaryResponse { size_bytes }
+}
+
+pub fn binary_metadata(
+    first: Option<Result<pb::UploadBinaryRequest, Status>>,
+) -> Result<pb::UploadBinaryMetadata, Status> {
+    let first = first
+        .ok_or_else(|| Status::invalid_argument("empty stream"))?
+        .map_err(internal_status)?;
+    match first.msg {
+        Some(pb::upload_binary_request::Msg::Metadata(metadata)) => Ok(metadata),
+        _ => Err(Status::invalid_argument("first message must be metadata")),
+    }
+}
+
+pub fn binary_chunk(message: Result<pb::UploadBinaryRequest, Status>) -> Result<Vec<u8>, Status> {
+    match message.map_err(internal_status)?.msg {
+        Some(pb::upload_binary_request::Msg::Chunk(chunk)) => Ok(chunk),
+        _ => Err(Status::invalid_argument("expected chunk after metadata")),
+    }
+}
 
 pub fn component(value: ComponentVersion) -> pb::Component {
     pb::Component {

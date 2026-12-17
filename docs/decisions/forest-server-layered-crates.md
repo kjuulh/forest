@@ -36,7 +36,7 @@ Notification preferences and listing follow the same plain-SQL path. The `Notifi
 
 ArtifactService delegates all five RPCs to features. `Artifacts` owns staging and file SQL; the artifact object port uses the S3 client in infrastructure. Release annotation and execution share the same artifact file reader as the RPCs.
 
-RegistryService delegates its component catalogue and download reads to query features over `RegistryReads` and the existing object-store port. Its component upload and publication paths remain in forest-server.
+RegistryService delegates its catalogue and download RPCs to queries over `RegistryReads`. Upload and publication delegate to commands: the component aggregate writes through the pipeline, and `RegistryWrites` owns the staging, post-commit lookups and direct binary metadata write. File and binary PUTs still precede their database writes; CUE OCI publication still follows commit.
 
 Organisation rule sets reuse the existing SQL store and preset reconciliation rather than changing the write path. Their RPCs share release-stage wire mapping with project pipelines and use the same approver-membership repository as project policies and pipelines.
 

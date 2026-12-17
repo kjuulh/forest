@@ -74,6 +74,7 @@ command's transaction until that is fixed:
 | `triggers` (`forest-persistence/src/projections/triggers.rs`) | unguarded: the row has no `stream_version`, because adding one is a migration, so a replay would rewrite it forwards and backwards ([Triggers move onto the pipeline](/decisions/forest-legacy-aggregates-on-pipeline.md)) |
 | `apps` and `app_tokens` (`forest-persistence/src/projections/apps.rs`) | Both lack a version guard; `TokenCreated` also omits the token hash, which is only available to the inline write ([apps and token credentials](/decisions/forest-legacy-aggregates-on-pipeline.md#apps-and-token-credentials)) |
 | `policies` (`forest-persistence/src/projections/policies.rs`) | Unguarded: the row has no `stream_version`, so replay can overwrite it with an older state |
+| Components, staging, files and manifests (`forest-persistence/src/projections/components/`) | No stream-version guard. A manifest event does not contain its body, and publication uses the staged shape and the artifact rows in the event transaction. |
 
 ## What never goes into an event
 
@@ -88,6 +89,7 @@ The event log is append-only and replayed forever. **Secrets, credentials, ciphe
 |---|---|
 | `org_secret_values` | Secret material that must be destroyable |
 | `artifact_staging`, `artifacts`, `artifact_files`, `blob_storage` | The existing upload registry and PostgreSQL copy of artifact bodies. The `Artifacts` repository retains separate statements; S3 writes and their compensating deletes stay outside PostgreSQL. |
+| `component_artifacts` | Binary upload writes metadata directly after the object PUT; it does not append a component event. |
 | `environments` | Existing SQL registry and source of truth for environment CRUD; moving it into the layer crates preserves its statements and transaction boundaries without introducing a stream |
 | `organisations`, `organisation_members`, `organisation_allowed_domains` | Existing SQL registry and source of truth for organisation identity, access and allowed domains. `OrganisationDirectory` keeps its statements and transaction boundaries without introducing a stream |
 | `org_events` | The existing per-organisation feed and audit log behind durable subscriptions. It is append-only already, and secret use (`resolved`) is audited here rather than growing an aggregate stream per use |

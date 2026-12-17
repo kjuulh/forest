@@ -1,12 +1,11 @@
 use forest_domain::{
     apps::{AppAggregate, AppEvent, AppStatus},
+    components::{ComponentAggregate, VersionState},
     policies::aggregate::{PolicyAggregate, PolicyStatus},
     triggers::{TriggerAggregate, TriggerStatus},
 };
 use forest_server::domains::{
-    component::{ComponentAggregate, VersionState},
-    destination::DestinationAggregate,
-    device_login::DeviceGrantAggregate,
+    destination::DestinationAggregate, device_login::DeviceGrantAggregate,
 };
 use mire::{Aggregate, EventStore};
 use sqlx::{PgPool, Row};

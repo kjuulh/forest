@@ -11,7 +11,6 @@ forest-server/src/intent_coordinator.rs
 forest-server/src/persistence/projections/release_intent_lookup.rs
 forest-server/src/persistence/projections/release_intent_lookup/detail.rs
 forest-server/src/persistence/repositories/release_intent_display_capture.rs
-forest-server/src/repositories/staging.rs
 forest-server/src/repositories/users.rs
 forest-server/src/secrets.rs
 forest-server/src/services/approval_notifications.rs

@@ -1,11 +1,14 @@
 //! One folder per command: `commands/<verb_noun>/`, each holding the handler struct and its
 //! `grpc.rs`/`http.rs` entry.
 
+pub mod abort_component_upload;
 pub mod accept_join_offer;
 pub mod add_allowed_domain;
 pub mod add_member;
+pub mod begin_component_upload;
 pub mod begin_upload_artifact;
 pub mod commit_artifact;
+pub mod commit_component_upload;
 
 use forest_domain::event_sinks::{self, Definition};
 use forest_infrastructure::ports::secret_refs::SecretRefs;
@@ -50,9 +53,11 @@ pub mod delete_policy;
 pub mod delete_release_pipeline;
 pub mod delete_trigger;
 pub mod import_event_sink;
+pub mod publish_component_manifest;
 pub mod publish_policy_script;
 pub mod reconcile_project_presets;
 pub mod record_github_pr_observation;
+mod registry_support;
 pub mod relay_outbox;
 pub mod remove_allowed_domain;
 pub mod remove_member;
@@ -63,6 +68,7 @@ pub mod set_notification_preference;
 pub mod set_organisation_visibility;
 pub mod set_projection_settings;
 pub mod suspend_app;
+pub mod unpublish_component_version;
 pub mod update_environment;
 pub mod update_event_sink;
 pub mod update_event_subscription;
@@ -73,6 +79,8 @@ pub mod update_project;
 pub mod update_release_pipeline;
 pub mod update_trigger;
 pub mod upload_artifact;
+pub mod upload_component_binary;
+pub mod upload_component_file;
 pub mod verify_allowed_domain;
 pub mod write_preset_policy;
 
@@ -92,3 +100,36 @@ pub use update_event_sink::*;
 pub use update_event_subscription::*;
 pub use update_project::UpdateProject;
 pub use update_trigger::*;
+
+fn component_recorded(
+    result: Result<
+        forest_pipeline::Outcome<forest_domain::components::ComponentAggregate, anyhow::Error>,
+        forest_pipeline::PipelineError,
+    >,
+) -> anyhow::Result<bool> {
+    use forest_pipeline::Outcome;
+    match result.map_err(component_pipeline_error)? {
+        Outcome::Recorded(_) => Ok(true),
+        Outcome::Unchanged(_) => Ok(false),
+        Outcome::Refused(error) => Err(error),
+    }
+}
+
+fn component_pipeline_error(error: forest_pipeline::PipelineError) -> anyhow::Error {
+    match error {
+        forest_pipeline::PipelineError::Store(error) => error.into(),
+        forest_pipeline::PipelineError::Project(error) => error,
+    }
+}
+
+async fn finish_component_object<T>(
+    result: anyhow::Result<T>,
+    objects: &forest_infrastructure::ports::object_store::ObjectStore,
+    key: &str,
+) -> anyhow::Result<T> {
+    if let Err(e) = &result {
+        tracing::warn!(target: "forest_server::services::component_aggregate", "DB write failed after S3 upload, cleaning up S3 object: {e:#}");
+        let _ = objects.delete(key).await;
+    }
+    result
+}

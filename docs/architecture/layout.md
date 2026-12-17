@@ -115,7 +115,7 @@ ReleasePipelineService delegates its create, update, delete and list RPCs to fea
 
 ArtifactService builds its upload, commit and read features at the mount. `forest-persistence/src/repositories/artifacts/` owns the staging SQL; `forest-infrastructure/src/ports/` owns the S3 adapter. The artifact RPCs and the release path share a file reader that tries the current object key, then the legacy key, then the PostgreSQL blob.
 
-RegistryService builds its read features at the mount. `forest-persistence/src/repositories/registry/` reads the component catalogue and resolves file and binary locations. The download features fetch those objects through the existing object-store port. Upload and publication still use the server's component aggregate.
+RegistryService builds its read and write features at the mount. `forest-persistence/src/repositories/registry/` reads the catalogue and resolves download locations. `registry_writes/` owns staging and binary metadata SQL; the commands use `forest-domain/src/components/` and the pipeline for event writes. The object-store and CUE OCI publication effects live in infrastructure.
 
 ## What still has to move
 
