@@ -17,7 +17,10 @@ use forest_grpc_interface::{
     terraform_state_service_client::TerraformStateServiceClient,
     trigger_service_client::TriggerServiceClient, users_service_client::UsersServiceClient, *,
 };
-use forest_models::{Destination, DestinationType, OrganisationName, ProjectName};
+use forest_models::{
+    Destination, DestinationType, OrganisationName, ProjectName,
+    destination_wire::{destination_type_from_proto, destination_type_to_proto},
+};
 use futures::{SinkExt, Stream, TryStreamExt};
 use tokio::{
     sync::{OnceCell, mpsc::Sender},
@@ -2174,13 +2177,7 @@ impl GrpcClient {
         Ok(resp
             .types
             .into_iter()
-            .map(|t| DestinationType {
-                organisation: t.organisation,
-                name: t.name,
-                version: t.version as usize,
-                description: t.description,
-                fields: t.fields.into_iter().map(Into::into).collect(),
-            })
+            .map(destination_type_from_proto)
             .collect())
     }
 
@@ -2206,7 +2203,7 @@ impl GrpcClient {
                     &r.name,
                     &r.environment,
                     r.metadata,
-                    r.r#type.expect("to always be available").into(),
+                    destination_type_from_proto(r.r#type.expect("to always be available")),
                 )
                 .with_sensitive_keys(sensitive_keys)
             })
@@ -2231,7 +2228,7 @@ impl GrpcClient {
                 environment: environment.to_string(),
                 metadata,
                 sensitive_keys,
-                r#type: Some(destination_type.into()),
+                r#type: Some(destination_type_to_proto(destination_type)),
             })
             .await
             .map_err(grpc_err)

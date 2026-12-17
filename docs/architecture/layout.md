@@ -43,6 +43,8 @@ An arrow is a permitted dependency. `forest-grpc-interface` is generated, and it
 
 `forest-plan-summary` is a pure leaf shared across the Forest and Forage workspaces. It reduces Terraform plan JSON to value-free counts and bounded, keyed resource identities. It depends on no workspace crate, and its manifest must resolve without the Forest workspace manifest because the Forage image builds it in isolation.
 
+`forest-domain` owns destination values and the secret-reference grammar. `forest-models` re-exports those values for its existing consumers and keeps their protobuf conversions separate from the pure types.
+
 ## Where a change goes
 
 | The change | Goes in |

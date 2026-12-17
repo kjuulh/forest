@@ -1,15 +1,15 @@
+pub mod destination_wire;
 pub mod secret_policy;
-pub mod secret_reference;
 pub mod sensitive_key;
 pub mod users;
 
-pub use secret_reference::SecretReference;
-
-use std::{
-    collections::{BTreeSet, HashMap},
-    fmt::Display,
-    ops::Deref,
+pub use forest_domain::{
+    destinations::{Destination, DestinationType, MetadataFieldSchema},
+    secret_reference,
+    secret_reference::SecretReference,
 };
+
+use std::{fmt::Display, ops::Deref};
 
 /// Maximum document accepted for one Terraform state version.
 pub const MAX_TERRAFORM_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -78,185 +78,6 @@ impl From<Project> for forest_grpc_interface::Project {
             readme: String::new(),
             description: String::new(),
             metadata: Some(Default::default()),
-        }
-    }
-}
-
-pub struct Destination {
-    pub organisation: String,
-    pub name: String,
-    pub environment: String,
-    pub metadata: HashMap<String, String>,
-
-    pub sensitive_keys: Vec<String>,
-
-    pub destination_type: DestinationType,
-}
-
-impl Destination {
-    pub fn new(
-        organisation: &str,
-        name: &str,
-        environment: &str,
-        metadata: HashMap<String, String>,
-        destination_type: DestinationType,
-    ) -> Self {
-        Self {
-            organisation: organisation.into(),
-            name: name.into(),
-            environment: environment.into(),
-            metadata,
-            sensitive_keys: Vec::new(),
-            destination_type,
-        }
-    }
-
-    pub fn with_sensitive_keys(mut self, sensitive_keys: Vec<String>) -> Self {
-        self.sensitive_keys = sensitive_keys;
-        self
-    }
-
-    /// Includes declared keys absent from `metadata`, so an unset credential still reads protected.
-    pub fn sensitive_metadata_keys(&self) -> BTreeSet<&str> {
-        self.destination_type
-            .sensitive_field_names()
-            .chain(self.sensitive_keys.iter().map(String::as_str))
-            .collect()
-    }
-
-    pub fn is_sensitive_key(&self, key: &str) -> bool {
-        self.destination_type
-            .sensitive_field_names()
-            .any(|f| f == key)
-            || self.sensitive_keys.iter().any(|k| k == key)
-    }
-
-    /// Sensitivity is declared, never inferred from the key's name. A
-    /// `secret://` reference is only a name, so it is never withheld.
-    pub fn partition_metadata(&self) -> (HashMap<String, String>, Vec<String>) {
-        let mut visible = HashMap::with_capacity(self.metadata.len());
-        let mut withheld = Vec::new();
-
-        for (key, value) in &self.metadata {
-            if self.is_sensitive_key(key) && !SecretReference::is_reference(value) {
-                withheld.push(key.clone());
-            } else {
-                visible.insert(key.clone(), value.clone());
-            }
-        }
-
-        withheld.sort();
-        (visible, withheld)
-    }
-}
-
-impl Display for Destination {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.name)
-    }
-}
-
-impl From<Destination> for forest_grpc_interface::Destination {
-    fn from(value: Destination) -> Self {
-        let (metadata, sensitive_keys) = value.partition_metadata();
-
-        Self {
-            organisation: value.organisation,
-            name: value.name,
-            environment: value.environment,
-            r#type: Some(value.destination_type.into()),
-            metadata,
-            sensitive_keys,
-        }
-    }
-}
-
-pub struct MetadataFieldSchema {
-    pub name: String,
-    pub label: String,
-    pub description: String,
-    pub required: bool,
-    pub field_type: String,
-    pub default_value: String,
-    pub sensitive: bool,
-}
-
-pub struct DestinationType {
-    pub organisation: String,
-    pub name: String,
-    pub version: usize,
-    pub description: String,
-    pub fields: Vec<MetadataFieldSchema>,
-}
-
-impl DestinationType {
-    /// The one spelling of a destination type; CLI, server and `forest.cue` must all agree on it.
-    pub fn qualified(&self) -> String {
-        format!("{}/{}@{}", self.organisation, self.name, self.version)
-    }
-
-    pub fn sensitive_field_names(&self) -> impl Iterator<Item = &str> {
-        self.fields
-            .iter()
-            .filter(|f| f.sensitive)
-            .map(|f| f.name.as_str())
-    }
-}
-
-impl Display for DestinationType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}@{}", self.organisation, self.name, self.version)
-    }
-}
-
-impl From<MetadataFieldSchema> for forest_grpc_interface::MetadataFieldSchema {
-    fn from(value: MetadataFieldSchema) -> Self {
-        Self {
-            name: value.name,
-            label: value.label,
-            description: value.description,
-            required: value.required,
-            field_type: value.field_type,
-            default_value: value.default_value,
-            sensitive: value.sensitive,
-        }
-    }
-}
-
-impl From<forest_grpc_interface::MetadataFieldSchema> for MetadataFieldSchema {
-    fn from(value: forest_grpc_interface::MetadataFieldSchema) -> Self {
-        Self {
-            name: value.name,
-            label: value.label,
-            description: value.description,
-            required: value.required,
-            field_type: value.field_type,
-            default_value: value.default_value,
-            sensitive: value.sensitive,
-        }
-    }
-}
-
-impl From<DestinationType> for forest_grpc_interface::DestinationType {
-    fn from(value: DestinationType) -> Self {
-        Self {
-            organisation: value.organisation,
-            name: value.name,
-            version: value.version as u64,
-            description: value.description,
-            fields: value.fields.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<forest_grpc_interface::DestinationType> for DestinationType {
-    fn from(value: forest_grpc_interface::DestinationType) -> Self {
-        Self {
-            organisation: value.organisation,
-            name: value.name,
-            version: value.version as usize,
-            description: value.description,
-            fields: value.fields.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -347,16 +168,40 @@ impl From<ReleaseStatus> for String {
 #[cfg(test)]
 mod sensitive_metadata_tests {
     use super::*;
+    use prost::Message;
 
     fn field(name: &str, sensitive: bool) -> MetadataFieldSchema {
         MetadataFieldSchema {
             name: name.into(),
-            label: name.into(),
-            description: String::new(),
-            required: false,
+            label: format!("Label for {name}"),
+            description: format!("Description for {name}"),
+            required: true,
             field_type: "text".into(),
-            default_value: String::new(),
+            default_value: "default".into(),
             sensitive,
+        }
+    }
+
+    fn wire_type(fields: &[(&str, bool)]) -> forest_grpc_interface::DestinationType {
+        forest_grpc_interface::DestinationType {
+            organisation: "forest".into(),
+            name: "flux".into(),
+            version: 1,
+            description: "Flux destination".into(),
+            fields: fields
+                .iter()
+                .map(
+                    |&(name, sensitive)| forest_grpc_interface::MetadataFieldSchema {
+                        name: name.into(),
+                        label: format!("Label for {name}"),
+                        description: format!("Description for {name}"),
+                        required: true,
+                        field_type: "text".into(),
+                        default_value: "default".into(),
+                        sensitive,
+                    },
+                )
+                .collect(),
         }
     }
 
@@ -365,7 +210,7 @@ mod sensitive_metadata_tests {
             organisation: "forest".into(),
             name: "flux".into(),
             version: 1,
-            description: String::new(),
+            description: "Flux destination".into(),
             fields,
         }
     }
@@ -476,8 +321,17 @@ mod sensitive_metadata_tests {
             vec![field("namespace", false), field("webhook_secret", true)],
         );
 
-        let wire: forest_grpc_interface::Destination = dest.into();
+        let wire = destination_wire::destination_to_proto(dest);
+        let before = forest_grpc_interface::Destination {
+            organisation: "understory".into(),
+            name: "flux-dev".into(),
+            environment: "dev".into(),
+            r#type: Some(wire_type(&[("namespace", false), ("webhook_secret", true)])),
+            metadata: [("namespace".into(), "fungus".into())].into(),
+            sensitive_keys: vec!["webhook_secret".into()],
+        };
 
+        assert_eq!(wire.encode_to_vec(), before.encode_to_vec());
         assert_eq!(wire.sensitive_keys, vec!["webhook_secret".to_string()]);
         assert!(!wire.metadata.contains_key("webhook_secret"));
         assert!(
@@ -505,18 +359,60 @@ mod sensitive_metadata_tests {
     fn destination_type_round_trips_the_sensitive_flag_over_grpc() {
         let original = destination_type(vec![field("git_token", true), field("namespace", false)]);
 
-        let wire: forest_grpc_interface::DestinationType = original.into();
+        let wire = destination_wire::destination_type_to_proto(original);
+        assert_eq!(
+            wire.encode_to_vec(),
+            wire_type(&[("git_token", true), ("namespace", false)]).encode_to_vec(),
+        );
         assert!(
             wire.fields
                 .iter()
                 .any(|f| f.name == "git_token" && f.sensitive)
         );
 
-        let back: DestinationType = wire.into();
+        let back = destination_wire::destination_type_from_proto(wire);
         assert_eq!(
             back.sensitive_field_names().collect::<Vec<_>>(),
             vec!["git_token"]
         );
         assert_eq!(back.fields.len(), 2);
+    }
+
+    #[test]
+    fn destination_type_decoding_preserves_every_schema_field() {
+        let wire = wire_type(&[("git_token", true)]);
+        let decoded = destination_wire::destination_type_from_proto(wire);
+        assert_eq!(
+            (
+                &*decoded.organisation,
+                &*decoded.name,
+                decoded.version,
+                &*decoded.description
+            ),
+            ("forest", "flux", 1, "Flux destination"),
+        );
+        let [field] = decoded.fields.as_slice() else {
+            panic!("expected one field")
+        };
+        assert_eq!(
+            (
+                &*field.name,
+                &*field.label,
+                &*field.description,
+                field.required,
+                &*field.field_type,
+                &*field.default_value,
+                field.sensitive,
+            ),
+            (
+                "git_token",
+                "Label for git_token",
+                "Description for git_token",
+                true,
+                "text",
+                "default",
+                true
+            ),
+        );
     }
 }

@@ -2104,7 +2104,9 @@ name = "forest-models"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "forest-domain",
  "forest-grpc-interface",
+ "prost",
  "prost-types",
  "uuid",
 ]

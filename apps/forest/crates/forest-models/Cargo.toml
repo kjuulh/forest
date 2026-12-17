@@ -4,8 +4,12 @@ edition = "2024"
 version.workspace = true
 
 [dependencies]
+forest-domain.workspace = true
 forest-grpc-interface.workspace = true
 
 chrono = "0.4"
 prost-types.workspace = true
 uuid = { version = "1.7.0", features = ["v4", "v7"] }
+
+[dev-dependencies]
+prost.workspace = true

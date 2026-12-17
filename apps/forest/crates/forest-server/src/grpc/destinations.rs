@@ -3,6 +3,9 @@ use forest_grpc_interface::{destination_service_server::DestinationService, *};
 use tonic::Response;
 
 use forest_grpc_mapping::error::GrpcErrorExt;
+use forest_models::destination_wire::{
+    destination_to_proto, destination_type_from_proto, destination_type_to_proto,
+};
 
 use crate::{
     destination_services::DestinationServicesState,
@@ -142,11 +145,11 @@ impl DestinationService for DestinationServer {
             .await?;
 
         let owner = release_project(&req.metadata)?;
-        let dest_type: forest_models::DestinationType = req
-            .r#type
-            .context("destination type is required")
-            .to_internal_error()?
-            .into();
+        let dest_type = destination_type_from_proto(
+            req.r#type
+                .context("destination type is required")
+                .to_internal_error()?,
+        );
 
         let dest_services = self.state.destination_services();
         let dest_svc = dest_services
@@ -413,7 +416,7 @@ impl DestinationService for DestinationServer {
         let types = dest_services
             .list_types()
             .into_iter()
-            .map(Into::into)
+            .map(destination_type_to_proto)
             .collect();
 
         Ok(Response::new(ListDestinationTypesResponse { types }))
@@ -613,7 +616,7 @@ impl DestinationService for DestinationServer {
         }
 
         Ok(Response::new(GetDestinationsResponse {
-            destinations: destinations.into_iter().map(|n| n.into()).collect(),
+            destinations: destinations.into_iter().map(destination_to_proto).collect(),
         }))
     }
 }
