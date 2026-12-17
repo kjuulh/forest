@@ -53,7 +53,7 @@ use crate::state::{
     EventSubscriptionFeaturesState, NotificationFeaturesState, NotificationsState,
     OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
     PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
-    ProjectionSettingsFeaturesState, TriggerFeaturesState,
+    ProjectionSettingsFeaturesState, ReleasePipelineFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -186,7 +186,7 @@ impl GrpcServer {
             ))
             .add_service(ReleasePipelineServiceServer::new(
                 release_pipelines::ReleasePipelinesServer {
-                    state: self.state.clone(),
+                    features: self.state.release_pipeline_features(),
                 },
             ))
             .add_service(OrgRuleSetServiceServer::new(org_rules::OrgRulesServer {

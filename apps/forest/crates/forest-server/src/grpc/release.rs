@@ -50,13 +50,12 @@ use crate::{
         },
         release_logs_registry::{LogChannel, ReleaseLogsRegistryState},
         release_owner,
-        release_pipeline::ReleasePipelineRegistryState,
         release_registry::{
             self, ReleaseAnnotation, ReleaseDestination, ReleaseItem, ReleaseRegistryState,
         },
         users::UserServiceState,
     },
-    state::{NotificationsState, OrgRuleSetsState, State},
+    state::{NotificationsState, OrgRuleSetsState, ReleasePipelinesState, State},
 };
 
 pub struct ReleaseServer {
@@ -520,7 +519,7 @@ impl ReleaseService for ReleaseServer {
                             &self.state.release_event_store(),
                             trigger_match.force_release,
                             release_registry::Routing::Trigger(trigger_match.use_pipeline),
-                            &self.state.release_pipeline_registry(),
+                            &self.state.release_pipelines(),
                         )
                         .await
                     {
@@ -821,7 +820,7 @@ impl ReleaseService for ReleaseServer {
                 &self.state.release_event_store(),
                 req.force,
                 release_registry::Routing::Explicit(req.use_pipeline),
-                &self.state.release_pipeline_registry(),
+                &self.state.release_pipelines(),
             )
             .await
             .context("release")
@@ -929,7 +928,7 @@ impl ReleaseService for ReleaseServer {
                 req.environments,
                 &actor,
                 &self.state.release_event_store(),
-                &self.state.release_pipeline_registry(),
+                &self.state.release_pipelines(),
             )
             .await
             .context("prepare validation release")

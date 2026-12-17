@@ -4,6 +4,7 @@ use forest_grpc_interface::{CreatePolicyRequest, CreatePolicyResponse};
 use forest_grpc_mapping::{
     error::{approver_status, legacy_internal_status},
     policies as wire,
+    projects::{project_status, required_project},
 };
 use forest_infrastructure::ports::org_events::OrgEvent;
 use tonic::{Request, Response, Status};
@@ -17,7 +18,7 @@ impl CreatePolicy {
     ) -> Result<Response<CreatePolicyResponse>, Status> {
         let actor = self.auth.actor(request.extensions())?;
         let req = request.into_inner();
-        let project = wire::required_project(req.project)?;
+        let project = required_project(req.project)?;
         self.auth
             .require_org_member(&actor, &project.organisation)
             .await?;
@@ -26,7 +27,7 @@ impl CreatePolicy {
             .projects
             .id(&project.organisation, &project.project)
             .await
-            .map_err(wire::project_status)?;
+            .map_err(project_status)?;
 
         let config = wire::create_config(req.policy_type, req.config)?;
         self.approvers

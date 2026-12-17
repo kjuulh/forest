@@ -139,7 +139,6 @@ forest-server/src/services/release_jobs.rs
 forest-server/src/services/release_jobs_tests.rs
 forest-server/src/services/release_logs_registry.rs
 forest-server/src/services/release_owner.rs
-forest-server/src/services/release_pipeline.rs
 forest-server/src/services/release_policy.rs
 forest-server/src/services/release_registry.rs
 forest-server/src/services/release_signals.rs

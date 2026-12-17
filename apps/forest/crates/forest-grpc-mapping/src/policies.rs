@@ -1,33 +1,15 @@
-use anyhow::Context;
 use forest_domain::policies::{
     aggregate::UpdatePolicyConfigParams,
     config::{self, PolicyConfig, PolicyType},
 };
 use forest_grpc_interface::{
-    BranchRestrictionConfig, ExternalApprovalConfig, Policy, Project, SoakTimeConfig,
+    BranchRestrictionConfig, ExternalApprovalConfig, Policy, SoakTimeConfig,
     SupersedePendingConfig, create_policy_request, policy::Config, update_policy_request,
 };
-use forest_persistence::repositories::{policies::PolicyRecord, projects::ProjectsError};
+use forest_persistence::repositories::policies::PolicyRecord;
 use tonic::Status;
 
 use crate::error::legacy_internal_status;
-
-#[allow(clippy::result_large_err)]
-pub fn required_project(project: Option<Project>) -> Result<Project, Status> {
-    project
-        .context("project is required")
-        .map_err(legacy_internal_status)
-}
-
-pub fn project_status(error: ProjectsError) -> Status {
-    let error = anyhow::Error::new(error).context("resolve project");
-    if let Some(ProjectsError::NotFound(message)) = error.downcast_ref::<ProjectsError>() {
-        tracing::debug!(target: "forest_server::grpc::artifacts", "grpc not found: {error:#}");
-        Status::not_found(message.as_str())
-    } else {
-        legacy_internal_status(error)
-    }
-}
 
 fn type_to_proto(policy_type: PolicyType) -> i32 {
     match policy_type {
@@ -154,22 +136,6 @@ fn supersede_pending(c: SupersedePendingConfig) -> PolicyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tonic::Code;
-
-    #[test]
-    fn a_missing_project_is_not_found_but_a_lookup_failure_is_internal() {
-        let missing = project_status(ProjectsError::NotFound(
-            "project not found: acme/web".into(),
-        ));
-        assert_eq!(missing.code(), Code::NotFound);
-        assert_eq!(missing.message(), "project not found: acme/web");
-
-        let failed = project_status(ProjectsError::Internal(anyhow::anyhow!(
-            "database unavailable"
-        )));
-        assert_eq!(failed.code(), Code::Internal);
-        assert_eq!(failed.message(), "resolve project");
-    }
 
     #[test]
     fn malformed_stored_config_does_not_hide_the_policy() {

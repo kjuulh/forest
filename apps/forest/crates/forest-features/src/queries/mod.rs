@@ -24,6 +24,7 @@ pub mod list_notifications;
 pub mod list_org_rule_sets;
 pub mod list_policies;
 pub mod list_policy_scripts;
+pub mod list_release_pipelines;
 pub mod list_triggers;
 pub mod search_organisations;
 

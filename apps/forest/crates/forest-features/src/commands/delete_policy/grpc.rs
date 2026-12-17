@@ -1,7 +1,10 @@
 use anyhow::Context;
 use forest_domain::policies::aggregate::RESOURCE_TYPE;
 use forest_grpc_interface::{DeletePolicyRequest, DeletePolicyResponse};
-use forest_grpc_mapping::{error::legacy_internal_status, policies as wire};
+use forest_grpc_mapping::{
+    error::legacy_internal_status,
+    projects::{project_status, required_project},
+};
 use forest_infrastructure::ports::org_events::OrgEvent;
 use tonic::{Request, Response, Status};
 
@@ -14,7 +17,7 @@ impl DeletePolicy {
     ) -> Result<Response<DeletePolicyResponse>, Status> {
         let actor = self.auth.actor(request.extensions())?;
         let req = request.into_inner();
-        let project = wire::required_project(req.project)?;
+        let project = required_project(req.project)?;
         self.auth
             .require_org_member(&actor, &project.organisation)
             .await?;
@@ -23,7 +26,7 @@ impl DeletePolicy {
             .projects
             .id(&project.organisation, &project.project)
             .await
-            .map_err(wire::project_status)?;
+            .map_err(project_status)?;
 
         self.handle(&project_id, &req.name)
             .await

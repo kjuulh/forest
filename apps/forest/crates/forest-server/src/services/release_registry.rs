@@ -230,7 +230,7 @@ impl ReleaseRegistry {
         event_store: &crate::services::release_event_store::ReleaseEventStore,
         force: bool,
         routing: Routing,
-        pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
+        pipeline_registry: &forest_persistence::repositories::release_pipelines::ReleasePipelines,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         self.release_inner(
             artifact_id,
@@ -253,7 +253,7 @@ impl ReleaseRegistry {
         environments: Vec<String>,
         actor: &Actor,
         event_store: &crate::services::release_event_store::ReleaseEventStore,
-        pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
+        pipeline_registry: &forest_persistence::repositories::release_pipelines::ReleasePipelines,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         self.release_inner(
             artifact_id,
@@ -279,7 +279,7 @@ impl ReleaseRegistry {
         event_store: &crate::services::release_event_store::ReleaseEventStore,
         force: bool,
         routing: Routing,
-        pipeline_registry: &crate::services::release_pipeline::ReleasePipelineRegistry,
+        pipeline_registry: &forest_persistence::repositories::release_pipelines::ReleasePipelines,
         validation_only: bool,
     ) -> anyhow::Result<CreatedReleaseIntent> {
         let (annotation_id, project_id, metadata, source) =

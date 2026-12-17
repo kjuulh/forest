@@ -16,6 +16,7 @@ mod organisations;
 mod policies;
 mod policy_scripts;
 mod projection_settings;
+mod release_pipelines;
 
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
@@ -30,6 +31,9 @@ pub(crate) use policies::{PolicyFeatures, PolicyFeaturesState};
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
+};
+pub(crate) use release_pipelines::{
+    ReleasePipelineFeatures, ReleasePipelineFeaturesState, ReleasePipelinesState,
 };
 
 async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {

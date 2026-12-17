@@ -1,6 +1,10 @@
 use anyhow::Context;
 use forest_grpc_interface::{ListPoliciesRequest, ListPoliciesResponse};
-use forest_grpc_mapping::{error::legacy_internal_status, policies as wire};
+use forest_grpc_mapping::{
+    error::legacy_internal_status,
+    policies as wire,
+    projects::{project_status, required_project},
+};
 use tonic::{Request, Response, Status};
 
 use super::ListPolicies;
@@ -12,7 +16,7 @@ impl ListPolicies {
     ) -> Result<Response<ListPoliciesResponse>, Status> {
         let actor = self.auth.actor(request.extensions())?;
         let req = request.into_inner();
-        let project = wire::required_project(req.project)?;
+        let project = required_project(req.project)?;
         self.auth
             .require_org_member(&actor, &project.organisation)
             .await?;
@@ -21,7 +25,7 @@ impl ListPolicies {
             .projects
             .id(&project.organisation, &project.project)
             .await
-            .map_err(wire::project_status)?;
+            .map_err(project_status)?;
 
         let records = self
             .handle(&project_id)
