@@ -399,6 +399,8 @@ jobs:
 
       SQLX_OFFLINE: true
 
+      # Both jobs use the same flags so SQLx can restore the Rust test cache.
+      RUSTFLAGS: &forest-ci-rustflags -C linker-features=-lld -C link-arg=-fuse-ld=mold
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
@@ -425,7 +427,21 @@ jobs:
           working_directory: apps/forest
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Keep the existing key and writer; the parallel check only restores.
+      - &forest-install-mold
+        name: Install mold for Rust CI links
+        run: |
+          # Blacksmith does not ship apt indexes; avoid an apt update on both gates.
+          version=3.0.0
+          archive="$RUNNER_TEMP/mold.tar.gz"
+          dir="$RUNNER_TEMP/mold"
+          curl -fsSL "https://github.com/rui314/mold/releases/download/v${version}/mold-${version}-x86_64-linux.tar.gz" -o "$archive"
+          echo "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189  $archive" | sha256sum --check
+          mkdir -p "$dir"
+          tar -xzf "$archive" -C "$dir" --strip-components=1
+          "$dir/bin/mold" --version
+          echo "$dir/bin" >> "$GITHUB_PATH"
+
+      # The parallel check only restores from the test job's cache.
       - &forest-rust-cache
         name: Cache the Rust build
         uses: Swatinem/rust-cache@v2
@@ -582,14 +598,16 @@ jobs:
     name: forest sqlx metadata
     needs: changes
     if: needs.changes.outputs.forest == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: apps/forest
     env:
       SQLX_OFFLINE: true
+      RUSTFLAGS: *forest-ci-rustflags
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     # Actions owns the service lifecycle. A dynamic loopback port avoids
     # sharing the test database even if runners share a Docker host.
     services:
@@ -613,6 +631,7 @@ jobs:
       - *forest-ssh-agent
       - *forest-git-auth
       - *forest-mise
+      - *forest-install-mold
       - *forest-rust-cache
       - *forest-install-sqlx
 
