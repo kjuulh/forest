@@ -120,14 +120,29 @@ class ForestPromotionTests(unittest.TestCase):
         svc["deployments"][0]["pendingCount"] = 1
         self.assertEqual(deploy.primary_tasks(svc, svc["deployments"][0]), [])
 
-    def test_wrong_dev_revision_or_runtime_digest_cannot_satisfy_readiness(self):
-        for svc, tasks in [(state(OLD, OLD_ID), [task()]), (state(NEW, NEW_ID), [task(PREVIOUS_DIGEST)])]:
+    def test_dev_waits_for_the_exact_candidate_without_probing_http(self):
+        retiring = state(NEW, NEW_ID)
+        retiring["deployments"].append({"status": "ACTIVE", "runningCount": 1, "pendingCount": 0})
+        empty = state(NEW, NEW_ID)
+        empty["deployments"].append({"status": "ACTIVE", "runningCount": 0, "pendingCount": 0})
+        with patch.object(deploy, "forest_container", return_value={"image": REPO + DIGEST}), \
+                patch.object(deploy, "service", side_effect=[state(OLD, OLD_ID), retiring, empty, empty, empty]) as svc, \
+                patch.object(deploy, "primary_tasks", side_effect=[
+                    [task(PREVIOUS_DIGEST)], [dict(task(), healthStatus="UNKNOWN")], [task()],
+                ]), patch.object(deploy, "ready") as ready:
+            self.assertEqual(deploy.verify_dev(NEW, REPO + DIGEST, RUNTIME), NEW_ID)
+        self.assertEqual(svc.call_count, 5)
+        ready.assert_not_called()
+
+    def test_a_replacement_cannot_lend_its_readiness_to_the_dev_candidate(self):
+        for svc in (state(NEW, NEW_ID), state(NEW, "same-revision-replacement"), state(OLD, OLD_ID)):
             with self.subTest(svc=svc), patch.object(deploy, "service", return_value=svc), \
-                    patch.object(deploy, "primary_tasks", return_value=tasks), \
-                    patch.object(deploy, "ready") as ready, patch.object(deploy, "WAIT_SECONDS", 0):
-                with self.assertRaisesRegex(deploy.DeployError, "Timed out waiting for readiness"):
-                    deploy.verify(NEW, DIGEST, RUNTIME, deploy.DEV_READY)
-                ready.assert_not_called()
+                    patch.object(deploy, "primary_tasks", return_value=[task()]):
+                if svc["deployments"][0]["id"] == NEW_ID:
+                    deploy.confirm_dev(NEW, REPO + DIGEST, RUNTIME, NEW_ID)
+                else:
+                    with self.assertRaisesRegex(deploy.DeployError, "no longer serves the candidate"):
+                        deploy.confirm_dev(NEW, REPO + DIGEST, RUNTIME, NEW_ID)
 
     def test_healthy_candidate_requires_three_consecutive_readiness_probes(self):
         with patch.object(deploy, "service", return_value=state(NEW, NEW_ID)), \

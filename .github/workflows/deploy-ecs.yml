@@ -5,6 +5,10 @@ on:
     outputs:
       forest_verified_image:
         value: ${{ jobs.deploy.outputs.forest_verified_image }}
+      forest_dev_revision:
+        value: ${{ jobs.deploy.outputs.forest_dev_revision }}
+      forest_dev_deployment:
+        value: ${{ jobs.deploy.outputs.forest_dev_deployment }}
     inputs:
       runtime:
         type: string
@@ -44,6 +48,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       forest_verified_image: ${{ steps.forest_dev.outputs.image }}
+      forest_dev_revision: ${{ steps.forest_dev.outputs.revision }}
+      forest_dev_deployment: ${{ steps.forest_dev.outputs.deployment }}
 
     # A leg with nothing to deploy stays out of the lock: GitHub keeps one
     # pending job per group, so a no-op arrival would cancel a real pending
@@ -302,7 +308,7 @@ jobs:
           done
 
       # A missing proof blocks Forest prod only; Forage keeps the existing dev gate.
-      - name: Verify exact Forest dev digest and HTTP readiness
+      - name: Verify exact Forest dev digest
         id: forest_dev
         if: steps.guard.outputs.deploy == 'true' && inputs.environment == 'dev' && inputs.service == 'forest'
         continue-on-error: true
@@ -311,5 +317,5 @@ jobs:
           IMAGE: ${{ inputs.image }}
           RUNTIME: ${{ inputs.runtime }}
         run: |
-          python3 scripts/forest_prod_deploy.py verify-dev "$REVISION" "$IMAGE" "$RUNTIME"
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          deployment=$(python3 scripts/forest_prod_deploy.py verify-dev "$REVISION" "$IMAGE" "$RUNTIME")
+          printf 'image=%s\nrevision=%s\ndeployment=%s\n' "$IMAGE" "$REVISION" "$deployment" >> "$GITHUB_OUTPUT"

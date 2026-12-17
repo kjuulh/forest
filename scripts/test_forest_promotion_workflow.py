@@ -5,7 +5,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +50,47 @@ class ForestWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ci = workflow("ci.yaml")
         cls.deploy = workflow("deploy-ecs.yml")["deploy"]
+
+    def test_both_readiness_streaks_overlap_and_either_can_block_prod(self):
+        script = step(self.ci["verify-dev"], "forage and forest answer ready three times in a row")["run"]
+        for failed in (None, "/forage", "/forest"):
+            with self.subTest(failed=failed):
+                first_requests = threading.Barrier(2, timeout=3)
+                counts = {"/forage": 0, "/forest": 0}
+
+                class Handler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        counts[self.path] += 1
+                        attempt = counts[self.path]
+                        if attempt == 1:
+                            first_requests.wait()
+                        # A truncated 200 after two successes must reset the streak.
+                        self.send_response(503 if self.path == failed else 200)
+                        if attempt == 3:
+                            self.send_header("Content-Length", "1")
+                        self.end_headers()
+
+                    def log_message(self, *_):
+                        pass
+
+                with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                    worker = threading.Thread(target=server.serve_forever)
+                    worker.start()
+                    origin = f"http://127.0.0.1:{server.server_port}"
+                    local = script.replace("https://forest.development.understory.sh/health/ready", origin + "/forage")
+                    local = local.replace("https://registry.api.forest.development.understory.sh/health/ready", origin + "/forest")
+                    try:
+                        result = bash("sleep() { :; }\n" + local, dict(os.environ, NO_PROXY="127.0.0.1"))
+                    finally:
+                        server.shutdown()
+                        worker.join()
+
+                self.assertFalse(first_requests.broken, "the initial probes must overlap")
+                self.assertEqual(result.returncode, int(failed is not None), result.stdout + result.stderr)
+                for path, count in counts.items():
+                    self.assertEqual(count, 24 if path == failed else 6)
+                if failed:
+                    self.assertIn(origin + failed + " never answered 200 three times in a row", result.stdout)
 
     def test_only_newer_main_changes_to_guard_paths_remove_app_builds(self):
         changes = self.ci["changes"]
@@ -332,7 +375,7 @@ esac
                 self.assertEqual(json.loads((root / "registered.json").read_text()), expected)
 
     def test_missing_strict_forest_proof_does_not_disable_forage_prod(self):
-        verify = step(self.deploy, "Verify exact Forest dev digest and HTTP readiness")
+        verify = next(s for s in self.deploy["steps"] if s.get("id") == "forest_dev")
         gate = step(self.deploy, "Record the current Forest prod revision")
         self.assertTrue(verify["continue-on-error"])
         state = SimpleNamespace(resolve_images=SimpleNamespace(result="success"),

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -13,7 +14,6 @@ from forest_ci_paths import newer_forest_commit
 
 POLL_SECONDS = 15
 WAIT_SECONDS = 25 * 60
-DEV_READY = "https://registry.api.forest.development.understory.sh/health/ready"
 PROD_READY = "https://registry.api.forest.understory.sh/health/ready"
 RUN_ORDER = "io.understory.forest-promotion"
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
@@ -92,7 +92,7 @@ def runtime_digest(tasks):
     return None
 
 
-def until(label, probe, interval=POLL_SECONDS):
+def until(label, probe, interval=POLL_SECONDS, *, log=None):
     deadline = time.monotonic() + WAIT_SECONDS
     while True:
         result = probe()
@@ -101,7 +101,7 @@ def until(label, probe, interval=POLL_SECONDS):
             raise DeployError(f"Timed out waiting for {label}")
         if result:
             return result
-        print(f"Waiting for {label}", flush=True)
+        print(f"Waiting for {label}", flush=True, file=log)
         time.sleep(min(interval, remaining))
 
 
@@ -140,7 +140,44 @@ def ready(url):
     return result.returncode == 0 and result.stdout == "200"
 
 
-def verify(revision, image_digest, runtime, url, deployment_id=None):
+def healthy_candidate(svc, deployment, image_digest, runtime):
+    tasks = primary_tasks(svc, deployment)
+    return (bool(tasks) and runtime_digest(tasks) in (image_digest, runtime)
+            and all(t["healthStatus"] == "HEALTHY" for t in tasks))
+
+
+def dev_candidate(revision, image_digest, runtime):
+    svc = service()
+    deployment = primary(svc)
+    if deployment["taskDefinition"] != revision:
+        return None
+    if deployment["rolloutState"] == "FAILED":
+        raise DeployError(f"ECS reported a failed deployment of {revision}")
+    if (svc["runningCount"] != svc["desiredCount"] or svc["pendingCount"] != 0
+            or any(d["runningCount"] or d["pendingCount"]
+                   for d in svc["deployments"] if d["status"] != "PRIMARY")):
+        return None
+    if healthy_candidate(svc, deployment, image_digest, runtime):
+        return deployment["id"]
+    return None
+
+
+def verify_dev(revision, image, runtime):
+    if (not pinned_image(image) or forest_container(revision)["image"] != image
+            or not DIGEST.fullmatch(runtime)):
+        raise DeployError("Dev task definition does not pin the candidate image")
+    image_digest = image.split("@")[1]
+    return until(f"the exact Forest dev candidate on {revision}",
+                 lambda: dev_candidate(revision, image_digest, runtime), interval=5, log=sys.stderr)
+
+
+def confirm_dev(revision, image, runtime, deployment_id):
+    if (not deployment_id or not pinned_image(image) or not DIGEST.fullmatch(runtime)
+            or dev_candidate(revision, image.split("@")[1], runtime) != deployment_id):
+        raise DeployError("Forest dev no longer serves the candidate verified before the public probes")
+
+
+def verify(revision, image_digest, runtime, url, deployment_id):
     successes = 0
     streak_id = None
 
@@ -148,17 +185,13 @@ def verify(revision, image_digest, runtime, url, deployment_id=None):
         nonlocal successes, streak_id
         svc = service()
         deployment = primary(svc)
-        candidate = deployment["taskDefinition"] == revision
-        if deployment_id is not None and deployment["id"] != deployment_id:
-            candidate = False
+        candidate = deployment["taskDefinition"] == revision and deployment["id"] == deployment_id
         if candidate and deployment["rolloutState"] == "FAILED":
             raise DeployError(f"ECS reported a failed deployment of {revision}")
         if streak_id != deployment["id"]:
             streak_id = deployment["id"]
             successes = 0
-        tasks = primary_tasks(svc, deployment) if candidate else []
-        healthy = (bool(tasks) and runtime_digest(tasks) in (image_digest, runtime)
-                   and all(t["healthStatus"] == "HEALTHY" for t in tasks))
+        healthy = candidate and healthy_candidate(svc, deployment, image_digest, runtime)
         successes = successes + 1 if healthy and ready(url) else 0
         return successes >= 3
 
@@ -284,10 +317,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="mode", required=True)
     subcommands.add_parser("preflight")
-    for mode in ("verify-dev", "promote"):
+    for mode in ("verify-dev", "confirm-dev", "promote"):
         command = subcommands.add_parser(mode)
         for arg in ("revision", "image", "runtime"):
             command.add_argument(arg)
+        if mode == "confirm-dev":
+            command.add_argument("deployment_id")
         if mode == "promote":
             for arg in ("previous", "previous_id", "previous_digest"):
                 command.add_argument(arg)
@@ -295,10 +330,9 @@ def main():
     if args.mode == "preflight":
         preflight()
     elif args.mode == "verify-dev":
-        if (not pinned_image(args.image) or forest_container(args.revision)["image"] != args.image
-                or not DIGEST.fullmatch(args.runtime)):
-            raise DeployError("Dev task definition does not pin the candidate image")
-        verify(args.revision, args.image.split("@")[1], args.runtime, DEV_READY)
+        print(verify_dev(args.revision, args.image, args.runtime))
+    elif args.mode == "confirm-dev":
+        confirm_dev(args.revision, args.image, args.runtime, args.deployment_id)
     else:
         promote(args.revision, args.image, args.runtime, args.previous, args.previous_id, args.previous_digest)
 

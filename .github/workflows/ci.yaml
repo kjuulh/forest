@@ -919,19 +919,19 @@ jobs:
 
   verify-dev:
     name: dev is healthy
-    needs: deploy-dev
+    needs: [deploy-dev, resolve-images]
     if: ${{ !cancelled() && needs.deploy-dev.result == 'success' }}
     runs-on: ubuntu-latest
+    outputs:
+      forest_verified_image: ${{ steps.confirm_forest.outputs.image }}
     steps:
       - name: forage and forest answer ready three times in a row
         run: |
           set -euo pipefail
-          for url in \
-            https://forest.development.understory.sh/health/ready \
-            https://registry.api.forest.development.understory.sh/health/ready; do
-            ok=0
+          probe() {
+            local url=$1 ok=0 code attempt
             for attempt in $(seq 1 24); do
-              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url" || true)
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url") || code=000
               echo "$url attempt $attempt: $code"
               if [ "$code" = "200" ]; then ok=$((ok + 1)); else ok=0; fi
               if [ "$ok" -ge 3 ]; then break; fi
@@ -939,9 +939,50 @@ jobs:
             done
             if [ "$ok" -lt 3 ]; then
               echo "::error::$url never answered 200 three times in a row; prod is left as it was"
-              exit 1
+              return 1
             fi
-          done
+          }
+
+          probe https://forest.development.understory.sh/health/ready &
+          forage_pid=$!
+          probe https://registry.api.forest.development.understory.sh/health/ready &
+          forest_pid=$!
+
+          # Both origins must pass; wait for both even if one fails first.
+          failed=0
+          wait "$forage_pid" || failed=1
+          wait "$forest_pid" || failed=1
+          exit "$failed"
+
+      # The Forest dev lock was released before the public probes. Confirm the
+      # same healthy deployment still owns dev; a replacement cannot lend it 200s.
+      - uses: actions/checkout@v6
+        if: needs.deploy-dev.outputs.forest_verified_image != ''
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        if: needs.deploy-dev.outputs.forest_verified_image != ''
+        with:
+          aws-access-key-id: ${{ secrets.PLATFORM_DEV_DEPLOYMENT_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.PLATFORM_DEV_DEPLOYMENT_AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-west-1
+          role-to-assume: ${{ vars.PLATFORM_DEV_DEPLOYMENT_ROLE_ARN }}
+          role-session-name: forest-ci-verify-dev
+          allowed-account-ids: "618060699933"
+
+      - name: Confirm the same Forest candidate after the public probes
+        id: confirm_forest
+        if: needs.deploy-dev.outputs.forest_verified_image != ''
+        continue-on-error: true
+        env:
+          AWS_REGION: eu-west-1
+          ECS_CLUSTER: infrastructure-platform
+          REVISION: ${{ needs.deploy-dev.outputs.forest_dev_revision }}
+          DEPLOYMENT: ${{ needs.deploy-dev.outputs.forest_dev_deployment }}
+          IMAGE: ${{ needs.deploy-dev.outputs.forest_verified_image }}
+          RUNTIME: ${{ needs.resolve-images.outputs.forest_runtime }}
+        run: |
+          python3 scripts/forest_prod_deploy.py confirm-dev "$REVISION" "$IMAGE" "$RUNTIME" "$DEPLOYMENT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
 
   deploy-prod:
     name: deploy prod
@@ -960,6 +1001,6 @@ jobs:
       role_arn_var: PLATFORM_DEPLOYMENT_ROLE_ARN
       service: ${{ matrix.service }}
       image: ${{ needs.resolve-images.outputs[matrix.service] }}
-      forest_verified_image: ${{ needs.deploy-dev.outputs.forest_verified_image }}
+      forest_verified_image: ${{ needs.verify-dev.outputs.forest_verified_image }}
       runtime: ${{ needs.resolve-images.outputs[format('{0}_runtime', matrix.service)] }}
     secrets: inherit
