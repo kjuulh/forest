@@ -17,6 +17,7 @@ use forest_server::runner_manager::RunnerManager;
 use forest_server::scheduler::Scheduler;
 use futures::Stream;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgPoolOptions};
+use tokio_stream::wrappers::TcpListenerStream;
 use uuid::Uuid;
 
 use crate::accepttest::fixtures::{
@@ -81,20 +82,14 @@ async fn start_stub_provider() -> String {
         .await
         .expect("bind the stub provider");
     let addr = listener.local_addr().expect("stub provider address");
-    drop(listener);
+    // Keep the bound socket so connections can queue before tonic is polled.
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(DestinationProviderServer::new(StubProvider))
-            .serve(addr)
+            .serve_with_incoming(TcpListenerStream::new(listener))
             .await
-            .ok();
+            .expect("serve the stub provider");
     });
-    for _ in 0..50 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     unsafe {
         std::env::set_var(
             forest_server::destinations::genericv1::ALLOWED_HOSTS_ENV,

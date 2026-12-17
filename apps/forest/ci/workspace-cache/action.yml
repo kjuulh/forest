@@ -15,7 +15,7 @@ outputs:
     description: Whether a readable archive is available
     value: ${{ steps.archive.outputs.restored }}
   current-inputs:
-    description: Whether the restored archive matches the compiler, Rust flags and lockfile
+    description: Whether the restored archive matches both the compiler and lockfile
     value: ${{ steps.archive.outputs.current-inputs }}
 runs:
   using: composite
@@ -35,7 +35,7 @@ runs:
         if ! gh api "repos/$GITHUB_REPOSITORY" | jq -e '.private and .allow_forking == false' >/dev/null; then
           exit 0
         fi
-        compiler=$({ rustc -vV && printf '%s\n' "${RUSTFLAGS:-}"; } | sha256sum | cut -d ' ' -f1)
+        compiler=$(rustc -vV | sha256sum | cut -d ' ' -f1)
         lockfile=$(sha256sum Cargo.lock | cut -d ' ' -f1)
         toolchain="forest-workspace-sccache-v2-test-linux-x64-$compiler-"
         prefix="$toolchain$lockfile-"
