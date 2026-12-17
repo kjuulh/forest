@@ -44,6 +44,10 @@ pub fn service_status(err: anyhow::Error) -> Status {
 // Existing RPCs expose the outer error message instead of the generic service error.
 pub fn legacy_internal_status(err: anyhow::Error) -> Status {
     tracing::error!(target: "forest_server::grpc::artifacts", error = %err, "grpc internal error: {err:#}");
+    internal_message_status(err)
+}
+
+pub fn internal_message_status(err: impl std::fmt::Display) -> Status {
     Status::internal(err.to_string())
 }
 

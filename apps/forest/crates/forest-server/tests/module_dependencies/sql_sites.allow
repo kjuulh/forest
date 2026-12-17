@@ -23,7 +23,6 @@ forest-server/src/persistence/repositories/release_intent_display_capture.rs
 forest-server/src/persistence/repositories/release_intents.rs
 forest-server/src/queries/release_intent_display.rs
 forest-server/src/replicas.rs
-forest-server/src/repositories/components.rs
 forest-server/src/repositories/files.rs
 forest-server/src/repositories/oauth_apps.rs
 forest-server/src/repositories/staging.rs

@@ -2117,6 +2117,7 @@ dependencies = [
  "forest-domain",
  "forest-pipeline",
  "mire",
+ "semver",
  "serde",
  "serde_json",
  "sqlx",

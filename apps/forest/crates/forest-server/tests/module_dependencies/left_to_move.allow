@@ -93,7 +93,6 @@ forest-server/src/release_drain.rs
 forest-server/src/release_reaper.rs
 forest-server/src/replicas.rs
 forest-server/src/repositories.rs
-forest-server/src/repositories/components.rs
 forest-server/src/repositories/files.rs
 forest-server/src/repositories/oauth_apps.rs
 forest-server/src/repositories/staging.rs

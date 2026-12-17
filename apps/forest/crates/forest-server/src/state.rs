@@ -19,6 +19,7 @@ mod organisations;
 mod policies;
 mod policy_scripts;
 mod projection_settings;
+mod registry;
 mod release_pipelines;
 
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
@@ -37,6 +38,7 @@ pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
 };
+pub(crate) use registry::{RegistryFeatures, RegistryFeaturesState};
 pub(crate) use release_pipelines::{
     ReleasePipelineFeatures, ReleasePipelineFeaturesState, ReleasePipelinesState,
 };

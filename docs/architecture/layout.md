@@ -115,6 +115,8 @@ ReleasePipelineService delegates its create, update, delete and list RPCs to fea
 
 ArtifactService builds its upload, commit and read features at the mount. `forest-persistence/src/repositories/artifacts/` owns the staging SQL; `forest-infrastructure/src/ports/` owns the S3 adapter. The artifact RPCs and the release path share a file reader that tries the current object key, then the legacy key, then the PostgreSQL blob.
 
+RegistryService builds its read features at the mount. `forest-persistence/src/repositories/registry/` reads the component catalogue and resolves file and binary locations. The download features fetch those objects through the existing object-store port. Upload and publication still use the server's component aggregate.
+
 ## What still has to move
 
 The layout is enforced before the code is in it. `forest-server/src` still holds every module the design maps into the crates, and `left_to_move.allow` names its files: everything but the composition files, 168 rows of them. The pilot deleted three of them (the policy-script domain, service and projection files), and with them two `sql_sites` rows (`services/policy_scripts.rs` and `grpc/secrets.rs`, whose query moved to `actor_labels.rs`) and one `transaction_sites` row; the trigger slice deleted two more (the trigger domain and its aggregate service) and one `sql_sites` row, while `grpc/triggers.rs` keeps its row as a delegating file under `grpc/`. Every list only ever loses rows. The five scans name the individual files that hold tonic, the generated types, SQL, a transaction or `es_*` SQL. Each change that moves a slice deletes the rows it emptied.

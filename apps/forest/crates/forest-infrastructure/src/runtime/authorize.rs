@@ -38,6 +38,17 @@ pub trait AuthorizePort: Send + Sync {
 
     async fn require_artifact_access(&self, actor: &Actor, artifact: Uuid) -> Result<(), Status>;
 
+    async fn require_component_read(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+        name: &str,
+    ) -> Result<(), Status>;
+
+    async fn require_org_read(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
+
+    async fn component_is_public(&self, organisation: &str, name: &str) -> Result<bool, Status>;
+
     /// App tokens may only read notifications from their own organisation.
     async fn require_notification_organisation(
         &self,
@@ -76,6 +87,33 @@ impl Authorizer {
 
     pub fn actor(&self, extensions: &Extensions) -> Result<Actor, Status> {
         self.0.actor(extensions)
+    }
+
+    pub fn optional_actor(&self, extensions: &Extensions) -> Option<Actor> {
+        extensions.get::<Actor>().cloned()
+    }
+
+    pub async fn require_component_read(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+        name: &str,
+    ) -> Result<(), Status> {
+        self.0
+            .require_component_read(actor, organisation, name)
+            .await
+    }
+
+    pub async fn require_org_read(&self, actor: &Actor, organisation: &str) -> Result<(), Status> {
+        self.0.require_org_read(actor, organisation).await
+    }
+
+    pub async fn component_is_public(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> Result<bool, Status> {
+        self.0.component_is_public(organisation, name).await
     }
 
     pub fn require_authenticated(&self, extensions: &Extensions) -> Result<(), Status> {

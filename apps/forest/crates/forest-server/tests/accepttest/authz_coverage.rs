@@ -98,26 +98,6 @@ const EXEMPT: &[(&str, &str)] = &[
     ("runner.rs::complete_release", "release-scoped runner token"),
     ("status.rs::status", "unauthenticated liveness probe"),
     (
-        "registry.rs::search_components",
-        "public browse + optional actor for private filter",
-    ),
-    (
-        "registry.rs::get_component_detail",
-        "public component detail + optional actor",
-    ),
-    (
-        "registry.rs::search_public_components",
-        "public browse (public-only RPC, no actor required)",
-    ),
-    (
-        "registry.rs::get_public_component_detail",
-        "public detail (public-only RPC, no actor required)",
-    ),
-    (
-        "registry.rs::get_public_component_manifest",
-        "public manifest (public-only RPC, no actor required)",
-    ),
-    (
         "destinations.rs::list_destination_types",
         "static metadata, no org context",
     ),
@@ -294,6 +274,18 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn every_feature_entry_authorizes_before_it_works() {
     const EXEMPT_FEATURES: &[(&str, &str)] = &[
+        // Requires a caller identity, has no role or resource check, and returns an empty response.
+        ("queries/get_components/grpc.rs", "grpc"),
+        // public browse + optional actor for private filter
+        ("queries/search_components/grpc.rs", "grpc"),
+        // public component detail + optional actor
+        ("queries/get_component_detail/grpc.rs", "grpc"),
+        // public browse (public-only RPC, no actor required)
+        ("queries/search_public_components/grpc.rs", "grpc"),
+        // public detail (public-only RPC, no actor required)
+        ("queries/get_public_component_detail/grpc.rs", "grpc"),
+        // public manifest (public-only RPC, no actor required)
+        ("queries/get_public_component_manifest/grpc.rs", "grpc"),
         // Requires a caller identity, not an organisation or resource role.
         ("commands/begin_upload_artifact/grpc.rs", "grpc"),
         // Required authentication at ingress; each message selects staging by upload ID.

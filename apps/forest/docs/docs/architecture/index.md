@@ -47,6 +47,11 @@ Command → Aggregate.apply(events) → save_with(events, projection_update)
 
 Aggregates: `App`, `Component`, `Destination`, `Trigger`, `Policy`
 
+The component registry reads from the component projection in PostgreSQL. Read
+features use the registry read model for catalogue data and file locations, and
+the object-store port to fetch files and binaries. Upload and publication use
+the component aggregate.
+
 ## Release Lifecycle
 
 Releases use a dedicated event store (`release_events` + `release_states` projection):

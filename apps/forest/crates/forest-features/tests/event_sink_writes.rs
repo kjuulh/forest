@@ -46,6 +46,18 @@ impl AuthorizePort for UnusedAuth {
     async fn require_artifact_access(&self, _: &Actor, _: Uuid) -> Result<(), Status> {
         unreachable!()
     }
+    async fn require_component_read(&self, _: &Actor, _: &str, _: &str) -> Result<(), Status> {
+        unreachable!()
+    }
+
+    async fn require_org_read(&self, _: &Actor, _: &str) -> Result<(), Status> {
+        unreachable!()
+    }
+
+    async fn component_is_public(&self, _: &str, _: &str) -> Result<bool, Status> {
+        unreachable!()
+    }
+
     fn actor(&self, _extensions: &axum::http::Extensions) -> Result<Actor, Status> {
         Err(Status::unauthenticated("unused"))
     }

@@ -29,10 +29,6 @@ pub fn actor_from_extensions(extensions: &http::Extensions) -> Result<Actor, ton
         .ok_or_else(|| tonic::Status::unauthenticated("missing actor"))
 }
 
-pub fn try_extract_actor(request: &tonic::Request<impl std::any::Any>) -> Option<Actor> {
-    request.extensions().get::<Actor>().cloned()
-}
-
 #[derive(Debug)]
 #[must_use = "extract an UnauthenticatedActor only to use it — call .require_authenticated()"]
 pub struct UnauthenticatedActor(Option<Actor>);
@@ -700,6 +696,31 @@ impl AuthorizePort for ServerAuthorizer {
 
     fn actor(&self, extensions: &http::Extensions) -> Result<Actor, tonic::Status> {
         actor_from_extensions(extensions)
+    }
+
+    async fn require_component_read(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+        name: &str,
+    ) -> Result<(), tonic::Status> {
+        require_component_read(&self.db, actor, organisation, name).await
+    }
+
+    async fn require_org_read(
+        &self,
+        actor: &Actor,
+        organisation: &str,
+    ) -> Result<(), tonic::Status> {
+        require_org_read(&self.db, actor, organisation).await
+    }
+
+    async fn component_is_public(
+        &self,
+        organisation: &str,
+        name: &str,
+    ) -> Result<bool, tonic::Status> {
+        component_is_public(&self.db, organisation, name).await
     }
 
     fn require_authenticated(&self, extensions: &http::Extensions) -> Result<(), tonic::Status> {
