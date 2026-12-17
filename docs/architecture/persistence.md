@@ -59,6 +59,7 @@ aggregate load when that projection becomes asynchronous.
 | `UpdateTrigger` | `Triggers::get_by_name(..)` for the row it just updated | the command result, or the aggregate it loaded |
 | `CreateApp` | `Apps::get(..)` for the row it just inserted, including the database-assigned creation timestamp | Keep the read inline until the command can return the same timestamp |
 | `CreatePolicy` and `UpdatePolicy` | `Policies::get_by_name(..)` for the stored row and its database-assigned timestamps | Keep the reads inline until the commands can return the same timestamps |
+| `RecordApprovalNotification` | `ApprovalNotifications::get(..)` for the first delivery, including on duplicate and racing calls | Keep the projection inline until the command can return the winning delivery |
 
 `ReleaseService::annotate_release` is a decision read of the same rows: it asks which of a project's
 triggers match the release being annotated. It keeps working while the projection is inline, and it

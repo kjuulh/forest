@@ -22,8 +22,6 @@ forest-server/src/destinations/terraform_plans.rs
 forest-server/src/destinations/terraformv1.rs
 forest-server/src/dns.rs
 forest-server/src/domains/approval.rs
-forest-server/src/domains/approval_notification.rs
-forest-server/src/domains/approval_notification_tests.rs
 forest-server/src/domains/approval_tests.rs
 forest-server/src/domains/device_login.rs
 forest-server/src/domains/mod.rs
@@ -105,7 +103,6 @@ forest-server/src/secrets/projection.rs
 forest-server/src/secrets/rotator.rs
 forest-server/src/servehttp.rs
 forest-server/src/services.rs
-forest-server/src/services/approval_notifications.rs
 forest-server/src/services/approvals.rs
 forest-server/src/services/approvals_tests.rs
 forest-server/src/services/artifact_registry.rs

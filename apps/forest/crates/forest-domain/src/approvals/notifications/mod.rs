@@ -78,5 +78,4 @@ impl mire::Command for RecordNotification {
 }
 
 #[cfg(test)]
-#[path = "approval_notification_tests.rs"]
 mod tests;

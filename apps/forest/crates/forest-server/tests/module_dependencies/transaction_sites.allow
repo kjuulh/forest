@@ -13,7 +13,6 @@ forest-server/src/persistence/projections/release_intent_lookup/detail.rs
 forest-server/src/persistence/repositories/release_intent_display_capture.rs
 forest-server/src/repositories/users.rs
 forest-server/src/secrets.rs
-forest-server/src/services/approval_notifications.rs
 forest-server/src/services/approvals.rs
 forest-server/src/services/integration_events.rs
 forest-server/src/services/plan_guard.rs

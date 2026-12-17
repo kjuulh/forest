@@ -2,7 +2,6 @@ pub mod device_login_aggregate;
 pub mod plan_guard;
 pub mod policy;
 
-pub mod approval_notifications;
 pub mod approvals;
 pub mod artifact_registry;
 pub mod change_evidence;

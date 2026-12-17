@@ -30,6 +30,15 @@ pub enum PipelineError {
     Project(#[from] anyhow::Error),
 }
 
+impl PipelineError {
+    pub fn is_concurrency_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Store(mire::EventStoreError::ConcurrencyConflict { .. })
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct CommandPipeline {
     store: EventStore,

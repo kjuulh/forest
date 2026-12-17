@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
+use forest_domain::approvals::notifications::{ApprovalNotificationEvent, stream_id};
 use forest_grpc_interface::approval_service_client::ApprovalServiceClient;
 use forest_grpc_interface::*;
-use forest_server::domains::approval_notification::ApprovalNotificationEvent;
-use forest_server::services::approval_notifications::apply_approval_notification;
+use forest_persistence::projections::approval_notifications::ApprovalNotificationRows;
+use mire::{HandledEvent, RecordedEvent, TransactionalEventHandler};
 use uuid::Uuid;
 
 use crate::accepttest::fixtures::{
@@ -315,9 +318,32 @@ async fn replaying_a_delivery_never_moves_it() -> anyhow::Result<()> {
         at: chrono::Utc::now(),
     };
     let mut conn = f.db.acquire().await?;
-    apply_approval_notification(1, &event("1.1"), &mut conn).await?;
-    apply_approval_notification(1, &event("2.2"), &mut conn).await?;
-    apply_approval_notification(0, &event("3.3"), &mut conn).await?;
+    let apply = async |conn: &mut sqlx::PgConnection, stream_version, event| {
+        ApprovalNotificationRows
+            .handle(
+                HandledEvent {
+                    event,
+                    recorded: Arc::new(RecordedEvent {
+                        global_position: 0,
+                        stream_id: format!(
+                            "forest-approval-notification-{}",
+                            stream_id(&id, recipient)
+                        ),
+                        stream_version,
+                        event_type: String::new(),
+                        data: serde_json::Value::Null,
+                        metadata: serde_json::Value::Null,
+                        transaction_id: 0,
+                        created_at: chrono::Utc::now(),
+                    }),
+                },
+                conn,
+            )
+            .await
+    };
+    apply(&mut conn, 1, event("1.1")).await?;
+    apply(&mut conn, 1, event("2.2")).await?;
+    apply(&mut conn, 0, event("3.3")).await?;
 
     let ts = sqlx::query_scalar!(
         "SELECT slack_ts FROM approval_notifications

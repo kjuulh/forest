@@ -42,6 +42,8 @@ macro_rules! command_error_conversions {
 }
 
 pub mod actor_labels;
+pub mod approval_notifications;
+pub mod approvals;
 pub mod approvers;
 pub mod apps;
 pub mod artifacts;

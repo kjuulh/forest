@@ -4,6 +4,7 @@
 pub mod download_binary;
 pub mod evaluate_triggers;
 pub mod get_app;
+pub mod get_approval;
 pub mod get_artifact_files;
 pub mod get_artifact_spec;
 pub mod get_component;
@@ -27,6 +28,8 @@ pub mod get_user_notification_preferences;
 pub mod get_visibility;
 pub mod list_allowed_domains;
 pub mod list_app_tokens;
+pub mod list_approval_notifications;
+pub mod list_approvals;
 pub mod list_apps;
 pub mod list_component_versions;
 pub mod list_destination_types;

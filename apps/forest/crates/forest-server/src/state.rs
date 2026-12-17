@@ -10,6 +10,7 @@ use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
+mod approvals;
 mod apps;
 mod artifacts;
 mod destinations;
@@ -28,6 +29,7 @@ mod release_health;
 mod release_pipelines;
 mod release_signals;
 
+pub(crate) use approvals::{ApprovalFeatures, ApprovalFeaturesState};
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
 pub use artifacts::StoredArtifactFilesState;
 pub(crate) use artifacts::{ArtifactFeatures, ArtifactFeaturesState};

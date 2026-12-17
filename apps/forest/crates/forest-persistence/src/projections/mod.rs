@@ -47,6 +47,7 @@ macro_rules! projection_handler {
     };
 }
 
+pub mod approval_notifications;
 pub mod apps;
 pub mod components;
 pub mod destinations;

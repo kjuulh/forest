@@ -60,6 +60,7 @@ pub mod move_destination_metadata_to_secret;
 pub mod publish_component_manifest;
 pub mod publish_policy_script;
 pub mod reconcile_project_presets;
+pub mod record_approval_notification;
 pub mod record_github_pr_observation;
 mod registry_support;
 pub mod relay_outbox;

@@ -1,4 +1,3 @@
-use chrono::Utc;
 use mire::{Aggregate, Command};
 use uuid::Uuid;
 
@@ -12,7 +11,7 @@ fn record(ts: &str) -> RecordNotification {
         slack_team_id: "T1".into(),
         slack_channel: "D1".into(),
         slack_ts: ts.into(),
-        at: Utc::now(),
+        at: chrono::DateTime::UNIX_EPOCH,
     }
 }
 
@@ -36,7 +35,7 @@ fn a_delivery_is_recorded_once_and_the_first_one_wins() {
 
 #[test]
 fn the_stream_id_ends_in_the_recipient() {
-    let recipient = Uuid::now_v7();
+    let recipient = Uuid::from_u128(1);
     let id = stream_id("a/plan/b/c", recipient);
     assert_eq!(
         id.rsplit_once('/'),

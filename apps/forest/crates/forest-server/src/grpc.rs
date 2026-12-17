@@ -49,12 +49,13 @@ use crate::services::{
     policy::PolicyRegistryState, release_registry::ReleaseRegistryState, users::UserServiceState,
 };
 use crate::state::{
-    AppFeaturesState, ArtifactFeaturesState, DestinationsState, EnvironmentFeaturesState,
-    EventSinkFeaturesState, EventSubscriptionFeaturesState, NotificationFeaturesState,
-    NotificationsState, OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
-    PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
-    ProjectionSettingsFeaturesState, RegistryFeaturesState, ReleaseHealthState,
-    ReleasePipelineFeaturesState, ReleaseSignalFeaturesState, TriggerFeaturesState,
+    AppFeaturesState, ApprovalFeaturesState, ArtifactFeaturesState, DestinationsState,
+    EnvironmentFeaturesState, EventSinkFeaturesState, EventSubscriptionFeaturesState,
+    NotificationFeaturesState, NotificationsState, OrgRuleFeaturesState,
+    OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH, PolicyFeaturesState,
+    PolicyScriptFeaturesState, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
+    RegistryFeaturesState, ReleaseHealthState, ReleasePipelineFeaturesState,
+    ReleaseSignalFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -203,7 +204,7 @@ impl GrpcServer {
                 features: self.state.event_sink_features(),
             }))
             .add_service(ApprovalServiceServer::new(approvals::ApprovalsServer {
-                state: self.state.clone(),
+                features: self.state.approval_features(),
             }))
             .add_service(EventSubscriptionServiceServer::new(
                 event_subscriptions::EventSubscriptionsServer {

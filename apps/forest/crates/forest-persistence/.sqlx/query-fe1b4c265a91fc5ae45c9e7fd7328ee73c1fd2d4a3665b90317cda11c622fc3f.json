@@ -1,0 +1,104 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT organisation, approval_id, recipient_user_id, slack_team_id, slack_channel,\n                slack_ts, notified_at\n           FROM approval_notifications\n          WHERE organisation = $1\n            AND ($2::text IS NULL OR approval_id = $2)\n            AND ($3::uuid IS NULL OR recipient_user_id = $3)\n            AND ($4::timestamptz IS NULL OR notified_at >= $4)\n          ORDER BY notified_at DESC, approval_id, recipient_user_id\n          LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organisation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approval_notifications",
+            "name": "organisation"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "approval_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approval_notifications",
+            "name": "approval_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "recipient_user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "approval_notifications",
+            "name": "recipient_user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "slack_team_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approval_notifications",
+            "name": "slack_team_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "slack_channel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approval_notifications",
+            "name": "slack_channel"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "slack_ts",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approval_notifications",
+            "name": "slack_ts"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "notified_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "approval_notifications",
+            "name": "notified_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fe1b4c265a91fc5ae45c9e7fd7328ee73c1fd2d4a3665b90317cda11c622fc3f"
+}

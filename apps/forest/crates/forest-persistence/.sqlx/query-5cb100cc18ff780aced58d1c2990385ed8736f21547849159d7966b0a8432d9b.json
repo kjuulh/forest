@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO approval_notifications\n                       (organisation, approval_id, recipient_user_id, slack_team_id,\n                        slack_channel, slack_ts, notified_at, stream_version)\n                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n                   ON CONFLICT (organisation, approval_id, recipient_user_id) DO UPDATE SET\n                       slack_team_id = EXCLUDED.slack_team_id,\n                       slack_channel = EXCLUDED.slack_channel,\n                       slack_ts = EXCLUDED.slack_ts,\n                       notified_at = EXCLUDED.notified_at,\n                       stream_version = EXCLUDED.stream_version\n                   WHERE approval_notifications.stream_version < EXCLUDED.stream_version",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5cb100cc18ff780aced58d1c2990385ed8736f21547849159d7966b0a8432d9b"
+}
