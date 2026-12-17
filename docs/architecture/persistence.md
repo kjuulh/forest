@@ -58,6 +58,7 @@ aggregate load when that projection becomes asynchronous.
 | `CreateTrigger` | `Triggers::get_by_name(..)` for the row it just inserted | the command result, or the aggregate it loaded |
 | `UpdateTrigger` | `Triggers::get_by_name(..)` for the row it just updated | the command result, or the aggregate it loaded |
 | `CreateApp` | `Apps::get(..)` for the row it just inserted, including the database-assigned creation timestamp | Keep the read inline until the command can return the same timestamp |
+| `CreatePolicy` and `UpdatePolicy` | `Policies::get_by_name(..)` for the stored row and its database-assigned timestamps | Keep the reads inline until the commands can return the same timestamps |
 
 `ReleaseService::annotate_release` is a decision read of the same rows: it asks which of a project's
 triggers match the release being annotated. It keeps working while the projection is inline, and it
@@ -72,6 +73,7 @@ command's transaction until that is fixed:
 |---|---|
 | `triggers` (`forest-persistence/src/projections/triggers.rs`) | unguarded: the row has no `stream_version`, because adding one is a migration, so a replay would rewrite it forwards and backwards ([Triggers move onto the pipeline](/decisions/forest-legacy-aggregates-on-pipeline.md)) |
 | `apps` and `app_tokens` (`forest-persistence/src/projections/apps.rs`) | Both lack a version guard; `TokenCreated` also omits the token hash, which is only available to the inline write ([apps and token credentials](/decisions/forest-legacy-aggregates-on-pipeline.md#apps-and-token-credentials)) |
+| `policies` (`forest-persistence/src/projections/policies.rs`) | Unguarded: the row has no `stream_version`, so replay can overwrite it with an older state |
 
 ## What never goes into an event
 

@@ -446,6 +446,24 @@ mod tests {
     }
 
     #[test]
+    fn updating_to_the_current_enabled_value_records_nothing() {
+        let mut root = new_root();
+        create(&mut root, default_params()).unwrap();
+        root.take_pending();
+
+        record(
+            &mut root,
+            PolicyCommand::Update {
+                enabled: Some(true),
+                config: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(root.pending_count(), 0);
+    }
+
+    #[test]
     fn update_config_rejects_non_existent() {
         let mut root = new_root();
         let err = record(&mut root, branch_update(None));

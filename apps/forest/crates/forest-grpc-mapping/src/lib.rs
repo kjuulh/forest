@@ -13,6 +13,7 @@ pub mod error;
 pub mod event_sinks;
 pub mod org_rules;
 pub mod organisations;
+pub mod policies;
 pub mod policy_scripts;
 pub mod projection_settings;
 pub mod projects;

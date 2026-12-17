@@ -1,3 +1,5 @@
+use forest_domain::policies::config::PolicyType;
+
 use std::future::Future;
 
 use anyhow::Context;
@@ -41,7 +43,7 @@ use crate::{
         destination_registry::DestinationRegistryState,
         event_bus::{EventBusState, EventPayload},
         notification_registry::{NotificationRegistryState, ReleaseContext as NotifReleaseContext},
-        policy::{PolicyRegistryState, PolicyType},
+        policy::PolicyRegistryState,
         release_author,
         release_event_store::{
             EventPayload as ReleaseEventPayload, ReleaseEventStoreState, ReleaseEventType,

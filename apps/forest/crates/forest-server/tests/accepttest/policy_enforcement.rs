@@ -1,4 +1,5 @@
-use forest_server::services::policy::{PolicyRegistryState, PolicyType};
+use forest_domain::policies::config::PolicyType;
+use forest_server::services::policy::PolicyRegistryState;
 use uuid::Uuid;
 
 use crate::accepttest::fixtures::{Fixture, GivenReleaseFlow, fixture, testcase};

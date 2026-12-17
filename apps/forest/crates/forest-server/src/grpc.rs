@@ -45,10 +45,14 @@ use forest_pipeline::CommandPipeline;
 use forest_release_intents_proto::forest::v1 as connect_wire;
 
 use crate::queries::get_release_intent::ReleaseIntentQueryState;
+use crate::services::{
+    policy::PolicyRegistryState, release_registry::ReleaseRegistryState, users::UserServiceState,
+};
 use crate::state::{
     AppFeaturesState, EnvironmentFeaturesState, EventSinkFeaturesState, OrgRuleFeaturesState,
-    OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH, PolicyScriptFeaturesState,
-    ProjectionSettingsFeatures, ProjectionSettingsFeaturesState, TriggerFeaturesState,
+    OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH, PolicyFeaturesState,
+    PolicyScriptFeaturesState, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
+    TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -165,7 +169,12 @@ impl GrpcServer {
                 features: triggers,
             }))
             .add_service(PolicyServiceServer::new(policies::PoliciesServer {
-                state: self.state.clone(),
+                features: self.state.policy_features(),
+                db: self.state.db.clone(),
+                nats: self.state.nats.clone(),
+                policies: self.state.policy_registry(),
+                releases: self.state.release_registry(),
+                users: self.state.user_service(),
             }))
             .add_service(PolicyScriptServiceServer::new(
                 policy_scripts::PolicyScriptsServer {

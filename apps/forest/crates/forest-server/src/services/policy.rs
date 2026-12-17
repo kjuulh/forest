@@ -1,7 +1,9 @@
 use anyhow::Context;
 use forest_domain::policies::config::{
-    ApprovalConfig, BranchRestrictionConfig, SoakTimeConfig, SupersedePendingConfig,
+    ApprovalConfig, BranchRestrictionConfig, PolicyConfig, PolicyType, SoakTimeConfig,
+    SupersedePendingConfig,
 };
+use forest_persistence::repositories::policies::PolicyRecord;
 use regex::Regex;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -11,112 +13,6 @@ use crate::State;
 #[derive(Clone)]
 pub struct PolicyRegistry {
     db: PgPool,
-}
-
-pub struct PolicyRecord {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub name: String,
-    pub enabled: bool,
-    pub policy_type: String,
-    pub config: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyType {
-    SoakTime,
-    BranchRestriction,
-    Approval,
-    SupersedePending,
-}
-
-impl PolicyType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            PolicyType::SoakTime => "soak_time",
-            PolicyType::BranchRestriction => "branch_restriction",
-            PolicyType::Approval => "approval",
-            PolicyType::SupersedePending => "supersede_pending",
-        }
-    }
-}
-
-impl std::str::FromStr for PolicyType {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> anyhow::Result<Self> {
-        match s {
-            "soak_time" => Ok(PolicyType::SoakTime),
-            "branch_restriction" => Ok(PolicyType::BranchRestriction),
-            "approval" => Ok(PolicyType::Approval),
-            "supersede_pending" => Ok(PolicyType::SupersedePending),
-            other => anyhow::bail!("unknown policy type: {other}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum PolicyConfig {
-    SoakTime(SoakTimeConfig),
-    BranchRestriction(BranchRestrictionConfig),
-    Approval(ApprovalConfig),
-    SupersedePending(SupersedePendingConfig),
-}
-
-impl PolicyConfig {
-    pub fn policy_type(&self) -> PolicyType {
-        match self {
-            PolicyConfig::SoakTime(_) => PolicyType::SoakTime,
-            PolicyConfig::BranchRestriction(_) => PolicyType::BranchRestriction,
-            PolicyConfig::Approval(_) => PolicyType::Approval,
-            PolicyConfig::SupersedePending(_) => PolicyType::SupersedePending,
-        }
-    }
-
-    pub fn to_json(&self) -> anyhow::Result<serde_json::Value> {
-        match self {
-            PolicyConfig::SoakTime(c) => {
-                serde_json::to_value(c).context("serialize soak_time config")
-            }
-            PolicyConfig::BranchRestriction(c) => {
-                serde_json::to_value(c).context("serialize branch_restriction config")
-            }
-            PolicyConfig::Approval(c) => {
-                serde_json::to_value(c).context("serialize approval config")
-            }
-            PolicyConfig::SupersedePending(c) => {
-                serde_json::to_value(c).context("serialize supersede_pending config")
-            }
-        }
-    }
-
-    pub fn from_record(policy_type: &str, config: &serde_json::Value) -> anyhow::Result<Self> {
-        match policy_type {
-            "soak_time" => {
-                let c: SoakTimeConfig =
-                    serde_json::from_value(config.clone()).context("parse soak_time config")?;
-                Ok(PolicyConfig::SoakTime(c))
-            }
-            "branch_restriction" => {
-                let c: BranchRestrictionConfig = serde_json::from_value(config.clone())
-                    .context("parse branch_restriction config")?;
-                Ok(PolicyConfig::BranchRestriction(c))
-            }
-            "approval" => {
-                let c: ApprovalConfig =
-                    serde_json::from_value(config.clone()).context("parse approval config")?;
-                Ok(PolicyConfig::Approval(c))
-            }
-            "supersede_pending" => {
-                let c: SupersedePendingConfig = serde_json::from_value(config.clone())
-                    .context("parse supersede_pending config")?;
-                Ok(PolicyConfig::SupersedePending(c))
-            }
-            other => anyhow::bail!("unknown policy type: {other}"),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -235,22 +131,6 @@ impl PolicyRegistry {
         }
 
         Ok(())
-    }
-
-    pub async fn list(&self, project_id: &Uuid) -> anyhow::Result<Vec<PolicyRecord>> {
-        let recs = sqlx::query_as!(
-            PolicyRecord,
-            r#"SELECT id, project_id, name, enabled, policy_type, config, created_at, updated_at
-            FROM policies
-            WHERE project_id = $1
-            ORDER BY name"#,
-            project_id,
-        )
-        .fetch_all(&self.db)
-        .await
-        .context("list policies")?;
-
-        Ok(recs)
     }
 
     pub async fn evaluate_for_environment(

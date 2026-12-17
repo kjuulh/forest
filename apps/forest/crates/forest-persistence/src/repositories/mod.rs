@@ -51,6 +51,7 @@ pub mod github_pr_observations;
 pub mod org_presets;
 pub mod organisation_directory;
 pub mod organisations;
+pub mod policies;
 pub mod policy_scripts;
 pub mod pr_preview;
 pub mod projection_settings;

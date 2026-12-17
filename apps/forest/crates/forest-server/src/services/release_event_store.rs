@@ -1463,8 +1463,8 @@ pub(crate) async fn check_branch_policies(
     .flatten();
 
     for policy in policies {
-        let crate::services::policy::PolicyConfig::BranchRestriction(config) =
-            crate::services::policy::PolicyConfig::from_record(
+        let forest_domain::policies::config::PolicyConfig::BranchRestriction(config) =
+            forest_domain::policies::config::PolicyConfig::from_record(
                 "branch_restriction",
                 &policy.config,
             )?
@@ -1509,8 +1509,11 @@ pub(crate) async fn check_soak_time_policies(
     .context("load soak_time policies")?;
 
     for policy in policies {
-        let crate::services::policy::PolicyConfig::SoakTime(config) =
-            crate::services::policy::PolicyConfig::from_record("soak_time", &policy.config)?
+        let forest_domain::policies::config::PolicyConfig::SoakTime(config) =
+            forest_domain::policies::config::PolicyConfig::from_record(
+                "soak_time",
+                &policy.config,
+            )?
         else {
             continue;
         };

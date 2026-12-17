@@ -32,6 +32,8 @@ Existing plain-SQL registries move without introducing an aggregate or a pipelin
 
 Organisation rule sets reuse the existing SQL store and preset reconciliation rather than changing the write path. Their RPCs share release-stage wire mapping with project pipelines and use the same approver-membership repository as project policies and pipelines.
 
+Project policy CRUD uses the existing aggregate and inline projection through the pipeline. Its list and write responses share the policy read model; evaluation and external release approvals stay on the release path.
+
 `crates/forest-server/tests/module_dependencies.rs` enforces all of it: the inbound-only crate graph, the feature folder set, the file-level list of `forest-server/src` files still to move, and five source scans (tonic outside its layer, the generated proto types outside the edge, SQL outside persistence, a transaction outside the write path, raw `es_*` SQL anywhere). Each exception list is a `.allow` file beside the test, one site per line, seeded with the sites of the day. A list may only shrink, and that holds by the stale-row check and by review rather than by a frozen copy: a row whose site is gone fails whoever removed the code.
 
 The first change ships the crates, the tests and the docs, and nothing else. Every new crate is empty, so no dead code and no behaviour change ships with it.

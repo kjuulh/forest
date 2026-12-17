@@ -45,7 +45,6 @@ forest-server/src/services/integration_events.rs
 forest-server/src/services/notification_registry.rs
 forest-server/src/services/plan_guard.rs
 forest-server/src/services/policy.rs
-forest-server/src/services/policy_aggregate.rs
 forest-server/src/services/policy_decisions.rs
 forest-server/src/services/release_event_store.rs
 forest-server/src/services/release_health.rs

@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use anyhow::Context;
-use forest_domain::approvers::{ADMINS, validate};
+use forest_domain::{
+    approvers::{ADMINS, validate},
+    policies::config::PolicyConfig,
+};
 use sqlx::PgPool;
 
 mod error;
@@ -14,6 +17,22 @@ pub struct Approvers(PgPool);
 impl Approvers {
     pub fn new(db: PgPool) -> Self {
         Self(db)
+    }
+
+    pub async fn require_policy_approvers(
+        &self,
+        organisation: &str,
+        name: &str,
+        config: &PolicyConfig,
+    ) -> Result<(), ApproverCheckError> {
+        if let PolicyConfig::Approval(config) = config {
+            self.require_known(
+                organisation,
+                &[(format!("policy '{name}'"), config.approvers.as_slice())],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn require_known(

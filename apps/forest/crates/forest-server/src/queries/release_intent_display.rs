@@ -1,9 +1,11 @@
+use forest_domain::policies::config::PolicyType;
+
 use uuid::Uuid;
 
 use crate::{
     State,
     services::{
-        policy::{PolicyRegistry, PolicyRegistryState, PolicyType},
+        policy::{PolicyRegistry, PolicyRegistryState},
         release_event_store::{ReleaseEventStore, ReleaseEventStoreState, ReleaseIntentRow},
     },
 };

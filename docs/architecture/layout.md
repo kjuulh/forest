@@ -105,6 +105,8 @@ AppService builds its eight features once at the mount. The `Apps` read model se
 
 OrgRuleSetService delegates its create, update, delete and list RPCs to features built at the mount. The write features reuse `ConfigureOrgRuleSets` for persistence and preset reconciliation; the list feature reads the existing rule-set store. The policy, pipeline and organisation rule-set RPCs share one approver membership lookup. A rule-set mutation still emits its existing organisation event only after the write and reconciliation succeed.
 
+PolicyService builds create, update, delete and list features at the mount. Its evaluation and external approval RPCs still run in forest-server because they belong to the release path.
+
 ## What still has to move
 
 The layout is enforced before the code is in it. `forest-server/src` still holds every module the design maps into the crates, and `left_to_move.allow` names its files: everything but the composition files, 168 rows of them. The pilot deleted three of them (the policy-script domain, service and projection files), and with them two `sql_sites` rows (`services/policy_scripts.rs` and `grpc/secrets.rs`, whose query moved to `actor_labels.rs`) and one `transaction_sites` row; the trigger slice deleted two more (the trigger domain and its aggregate service) and one `sql_sites` row, while `grpc/triggers.rs` keeps its row as a delegating file under `grpc/`. Every list only ever loses rows. The five scans name the individual files that hold tonic, the generated types, SQL, a transaction or `es_*` SQL. Each change that moves a slice deletes the rows it emptied.

@@ -1,3 +1,5 @@
+use forest_domain::policies::config::PolicyType;
+
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
@@ -26,7 +28,7 @@ use crate::{
         destination_registry::{DestinationRegistry, DestinationRegistryState},
         event_bus::{EventBus, EventBusState},
         notification_registry::{NotificationRegistry, NotificationRegistryState},
-        policy::{PolicyRegistry, PolicyRegistryState, PolicyType},
+        policy::{PolicyRegistry, PolicyRegistryState},
         release_event_store::{
             DestinationUnavailable, EventPayload, InvalidTransition, ReleaseEventStore,
             ReleaseEventStoreState, ReleaseEventType,

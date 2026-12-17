@@ -131,7 +131,6 @@ forest-server/src/services/notification_registry.rs
 forest-server/src/services/oauth_apps.rs
 forest-server/src/services/plan_guard.rs
 forest-server/src/services/policy.rs
-forest-server/src/services/policy_aggregate.rs
 forest-server/src/services/policy_decisions.rs
 forest-server/src/services/registration_policy.rs
 forest-server/src/services/release_author.rs

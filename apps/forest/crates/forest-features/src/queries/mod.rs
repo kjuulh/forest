@@ -18,6 +18,7 @@ pub mod list_join_offers;
 pub mod list_members;
 pub mod list_my_organisations;
 pub mod list_org_rule_sets;
+pub mod list_policies;
 pub mod list_policy_scripts;
 pub mod list_triggers;
 pub mod search_organisations;

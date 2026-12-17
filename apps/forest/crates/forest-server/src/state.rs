@@ -10,6 +10,7 @@ mod event_sinks;
 mod github_pr_observations;
 mod org_rules;
 mod organisations;
+mod policies;
 mod policy_scripts;
 mod projection_settings;
 
@@ -19,6 +20,7 @@ pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
 pub(crate) use org_rules::{OrgRuleFeatures, OrgRuleFeaturesState, OrgRuleSetsState};
 pub use organisations::{OrganisationDirectoryState, OrganisationFeatures};
+pub(crate) use policies::{PolicyFeatures, PolicyFeaturesState};
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
     PROJECTION_SETTINGS_AUTH, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
