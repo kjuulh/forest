@@ -42,7 +42,6 @@ use crate::{
         release_policy_blocker, show_plan_wait, stage_def_to_type_fields, stage_status_to_proto,
     },
     services::{
-        destination_registry::DestinationRegistryState,
         event_bus::{EventBusState, EventPayload},
         policy::PolicyRegistryState,
         release_author,
@@ -57,7 +56,7 @@ use crate::{
         users::UserServiceState,
     },
     state::{
-        NotificationsState, OrgRuleSetsState, ReleasePipelinesState, State,
+        DestinationsState, NotificationsState, OrgRuleSetsState, ReleasePipelinesState, State,
         StoredArtifactFilesState,
     },
 };
@@ -949,7 +948,7 @@ impl ReleaseService for ReleaseServer {
         let event_store = self.state.release_event_store();
         let destination = match self
             .state
-            .destination_registry()
+            .destination_reads()
             .get(&release.destination_id)
             .await
         {
@@ -2274,7 +2273,7 @@ impl ReleaseService for ReleaseServer {
                 crate::release_reaper::mark_preview_failed(
                     &self.state.release_event_store(),
                     &self.state.release_registry(),
-                    &self.state.destination_registry(),
+                    &self.state.destination_reads(),
                     &self.state.event_bus(),
                     release_id,
                     "unavailable",

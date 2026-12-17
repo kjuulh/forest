@@ -49,9 +49,9 @@ use crate::services::{
     policy::PolicyRegistryState, release_registry::ReleaseRegistryState, users::UserServiceState,
 };
 use crate::state::{
-    AppFeaturesState, ArtifactFeaturesState, EnvironmentFeaturesState, EventSinkFeaturesState,
-    EventSubscriptionFeaturesState, NotificationFeaturesState, NotificationsState,
-    OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
+    AppFeaturesState, ArtifactFeaturesState, DestinationsState, EnvironmentFeaturesState,
+    EventSinkFeaturesState, EventSubscriptionFeaturesState, NotificationFeaturesState,
+    NotificationsState, OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
     PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
     ProjectionSettingsFeaturesState, RegistryFeaturesState, ReleasePipelineFeaturesState,
     TriggerFeaturesState,
@@ -91,7 +91,7 @@ mod release_health;
 pub(crate) mod release_pipelines;
 mod release_signals;
 pub mod runner;
-mod secrets;
+pub(crate) mod secrets;
 mod status;
 mod terraform_state;
 mod triggers;
@@ -143,7 +143,7 @@ impl GrpcServer {
                 PROJECTION_SETTINGS_AUTH,
             ))
             .add_service(DestinationServiceServer::new(DestinationServer {
-                state: self.state.clone(),
+                features: self.state.destination_features(),
             }))
             .add_service(UsersServiceServer::new(UsersServer {
                 state: self.state.clone(),

@@ -75,6 +75,7 @@ command's transaction until that is fixed:
 | `apps` and `app_tokens` (`forest-persistence/src/projections/apps.rs`) | Both lack a version guard; `TokenCreated` also omits the token hash, which is only available to the inline write ([apps and token credentials](/decisions/forest-legacy-aggregates-on-pipeline.md#apps-and-token-credentials)) |
 | `policies` (`forest-persistence/src/projections/policies.rs`) | Unguarded: the row has no `stream_version`, so replay can overwrite it with an older state |
 | Components, staging, files and manifests (`forest-persistence/src/projections/components/`) | No stream-version guard. A manifest event does not contain its body, and publication uses the staged shape and the artifact rows in the event transaction. |
+| `destinations` (`forest-persistence/src/projections/destinations.rs`) | No stream-version guard. A create projects the submitted sensitive-key list while the event carries the normalised list. Legacy row seeding appends a created event without inserting a second row. |
 
 ## What never goes into an event
 
@@ -82,6 +83,8 @@ The event log is append-only and replayed forever. **Secrets, credentials, ciphe
 - Put them in an ordinary table written in the same transaction, which a delete or rotation overwrites.
 - Reference them from the event by metadata only (version, key reference, who, when).
 - Example: `org_secret_values` beside the `forest-org-secret` stream ([Org secret store](/decisions/org-secret-store.md)).
+
+Legacy destination metadata is an exception: an old raw value stays in destination event history after it is moved to the secret store. The destination update replaces it with a reference, but this does not rewrite history. See [Destinations refer to org secrets by URI](/decisions/terraform-secret-references.md).
 
 ## Deliberate raw-table exceptions
 

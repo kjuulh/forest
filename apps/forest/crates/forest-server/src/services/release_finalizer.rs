@@ -1,11 +1,11 @@
 use forest_models::ReleaseStatus;
-use forest_persistence::repositories::notifications::{
-    Notifications, ReleaseContext as NotifReleaseContext,
+use forest_persistence::repositories::{
+    destinations::Destinations,
+    notifications::{Notifications, ReleaseContext as NotifReleaseContext},
 };
 use uuid::Uuid;
 
 use super::{
-    destination_registry::DestinationRegistry,
     release_event_store::{EventPayload, ReleaseEventStore, ReleaseEventType},
     release_registry::{ReleaseItem, ReleaseRegistry},
 };
@@ -14,7 +14,7 @@ pub async fn finalize_release(
     release_event_store: &ReleaseEventStore,
     release_registry: &ReleaseRegistry,
     notification_registry: &Notifications,
-    destination_registry: &DestinationRegistry,
+    destination_registry: &Destinations,
     release_id: &Uuid,
     release_intent_id: &Uuid,
     artifact_id: &Uuid,
@@ -64,7 +64,7 @@ pub async fn finalize_release(
 pub async fn send_notification(
     release_registry: &ReleaseRegistry,
     notification_registry: &Notifications,
-    destination_registry: &DestinationRegistry,
+    destination_registry: &Destinations,
     release_item: &ReleaseItem,
     status: ReleaseStatus,
     error_message: Option<&str>,
@@ -87,7 +87,7 @@ pub async fn send_notification(
 async fn create_release_notification(
     release_registry: &ReleaseRegistry,
     notification_registry: &Notifications,
-    destination_registry: &DestinationRegistry,
+    destination_registry: &Destinations,
     release_id: &Uuid,
     release_intent_id: &Uuid,
     artifact_id: &Uuid,

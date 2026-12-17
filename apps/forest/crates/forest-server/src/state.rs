@@ -9,6 +9,7 @@ use tokio_util::task::TaskTracker;
 
 mod apps;
 mod artifacts;
+mod destinations;
 mod environments;
 mod event_sinks;
 mod event_subscriptions;
@@ -25,6 +26,7 @@ mod release_pipelines;
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
 pub use artifacts::StoredArtifactFilesState;
 pub(crate) use artifacts::{ArtifactFeatures, ArtifactFeaturesState};
+pub(crate) use destinations::{DestinationFeatures, DestinationsState};
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use event_subscriptions::{EventSubscriptionFeatures, EventSubscriptionFeaturesState};

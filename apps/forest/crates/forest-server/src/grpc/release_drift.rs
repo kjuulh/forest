@@ -6,7 +6,8 @@ use crate::{
     State,
     destination_services::DestinationServicesState,
     destinations::{DriftReport, logger::DestinationLogger},
-    services::{destination_registry::DestinationRegistryState, release_registry::ReleaseItem},
+    services::release_registry::ReleaseItem,
+    state::DestinationsState,
 };
 
 pub(crate) async fn check_drift(
@@ -66,7 +67,7 @@ pub(crate) async fn check_drift(
         );
     }
 
-    let registry = state.destination_registry();
+    let registry = state.destination_reads();
     let services = state.destination_services();
 
     let mut destinations = Vec::new();

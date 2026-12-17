@@ -6,8 +6,6 @@ pub mod approval_notifications;
 pub mod approvals;
 pub mod artifact_registry;
 pub mod change_evidence;
-pub mod destination_aggregate;
-pub mod destination_registry;
 pub mod destination_selector;
 pub mod event_bus;
 pub mod integration_events;

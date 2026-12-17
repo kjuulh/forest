@@ -1,3 +1,16 @@
+mod aggregate;
+mod commands;
+mod events;
+mod metadata;
+
+#[cfg(test)]
+mod tests;
+
+pub use aggregate::{DestinationAggregate, DestinationStatus, stream_key};
+pub use commands::{CreateDestinationParams, DestinationCommand};
+pub use events::DestinationEvent;
+pub use metadata::{RELEASE_PROJECT, reject_native_private_inputs, release_project};
+
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::Display,

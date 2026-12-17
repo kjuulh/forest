@@ -79,7 +79,7 @@ impl EventSinkFeaturesState for State {
     }
 }
 
-struct StateSecretRefs(crate::secrets::SecretStore);
+pub(super) struct StateSecretRefs(pub(super) crate::secrets::SecretStore);
 
 #[async_trait::async_trait]
 impl SecretRefReads for StateSecretRefs {

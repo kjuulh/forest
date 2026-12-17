@@ -3,6 +3,7 @@
 pub mod artifact_objects;
 pub mod clock;
 pub mod cue_oci;
+pub mod destinations;
 pub mod dns;
 pub mod mire_append;
 pub mod object_store;

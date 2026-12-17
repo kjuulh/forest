@@ -105,6 +105,8 @@ The organisation features use `OrganisationDirectory` for the registry, membersh
 
 AppService builds its eight features once at the mount. The `Apps` read model serves both the app RPCs and the assertion lookup in UsersService. App and token mutations still update their rows in the event transaction; the token hash is a write input, not a replayable event field. See [the legacy write path](/decisions/forest-legacy-aggregates-on-pipeline.md#apps-and-token-credentials).
 
+DestinationService builds seven features at the mount. The `Destinations` read model serves the destination RPCs and release-path lookups, and destination commands use the pipeline with inline rows. Destination executors, release routing and the secret store stay in forest-server and are reached through ports.
+
 OrgRuleSetService delegates its create, update, delete and list RPCs to features built at the mount. The write features reuse `ConfigureOrgRuleSets` for persistence and preset reconciliation; the list feature reads the existing rule-set store. The policy, pipeline and organisation rule-set RPCs share one approver membership lookup. A rule-set mutation still emits its existing organisation event only after the write and reconciliation succeed.
 
 PolicyService builds create, update, delete and list features at the mount. Its evaluation and external approval RPCs still run in forest-server because they belong to the release path.

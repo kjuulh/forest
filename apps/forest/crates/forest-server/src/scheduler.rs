@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use forest_grpc_interface::{DestinationInfo, ReleaseArtifactStore, ReleaseMode, WorkAssignment};
 use forest_models::ReleaseStatus;
-use forest_persistence::repositories::notifications::Notifications;
+use forest_persistence::repositories::{destinations::Destinations, notifications::Notifications};
 use futures::StreamExt;
 use notmad::{Component, ComponentInfo, MadError};
 use tokio_util::sync::CancellationToken;
@@ -26,7 +26,6 @@ use crate::{
     secret_refs::{self, TerraformPhase},
     secrets::SecretStore,
     services::{
-        destination_registry::{DestinationRegistry, DestinationRegistryState},
         event_bus::{EventBus, EventBusState},
         policy::{PolicyRegistry, PolicyRegistryState},
         release_event_store::{
@@ -44,14 +43,14 @@ use crate::{
             ReleaseTokenRegistry, ReleaseTokenRegistryState, ReleaseTokenScope,
         },
     },
-    state::NotificationsState,
+    state::{DestinationsState, NotificationsState},
 };
 
 #[derive(Clone)]
 struct SchedulerInner {
     release_registry: ReleaseRegistry,
     release_log_registry: ReleaseLogsRegistry,
-    destination_registry: DestinationRegistry,
+    destination_registry: Destinations,
     notification_registry: Notifications,
     destinations: DestinationServices,
     runner_manager: RunnerManager,
@@ -88,7 +87,7 @@ impl Scheduler {
                 release_registry: state.release_registry(),
                 release_log_registry: state.release_logs_registry(),
                 destinations: state.destination_services(),
-                destination_registry: state.destination_registry(),
+                destination_registry: state.destination_reads(),
                 notification_registry: state.notifications(),
                 runner_manager,
                 release_token_registry: state.release_token_registry(),

@@ -7,7 +7,7 @@ use forest_domain::{
     projects::{ProjectMetadata, ProjectRecord},
     release_pipelines::{PipelineStages, StageType, init_stage_states},
 };
-use forest_models::{Destination, OrganisationName, ProjectName, ReleaseStatus};
+use forest_models::{OrganisationName, ProjectName, ReleaseStatus};
 use forest_persistence::repositories::error::DbError;
 use forest_persistence::repositories::{pr_preview, release_intents};
 use serde::{Deserialize, Serialize};
@@ -1205,50 +1205,6 @@ impl ReleaseRegistry {
         let mut results: Vec<ReleaseIntentSummary> = map.into_values().collect();
         results.truncate(limit as usize);
         Ok(results)
-    }
-
-    pub async fn get_destinations(&self, organisation: &str) -> anyhow::Result<Vec<Destination>> {
-        let recs = sqlx::query!(
-            "
-                SELECT
-                    id,
-                    organisation,
-                    name,
-                    metadata,
-                    sensitive_keys,
-                    environment,
-                    type_organisation,
-                    type_name,
-                    type_version
-                FROM destinations
-                WHERE organisation = $1
-            ",
-            organisation,
-        )
-        .fetch_all(&self.db)
-        .await
-        .context("get destinations (db)")?;
-
-        recs.into_iter()
-            .map(|r| {
-                Ok(Destination::new(
-                    &r.organisation.to_string(),
-                    &r.name,
-                    &r.environment,
-                    serde_json::from_value(r.metadata).context("parse metadata")?,
-                    forest_models::DestinationType {
-                        organisation: r.type_organisation,
-                        name: r.type_name,
-                        version: r.type_version as usize,
-                        description: String::new(),
-                        fields: vec![],
-                    },
-                )
-                .with_sensitive_keys(
-                    serde_json::from_value(r.sensitive_keys).context("parse sensitive_keys")?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()
     }
 }
 

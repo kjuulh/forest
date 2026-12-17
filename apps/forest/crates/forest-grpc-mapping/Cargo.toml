@@ -10,6 +10,7 @@ chrono = "0.4"
 connectrpc.workspace = true
 forest-domain.workspace = true
 forest-grpc-interface.workspace = true
+forest-models.workspace = true
 forest-persistence.workspace = true
 forest-release-intents-proto.workspace = true
 prost-types.workspace = true

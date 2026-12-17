@@ -25,7 +25,6 @@ forest-server/src/domains/approval.rs
 forest-server/src/domains/approval_notification.rs
 forest-server/src/domains/approval_notification_tests.rs
 forest-server/src/domains/approval_tests.rs
-forest-server/src/domains/destination.rs
 forest-server/src/domains/device_login.rs
 forest-server/src/domains/mod.rs
 forest-server/src/domains/org_secret.rs
@@ -112,8 +111,6 @@ forest-server/src/services/approvals_tests.rs
 forest-server/src/services/artifact_registry.rs
 forest-server/src/services/change_evidence.rs
 forest-server/src/services/change_evidence_tests.rs
-forest-server/src/services/destination_aggregate.rs
-forest-server/src/services/destination_registry.rs
 forest-server/src/services/destination_selector.rs
 forest-server/src/services/device_login_aggregate.rs
 forest-server/src/services/event_bus.rs

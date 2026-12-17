@@ -4,14 +4,13 @@ use notmad::{Component, ComponentInfo, MadError};
 use tokio_util::sync::CancellationToken;
 
 use forest_models::ReleaseStatus;
-use forest_persistence::repositories::notifications::Notifications;
+use forest_persistence::repositories::{destinations::Destinations, notifications::Notifications};
 use uuid::Uuid;
 
 use crate::{
     State,
     runner_manager::RunnerManager,
     services::{
-        destination_registry::{DestinationRegistry, DestinationRegistryState},
         event_bus::{EventBus, EventBusState, EventPayload as OrgEventPayload},
         release_event_store::{
             EventPayload, ReleaseEventStore, ReleaseEventStoreState, ReleaseEventType,
@@ -19,14 +18,14 @@ use crate::{
         release_finalizer,
         release_registry::{ReleaseItem, ReleaseRegistry, ReleaseRegistryState},
     },
-    state::NotificationsState,
+    state::{DestinationsState, NotificationsState},
 };
 
 pub struct ReleaseReaper {
     release_event_store: ReleaseEventStore,
     release_registry: ReleaseRegistry,
     notification_registry: Notifications,
-    destination_registry: DestinationRegistry,
+    destination_registry: Destinations,
     event_bus: EventBus,
     runner_manager: RunnerManager,
     assigned_timeout: Duration,
@@ -41,7 +40,7 @@ impl ReleaseReaper {
             release_event_store: state.release_event_store(),
             release_registry: state.release_registry(),
             notification_registry: state.notifications(),
-            destination_registry: state.destination_registry(),
+            destination_registry: state.destination_reads(),
             event_bus: state.event_bus(),
             runner_manager,
             assigned_timeout: Duration::from_secs(5 * 60),
@@ -210,7 +209,7 @@ pub async fn notify_failed(state: &State, release_id: Uuid, message: &str) {
     mark_preview_failed(
         &state.release_event_store(),
         &state.release_registry(),
-        &state.destination_registry(),
+        &state.destination_reads(),
         &state.event_bus(),
         release_id,
         "timed_out",
@@ -220,7 +219,7 @@ pub async fn notify_failed(state: &State, release_id: Uuid, message: &str) {
         &state.release_event_store(),
         &state.release_registry(),
         &state.notifications(),
-        &state.destination_registry(),
+        &state.destination_reads(),
         release_id,
         message,
     )
@@ -230,7 +229,7 @@ pub async fn notify_failed(state: &State, release_id: Uuid, message: &str) {
 pub(crate) async fn mark_preview_failed(
     release_event_store: &ReleaseEventStore,
     release_registry: &ReleaseRegistry,
-    destination_registry: &DestinationRegistry,
+    destination_registry: &Destinations,
     event_bus: &EventBus,
     release_id: Uuid,
     code: &'static str,
@@ -312,7 +311,7 @@ async fn notify(
     release_event_store: &ReleaseEventStore,
     release_registry: &ReleaseRegistry,
     notification_registry: &Notifications,
-    destination_registry: &DestinationRegistry,
+    destination_registry: &Destinations,
     release_id: Uuid,
     message: &str,
 ) {

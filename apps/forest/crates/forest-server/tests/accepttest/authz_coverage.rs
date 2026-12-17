@@ -98,10 +98,6 @@ const EXEMPT: &[(&str, &str)] = &[
     ("runner.rs::complete_release", "release-scoped runner token"),
     ("status.rs::status", "unauthenticated liveness probe"),
     (
-        "destinations.rs::list_destination_types",
-        "static metadata, no org context",
-    ),
-    (
         "release.rs::get_organisations",
         "public list of org names for UI dropdowns",
     ),
@@ -276,6 +272,8 @@ fn every_feature_entry_authorizes_before_it_works() {
     const EXEMPT_FEATURES: &[(&str, &str)] = &[
         // Requires a caller identity, has no role or resource check, and returns an empty response.
         ("queries/get_components/grpc.rs", "grpc"),
+        // static metadata, no org context
+        ("queries/list_destination_types/grpc.rs", "grpc"),
         // public browse + optional actor for private filter
         ("queries/search_components/grpc.rs", "grpc"),
         // public component detail + optional actor

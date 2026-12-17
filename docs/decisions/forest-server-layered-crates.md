@@ -38,6 +38,8 @@ ArtifactService delegates all five RPCs to features. `Artifacts` owns staging an
 
 Destination values and the secret-reference grammar belong to `forest-domain` so read models can use them without importing protobuf. `forest-models` re-exports the values; its wire helpers reuse the same metadata redaction as the domain values.
 
+DestinationService delegates all seven RPCs to features. `Destinations` also serves release-path lookups, and `DestinationRows` writes in the destination event transaction. Legacy row seeding is still a separate append without a projection write. The release selector, executors and secret store remain in forest-server.
+
 RegistryService delegates its catalogue and download RPCs to queries over `RegistryReads`. Upload and publication delegate to commands: the component aggregate writes through the pipeline, and `RegistryWrites` owns the staging, post-commit lookups and direct binary metadata write. File and binary PUTs still precede their database writes; CUE OCI publication still follows commit.
 
 Organisation rule sets reuse the existing SQL store and preset reconciliation rather than changing the write path. Their RPCs share release-stage wire mapping with project pipelines and use the same approver-membership repository as project policies and pipelines.

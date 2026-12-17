@@ -45,6 +45,7 @@ pub mod actor_labels;
 pub mod approvers;
 pub mod apps;
 pub mod artifacts;
+pub mod destinations;
 pub mod environments;
 pub mod error;
 pub mod event_sinks;

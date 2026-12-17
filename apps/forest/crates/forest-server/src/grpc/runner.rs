@@ -13,14 +13,13 @@ use crate::{
     grpc::authorize,
     runner_manager::{DestinationCapability, RunnerManager},
     services::{
-        destination_registry::DestinationRegistryState,
         release_event_store::{EventPayload, ReleaseEventStoreState, ReleaseEventType},
         release_finalizer,
         release_logs_registry::{LogChannel, LogLine, ReleaseLogsRegistryState},
         release_registry::ReleaseRegistryState,
         release_token_registry::ReleaseTokenRegistryState,
     },
-    state::{NotificationsState, State, StoredArtifactFilesState},
+    state::{DestinationsState, NotificationsState, State, StoredArtifactFilesState},
 };
 
 pub struct RunnerServer {
@@ -541,7 +540,7 @@ impl RunnerService for RunnerServer {
             &self.state.release_event_store(),
             &self.state.release_registry(),
             &self.state.notifications(),
-            &self.state.destination_registry(),
+            &self.state.destination_reads(),
             &scope.release_id,
             &scope.release_intent_id,
             &scope.artifact_id,

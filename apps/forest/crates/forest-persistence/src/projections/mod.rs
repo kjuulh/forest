@@ -49,6 +49,7 @@ macro_rules! projection_handler {
 
 pub mod apps;
 pub mod components;
+pub mod destinations;
 pub mod event_sinks;
 pub mod policies;
 pub mod policy_scripts;

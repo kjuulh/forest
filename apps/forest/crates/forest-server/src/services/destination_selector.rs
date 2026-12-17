@@ -1,10 +1,9 @@
 use anyhow::Context;
 use forest_domain::artifacts::parse_items;
+use forest_domain::destinations::RELEASE_PROJECT;
 use forest_domain::direct_route::{
     self, DeploymentItem, SelectionNotice, selects, widened_by_new_destination,
 };
-
-pub(crate) const RELEASE_PROJECT: &str = "forest_release_project_id";
 
 /// Routing metadata belongs to the server. Check the current value again
 /// before handing anything to a runner, including previously queued work.

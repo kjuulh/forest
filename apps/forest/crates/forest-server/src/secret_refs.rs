@@ -16,6 +16,7 @@ mod terraform {
     };
 
     use anyhow::Context;
+    use forest_domain::destinations::RELEASE_PROJECT;
     use forest_infrastructure::ports::terraform::{
         github_modules, private_input_names, require_sensitive_inputs,
     };
@@ -392,7 +393,7 @@ mod terraform {
         if has_phase_credentials(metadata)
             || metadata.contains_key(forest_domain::pr_preview::GITHUB_SOURCE)
         {
-            if !metadata.contains_key(crate::services::destination_selector::RELEASE_PROJECT) {
+            if !metadata.contains_key(RELEASE_PROJECT) {
                 return Err("Terraform phase credentials require forest_release_project_id".into());
             }
             if sensitive_keys.iter().any(|key| metadata.contains_key(key)) {
@@ -922,7 +923,7 @@ mod terraform {
             missing.remove(APPLY.aws);
             assert!(validate_phase_metadata("example", KIND, &missing, &[]).is_err());
             let mut unowned = config;
-            unowned.remove(crate::services::destination_selector::RELEASE_PROJECT);
+            unowned.remove(RELEASE_PROJECT);
             assert!(validate_phase_metadata("example", KIND, &unowned, &[]).is_err());
         }
 
