@@ -505,7 +505,7 @@ fn any_pipeline_reports_its_own_stages_and_never_a_diagnostic() {
         (
             vec![("deploy-dev", "deploy", "SUPERSEDED", None)],
             "Rollout superseded",
-            CheckState::Completed(CheckConclusion::Cancelled),
+            CheckState::Completed(CheckConclusion::Neutral),
         ),
     ] {
         let view = render(&pipeline(&stages)).unwrap();
@@ -777,8 +777,27 @@ fn a_commit_status_follows_the_release_from_queued_to_its_outcome() {
     );
     assert_eq!(
         status(&[Superseded]),
-        ("completed", Some("cancelled"), "inactive")
+        ("completed", Some("neutral"), "inactive")
     );
+}
+
+#[test]
+fn a_superseded_check_names_the_release_that_carries_its_change_and_no_diagnostic() {
+    let reason = "superseded by release brave-otter (2f10cc2), which contains this commit and plans ledger after it";
+    let mut retired = pipeline(&[
+        ("plan", "plan", "SUPERSEDED", None),
+        ("deploy", "deploy", "SUPERSEDED", None),
+    ]);
+    retired.stages[0].error_message = Some(reason.into());
+    retired.stages[1].error_message = Some("upstream stage superseded".into());
+    assert_eq!(superseded_reason(&retired), Some(reason));
+    assert_eq!(
+        phase_status(Phase::Deploy, StageStatus::Superseded),
+        ("Superseded", "completed", Some("neutral"))
+    );
+
+    let diagnostic = pipeline(&[("plan", "plan", "SUPERSEDED", None)]);
+    assert_eq!(superseded_reason(&diagnostic), None);
 }
 
 #[test]

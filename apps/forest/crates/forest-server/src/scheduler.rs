@@ -412,6 +412,32 @@ impl SchedulerInner {
             }
         }
 
+        if retry.is_none()
+            && !preview
+            && crate::services::plan_guard::saves_plans(
+                &dest.destination_type.organisation,
+                &dest.destination_type.name,
+            )
+        {
+            match crate::services::supersede::retire_if_contained(
+                &self.release_event_store,
+                &self.nats,
+                &release_state,
+                &dest.name,
+            )
+            .await
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        %release_id,
+                        "descendant check failed, dispatching as normal: {e:#}"
+                    );
+                }
+            }
+        }
+
         let evaluations = match self
             .policy_registry
             .evaluate_for_environment(

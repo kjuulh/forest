@@ -337,7 +337,7 @@ fn merged_outcome(state: MergeState) -> (&'static str, CheckState) {
                 MergeState::Approved => ("Approved", InProgress),
                 MergeState::Rejected => ("Plan rejected", Completed(CheckConclusion::Failure)),
                 MergeState::Superseded => {
-                    ("Rollout superseded", Completed(CheckConclusion::Cancelled))
+                    ("Rollout superseded", Completed(CheckConclusion::Neutral))
                 }
                 MergeState::Stale => ("Plan stale", InProgress),
                 MergeState::Applying => ("Deploying", InProgress),

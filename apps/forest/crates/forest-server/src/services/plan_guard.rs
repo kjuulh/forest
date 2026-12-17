@@ -61,7 +61,12 @@ pub enum Decision<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retirement {
-    Superseded { policy: String },
+    Superseded {
+        policy: String,
+    },
+    Contained {
+        by: crate::services::supersede::Descendant,
+    },
     Stale,
 }
 
@@ -602,6 +607,13 @@ async fn retire(
                 state.completed_at = Some(now.clone());
                 state.error_message = Some(superseded_reason(&own.slug, &dest.name, policy));
             }
+            Retirement::Contained { by } => {
+                state.status = StageStatus::Superseded;
+                state.approval_status = None;
+                state.completed_at = Some(now.clone());
+                state.error_message =
+                    Some(crate::services::supersede::contained_reason(by, &dest.name));
+            }
             Retirement::Stale => {
                 state.approval_status = Some(ApprovalStatus::AwaitingApproval);
                 state.stale_by = Some(own.plan.intent_id.to_string());
@@ -654,6 +666,10 @@ fn retired_line(holder: &str, destination: &str, kind: &Retirement) -> String {
         Retirement::Superseded { policy } => format!(
             "forest: superseded release {holder}'s unapproved plan for {destination} \
              (supersede-pending policy '{policy}')"
+        ),
+        Retirement::Contained { .. } => format!(
+            "forest: superseded release {holder}'s unapproved plan for {destination}; \
+             this release contains its commit"
         ),
         Retirement::Stale => format!(
             "forest: marked release {holder}'s unapproved plan for {destination} stale; \
@@ -714,12 +730,24 @@ async fn check(
             return Ok(true);
         }
     };
+    let own_commit = crate::services::supersede::released_commit_of(db, own.plan.intent_id).await;
     for (holder, stage_ids) in retire_list {
-        let kind = retirement(
-            policy.as_ref(),
-            own.branch.as_deref(),
-            holder.branch.as_deref(),
-        );
+        let kind = match crate::services::supersede::contained_in(
+            db,
+            own.plan.project_id,
+            release.destination_id,
+            own_commit.as_ref().map(|c| (own.plan.intent_id, c)),
+            holder.intent_id,
+        )
+        .await
+        {
+            Some(by) => Retirement::Contained { by },
+            None => retirement(
+                policy.as_ref(),
+                own.branch.as_deref(),
+                holder.branch.as_deref(),
+            ),
+        };
         match retire(
             events,
             release.destination_id,

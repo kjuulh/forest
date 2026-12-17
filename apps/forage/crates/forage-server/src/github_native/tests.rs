@@ -312,6 +312,7 @@ fn a_pull_request_annotates_the_test_merge_and_keeps_friendly_display() {
         request.metadata["forest.commit.compare_url"],
         format!("{url}/files")
     );
+    assert!(!request.metadata.contains_key("forest.commit.before"));
 }
 
 #[test]
@@ -381,6 +382,10 @@ fn a_push_records_the_commit_its_author_and_the_pull_request_it_merged() {
     assert_eq!(
         request.metadata["forest.commit.compare_url"],
         format!("{REPO}/compare/{MERGE}...{HEAD}")
+    );
+    assert_eq!(
+        request.metadata["forest.commit.before"], MERGE,
+        "the server walks this push chain to find which release contains which"
     );
     assert!(!request.metadata.contains_key("forest_pr_preview"));
     assert!(

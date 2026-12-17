@@ -252,6 +252,27 @@ struct PhaseCheck<'a> {
     destination: &'a str,
     phase: Phase,
     status: StageStatus,
+    superseded_by: Option<&'a str>,
+}
+
+fn superseded_reason(intent: &ReleaseIntentState) -> Option<&str> {
+    fn named(reason: &Option<String>) -> Option<&str> {
+        reason
+            .as_deref()
+            .filter(|r| r.starts_with("superseded"))
+    }
+    intent
+        .stages
+        .iter()
+        .filter(|stage| stage.status == "SUPERSEDED")
+        .find_map(|stage| named(&stage.error_message))
+        .or_else(|| {
+            intent
+                .steps
+                .iter()
+                .filter(|step| step.status == "SUPERSEDED")
+                .find_map(|step| named(&step.error_message))
+        })
 }
 
 /// A stage that has not started has no steps yet, so it borrows the
@@ -264,6 +285,7 @@ fn phase_checks<'a>(
     let Some(intent) = newest_run(project, released, intents) else {
         return Vec::new();
     };
+    let superseded_by = superseded_reason(intent);
     let mut checks = Vec::new();
     if intent.stages.is_empty() {
         for step in &intent.steps {
@@ -271,6 +293,7 @@ fn phase_checks<'a>(
                 destination: &step.destination_name,
                 phase: Phase::Deploy,
                 status: stage_status(&step.status, None),
+                superseded_by,
             });
         }
         return checks;
@@ -304,6 +327,7 @@ fn phase_checks<'a>(
                 destination,
                 phase,
                 status: decided,
+                superseded_by,
             }));
             continue;
         }
@@ -322,6 +346,7 @@ fn phase_checks<'a>(
                 destination: &step.destination_name,
                 phase,
                 status,
+                superseded_by,
             });
         }
     }
@@ -347,7 +372,7 @@ fn phase_status(
         Failed => ("Deploy failed", "completed", Some("failure")),
         Rejected => ("Plan rejected", "completed", Some("failure")),
         Cancelled => ("Cancelled", "completed", Some("cancelled")),
-        Superseded => ("Superseded", "completed", Some("cancelled")),
+        Superseded => ("Superseded", "completed", Some("neutral")),
     }
 }
 
@@ -977,8 +1002,9 @@ impl Publisher {
                 project.project,
                 sha.as_str()
             );
-            let summary = match planned {
-                Some((planned, ref line)) if planned == destination => line.as_str(),
+            let summary = match (check.status, check.superseded_by, &planned) {
+                (StageStatus::Superseded, Some(reason), _) => reason,
+                (_, _, Some((planned, line))) if *planned == destination => line.as_str(),
                 _ => title,
             };
             self.github

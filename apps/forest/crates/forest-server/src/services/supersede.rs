@@ -276,6 +276,145 @@ async fn pending_for_target(
         .collect())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Descendant {
+    pub slug: String,
+    pub sha: String,
+    pub applied: bool,
+}
+
+pub fn contained_reason(by: &Descendant, destination: &str) -> String {
+    let short: String = by.sha.chars().take(7).collect();
+    let action = if by.applied {
+        "already applied"
+    } else {
+        "plans"
+    };
+    format!(
+        "superseded by release {} ({short}), which contains this commit and {action} {destination} after it",
+        by.slug
+    )
+}
+
+pub async fn newer_release_containing(
+    db: &sqlx::PgPool,
+    release: &super::release_event_store::ReleaseState,
+) -> anyhow::Result<Option<Descendant>> {
+    use forest_persistence::repositories::release_ancestry;
+    let Some(own) = release_ancestry::released_commit(db, release.release_intent_id)
+        .await
+        .context("load the released commit")?
+    else {
+        return Ok(None);
+    };
+    let newer = release_ancestry::newer_on_destination(
+        db,
+        release.release_intent_id,
+        release.project_id,
+        release.destination_id,
+    )
+    .await
+    .context("load newer releases for the destination")?;
+    for candidate in newer {
+        if release_ancestry::contains(
+            db,
+            release.project_id,
+            candidate.commit.annotation_id,
+            &own.sha,
+        )
+        .await
+        .context("walk the push chain")?
+        {
+            return Ok(Some(Descendant {
+                slug: candidate.commit.slug,
+                sha: candidate.commit.sha,
+                applied: candidate.applied,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub async fn released_commit_of(
+    db: &sqlx::PgPool,
+    intent: Uuid,
+) -> Option<forest_persistence::repositories::release_ancestry::ReleasedCommit> {
+    forest_persistence::repositories::release_ancestry::released_commit(db, intent)
+        .await
+        .inspect_err(|e| tracing::warn!(%intent, "could not load the released commit: {e:#}"))
+        .ok()
+        .flatten()
+}
+
+/// `Some` only when `newer`'s commit provably contains `older`'s; any error answers `None`.
+pub async fn contained_in(
+    db: &sqlx::PgPool,
+    project: Uuid,
+    destination: Uuid,
+    newer: Option<(
+        Uuid,
+        &forest_persistence::repositories::release_ancestry::ReleasedCommit,
+    )>,
+    older: Uuid,
+) -> Option<Descendant> {
+    use forest_persistence::repositories::release_ancestry;
+    let (newer_intent, newer) = newer?;
+    let older_intent = older;
+    let older = released_commit_of(db, older).await?;
+    let found = async {
+        Ok::<_, sqlx::Error>(
+            release_ancestry::contains(db, project, newer.annotation_id, &older.sha).await?
+                && release_ancestry::covers(db, newer_intent, older_intent, destination).await?,
+        )
+    };
+    match found.await {
+        Ok(true) => Some(Descendant {
+            slug: newer.slug.clone(),
+            sha: newer.sha.clone(),
+            applied: false,
+        }),
+        Ok(false) => None,
+        Err(e) => {
+            tracing::warn!(%older.slug, "could not walk the push chain: {e:#}");
+            None
+        }
+    }
+}
+
+pub async fn retire_if_contained(
+    event_store: &ReleaseEventStore,
+    nats: &async_nats::Client,
+    release: &super::release_event_store::ReleaseState,
+    destination: &str,
+) -> anyhow::Result<bool> {
+    let Some(by) = newer_release_containing(&event_store.db, release).await? else {
+        return Ok(false);
+    };
+    let reason = contained_reason(&by, destination);
+    match event_store
+        .emit_event(
+            release.release_id,
+            ReleaseEventType::Superseded,
+            EventPayload {
+                reason: Some(reason.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(e) if e.is::<super::release_event_store::InvalidTransition>() => {
+            tracing::debug!(release_id = %release.release_id, "release left the queue before it could be superseded: {e}");
+            return Ok(true);
+        }
+        Err(e) => return Err(e.context("supersede the overtaken release")),
+    }
+    tracing::info!(release_id = %release.release_id, by = %by.slug, "{reason}");
+    notify_superseded(event_store, nats, release.release_id).await;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +676,27 @@ mod tests {
             "forest cannot tell whether the newer release contains this one",
         );
         assert_eq!(p.verdict, Verdict::Proceed);
+    }
+
+    #[test]
+    fn a_contained_release_names_the_release_and_commit_that_carry_it() {
+        let by = Descendant {
+            slug: "tunelessly-profound-glowworm".into(),
+            sha: "2f10cc29aac7c178ecdcd26f2a37da42eae8d6f1".into(),
+            applied: false,
+        };
+        assert_eq!(
+            contained_reason(&by, "core-dev"),
+            "superseded by release tunelessly-profound-glowworm (2f10cc2), which contains \
+             this commit and plans core-dev after it",
+        );
+        let applied = Descendant {
+            applied: true,
+            ..by
+        };
+        assert!(
+            contained_reason(&applied, "core-dev").ends_with("already applied core-dev after it")
+        );
     }
 
     #[test]

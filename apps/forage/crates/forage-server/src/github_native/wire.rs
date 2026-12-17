@@ -242,13 +242,15 @@ fn display_metadata(
     } else {
         (commit.author.account.as_ref(), Some(&commit.author))
     };
+    let before = (!preview)
+        .then(|| details.before.as_deref())
+        .flatten()
+        .and_then(|before| CommitSha::parse(before).ok())
+        .filter(|before| before.as_str().bytes().any(|b| b != b'0'));
     let compare_url = if preview {
         pr_url.as_ref().map(|url| format!("{url}/files"))
     } else {
-        details
-            .before
-            .as_deref()
-            .and_then(|before| CommitSha::parse(before).ok())
+        before
             .or(commit.first_parent)
             .map(|base| format!("{repo_url}/compare/{}...{}", base.as_str(), sha.as_str()))
     };
@@ -296,6 +298,10 @@ fn display_metadata(
                 login(commit.committer.account.as_ref()),
             ),
             ("forest.commit.compare_url", compare_url),
+            (
+                "forest.commit.before",
+                before.map(|before| before.as_str().to_owned()),
+            ),
             (
                 "forest.pr.number",
                 pull_request.map(|pr| pr.number.to_string()),
