@@ -26,6 +26,7 @@ mod projection_settings;
 mod registry;
 mod release_health;
 mod release_pipelines;
+mod release_signals;
 
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
 pub use artifacts::StoredArtifactFilesState;
@@ -49,6 +50,7 @@ pub(crate) use release_health::{ReleaseHealthFeatures, ReleaseHealthState};
 pub(crate) use release_pipelines::{
     ReleasePipelineFeatures, ReleasePipelineFeaturesState, ReleasePipelinesState,
 };
+pub(crate) use release_signals::{ReleaseSignalFeatures, ReleaseSignalFeaturesState};
 
 async fn connect_nats(url: &str) -> anyhow::Result<async_nats::Client> {
     if let Ok(creds) = std::env::var("NATS_CREDS") {

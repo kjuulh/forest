@@ -11,5 +11,6 @@ pub mod org_events;
 pub mod org_rule_sets;
 pub mod projection_settings_wake;
 pub mod release_health_events;
+pub mod release_signal_notify;
 pub mod secret_refs;
 pub mod terraform;

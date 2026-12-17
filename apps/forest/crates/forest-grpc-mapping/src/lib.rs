@@ -24,4 +24,5 @@ pub mod projects;
 pub mod registry;
 pub mod release_health;
 pub mod release_pipelines;
+pub mod release_signals;
 pub mod triggers;

@@ -1,13 +1,14 @@
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::Context;
-use forest_features::queries::get_stored_artifact::StoredArtifactFiles;
+use forest_features::{ReportSignal, queries::get_stored_artifact::StoredArtifactFiles};
 use forest_grpc_interface::provider::{
     DescribeRequest, DescribeResponse, Destination as ProviderDestination, ExecuteRequest,
     Release as ProviderRelease, ReleaseMode,
     destination_provider_client::DestinationProviderClient, execute_event::Event,
 };
 use forest_models::Destination;
+use forest_persistence::repositories::release_signals::SignalRecord;
 
 use crate::{
     destinations::{DestinationEdge, DestinationIndex, logger::DestinationLogger},
@@ -53,8 +54,8 @@ pub fn metadata_schema() -> Vec<forest_models::MetadataFieldSchema> {
 
 pub struct GenericV1Destination {
     pub artifact_files: StoredArtifactFiles,
+    pub report: ReportSignal,
     pub db: sqlx::PgPool,
-    pub nats: async_nats::Client,
     pub release_tokens: ReleaseTokenRegistry,
     pub external_host: String,
 }
@@ -388,7 +389,7 @@ impl GenericV1Destination {
                         .map(|dt| dt.with_timezone(&chrono::Utc))
                         .unwrap_or_else(|_| chrono::Utc::now());
 
-                    let row = crate::services::release_signals::SignalRow {
+                    let record = SignalRecord {
                         name: sig.name.clone(),
                         status,
                         detail: sig.detail.clone(),
@@ -398,16 +399,16 @@ impl GenericV1Destination {
                         observed_at,
                     };
 
-                    if let Err(e) = crate::services::release_signals::report(
-                        &self.db,
-                        &self.nats,
-                        release.release_intent_id,
-                        release.id,
-                        &destination.organisation,
-                        &release.project,
-                        &row,
-                    )
-                    .await
+                    if let Err(e) = self
+                        .report
+                        .handle(
+                            release.release_intent_id,
+                            release.id,
+                            &destination.organisation,
+                            &release.project,
+                            &record,
+                        )
+                        .await
                     {
                         logger
                             .log_stderr(&format!("failed to record signal '{}': {e:#}", sig.name));

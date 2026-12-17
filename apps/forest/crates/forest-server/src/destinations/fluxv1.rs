@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use forest_features::queries::get_stored_artifact::StoredArtifactFiles;
+use forest_features::{ReportSignal, queries::get_stored_artifact::StoredArtifactFiles};
 use forest_models::Destination;
+use forest_persistence::repositories::release_signals::SignalRecord;
 use forest_runner::destinations::fluxv1::{FluxV1Handler, Mode, ReconcileOutcome};
 use sqlx::PgPool;
 
 use crate::{
     destinations::{DestinationEdge, DestinationIndex, logger::DestinationLogger},
-    services::{release_registry::ReleaseItem, release_signals},
+    services::release_registry::ReleaseItem,
     temp_dir::TempDirectories,
 };
 
@@ -17,8 +18,8 @@ use super::in_process_backend::InProcessBackend;
 pub struct FluxV1Destination {
     pub temp: TempDirectories,
     pub artifact_files: StoredArtifactFiles,
+    pub report: ReportSignal,
     pub db: PgPool,
-    pub nats: async_nats::Client,
 }
 
 pub const RECONCILE_SIGNAL: &str = "reconcile";
@@ -249,7 +250,7 @@ impl DestinationEdge for FluxV1Destination {
             .context("flux release failed")?;
 
         if let Some((status, detail)) = reconcile_signal(&outcome) {
-            let row = release_signals::SignalRow {
+            let record = SignalRecord {
                 name: RECONCILE_SIGNAL.to_string(),
                 status: status.to_string(),
                 detail,
@@ -258,16 +259,16 @@ impl DestinationEdge for FluxV1Destination {
                 reported_by: "forest/flux@1".to_string(),
                 observed_at: chrono::Utc::now(),
             };
-            if let Err(e) = release_signals::report(
-                &self.db,
-                &self.nats,
-                release.release_intent_id,
-                release.id,
-                &destination.organisation,
-                &release.project,
-                &row,
-            )
-            .await
+            if let Err(e) = self
+                .report
+                .handle(
+                    release.release_intent_id,
+                    release.id,
+                    &destination.organisation,
+                    &release.project,
+                    &record,
+                )
+                .await
             {
                 logger.log_stderr(&format!(
                     "[flux@1] failed to record the {RECONCILE_SIGNAL} signal: {e:#}"

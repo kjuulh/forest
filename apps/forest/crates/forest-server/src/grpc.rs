@@ -54,7 +54,7 @@ use crate::state::{
     NotificationsState, OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
     PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
     ProjectionSettingsFeaturesState, RegistryFeaturesState, ReleaseHealthState,
-    ReleasePipelineFeaturesState, TriggerFeaturesState,
+    ReleasePipelineFeaturesState, ReleaseSignalFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -221,7 +221,7 @@ impl GrpcServer {
                 },
             ))
             .add_service(SignalServiceServer::new(release_signals::SignalServer {
-                state: self.state.clone(),
+                features: self.state.release_signal_features(),
             }))
             .add_service(TerraformStateServiceServer::new(
                 terraform_state::TerraformStateServer {

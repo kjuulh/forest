@@ -15,11 +15,13 @@ use crate::services::policy_decisions::{
 use crate::services::release_event_store::{
     check_approval_policies, check_branch_policies, check_soak_time_policies,
 };
+use crate::state::ReleaseSignalFeaturesState;
 use forest_domain::release_pipelines::{
     ApprovalStatus, GateTimeout, PipelineStages, SignalRequirement, StageConfig, StageState,
     StageStates, StageStatus, find_ready_stages, has_failed_dependency, has_skipped_dependency,
     has_superseded_dependency, init_stage_states, is_pipeline_complete,
 };
+use forest_persistence::repositories::release_signals::SignalRecord;
 
 pub struct IntentCoordinator {
     state: State,
@@ -200,6 +202,7 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
     let mut earliest_timer: Option<chrono::DateTime<chrono::Utc>> = None;
 
     let stage_ids_snapshot: Vec<String> = stage_states.keys().cloned().collect();
+    let release_signals = state.release_signals();
     for stage_id in &stage_ids_snapshot {
         let state_entry = stage_states.get(stage_id).cloned();
         let Some(ref current) = state_entry else {
@@ -279,10 +282,10 @@ pub async fn evaluate(state: &State, intent_id: Uuid) -> anyhow::Result<()> {
                 on_timeout,
                 ..
             } => {
-                let signals =
-                    crate::services::release_signals::list_for_intent(&state.db, intent_id)
-                        .await
-                        .unwrap_or_default();
+                let signals = release_signals
+                    .list_for_intent(intent_id)
+                    .await
+                    .unwrap_or_default();
 
                 let unmet = unmet_requirements(requires, &signals);
 
@@ -1248,10 +1251,7 @@ enum StageResolution {
     Failed(String),
 }
 
-fn unmet_requirements(
-    requires: &[SignalRequirement],
-    signals: &[crate::services::release_signals::SignalRow],
-) -> Vec<String> {
+fn unmet_requirements(requires: &[SignalRequirement], signals: &[SignalRecord]) -> Vec<String> {
     requires
         .iter()
         .filter_map(|req| {
@@ -1365,10 +1365,9 @@ struct ReleaseRow {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
-    use crate::services::release_signals::SignalRow;
 
-    fn signal(name: &str, status: &str) -> SignalRow {
-        SignalRow {
+    fn signal(name: &str, status: &str) -> SignalRecord {
+        SignalRecord {
             name: name.to_string(),
             status: status.to_string(),
             detail: String::new(),

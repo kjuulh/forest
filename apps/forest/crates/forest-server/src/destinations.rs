@@ -17,7 +17,7 @@ use crate::{
         event_bus::EventBusState, release_logs_registry::ReleaseLogsRegistry,
         release_registry::ReleaseItem, release_token_registry::ReleaseTokenRegistryState,
     },
-    state::StoredArtifactFilesState,
+    state::{ReleaseSignalFeaturesState, StoredArtifactFilesState},
     temp_dir::TempDirectoriesState,
 };
 
@@ -56,8 +56,8 @@ impl DestinationService {
             FluxV1Destination {
                 temp: state.temp_directories(),
                 artifact_files: state.stored_artifact_files(),
+                report: state.report_signal(),
                 db: state.db.clone(),
-                nats: state.nats.clone(),
             },
             release_logs_registry,
         )
@@ -75,8 +75,8 @@ impl DestinationService {
         Self::new(
             GenericV1Destination {
                 artifact_files: state.stored_artifact_files(),
+                report: state.report_signal(),
                 db: state.db.clone(),
-                nats: state.nats.clone(),
                 release_tokens: state.release_token_registry(),
                 external_host: state.config.external_host.clone(),
             },
