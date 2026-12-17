@@ -72,6 +72,12 @@ Only `main.rs` and the `<Type>State` impls touch `State`. The mount in `grpc.rs`
 
 Each command offers two entries: `handle(organisation, project, …)`, which resolves the project and is what a gRPC entry calls, and `handle_in_project(project_id, …)`, which is what a caller that already has the id uses. The resolution error is the same `project not found: …` sentence and the same `not_found` status as before.
 
+### Apps and token credentials
+
+Apps use the same load, decide, append and project ordering with byte-identical SQL. Suspend and delete address the app row ID resolved before hydration, not the ID from the stream. `CreateApp` reads the row after commit for the database-assigned timestamp.
+
+`record_in_with` prepares the token projection only after the loaded root accepts a non-empty decision and before opening the transaction. Only the SHA-256 hash reaches the token row write; the credential and its hash are both absent from the event, and plaintext is returned only after commit.
+
 ## Considered
 
 * **A `Conflict` status for a lost race**, as policy scripts have. Rejected: the legacy store reported mire's conflict as an internal failure, and this slice changes no status.

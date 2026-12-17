@@ -17,7 +17,7 @@ impl RemoveAllowedDomain {
             .await?;
         let user_id = self
             .auth
-            .require_domain_user(actor, "only user actors may manage allowed domains")?;
+            .require_domain_user(&actor, "only user actors may manage allowed domains")?;
         let removed = self
             .handle(organisation_id, &req.domain, user_id)
             .await

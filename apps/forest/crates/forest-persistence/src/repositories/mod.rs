@@ -42,6 +42,7 @@ macro_rules! command_error_conversions {
 }
 
 pub mod actor_labels;
+pub mod apps;
 pub mod environments;
 pub mod error;
 pub mod event_sinks;

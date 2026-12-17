@@ -51,6 +51,7 @@ pub trait AuthorizePort: Send + Sync {
     ) -> Result<bool, Status>;
 
     fn claims_user(&self, extensions: &Extensions) -> Result<Uuid, Status>;
+    fn has_user_session(&self, extensions: &Extensions) -> bool;
 }
 
 #[derive(Clone)]
@@ -117,11 +118,37 @@ impl Authorizer {
         self.0.can_change_visibility(actor, organisation).await
     }
 
-    pub fn require_domain_user(&self, actor: Actor, refusal: &'static str) -> Result<Uuid, Status> {
+    pub fn require_domain_user(
+        &self,
+        actor: &Actor,
+        refusal: &'static str,
+    ) -> Result<Uuid, Status> {
         match actor {
-            Actor::User { user_id } => Ok(user_id),
+            Actor::User { user_id } => Ok(*user_id),
             _ => Err(Status::permission_denied(refusal)),
         }
+    }
+
+    pub fn require_app_user(&self, actor: &Actor) -> Result<Uuid, Status> {
+        self.require_domain_user(actor, "only users can manage apps")
+    }
+
+    pub fn has_user_session(&self, extensions: &Extensions) -> bool {
+        self.0.has_user_session(extensions)
+    }
+
+    pub async fn require_app_admin_session(
+        &self,
+        has_session: bool,
+        actor: &Actor,
+        org_id: Uuid,
+    ) -> Result<(), Status> {
+        if !has_session {
+            return Err(Status::permission_denied(
+                "an app that may issue assertions is managed from a signed-in session, not a token",
+            ));
+        }
+        self.require_org_admin_by_id(actor, org_id).await
     }
 
     pub fn user_claims(&self) -> UserClaimsAuthorizer {

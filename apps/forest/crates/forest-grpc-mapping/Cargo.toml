@@ -13,6 +13,7 @@ forest-grpc-interface.workspace = true
 forest-persistence.workspace = true
 forest-release-intents-proto.workspace = true
 prost-types.workspace = true
+serde_json.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 uuid = "1.7.0"

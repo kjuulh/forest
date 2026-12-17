@@ -756,6 +756,10 @@ impl AuthorizePort for ServerAuthorizer {
             .map_err(|_| tonic::Status::internal("invalid user_id in token"))
     }
 
+    fn has_user_session(&self, extensions: &http::Extensions) -> bool {
+        extensions.get::<crate::tokens::AppClaims>().is_some()
+    }
+
     async fn require_org_admin(
         &self,
         actor: &Actor,

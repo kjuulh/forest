@@ -6,7 +6,6 @@ forest-server/src/destinations/in_process_backend.rs
 forest-server/src/destinations/terraform_plans.rs
 forest-server/src/destinations/terraformv1.rs
 forest-server/src/grpc/approvals.rs
-forest-server/src/grpc/apps.rs
 forest-server/src/grpc/auth_layer.rs
 forest-server/src/grpc/authorize.rs
 forest-server/src/grpc/registry.rs
@@ -32,7 +31,6 @@ forest-server/src/repositories/users.rs
 forest-server/src/scheduler.rs
 forest-server/src/secrets.rs
 forest-server/src/secrets/projection.rs
-forest-server/src/services/app_aggregate.rs
 forest-server/src/services/approval_notifications.rs
 forest-server/src/services/approvals.rs
 forest-server/src/services/approvers.rs

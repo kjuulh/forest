@@ -2,6 +2,7 @@
 //! model and its `grpc.rs` or `http.rs` entry.
 
 pub mod evaluate_triggers;
+pub mod get_app;
 pub mod get_environment;
 pub mod get_event_sink;
 pub mod get_organisation;
@@ -9,6 +10,8 @@ pub mod get_policy_script;
 pub mod get_projection_settings;
 pub mod get_visibility;
 pub mod list_allowed_domains;
+pub mod list_app_tokens;
+pub mod list_apps;
 pub mod list_environments;
 pub mod list_event_sinks;
 pub mod list_join_offers;

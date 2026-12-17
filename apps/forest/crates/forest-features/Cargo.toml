@@ -22,11 +22,13 @@ forest-pipeline.workspace = true
 forest-plan-summary = { path = "../forest-plan-summary" }
 forest-release-intents-proto.workspace = true
 futures.workspace = true
+hex = "0.4"
 notmad.workspace = true
 opentelemetry = "0.31"
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

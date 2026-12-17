@@ -59,9 +59,8 @@ impl CommandPipeline {
     /// A command whose read model is written in the command's own transaction.
     ///
     /// `project` runs once per saved event, at that event's stream version, in the order the stores
-    /// used before the pipeline existed: save, then project, then commit. It is a mire
-    /// `TransactionalEventHandler`, so a `ProjectionRunner` registers the same value with no
-    /// adapter and no rewrite.
+    /// used before the pipeline existed: save, then project, then commit. A replay-safe
+    /// `TransactionalEventHandler` can also register with a `ProjectionRunner`.
     ///
     /// `partition_key` names the tenant a mire 1.0 append would route on. mire 0.7 has no
     /// partitions, so it is accepted and ignored.
@@ -77,19 +76,32 @@ impl CommandPipeline {
         A: Aggregate,
         A::Event: Clone,
     {
-        // Carried rather than read: the metric series does not exist, and dropping the parameter
-        // would move every call site when it does.
-        let _ = (command, partition_key);
+        self.record_in_with(command, name, partition_key, decide, || project)
+            .await
+    }
 
+    /// Prepares an inline projection only after a non-empty decision, for transaction inputs
+    /// that must not enter the event log.
+    pub async fn record_in_with<A, E, P>(
+        &self,
+        _command: &'static str,
+        name: &str,
+        _partition_key: Option<&str>,
+        decide: impl FnOnce(&AggregateRoot<A>) -> Result<Vec<A::Event>, E>,
+        prepare: impl FnOnce() -> P,
+    ) -> Result<Outcome<A, E>, PipelineError>
+    where
+        A: Aggregate,
+        A::Event: Clone,
+        P: TransactionalEventHandler<Aggregate = A>,
+    {
         let root = self.store().load_or_default::<A>(name).await?;
         let events = match decide(&root) {
             Ok(events) if events.is_empty() => return Ok(Outcome::Unchanged(root.state)),
             Ok(events) => events,
             Err(refused) => return Ok(Outcome::Refused(refused)),
         };
-        let mut batch = self.batch().await?;
-        let state = batch.append(root, events, project).await?;
-        batch.commit().await?;
+        let state = self.commit_events(root, events, prepare()).await?;
         Ok(Outcome::Recorded(state))
     }
 
@@ -127,10 +139,23 @@ impl CommandPipeline {
             state,
             version,
         );
+        let state = self.commit_events(root, events, project).await?;
+        Ok(Outcome::Recorded(state))
+    }
+
+    async fn commit_events<A: Aggregate>(
+        &self,
+        root: AggregateRoot<A>,
+        events: Vec<A::Event>,
+        project: impl TransactionalEventHandler<Aggregate = A>,
+    ) -> Result<A, PipelineError>
+    where
+        A::Event: Clone,
+    {
         let mut batch = self.batch().await?;
         let state = batch.append(root, events, project).await?;
         batch.commit().await?;
-        Ok(Outcome::Recorded(state))
+        Ok(state)
     }
 
     pub async fn batch(&self) -> Result<CommandBatch<'_>, PipelineError> {

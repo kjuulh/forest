@@ -11,5 +11,6 @@ sqlx.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+forest-domain.workspace = true
 serde.workspace = true
 tokio.workspace = true

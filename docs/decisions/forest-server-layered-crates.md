@@ -26,6 +26,8 @@ Six library crates under `apps/forest/crates/`, with forest-server shrinking to 
 
 Two rules ride on the crates: every read model is a struct over a trait, and every aggregate command write goes through one `CommandPipeline`.
 
+Apps follow the [legacy aggregate write path](/decisions/forest-legacy-aggregates-on-pipeline.md#apps-and-token-credentials). AppService commands use the pipeline, and its queries and the assertion subject lookup share the `Apps` read model.
+
 Existing plain-SQL registries move without introducing an aggregate or a pipeline write. Environments and the organisation directory use cloneable repositories over traits in `forest-persistence/src/repositories/`; command and query features call them directly. The RPC entries keep the original authorization order and status mapping. An existing event emission still runs after the SQL succeeds through the existing event port, not from the repository.
 
 `crates/forest-server/tests/module_dependencies.rs` enforces all of it: the inbound-only crate graph, the feature folder set, the file-level list of `forest-server/src` files still to move, and five source scans (tonic outside its layer, the generated proto types outside the edge, SQL outside persistence, a transaction outside the write path, raw `es_*` SQL anywhere). Each exception list is a `.allow` file beside the test, one site per line, seeded with the sites of the day. A list may only shrink, and that holds by the stale-row check and by review rather than by a frozen copy: a row whose site is gone fails whoever removed the code.

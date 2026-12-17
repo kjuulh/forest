@@ -1,4 +1,5 @@
 use chrono::{Days, Utc};
+use forest_domain::apps::{APP_PERMISSION, MAX_APP_TOKEN_LIFETIME, grants_assertions};
 use forest_grpc_interface::{users_service_server::UsersService, *};
 use sha2::Digest;
 use totp_rs::{Algorithm, Secret, TOTP};
@@ -9,12 +10,11 @@ use crate::{
     actor::Actor,
     assertions::AssertionSignerState,
     services::{
-        app_aggregate::AppAggregateServiceState,
         device_login_aggregate::{DeviceLoginAggregateServiceState, DeviceLoginPollOutcome},
         registration_policy::RegistrationPolicyState,
         users::UserServiceState,
     },
-    state::{OrganisationDirectoryState, State},
+    state::{AppsState, OrganisationDirectoryState, State},
     tokens::TokenServiceState,
 };
 
@@ -1446,18 +1446,17 @@ impl UsersServer {
         self.require_live_app_grant(app_id, bearer).await?;
         let app = self
             .state
-            .app_aggregate_service()
-            .get_app(app_id)
+            .apps()
+            .get(app_id)
             .await
             .map_err(error::to_status)?
             .filter(|app| !app.suspended && app.organisation_id == organisation_id)
             .ok_or_else(|| tonic::Status::unauthenticated("app no longer exists"))?;
         let permissions: Vec<String> =
             serde_json::from_value(app.permissions.clone()).unwrap_or_default();
-        if !crate::assertions::grants_assertions(&permissions) {
+        if !grants_assertions(&permissions) {
             return Err(tonic::Status::permission_denied(format!(
-                "this app lacks the {} permission",
-                crate::assertions::APP_PERMISSION
+                "this app lacks the {APP_PERMISSION} permission"
             )));
         }
         let organisation = self
@@ -1484,7 +1483,7 @@ impl UsersServer {
         bearer: &str,
     ) -> Result<(), tonic::Status> {
         let token_hash = sha2::Sha256::digest(bearer.as_bytes()).to_vec();
-        let max_days = (crate::assertions::MAX_APP_TOKEN_LIFETIME.as_secs() / 86_400) as i32;
+        let max_days = (MAX_APP_TOKEN_LIFETIME.as_secs() / 86_400) as i32;
         let holds: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM app_tokens t

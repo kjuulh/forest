@@ -17,7 +17,7 @@ impl VerifyAllowedDomain {
             .await?;
         let user_id = self
             .auth
-            .require_domain_user(actor, "only user actors may verify domains")?;
+            .require_domain_user(&actor, "only user actors may verify domains")?;
         let outcome = self
             .handle(organisation_id, &req.domain, user_id)
             .await

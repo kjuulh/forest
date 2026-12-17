@@ -98,6 +98,10 @@ impl AuthorizePort for UnusedAuth {
     fn claims_user(&self, _extensions: &axum::http::Extensions) -> Result<Uuid, Status> {
         Err(Status::unauthenticated("unused"))
     }
+
+    fn has_user_session(&self, _extensions: &axum::http::Extensions) -> bool {
+        false
+    }
 }
 
 /// A secret port whose check runs a concurrent writer once: the writer lands between the

@@ -12,8 +12,6 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(120);
 pub const MIN_TTL: Duration = Duration::from_secs(30);
 pub const MAX_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_AUDIENCE_PREFIXES: &[&str] = &["canopy-ops."];
-pub const APP_PERMISSION: &str = "assertions:issue";
-pub const MAX_APP_TOKEN_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 #[derive(Clone)]
 pub struct AssertionSettings {
@@ -219,10 +217,6 @@ impl AssertionSignerState for crate::State {
             &self.config.access_token_secret_key,
         )
     }
-}
-
-pub fn grants_assertions(permissions: &[String]) -> bool {
-    permissions.iter().any(|p| p == APP_PERMISSION)
 }
 
 pub fn is_valid_audience_prefix(prefix: &str) -> bool {

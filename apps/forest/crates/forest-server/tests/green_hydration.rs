@@ -1,9 +1,9 @@
 use forest_domain::{
+    apps::{AppAggregate, AppEvent, AppStatus},
     policies::aggregate::{PolicyAggregate, PolicyStatus},
     triggers::{TriggerAggregate, TriggerStatus},
 };
 use forest_server::domains::{
-    app::AppAggregate,
     component::{ComponentAggregate, VersionState},
     destination::DestinationAggregate,
     device_login::DeviceGrantAggregate,
@@ -227,11 +227,7 @@ async fn replayed_lifecycle_matches_live_projections() {
     }
 
     println!("replay vs live projections:");
-    compare_lifecycle!(
-        AppAggregate,
-        APP_SQL,
-        forest_server::domains::app::AppStatus::Active
-    );
+    compare_lifecycle!(AppAggregate, APP_SQL, AppStatus::Active);
     compare_lifecycle!(
         DestinationAggregate,
         DESTINATION_SQL,
@@ -380,7 +376,7 @@ async fn command_commits_event_and_projection_atomically() {
         .load_or_default::<AppAggregate>(&aggregate_id)
         .await
         .expect("load app aggregate");
-    root.record(forest_server::domains::app::AppEvent::Created {
+    root.record(AppEvent::Created {
         app_id,
         organisation_id,
         name: name.clone(),
@@ -444,7 +440,7 @@ async fn command_commits_event_and_projection_atomically() {
         .load_or_default::<AppAggregate>(&aggregate_id)
         .await
         .expect("load for failure case");
-    doomed.record(forest_server::domains::app::AppEvent::Suspended);
+    doomed.record(AppEvent::Suspended);
 
     let mut scope = store
         .begin_transaction()

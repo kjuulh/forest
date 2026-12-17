@@ -17,7 +17,7 @@ impl AddAllowedDomain {
             .await?;
         let user_id = self
             .auth
-            .require_domain_user(actor, "only user actors may manage allowed domains")?;
+            .require_domain_user(&actor, "only user actors may manage allowed domains")?;
         let policy = wire::allowed_domain_policy(&req.policy)?;
         let row = self
             .handle(organisation_id, &req.domain, policy, user_id)

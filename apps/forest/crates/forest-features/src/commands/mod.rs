@@ -29,10 +29,13 @@ pub(crate) async fn checked_definition(
 }
 
 pub mod configure_org_rule_sets;
+pub mod create_app;
+pub mod create_app_token;
 pub mod create_environment;
 pub mod create_event_sink;
 pub mod create_organisation;
 pub mod create_trigger;
+pub mod delete_app;
 pub mod delete_environment;
 pub mod delete_event_sink;
 pub mod delete_trigger;
@@ -44,8 +47,10 @@ pub mod relay_outbox;
 pub mod remove_allowed_domain;
 pub mod remove_member;
 pub mod retire_policy_script;
+pub mod revoke_app_token;
 pub mod set_organisation_visibility;
 pub mod set_projection_settings;
+pub mod suspend_app;
 pub mod update_environment;
 pub mod update_event_sink;
 pub mod update_member_role;

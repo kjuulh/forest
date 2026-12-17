@@ -4,6 +4,7 @@ use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
+mod apps;
 mod environments;
 mod event_sinks;
 mod github_pr_observations;
@@ -11,6 +12,7 @@ mod organisations;
 mod policy_scripts;
 mod projection_settings;
 
+pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
