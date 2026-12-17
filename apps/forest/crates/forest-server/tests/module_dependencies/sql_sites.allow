@@ -33,7 +33,6 @@ forest-server/src/secrets.rs
 forest-server/src/secrets/projection.rs
 forest-server/src/services/approval_notifications.rs
 forest-server/src/services/approvals.rs
-forest-server/src/services/approvers.rs
 forest-server/src/services/artifact_staging_registry.rs
 forest-server/src/services/component_aggregate.rs
 forest-server/src/services/destination_aggregate.rs

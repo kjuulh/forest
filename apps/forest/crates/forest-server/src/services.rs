@@ -1,4 +1,3 @@
-pub mod approvers;
 pub mod component_aggregate;
 pub mod component_registry;
 pub mod device_login_aggregate;
@@ -23,7 +22,6 @@ pub mod release_registry;
 
 pub mod notification_registry;
 pub mod oauth_apps;
-pub mod org_rules;
 pub mod policy_decisions;
 pub mod registration_policy;
 pub mod release_author;

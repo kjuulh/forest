@@ -203,8 +203,7 @@ impl<T> GrpcErrorExt<T> for anyhow::Result<T> {
                 tracing::debug!("grpc not found: {e:#}");
                 return tonic::Status::not_found(not_found.to_string());
             }
-            tracing::error!(error = %e, "grpc internal error: {e:#}");
-            tonic::Status::internal(e.to_string())
+            forest_grpc_mapping::error::legacy_internal_status(e)
         })
     }
 }

@@ -1,6 +1,5 @@
 //! The organisation rule sets a project inherits resources from, as far as a write needs them: a
 //! resource a person edited stops being a rule set's, and a project's set is materialised again.
-//! The adapter is the server's `OrgRuleSetRegistry`.
 
 use std::sync::Arc;
 

@@ -8,6 +8,7 @@ mod apps;
 mod environments;
 mod event_sinks;
 mod github_pr_observations;
+mod org_rules;
 mod organisations;
 mod policy_scripts;
 mod projection_settings;
@@ -16,6 +17,7 @@ pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
+pub(crate) use org_rules::{OrgRuleFeatures, OrgRuleFeaturesState, OrgRuleSetsState};
 pub use organisations::{OrganisationDirectoryState, OrganisationFeatures};
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
@@ -497,14 +499,13 @@ pub(crate) mod tests {
     }
 }
 
+use crate::grpc::authorize::ServerAuthorizer;
+use crate::services::event_bus::{EventBus, EventBusState, EventPayload};
 use forest_features::{
     CreateTrigger, DeleteTrigger, EvaluateTriggers, ListTriggers, UpdateTrigger,
 };
 use forest_infrastructure::{
-    ports::{
-        org_events::{OrgEvent, OrgEventPort, OrgEvents},
-        org_rule_sets::{OrgRuleSets, OrgRuleSetsPort},
-    },
+    ports::org_events::{OrgEvent, OrgEventPort, OrgEvents},
     runtime::authorize::Authorizer,
 };
 use forest_persistence::repositories::{
@@ -512,13 +513,6 @@ use forest_persistence::repositories::{
     triggers::{PgTriggers, Triggers},
 };
 use forest_pipeline::CommandPipeline;
-use uuid::Uuid;
-
-use crate::grpc::authorize::ServerAuthorizer;
-use crate::services::{
-    event_bus::{EventBus, EventBusState, EventPayload},
-    org_rules::OrgRuleSetRegistryState,
-};
 
 /// The five handlers, as the gRPC impl and the acceptance tests hold them.
 #[derive(Clone)]
@@ -541,7 +535,7 @@ impl TriggerFeaturesState for State {
         let triggers = Triggers::new(PgTriggers::new(self.db.clone()));
         let pipeline = CommandPipeline::new(self.event_store.clone());
         let events = OrgEvents::new(EventBusOrgEvents(self.event_bus()));
-        let rule_sets = OrgRuleSets::new(StateOrgRuleSets(self.clone()));
+        let rule_sets = self.org_rule_sets();
         TriggerFeatures {
             create: CreateTrigger::new(
                 pipeline.clone(),
@@ -582,25 +576,5 @@ impl OrgEventPort for EventBusOrgEvents {
                 metadata: event.metadata,
             })
             .await;
-    }
-}
-
-/// The rule sets, as `services/org_rules.rs` holds them.
-struct StateOrgRuleSets(State);
-
-#[async_trait::async_trait]
-impl OrgRuleSetsPort for StateOrgRuleSets {
-    async fn detach(&self, resource_type: &str, resource_id: Uuid) -> anyhow::Result<()> {
-        self.0
-            .org_rule_set_registry()
-            .detach(resource_type, resource_id)
-            .await
-    }
-
-    async fn reconcile_project(&self, organisation: &str, project: &str) -> anyhow::Result<()> {
-        self.0
-            .org_rule_set_registry()
-            .reconcile_project(organisation, project)
-            .await
     }
 }

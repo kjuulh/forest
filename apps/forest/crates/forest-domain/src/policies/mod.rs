@@ -2,4 +2,5 @@
 //! scripts that carry them.
 
 pub mod aggregate;
+pub mod config;
 pub mod script;

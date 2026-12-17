@@ -7,7 +7,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::destinations::terraform_plans::PLAN_RETENTION_DAYS;
-use crate::services::policy::{PolicyRegistry, SupersedePendingConfig};
+use forest_domain::policies::config::SupersedePendingConfig;
+
+use crate::services::policy::PolicyRegistry;
 use crate::services::release_event_store::ReleaseState;
 use crate::services::release_logs_registry::{LogChannel, LogLine, ReleaseLogsRegistry};
 use forest_domain::release_pipelines::{

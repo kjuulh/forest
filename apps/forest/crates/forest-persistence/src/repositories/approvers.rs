@@ -1,30 +1,46 @@
 use std::collections::{BTreeSet, HashSet};
 
 use anyhow::Context;
+use forest_domain::approvers::{ADMINS, validate};
 use sqlx::PgPool;
 
-use forest_domain::{
-    approvers::ADMINS,
-    release_pipelines::{PipelineStages, StageConfig},
-};
+mod error;
 
-pub fn of_stages(stages: &PipelineStages) -> Vec<(String, &[String])> {
-    let mut owners: Vec<(String, &[String])> = stages
-        .iter()
-        .filter_map(|(id, def)| match &def.config {
-            StageConfig::Plan { approvers, .. } if !approvers.is_empty() => {
-                Some((format!("stage '{id}'"), approvers.as_slice()))
-            }
-            _ => None,
-        })
-        .collect();
-    owners.sort_by(|a, b| a.0.cmp(&b.0));
-    owners
+pub use error::ApproverCheckError;
+
+#[derive(Clone)]
+pub struct Approvers(PgPool);
+
+impl Approvers {
+    pub fn new(db: PgPool) -> Self {
+        Self(db)
+    }
+
+    pub async fn require_known(
+        &self,
+        organisation: &str,
+        owners: &[(String, &[String])],
+    ) -> Result<(), ApproverCheckError> {
+        for (owner, names) in owners {
+            validate(owner, names).map_err(|err| ApproverCheckError::Invalid(err.to_string()))?;
+        }
+        if let Some((owner, unknown)) = first_unknown(&self.0, organisation, owners)
+            .await
+            .map_err(ApproverCheckError::Lookup)?
+        {
+            return Err(ApproverCheckError::Invalid(unknown_message(
+                organisation,
+                &owner,
+                &unknown,
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Only for a save a person makes: materialising a preset must not re-check,
 /// or a member leaving would break every project the preset reaches.
-pub async fn first_unknown(
+async fn first_unknown(
     db: &PgPool,
     organisation: &str,
     owners: &[(String, &[String])],
@@ -66,7 +82,7 @@ pub async fn first_unknown(
     }))
 }
 
-pub fn unknown_message(organisation: &str, owner: &str, unknown: &[String]) -> String {
+fn unknown_message(organisation: &str, owner: &str, unknown: &[String]) -> String {
     let names = unknown
         .iter()
         .map(|n| format!("'{n}'"))

@@ -1,21 +1,23 @@
 use anyhow::Context;
+use forest_domain::policies::config as policy_config;
 use forest_grpc_interface::{
     policy::Config as GrpcPolicyConfig, policy_service_server::PolicyService, *,
 };
+use forest_grpc_mapping::error::approver_status;
+use forest_persistence::repositories::approvers::Approvers;
 use tonic::Response;
 
 use crate::{
     actor::Actor,
-    grpc::{artifacts::GrpcErrorExt, authorize, release_pipelines::require_known_approvers},
+    grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
         event_bus::{EventBusState, EventPayload},
-        org_rules::OrgRuleSetRegistryState,
         policy::{self as policy_svc, PolicyConfig, PolicyRegistryState, PolicyType},
         policy_aggregate::PolicyAggregateServiceState,
         release_registry::ReleaseRegistryState,
         users::UserServiceState,
     },
-    state::State,
+    state::{OrgRuleSetsState, State},
 };
 
 pub struct PoliciesServer {
@@ -126,27 +128,27 @@ fn extract_config(
 ) -> anyhow::Result<PolicyConfig> {
     match (policy_type, config) {
         (1, Some(create_policy_request::Config::SoakTime(st))) => {
-            Ok(PolicyConfig::SoakTime(policy_svc::SoakTimeConfig {
+            Ok(PolicyConfig::SoakTime(policy_config::SoakTimeConfig {
                 source_environment: st.source_environment,
                 target_environment: st.target_environment,
                 duration_seconds: st.duration_seconds,
             }))
         }
         (2, Some(create_policy_request::Config::BranchRestriction(br))) => Ok(
-            PolicyConfig::BranchRestriction(policy_svc::BranchRestrictionConfig {
+            PolicyConfig::BranchRestriction(policy_config::BranchRestrictionConfig {
                 target_environment: br.target_environment,
                 branch_pattern: br.branch_pattern,
             }),
         ),
         (4, Some(create_policy_request::Config::SupersedePending(sp))) => Ok(
-            PolicyConfig::SupersedePending(policy_svc::SupersedePendingConfig {
+            PolicyConfig::SupersedePending(policy_config::SupersedePendingConfig {
                 target_environment: sp.target_environment,
                 same_branch_only: sp.same_branch_only,
                 cancel_in_progress: sp.cancel_in_progress,
             }),
         ),
         (3, Some(create_policy_request::Config::ExternalApproval(ac))) => {
-            Ok(PolicyConfig::Approval(policy_svc::ApprovalConfig {
+            Ok(PolicyConfig::Approval(policy_config::ApprovalConfig {
                 target_environment: ac.target_environment,
                 required_approvals: ac.required_approvals,
                 approvers: ac.approvers,
@@ -161,33 +163,33 @@ fn extract_update_config(
     config: Option<update_policy_request::Config>,
 ) -> anyhow::Result<Option<PolicyConfig>> {
     match config {
-        Some(update_policy_request::Config::SoakTime(st)) => {
-            Ok(Some(PolicyConfig::SoakTime(policy_svc::SoakTimeConfig {
+        Some(update_policy_request::Config::SoakTime(st)) => Ok(Some(PolicyConfig::SoakTime(
+            policy_config::SoakTimeConfig {
                 source_environment: st.source_environment,
                 target_environment: st.target_environment,
                 duration_seconds: st.duration_seconds,
-            })))
-        }
+            },
+        ))),
         Some(update_policy_request::Config::BranchRestriction(br)) => Ok(Some(
-            PolicyConfig::BranchRestriction(policy_svc::BranchRestrictionConfig {
+            PolicyConfig::BranchRestriction(policy_config::BranchRestrictionConfig {
                 target_environment: br.target_environment,
                 branch_pattern: br.branch_pattern,
             }),
         )),
         Some(update_policy_request::Config::SupersedePending(sp)) => Ok(Some(
-            PolicyConfig::SupersedePending(policy_svc::SupersedePendingConfig {
+            PolicyConfig::SupersedePending(policy_config::SupersedePendingConfig {
                 target_environment: sp.target_environment,
                 same_branch_only: sp.same_branch_only,
                 cancel_in_progress: sp.cancel_in_progress,
             }),
         )),
-        Some(update_policy_request::Config::ExternalApproval(ac)) => {
-            Ok(Some(PolicyConfig::Approval(policy_svc::ApprovalConfig {
+        Some(update_policy_request::Config::ExternalApproval(ac)) => Ok(Some(
+            PolicyConfig::Approval(policy_config::ApprovalConfig {
                 target_environment: ac.target_environment,
                 required_approvals: ac.required_approvals,
                 approvers: ac.approvers,
-            })))
-        }
+            }),
+        )),
         None => Ok(None),
     }
 }
@@ -230,12 +232,10 @@ impl PolicyService for PoliciesServer {
             .to_internal_error()?;
 
         let config = extract_config(req.policy_type, req.config).to_internal_error()?;
-        require_known_approvers(
-            &self.state.db,
-            &project.organisation,
-            &approver_owners(&req.name, &config),
-        )
-        .await?;
+        Approvers::new(self.state.db.clone())
+            .require_known(&project.organisation, &approver_owners(&req.name, &config))
+            .await
+            .map_err(approver_status)?;
 
         let policy_type = config.policy_type().as_str().to_string();
         let config_json = config.to_json().to_internal_error()?;
@@ -295,12 +295,10 @@ impl PolicyService for PoliciesServer {
 
         let config = extract_update_config(req.config).to_internal_error()?;
         if let Some(config) = &config {
-            require_known_approvers(
-                &self.state.db,
-                &project.organisation,
-                &approver_owners(&req.name, config),
-            )
-            .await?;
+            Approvers::new(self.state.db.clone())
+                .require_known(&project.organisation, &approver_owners(&req.name, config))
+                .await
+                .map_err(approver_status)?;
         }
 
         let config_tuple = match config {
@@ -320,7 +318,7 @@ impl PolicyService for PoliciesServer {
             .to_internal_error()?;
 
         self.state
-            .org_rule_set_registry()
+            .org_rule_sets()
             .detach(forest_domain::org_presets::rules::RESOURCE_POLICY, rec.id)
             .await
             .to_internal_error()?;
@@ -378,7 +376,7 @@ impl PolicyService for PoliciesServer {
             .to_internal_error()?;
 
         self.state
-            .org_rule_set_registry()
+            .org_rule_sets()
             .reconcile_project(&project.organisation, &project.project)
             .await
             .context("reconcile org rule sets for project")

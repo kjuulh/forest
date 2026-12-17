@@ -41,7 +41,6 @@ use crate::{
         destination_registry::DestinationRegistryState,
         event_bus::{EventBusState, EventPayload},
         notification_registry::{NotificationRegistryState, ReleaseContext as NotifReleaseContext},
-        org_rules::OrgRuleSetRegistryState,
         policy::{PolicyRegistryState, PolicyType},
         release_author,
         release_event_store::{
@@ -55,7 +54,7 @@ use crate::{
         },
         users::UserServiceState,
     },
-    state::State,
+    state::{OrgRuleSetsState, State},
 };
 
 pub struct ReleaseServer {
@@ -1578,7 +1577,7 @@ impl ReleaseService for ReleaseServer {
             .to_internal_error()?;
 
         self.state
-            .org_rule_set_registry()
+            .org_rule_sets()
             .reconcile_project(&req.organisation, &req.project)
             .await
             .context("reconcile org rule sets for project")
