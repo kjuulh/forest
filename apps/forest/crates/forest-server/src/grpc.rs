@@ -46,8 +46,8 @@ use forest_release_intents_proto::forest::v1 as connect_wire;
 
 use crate::queries::get_release_intent::ReleaseIntentQueryState;
 use crate::state::{
-    PROJECTION_SETTINGS_AUTH, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
-    ProjectionSettingsFeaturesState, TriggerFeaturesState,
+    EnvironmentFeaturesState, PROJECTION_SETTINGS_AUTH, PolicyScriptFeaturesState,
+    ProjectionSettingsFeatures, ProjectionSettingsFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -152,7 +152,7 @@ impl GrpcServer {
             }))
             .add_service(EnvironmentServiceServer::new(
                 environments::EnvironmentsServer {
-                    state: self.state.clone(),
+                    features: self.state.environment_features(),
                 },
             ))
             .add_service(NotificationServiceServer::new(

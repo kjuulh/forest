@@ -24,7 +24,9 @@ Six library crates under `apps/forest/crates/`, with forest-server shrinking to 
 | `forest-features` | `commands/<verb_noun>/`, `queries/<get\|list_noun>/`, `sagas/`, each with the `grpc.rs`/`http.rs`/`cron.rs`/`wake.rs` entries it actually has | everything below |
 | `forest-server` | `main.rs`, `config/`, `state.rs` + `state/`, the `grpc/` trait impls that delegate, `wiring/`, the tests | all of the above |
 
-Two rules ride on the crates: every read model is a struct over a trait, and every command write goes through one `CommandPipeline`.
+Two rules ride on the crates: every read model is a struct over a trait, and every aggregate command write goes through one `CommandPipeline`.
+
+Existing plain-SQL registries move without introducing an aggregate or a pipeline write. Environments is the example: a cloneable repository over a trait in `forest-persistence/src/repositories/environments/` owns both reads and writes; command and query features call it directly. The RPC entries keep the original authorization order and status mapping. An existing event emission still runs after the SQL succeeds through the existing event port, not from the repository.
 
 `crates/forest-server/tests/module_dependencies.rs` enforces all of it: the inbound-only crate graph, the feature folder set, the file-level list of `forest-server/src` files still to move, and five source scans (tonic outside its layer, the generated proto types outside the edge, SQL outside persistence, a transaction outside the write path, raw `es_*` SQL anywhere). Each exception list is a `.allow` file beside the test, one site per line, seeded with the sites of the day. A list may only shrink, and that holds by the stale-row check and by review rather than by a frozen copy: a row whose site is gone fails whoever removed the code.
 

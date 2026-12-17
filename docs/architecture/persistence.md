@@ -20,7 +20,7 @@ sources:
 |---|---|---|
 | Events, aggregates, commands | `apps/forest/crates/forest-domain/`, still moving: forest-server's `src/domains/` holds the rest until its slice | `apps/forage/crates/forage-core` (delivery aggregate) |
 | Write path (decide → record → save → project in one scope) | `apps/forest/crates/forest-pipeline/` for the commands that have moved (policy scripts, then triggers); `services/*_aggregate.rs`, `secrets.rs`, `services/integration_events.rs` for the rest | `forage-db` |
-| SQL of the moved read models | `apps/forest/crates/forest-persistence/` | `forage-db` |
+| SQL of the moved read models and plain-SQL registries | `apps/forest/crates/forest-persistence/` | `forage-db` |
 | Migrations | `apps/forest/crates/forest-server/migrations/` | `apps/forage/crates/forage-db/src/migrations/` |
 
 The two apps have **separate databases**. Forage never reads forest-server's tables; it goes through forest-server's gRPC API.
@@ -83,6 +83,7 @@ The event log is append-only and replayed forever. **Secrets, credentials, ciphe
 | Table | Why it is not a stream |
 |---|---|
 | `org_secret_values` | Secret material that must be destroyable |
+| `environments` | Existing SQL registry and source of truth for environment CRUD; moving it into the layer crates preserves its statements and transaction boundaries without introducing a stream |
 | `org_events` | The existing per-organisation feed and audit log behind durable subscriptions. It is append-only already, and secret use (`resolved`) is audited here rather than growing an aggregate stream per use |
 | Lease and claim columns (`event_deliveries.leased_until`) | Ephemeral queue mechanics on a projection; not rebuilt from events |
 | `release_jobs.leased_until` and the watchdog's guarded expiry `UPDATE` | A release job's lease, moved by heartbeats without an event. The expiry marks the row before the `Interrupted` event is projected, in the same transaction. A rebuild derives the lease from the claim time, so rebuild only with no job claimed |

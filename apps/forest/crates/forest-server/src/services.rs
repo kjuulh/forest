@@ -16,7 +16,6 @@ pub mod change_evidence;
 pub mod destination_aggregate;
 pub mod destination_registry;
 pub mod destination_selector;
-pub mod environment_registry;
 pub mod event_bus;
 pub mod event_subscription;
 pub mod integration_events;

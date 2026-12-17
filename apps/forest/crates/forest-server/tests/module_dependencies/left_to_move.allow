@@ -136,7 +136,6 @@ forest-server/src/services/destination_registry.rs
 forest-server/src/services/destination_selector.rs
 forest-server/src/services/device_login_aggregate.rs
 forest-server/src/services/domain_policy.rs
-forest-server/src/services/environment_registry.rs
 forest-server/src/services/event_bus.rs
 forest-server/src/services/event_subscription.rs
 forest-server/src/services/integration_events.rs

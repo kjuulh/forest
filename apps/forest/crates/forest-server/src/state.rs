@@ -3,10 +3,12 @@ use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
 
+mod environments;
 mod github_pr_observations;
 mod policy_scripts;
 mod projection_settings;
 
+pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
 pub use policy_scripts::{PolicyScriptFeatures, PolicyScriptFeaturesState};
 pub(crate) use projection_settings::{
@@ -515,7 +517,7 @@ use uuid::Uuid;
 
 use crate::grpc::authorize::ServerAuthorizer;
 use crate::services::{
-    event_bus::{EventBusState, EventPayload},
+    event_bus::{EventBus, EventBusState, EventPayload},
     org_rules::OrgRuleSetRegistryState,
 };
 
@@ -539,7 +541,7 @@ impl TriggerFeaturesState for State {
         let projects = Projects::new(PgProjects::new(self.db.clone()));
         let triggers = Triggers::new(PgTriggers::new(self.db.clone()));
         let pipeline = CommandPipeline::new(self.event_store.clone());
-        let events = OrgEvents::new(StateOrgEvents(self.clone()));
+        let events = OrgEvents::new(EventBusOrgEvents(self.event_bus()));
         let rule_sets = OrgRuleSets::new(StateOrgRuleSets(self.clone()));
         TriggerFeatures {
             create: CreateTrigger::new(
@@ -566,13 +568,12 @@ impl TriggerFeaturesState for State {
 
 /// The organisation event log, as `services/event_bus.rs` holds it: the row and the NATS nudge stay
 /// there, including the decision to log a failed write rather than raise it.
-struct StateOrgEvents(State);
+struct EventBusOrgEvents(EventBus);
 
 #[async_trait::async_trait]
-impl OrgEventPort for StateOrgEvents {
+impl OrgEventPort for EventBusOrgEvents {
     async fn emit(&self, event: OrgEvent) {
         self.0
-            .event_bus()
             .emit(EventPayload {
                 organisation: event.organisation,
                 project: event.project,

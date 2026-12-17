@@ -2,8 +2,10 @@
 //! model and its `grpc.rs` or `http.rs` entry.
 
 pub mod evaluate_triggers;
+pub mod get_environment;
 pub mod get_policy_script;
 pub mod get_projection_settings;
+pub mod list_environments;
 pub mod list_policy_scripts;
 pub mod list_triggers;
 

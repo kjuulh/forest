@@ -11,7 +11,6 @@ forest-server/src/grpc/approvals.rs
 forest-server/src/grpc/apps.rs
 forest-server/src/grpc/auth_layer.rs
 forest-server/src/grpc/authorize.rs
-forest-server/src/grpc/environments.rs
 forest-server/src/grpc/organisations.rs
 forest-server/src/grpc/registry.rs
 forest-server/src/grpc/release.rs
@@ -47,7 +46,6 @@ forest-server/src/services/destination_aggregate.rs
 forest-server/src/services/destination_registry.rs
 forest-server/src/services/destination_selector.rs
 forest-server/src/services/device_login_aggregate.rs
-forest-server/src/services/environment_registry.rs
 forest-server/src/services/event_bus.rs
 forest-server/src/services/event_subscription.rs
 forest-server/src/services/integration_events.rs

@@ -48,7 +48,7 @@ An arrow is a permitted dependency. `forest-grpc-interface` is generated, and it
 | The change | Goes in |
 |---|---|
 | a rule ("a retired secret can still resolve its old versions") | `forest-domain`, as a pure command and value objects |
-| a new endpoint that writes | `forest-features/src/commands/<verb_noun>/{mod.rs,grpc.rs}`, through `CommandPipeline` |
+| a new endpoint that writes | `forest-features/src/commands/<verb_noun>/{mod.rs,grpc.rs}`, through `CommandPipeline` for aggregates |
 | a new endpoint that reads | `forest-features/src/queries/<get\|list_noun>/{mod.rs,grpc.rs}` over a persistence read model |
 | a flow that spans aggregates | `forest-features/src/sagas/<noun_phrase>/` |
 | a table, a read model, its `apply_*` | `forest-persistence` (SQL lives here and nowhere else) |
@@ -96,6 +96,8 @@ Policy scripts are the first feature through the layers, and every later slice c
 * `forest-features/src/commands/publish_policy_script/{mod.rs,grpc.rs}` splits the work: `mod.rs` is the handler struct with its ports and an `async handle`, `grpc.rs` is `self.auth.actor(` before `into_inner()`, a `self.auth.require_` call before `.handle(`, and one mapping call. No SQL and no proto conversions in `mod.rs`.
 * `forest-persistence` owns the read model (one folder, the command error in its own file beside it), its SQL and the projection: a mire `TransactionalEventHandler` whose private `apply` holds the SQL, so the value `record_in` runs inline today is the value a `ProjectionRunner` registers in Phase 3.
 * `forest-server/src/grpc/policy_scripts.rs` is the tonic trait impl, one delegating line per RPC whose whole body is that call, and `forest-server/src/state/policy_scripts.rs` is the `<Type>State` trait whose group the mount in `grpc.rs` builds once.
+
+Environments is the example for moving an existing plain-SQL registry. Its create, update and delete features call the `Environments` repository directly rather than going through `CommandPipeline`; get and list use the same repository. The repository owns the SQL, and the API's existing event emission stays after the successful write.
 
 ## What still has to move
 
