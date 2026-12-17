@@ -1,22 +1,22 @@
 name: Forest workspace compiler cache
 description: Restore bounded, repository-private sccache objects; only main pushes publish them
 inputs:
-  profile:
-    description: Compiler profile (test or release)
-    required: true
   save-key:
     description: Publish this generation instead of restoring; use the key returned by restore
     default: ''
 outputs:
   key:
-    description: Generation to publish on a main cache miss
-    value: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.archive.outputs.current != 'true' && steps.generation.outputs.key || '' }}
+    description: Candidate generation to publish after compilation on a main push
+    value: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore.outputs.cache-matched-key != steps.generation.outputs.key && steps.generation.outputs.key || '' }}
   directory:
-    description: Directory containing the profile's object archive
+    description: Directory containing the test workspace archive
     value: ${{ steps.generation.outputs.directory }}
   restored:
     description: Whether a readable archive is available
     value: ${{ steps.archive.outputs.restored }}
+  current-inputs:
+    description: Whether the restored archive matches both the compiler and lockfile
+    value: ${{ steps.archive.outputs.current-inputs }}
 runs:
   using: composite
   steps:
@@ -27,22 +27,24 @@ runs:
         ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
       shell: bash
+      working-directory: apps/forest
       env:
         GH_TOKEN: ${{ github.token }}
-        PROFILE: ${{ inputs.profile }}
       run: |
         set -euo pipefail
         if ! gh api "repos/$GITHUB_REPOSITORY" | jq -e '.private and .allow_forking == false' >/dev/null; then
           exit 0
         fi
-        prefix="forest-workspace-sccache-v1-$PROFILE-linux-x64-"
-        week="$prefix$(date -u +%G-W%V)-"
+        compiler=$(rustc -vV | sha256sum | cut -d ' ' -f1)
+        lockfile=$(sha256sum Cargo.lock | cut -d ' ' -f1)
+        toolchain="forest-workspace-sccache-v2-test-linux-x64-$compiler-"
+        prefix="$toolchain$lockfile-"
+        # Bound churn in the runner's shared LRU cache: at most one archive
+        # per input set every six hours, including overlapping runs and reruns.
+        echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-        echo "week=$week" >> "$GITHUB_OUTPUT"
-        # Cache entries are immutable. If the newest archive is corrupt, a
-        # subsequent main build can publish its replacement under a new key.
-        echo "key=$week$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-        echo "directory=$RUNNER_TEMP/forest-$PROFILE-objects" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$(($(date -u +%s) / 21600))" >> "$GITHUB_OUTPUT"
+        echo "directory=$RUNNER_TEMP/forest-test-objects" >> "$GITHUB_OUTPUT"
 
     - name: Restore workspace compiler objects
       id: restore
@@ -50,10 +52,10 @@ runs:
       uses: actions/cache/restore@v5
       with:
         path: ${{ steps.generation.outputs.directory }}/sccache.tar
-        key: ${{ steps.generation.outputs.key }}
+        key: ${{ steps.generation.outputs.prefix }}latest
         restore-keys: |
-          ${{ steps.generation.outputs.week }}
           ${{ steps.generation.outputs.prefix }}
+          ${{ steps.generation.outputs.toolchain }}
 
     - name: Validate the restored workspace archive
       id: archive
@@ -62,7 +64,7 @@ runs:
       env:
         ARCHIVE: ${{ steps.generation.outputs.directory }}/sccache.tar
         MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
-        WEEK: ${{ steps.generation.outputs.week }}
+        PREFIX: ${{ steps.generation.outputs.prefix }}
       run: |
         set -euo pipefail
         # sccache writes a root CACHEDIR.TAG even when it stores no objects.
@@ -72,8 +74,8 @@ runs:
           exit 0
         fi
         echo "restored=true" >> "$GITHUB_OUTPUT"
-        if [[ "$MATCHED_KEY" == "$WEEK"* ]]; then
-          echo "current=true" >> "$GITHUB_OUTPUT"
+        if [[ "$MATCHED_KEY" == "$PREFIX"* ]]; then
+          echo "current-inputs=true" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Check workspace archive size
@@ -92,8 +94,6 @@ runs:
           echo "::notice::Workspace compiler archive exceeds 160 MiB; not saving"
           exit 0
         fi
-        # Repo usage fluctuates at the GitHub quota. Let the existing eviction
-        # policy make room for a bounded archive rather than disabling seeds.
         echo "ready=true" >> "$GITHUB_OUTPUT"
 
     - name: Save main workspace compiler objects

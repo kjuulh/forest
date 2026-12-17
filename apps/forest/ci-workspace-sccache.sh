@@ -26,11 +26,15 @@ export FOREST_WORKSPACE_ROOT="$PWD"
 export RUSTC_WRAPPER="$FOREST_WORKSPACE_ROOT/ci-workspace-sccache.sh"
 status=0
 "$@" || status=$?
-sccache --stop-server >&2 || true
-# A Cargo target/layer hit can leave this store empty. Don't freeze a
-# generation until there are actual objects for the next build to use.
+# Don't upload the restored archive unchanged. Refresh a missing seed or
+# one that missed at least half the cacheable requests, only if we added objects.
 if [ "$status" -eq 0 ] && [ "$SCCACHE_LOCAL_RW_MODE" = READ_WRITE ] &&
-    [ -n "$(find "$SCCACHE_DIR" -mindepth 3 -type f ! -name '.sccachetmp*' -print -quit)" ]; then
-    touch "$SCCACHE_DIR/../.compiled" || true
+    sccache --show-stats --stats-format=json | jq -e --arg refresh "$SCCACHE_REFRESH" '
+        def total: .counts | add // 0;
+        .stats | .cache_writes > 0 and
+        ($refresh == "true" or (.cache_misses | total) >= (.cache_hits | total))
+    ' >/dev/null; then
+    touch "$SCCACHE_DIR/../.refresh" || true
 fi
+sccache --stop-server >&2 || true
 exit "$status"
