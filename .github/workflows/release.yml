@@ -4,37 +4,9 @@ on:
   # PR and tag caches cannot seed other PRs; GitHub restores from main.
   push:
     branches: [main]
-    paths:
-      - ".github/workflows/release.yml"
-      - "mise.toml"
-      - "apps/forest/mise.toml"
-      - "apps/forest/Cargo.lock"
-      - "apps/forest/**/Cargo.toml"
-      - "apps/forest/**/rust-toolchain*"
-      - "apps/forest/**/.cargo/config*"
   release:
     types: [published]
   pull_request:
-    # Crates the CLI does not depend on (cargo tree -p forest); a new crate
-    # builds the CLI until it is listed here.
-    paths:
-      - ".github/workflows/release.yml"
-      - "apps/forest/**"
-      - "!apps/forest/crates/forest-build-core/**"
-      - "!apps/forest/crates/forest-domain/**"
-      - "!apps/forest/crates/forest-ecs-task/**"
-      - "!apps/forest/crates/forest-features/**"
-      - "!apps/forest/crates/forest-grpc-mapping/**"
-      - "!apps/forest/crates/forest-infrastructure/**"
-      - "!apps/forest/crates/forest-lifecycle/**"
-      - "!apps/forest/crates/forest-persistence/**"
-      - "!apps/forest/crates/forest-pipeline/**"
-      - "!apps/forest/crates/forest-plan-summary/**"
-      - "!apps/forest/crates/forest-runner/**"
-      - "!apps/forest/crates/forest-server/**"
-      - "!apps/forest/examples/**"
-      # Every workspace member's manifest is loaded by a CLI build.
-      - "apps/forest/**/Cargo.toml"
   workflow_dispatch:
 
 permissions:
@@ -51,11 +23,31 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
+  changes:
+    name: does the CLI need a build
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build_cli: ${{ steps.filter.outputs.forest_cli || steps.filter.outputs.forest_cache }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      # Reuse the app's non-runtime exclusions instead of copying them into
+      # a trigger path list. A missing verdict still runs the CLI builds.
+      - id: filter
+        run: python3 scripts/forest_ci_paths.py classify "${{ github.event_name == 'push' && 'forest_cache' || 'forest_cli' }}"
+
   build:
     name: build ${{ matrix.target }}
+    needs: changes
     if: >-
-      github.event_name != 'pull_request'
-      || !startsWith(github.head_ref, 'release-please--')
+      !cancelled() && (
+        needs.changes.outputs.build_cli != 'false'
+        && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-please--'))
+      )
     strategy:
       fail-fast: false
       matrix:

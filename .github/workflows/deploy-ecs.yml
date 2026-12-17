@@ -87,20 +87,18 @@ jobs:
           SERVICE: ${{ inputs.service }}
         run: |
           set -euo pipefail
-          paths=("apps/$SERVICE" .github/workflows/ci.yaml .github/workflows/deploy-ecs.yml)
-          if [ "$SERVICE" = forest ]; then
-            paths+=(apps/terraform-provider-forest scripts/forest_prod_deploy.py)
-          fi
           git fetch --quiet origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::$GITHUB_SHA is not on main; only main deploys"
             exit 1
           fi
           if [ "$SERVICE" = forest ]; then
-            newer=$(git rev-list --full-history -1 "$GITHUB_SHA..origin/main" -- "${paths[@]}")
-          elif git diff --quiet "$GITHUB_SHA" origin/main -- "${paths[@]}"; then
+            newer=$(python3 scripts/forest_ci_paths.py newer-forest "$GITHUB_SHA" origin/main)
+          elif python3 scripts/forest_ci_paths.py diff forage_deploy "$GITHUB_SHA" origin/main; then
             newer=""
           else
+            status=$?
+            if [ "$status" -ne 1 ]; then exit "$status"; fi
             newer=true
           fi
           if [ -n "$newer" ]; then

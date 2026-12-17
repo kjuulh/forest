@@ -8,6 +8,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from forest_ci_paths import newer_forest_commit
+
 
 POLL_SECONDS = 15
 WAIT_SECONDS = 25 * 60
@@ -190,12 +192,7 @@ def fresh():
     sha = os.environ["GITHUB_SHA"]
     subprocess.run(["git", "fetch", "--quiet", "origin", "main"], check=True, timeout=30)
     subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=True, timeout=10)
-    newer = subprocess.check_output([
-        "git", "rev-list", "--full-history", "-1", f"{sha}..origin/main", "--", "apps/forest",
-        "apps/terraform-provider-forest", ".github/workflows/ci.yaml",
-        ".github/workflows/deploy-ecs.yml", "scripts/forest_prod_deploy.py",
-    ], text=True, timeout=20)
-    return not newer.strip()
+    return not newer_forest_commit(sha, "origin/main")
 
 
 def order(container):

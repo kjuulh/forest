@@ -2,6 +2,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -103,6 +104,9 @@ esac
             commit("apps/forage/input", "old")
             oldest = commit("apps/forest/input", "old")
             git("clone", "--quiet", "--depth=1", upstream.as_uri(), str(runner), cwd=root)
+            (runner / "scripts").mkdir()
+            policy = "scripts/forest_ci_paths.py"
+            shutil.copyfile(ROOT / policy, runner / policy)
 
             def assert_builds(sha, expected, *, lookup_ok=True, filter_outcome="success"):
                 runs.write_text(json.dumps(responses))
@@ -133,19 +137,51 @@ esac
 
             both = ["forest", "forage"]
             assert_builds(oldest, both)
-            docs = commit("docs/unrelated", "new")
-            push(oldest, docs)
+            docs = commit("apps/forest/docs/guide.md", "new")
+            plugin = commit("apps/forest/plugin/examples/Cargo.toml", "new")
+            push(oldest, plugin, jobs=[("build and push forest", "queued", None)])
             assert_builds(oldest, both)
+            self.assertEqual(git("rev-parse", "FETCH_HEAD", cwd=runner), plugin)
+            self.assertEqual(subprocess.check_output(
+                ["python3", policy, "newer-forest", oldest, plugin], cwd=runner, text=True,
+            ).strip(), "")
+            git("checkout", "--quiet", "--detach", plugin, cwd=runner)
+            event = root / "event.json"
+            event.write_text(json.dumps({"before": oldest}))
+            filter_env = {
+                **os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_OUTPUT": str(outputs),
+            }
+            outputs.write_text("")
+            subprocess.run(
+                ["python3", policy, "classify", "forest", "forage", "terraform_provider", "forest_cli", "forest_cache"],
+                env=filter_env, cwd=runner, check=True,
+            )
+            self.assertEqual(outputs.read_text().splitlines(), [
+                "forest=false", "forage=false", "terraform_provider=false", "forest_cli=false", "forest_cache=false",
+            ])
+            manifest = commit("apps/forest/crates/forest-server/Cargo.toml", "new")
+            git("fetch", "--quiet", "origin", "main", cwd=runner)
+            git("checkout", "--quiet", "--detach", manifest, cwd=runner)
+            outputs.write_text("")
+            subprocess.run(
+                ["python3", policy, "classify", "forest", "forest_cli", "forest_cache"],
+                env={**filter_env, "GITHUB_EVENT_NAME": "pull_request"}, cwd=runner, check=True,
+            )
+            self.assertEqual(outputs.read_text().splitlines(), ["forest=true", "forest_cli=true", "forest_cache=true"])
+            self.assertEqual(subprocess.check_output(
+                ["python3", policy, "newer-forest", docs, manifest], cwd=runner, text=True,
+            ).strip(), manifest)
             provider = commit("apps/terraform-provider-forest/input", "new")
             assert_builds(oldest, both)  # No CI run for this push.
-            push(docs, provider, status="completed", conclusion="skipped")
+            push(plugin, provider, status="completed", conclusion="skipped")
             assert_builds(oldest, both)
-            push(docs, provider, status="completed", conclusion="success",
+            push(plugin, provider, status="completed", conclusion="success",
                  jobs=[("build and push", "completed", "skipped")])
             assert_builds(oldest, both)
-            push(docs, provider)
+            push(plugin, provider)
             assert_builds(oldest, both)  # Queued workflow has not selected Forest.
-            push(docs, provider, jobs=[("build and push forest", "queued", None)])
+            push(plugin, provider, jobs=[("build and push forest", "queued", None)])
             assert_builds(oldest, ["forage"])
             forage = commit("apps/forage/input", "new")
             push(provider, forage, jobs=[("build and push forage", "in_progress", None)])

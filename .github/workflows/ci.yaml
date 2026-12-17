@@ -30,7 +30,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
       actions: read
       checks: read
     outputs:
@@ -41,30 +40,14 @@ jobs:
       terraform_provider: ${{ steps.matrix.outputs.terraform_provider }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
 
-      - uses: dorny/paths-filter@v3
+      - name: Select apps affected by the change
         id: filter
         if: github.event_name != 'workflow_dispatch'
         continue-on-error: true
-        with:
-          filters: |
-            forest:
-              - 'apps/forest/**'
-              - 'apps/terraform-provider-forest/**'
-              - '.github/workflows/ci.yaml'
-              - '.github/workflows/deploy-ecs.yml'
-              - 'scripts/forest_prod_deploy.py'
-            forage:
-              - 'apps/forage/**'
-              - 'apps/forest/crates/forest-plan-summary/**'
-              - 'apps/forest/crates/forest-manifest/**'
-              - 'apps/forest/Cargo.toml'
-              - '.github/workflows/ci.yaml'
-              - '.github/workflows/deploy-ecs.yml'
-            terraform_provider:
-              - 'apps/terraform-provider-forest/**'
-              - 'apps/forest/interface/proto/**'
-              - '.github/workflows/ci.yaml'
+        run: python3 scripts/forest_ci_paths.py classify forest forage terraform_provider
 
       - name: Check whether newer main work replaces this push
         id: supersession
@@ -117,12 +100,10 @@ jobs:
                 forage) selected="$FORAGE" ;;
               esac
               if [ "$selected" != "true" ]; then continue; fi
-              # Same path sets as the locked guard in deploy-ecs.yml.
-              paths=("apps/$app" .github/workflows/ci.yaml .github/workflows/deploy-ecs.yml)
-              if [ "$app" = forest ]; then
-                paths+=(apps/terraform-provider-forest scripts/forest_prod_deploy.py)
-              fi
-              if git diff --quiet "$before" "$sha" -- "${paths[@]}"; then
+              # Use the same scopes as the locked guard in deploy-ecs.yml.
+              scope=forest
+              if [ "$app" = forage ]; then scope=forage_deploy; fi
+              if python3 scripts/forest_ci_paths.py diff "$scope" "$before" "$sha"; then
                 continue
               else
                 status=$?
@@ -131,7 +112,7 @@ jobs:
               # Forage's deploy guard uses the net diff to main; a later
               # revert can make this older image eligible to deploy again.
               if [ "$app" = forage ]; then
-                if git diff --quiet "$GITHUB_SHA" "$tip" -- "${paths[@]}"; then
+                if python3 scripts/forest_ci_paths.py diff "$scope" "$GITHUB_SHA" "$tip"; then
                   continue
                 else
                   status=$?
