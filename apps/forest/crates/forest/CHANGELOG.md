@@ -1,5 +1,60 @@
 # Changelog
 
+## [0.3.26](https://github.com/understory-io/forest/compare/v0.3.25...v0.3.26) (2026-12-17)
+
+
+### Features
+
+* **forage:** highlight OpenTofu plan actions ([#624](https://github.com/understory-io/forest/issues/624)) ([423a4c6](https://github.com/understory-io/forest/commit/423a4c62d5e6bc7d72d62a4b2e201690e8e0cfd5))
+* **forage:** highlight OpenTofu plan actions ([#624](https://github.com/understory-io/forest/issues/624)) ([#626](https://github.com/understory-io/forest/issues/626)) ([2f2240c](https://github.com/understory-io/forest/commit/2f2240c5c2ada20433af4cd316b44605458ceb72))
+* **forage:** publish every project's releases on their pull request ([#582](https://github.com/understory-io/forest/issues/582)) ([fb49959](https://github.com/understory-io/forest/commit/fb499598d8418eb7394d433eac3641978549c5ae))
+* **forage:** record commit, author and pull request details on GitHub-produced releases ([#579](https://github.com/understory-io/forest/issues/579)) ([bd61884](https://github.com/understory-io/forest/commit/bd61884c4ec60b1e86dd8a853dd005ac45f75ffc))
+* **forage:** show a release on its commit as checks and deployments ([#596](https://github.com/understory-io/forest/issues/596)) ([1888173](https://github.com/understory-io/forest/commit/1888173d0d87a436b9953f549a5d78914ededadf))
+* **forage:** show a signed pipeline image above the pull request plan ([#574](https://github.com/understory-io/forest/issues/574)) ([9e30c17](https://github.com/understory-io/forest/commit/9e30c1790387b96d2b6d7bfdafa1aaefe68e996e))
+* **forest:** approve opted-in merge plans and publish a required preview check ([#617](https://github.com/understory-io/forest/issues/617)) ([d456a59](https://github.com/understory-io/forest/commit/d456a59d75d16cf0caec6dab4790654ec05b7d73))
+* **forest:** let a destination name its own provider environment ([#572](https://github.com/understory-io/forest/issues/572)) ([5e9e128](https://github.com/understory-io/forest/commit/5e9e128b0dafbeaefc9f665ee4a8961bea8ce2d1))
+* **release:** preview prepared component artifacts from CI ([#650](https://github.com/understory-io/forest/issues/650)) ([c3f2d62](https://github.com/understory-io/forest/commit/c3f2d62fa8b91a40540c9ec2d064536b55d8ebe2))
+* **releases:** keep each stage's log apart and show the apply on the release page ([#587](https://github.com/understory-io/forest/issues/587)) ([789f4bc](https://github.com/understory-io/forest/commit/789f4bc4fef172d45ae7d6b8730755268fe266da))
+* **releases:** plan proposed GitHub revisions without allowing deployment ([#562](https://github.com/understory-io/forest/issues/562)) ([36213b1](https://github.com/understory-io/forest/commit/36213b143b2bb1a80304ea2007016430c100cf92))
+* **releases:** route GitHub pushes and proposals through ordinary annotations ([#592](https://github.com/understory-io/forest/issues/592)) ([f8c1c04](https://github.com/understory-io/forest/commit/f8c1c048d832942ada3cd089d53d46cd97758d68))
+* **releases:** run PR previews in parallel, cancel queued releases, keep previews off the timeline ([#622](https://github.com/understory-io/forest/issues/622)) ([a3234a0](https://github.com/understory-io/forest/commit/a3234a00be63845315a22e7be1d23f699431f759))
+* **terraform:** fetch modules normally on the normal and proposed paths ([#594](https://github.com/understory-io/forest/issues/594)) ([b639009](https://github.com/understory-io/forest/commit/b639009f7df1f6b0f90cfc12959ae00f8ad404fb))
+* **terraform:** keep plan counts, and optionally the plan excerpt, for pull requests ([#584](https://github.com/understory-io/forest/issues/584)) ([8f30451](https://github.com/understory-io/forest/commit/8f3045106a57479352b1109035271d8889693820))
+* **terraform:** publish native masked OpenTofu plans ([#616](https://github.com/understory-io/forest/issues/616)) ([ec52df5](https://github.com/understory-io/forest/commit/ec52df5b07d528de10d0857120e2a974d7c02121))
+* **terraform:** resolve private inputs for normal plan and apply ([#571](https://github.com/understory-io/forest/issues/571)) ([4546f48](https://github.com/understory-io/forest/commit/4546f4837a5e4fd9ca42881b9f5cd76f698b7c0b))
+* **terraform:** share binary deployment assets with annotate ([#581](https://github.com/understory-io/forest/issues/581)) ([95b42ad](https://github.com/understory-io/forest/commit/95b42ad951717fadc016c2c129645d4ffc68328c))
+* **terraform:** show the plan excerpt on pull requests by default for GitHub sources ([#595](https://github.com/understory-io/forest/issues/595)) ([6f5b0db](https://github.com/understory-io/forest/commit/6f5b0dbdc0d0c6de709dffc03fecea320c56f5bf))
+
+
+### Bug Fixes
+
+* **forage:** annotate the complete tracked Terraform root ([#583](https://github.com/understory-io/forest/issues/583)) ([74b7362](https://github.com/understory-io/forest/commit/74b7362da0d643f5cfdac2c1a0cd6efe2e0e9401))
+* **forage:** finish preview checks and link the exact Forest run ([#560](https://github.com/understory-io/forest/issues/560)) ([1fc703c](https://github.com/understory-io/forest/commit/1fc703c5557d6755b24a39e4622908f363777d38))
+* **forage:** keep a release's check open while a stage is still moving ([#585](https://github.com/understory-io/forest/issues/585)) ([26dae32](https://github.com/understory-io/forest/commit/26dae3262bc20f171edf2b34922413ef5cfaa5d3))
+* **forage:** keep the saved plan visible as the merged release progresses ([#570](https://github.com/understory-io/forest/issues/570)) ([c1383fe](https://github.com/understory-io/forest/commit/c1383feab1249cf441d79cfdd664c1160930619f))
+* **forage:** release a branch tip whose push delivery was lost, and drain sources on shutdown ([#646](https://github.com/understory-io/forest/issues/646)) ([0f79eac](https://github.com/understory-io/forest/commit/0f79eacbf0389635fefd97c6493ee7afd8694bf3))
+* **forage:** report required preview checks on the pull request head ([#620](https://github.com/understory-io/forest/issues/620)) ([5dae4ac](https://github.com/understory-io/forest/commit/5dae4ac03f525a5e0c18ffb667d4e5cb23374e31))
+* **forage:** verify merges missing from GitHub’s commit index ([#621](https://github.com/understory-io/forest/issues/621)) ([d745569](https://github.com/understory-io/forest/commit/d7455696bd2e3e9dc5a1e715914cae82e62bb358))
+* **forest:** retain the HubSpot release plan for PR review ([#568](https://github.com/understory-io/forest/issues/568)) ([726d3ca](https://github.com/understory-io/forest/commit/726d3ca1b6549d6f920c446367188ff6ec35dae6))
+* **forest:** supersede a release that a newer release containing its commit overtook ([#645](https://github.com/understory-io/forest/issues/645)) ([2095a83](https://github.com/understory-io/forest/commit/2095a837801923caa0e855a82b0fd6d5cd64fbef))
+* **metadata:** treat the plural of a describing word like the singular ([#604](https://github.com/understory-io/forest/issues/604)) ([ac8f928](https://github.com/understory-io/forest/commit/ac8f9280c670092f5bb8adc0f0a597738465a502))
+* **preview:** report OpenTofu forget without counting destruction ([#608](https://github.com/understory-io/forest/issues/608)) ([7f38c1a](https://github.com/understory-io/forest/commit/7f38c1a6b30f003f120517d96aab2383ab2542ab))
+* **releases:** previews survive state moves, re-run from the check, releases list slug/PR/commit ([#625](https://github.com/understory-io/forest/issues/625)) ([1c09c05](https://github.com/understory-io/forest/commit/1c09c0559a01baba9d863fba958d9f417762758f))
+* **releases:** refresh GitHub proposals and plan new roots without state ([#605](https://github.com/understory-io/forest/issues/605)) ([508e319](https://github.com/understory-io/forest/commit/508e319dc3b93d2c91de45a1ffc3ae160fa72573))
+* **terraform:** accept sensitive persistent private inputs ([#613](https://github.com/understory-io/forest/issues/613)) ([e889eb9](https://github.com/understory-io/forest/commit/e889eb955a25987e39125d0afaaa389ba8a16e80))
+* **terraform:** hide root output values in plan output and release logs ([#577](https://github.com/understory-io/forest/issues/577)) ([42c6531](https://github.com/understory-io/forest/commit/42c65310c1930b2c888bd62ab4c114ab9b7099c1))
+* **terraform:** let provider environment set GITHUB_APP_* names ([#598](https://github.com/understory-io/forest/issues/598)) ([aadc7ab](https://github.com/understory-io/forest/commit/aadc7ab77234baa4e09c459e80e19b04807de7d2))
+* **terraform:** omit OpenTofu resource progress from release output ([#623](https://github.com/understory-io/forest/issues/623)) ([9ee5351](https://github.com/understory-io/forest/commit/9ee5351c7dd6e0f0ec22f8b4f67766ed8e528ac6))
+* **terraform:** report OpenTofu's errors when a proposed plan fails ([#573](https://github.com/understory-io/forest/issues/573)) ([7405ca5](https://github.com/understory-io/forest/commit/7405ca56f5c1a750992941be98b13cf1e345e988))
+* **terraform:** serialize shared provider cache initialization ([#632](https://github.com/understory-io/forest/issues/632)) ([bf339e3](https://github.com/understory-io/forest/commit/bf339e3553d3aadf1febc7885606274904ee7234))
+* **terraform:** support a phase role for single-account roots ([#567](https://github.com/understory-io/forest/issues/567)) ([9aac3a6](https://github.com/understory-io/forest/commit/9aac3a61054abb45f712c128c198f10f6101ff3e))
+* **terraform:** use destination policy for grants without reserving names ([#588](https://github.com/understory-io/forest/issues/588)) ([24f3222](https://github.com/understory-io/forest/commit/24f3222d120c47a6e0215079d05bb0b2b563a81f))
+
+
+### Performance Improvements
+
+* **terraform:** run plans with 64 concurrent resource operations ([#614](https://github.com/understory-io/forest/issues/614)) ([fd7e52e](https://github.com/understory-io/forest/commit/fd7e52eca4410482992767ce9aa4e016d200258b))
+
 ## [0.3.25](https://github.com/understory-io/forest/compare/v0.3.24...v0.3.25) (2026-12-16)
 
 
