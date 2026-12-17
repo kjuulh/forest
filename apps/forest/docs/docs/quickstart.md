@@ -9,9 +9,14 @@ Get a Forest project running in under 5 minutes.
 
 ## Install Forest
 
+If you're building from source, run this from `apps/forest` in the Forest
+repository:
+
 ```bash
 cargo install --path crates/forest
 ```
+
+To use a prebuilt binary instead, see [Install from a release](getting-started/installation.md#from-a-release).
 
 ## Authenticate
 
