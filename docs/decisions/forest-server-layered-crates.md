@@ -32,6 +32,8 @@ Existing plain-SQL registries move without introducing an aggregate or a pipelin
 
 Event subscriptions move the same way: create, update, delete and list become command and query features over the `EventSubscriptions` repository, keeping the reserved-name gate before the organisation-member gate. EventService stays in forest-server and calls the same repository for its durable lookup and acknowledgement instead of the old server-local registry.
 
+Notification preferences and listing follow the same plain-SQL path. The `Notifications` repository also serves release-path inserts and the existing server-side `ListenNotifications` stream.
+
 Organisation rule sets reuse the existing SQL store and preset reconciliation rather than changing the write path. Their RPCs share release-stage wire mapping with project pipelines and use the same approver-membership repository as project policies and pipelines.
 
 Project policy CRUD uses the existing aggregate and inline projection through the pipeline. Its list and write responses share the policy read model; evaluation and external release approvals stay on the release path.

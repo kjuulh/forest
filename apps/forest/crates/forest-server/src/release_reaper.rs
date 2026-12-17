@@ -4,6 +4,7 @@ use notmad::{Component, ComponentInfo, MadError};
 use tokio_util::sync::CancellationToken;
 
 use forest_models::ReleaseStatus;
+use forest_persistence::repositories::notifications::Notifications;
 use uuid::Uuid;
 
 use crate::{
@@ -12,19 +13,19 @@ use crate::{
     services::{
         destination_registry::{DestinationRegistry, DestinationRegistryState},
         event_bus::{EventBus, EventBusState, EventPayload as OrgEventPayload},
-        notification_registry::{NotificationRegistry, NotificationRegistryState},
         release_event_store::{
             EventPayload, ReleaseEventStore, ReleaseEventStoreState, ReleaseEventType,
         },
         release_finalizer,
         release_registry::{ReleaseItem, ReleaseRegistry, ReleaseRegistryState},
     },
+    state::NotificationsState,
 };
 
 pub struct ReleaseReaper {
     release_event_store: ReleaseEventStore,
     release_registry: ReleaseRegistry,
-    notification_registry: NotificationRegistry,
+    notification_registry: Notifications,
     destination_registry: DestinationRegistry,
     event_bus: EventBus,
     runner_manager: RunnerManager,
@@ -39,7 +40,7 @@ impl ReleaseReaper {
         Self {
             release_event_store: state.release_event_store(),
             release_registry: state.release_registry(),
-            notification_registry: state.notification_registry(),
+            notification_registry: state.notifications(),
             destination_registry: state.destination_registry(),
             event_bus: state.event_bus(),
             runner_manager,
@@ -218,7 +219,7 @@ pub async fn notify_failed(state: &State, release_id: Uuid, message: &str) {
     notify(
         &state.release_event_store(),
         &state.release_registry(),
-        &state.notification_registry(),
+        &state.notifications(),
         &state.destination_registry(),
         release_id,
         message,
@@ -310,7 +311,7 @@ pub(crate) async fn mark_preview_failed(
 async fn notify(
     release_event_store: &ReleaseEventStore,
     release_registry: &ReleaseRegistry,
-    notification_registry: &NotificationRegistry,
+    notification_registry: &Notifications,
     destination_registry: &DestinationRegistry,
     release_id: Uuid,
     message: &str,

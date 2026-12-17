@@ -85,18 +85,6 @@ const EXEMPT: &[(&str, &str)] = &[
         "RFC 8628: device_code is the bearer; auth happens out-of-band in browser",
     ),
     (
-        "notifications.rs::get_notification_preferences",
-        "self-scoped",
-    ),
-    (
-        "notifications.rs::set_notification_preference",
-        "self-scoped",
-    ),
-    (
-        "notifications.rs::reset_notification_preference",
-        "self-scoped — deletes only the caller's own preference",
-    ),
-    (
         "runner.rs::get_release_files",
         "release-scoped runner token",
     ),
@@ -324,6 +312,12 @@ fn every_feature_entry_authorizes_before_it_works() {
         ("queries/list_my_organisations/grpc.rs", "grpc"),
         // public org search
         ("queries/search_organisations/grpc.rs", "grpc"),
+        // self-scoped
+        ("queries/get_notification_preferences/grpc.rs", "grpc"),
+        // self-scoped
+        ("commands/set_notification_preference/grpc.rs", "grpc"),
+        // self-scoped — deletes only the caller's own preference
+        ("commands/reset_notification_preference/grpc.rs", "grpc"),
     ];
 
     let mut missing = Vec::new();

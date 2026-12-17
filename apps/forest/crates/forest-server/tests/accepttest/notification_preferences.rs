@@ -1,5 +1,6 @@
 use forest_grpc_interface::*;
-use forest_server::services::notification_registry::{NotificationRegistryState, ReleaseContext};
+use forest_persistence::repositories::notifications::ReleaseContext;
+use forest_server::NotificationsState;
 
 use crate::accepttest::fixtures::{
     Fixture, RESTRICTED_FIXTURE_SERVICE_ACCOUNT_KEY, fixture, restricted_fixture,
@@ -194,7 +195,7 @@ async fn the_attribution_travels_with_the_notification() {
 
     fixture
         .state
-        .notification_registry()
+        .notifications()
         .create_notification(
             "RELEASE_SUCCEEDED",
             "attributed-release",

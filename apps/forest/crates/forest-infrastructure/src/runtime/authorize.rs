@@ -36,6 +36,13 @@ pub trait AuthorizePort: Send + Sync {
     /// `require_org_access(.., OrgRole::Member)`.
     async fn require_org_member(&self, actor: &Actor, organisation: &str) -> Result<(), Status>;
 
+    /// App tokens may only read notifications from their own organisation.
+    async fn require_notification_organisation(
+        &self,
+        actor: Option<&Actor>,
+        requested: Option<String>,
+    ) -> Result<Option<String>, Status>;
+
     /// `require_subscription_name_access`: a `forage-` name is reserved for the service account.
     fn require_subscription_name_access(&self, actor: &Actor, name: &str) -> Result<(), Status>;
 
@@ -164,6 +171,26 @@ impl Authorizer {
 
     pub fn user_claims(&self) -> UserClaimsAuthorizer {
         UserClaimsAuthorizer(self.0.clone())
+    }
+
+    pub async fn require_notification_organisation(
+        &self,
+        actor: Option<&Actor>,
+        requested: Option<String>,
+    ) -> Result<Option<String>, Status> {
+        self.0
+            .require_notification_organisation(actor, requested)
+            .await
+    }
+
+    pub fn notification_preference_owner(&self, extensions: &Extensions) -> Result<Uuid, Status> {
+        // Unlike the notification feed, preferences use the claims identity when both are present.
+        if self.has_user_session(extensions) {
+            return self.0.claims_user(extensions);
+        }
+        self.actor(extensions)
+            .map(|actor| actor.actor_id())
+            .map_err(|_| Status::unauthenticated("missing auth context"))
     }
 }
 

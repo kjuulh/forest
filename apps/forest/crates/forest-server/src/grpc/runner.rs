@@ -15,14 +15,13 @@ use crate::{
     services::{
         artifact_staging_registry::ArtifactStagingRegistryState,
         destination_registry::DestinationRegistryState,
-        notification_registry::NotificationRegistryState,
         release_event_store::{EventPayload, ReleaseEventStoreState, ReleaseEventType},
         release_finalizer,
         release_logs_registry::{LogChannel, LogLine, ReleaseLogsRegistryState},
         release_registry::ReleaseRegistryState,
         release_token_registry::ReleaseTokenRegistryState,
     },
-    state::State,
+    state::{NotificationsState, State},
 };
 
 pub struct RunnerServer {
@@ -542,7 +541,7 @@ impl RunnerService for RunnerServer {
         release_finalizer::finalize_release(
             &self.state.release_event_store(),
             &self.state.release_registry(),
-            &self.state.notification_registry(),
+            &self.state.notifications(),
             &self.state.destination_registry(),
             &scope.release_id,
             &scope.release_intent_id,

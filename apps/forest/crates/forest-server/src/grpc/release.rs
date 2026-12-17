@@ -26,6 +26,7 @@ use forest_domain::{
 };
 use forest_features::{EvaluateTriggers, UpdateProject};
 use forest_grpc_mapping::projects as projects_wire;
+use forest_persistence::repositories::notifications::ReleaseContext as NotifReleaseContext;
 
 use crate::{
     actor::Actor,
@@ -42,7 +43,6 @@ use crate::{
         artifact_staging_registry::ArtifactStagingRegistryState,
         destination_registry::DestinationRegistryState,
         event_bus::{EventBusState, EventPayload},
-        notification_registry::{NotificationRegistryState, ReleaseContext as NotifReleaseContext},
         policy::PolicyRegistryState,
         release_author,
         release_event_store::{
@@ -56,7 +56,7 @@ use crate::{
         },
         users::UserServiceState,
     },
-    state::{OrgRuleSetsState, State},
+    state::{NotificationsState, OrgRuleSetsState, State},
 };
 
 pub struct ReleaseServer {
@@ -342,7 +342,7 @@ impl ReleaseService for ReleaseServer {
         if !replay
             && let Err(e) = self
                 .state
-                .notification_registry()
+                .notifications()
                 .create_notification(
                     "RELEASE_ANNOTATED",
                     &format!("Release pending: {}/{}", &proj.organisation, &proj.project),
@@ -700,7 +700,7 @@ impl ReleaseService for ReleaseServer {
 
         if let Err(e) = self
             .state
-            .notification_registry()
+            .notifications()
             .create_notification(
                 "RELEASE_FAILED",
                 &format!(
@@ -2623,7 +2623,7 @@ impl ReleaseServer {
 
         if let Err(e) = self
             .state
-            .notification_registry()
+            .notifications()
             .create_notification(
                 "RELEASE_STARTED",
                 &format!(

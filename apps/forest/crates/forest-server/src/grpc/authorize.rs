@@ -734,6 +734,14 @@ impl AuthorizePort for ServerAuthorizer {
         require_subscription_name_access(actor, name)
     }
 
+    async fn require_notification_organisation(
+        &self,
+        actor: Option<&Actor>,
+        requested: Option<String>,
+    ) -> Result<Option<String>, tonic::Status> {
+        notification_organisation(&self.db, actor, requested).await
+    }
+
     async fn require_org_member_by_id(&self, actor: &Actor, id: Uuid) -> Result<(), tonic::Status> {
         require_org_access_by_id(&self.db, actor, id, OrgRole::Member)
             .await

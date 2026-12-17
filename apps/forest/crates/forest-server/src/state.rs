@@ -1,5 +1,6 @@
 use anyhow::Context;
 use forest_infrastructure::ports::dns::DnsResolver;
+use forest_persistence::repositories::notifications::{Notifications, PgNotifications};
 use mire::EventStore;
 use sqlx::PgPool;
 use tokio_util::task::TaskTracker;
@@ -9,6 +10,7 @@ mod environments;
 mod event_sinks;
 mod event_subscriptions;
 mod github_pr_observations;
+mod notifications;
 mod org_rules;
 mod organisations;
 mod policies;
@@ -20,6 +22,8 @@ pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use event_subscriptions::{EventSubscriptionFeatures, EventSubscriptionFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
+pub use notifications::NotificationsState;
+pub(crate) use notifications::{NotificationFeatures, NotificationFeaturesState};
 pub(crate) use org_rules::{OrgRuleFeatures, OrgRuleFeaturesState, OrgRuleSetsState};
 pub use organisations::{OrganisationDirectoryState, OrganisationFeatures};
 pub(crate) use policies::{PolicyFeatures, PolicyFeaturesState};
@@ -71,6 +75,7 @@ const MAX_CONCURRENT_VALIDATIONS: usize = 2;
 #[derive(Clone)]
 pub struct State {
     pub db: PgPool,
+    notifications: Notifications,
     pub nats: async_nats::Client,
     pub temp_cleanup: TaskTracker,
     pub event_store: EventStore,
@@ -301,6 +306,7 @@ impl State {
 
         Ok(Self {
             db: pool.clone(),
+            notifications: Notifications::new(PgNotifications::new(pool.clone())),
             nats,
             temp_cleanup: TaskTracker::new(),
             event_store,
@@ -349,6 +355,7 @@ impl State {
 
         Ok(Self {
             db: pool.clone(),
+            notifications: Notifications::new(PgNotifications::new(pool.clone())),
             nats,
             temp_cleanup: TaskTracker::new(),
             event_store,

@@ -2115,6 +2115,7 @@ dependencies = [
  "forest-domain",
  "forest-pipeline",
  "mire",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",

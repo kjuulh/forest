@@ -18,7 +18,6 @@ pub mod release_logs_registry;
 pub mod release_policy;
 pub mod release_registry;
 
-pub mod notification_registry;
 pub mod oauth_apps;
 pub mod policy_decisions;
 pub mod registration_policy;

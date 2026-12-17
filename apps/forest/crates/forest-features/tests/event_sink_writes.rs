@@ -75,6 +75,14 @@ impl AuthorizePort for UnusedAuth {
         Ok(())
     }
 
+    async fn require_notification_organisation(
+        &self,
+        _actor: Option<&Actor>,
+        _requested: Option<String>,
+    ) -> Result<Option<String>, Status> {
+        panic!("event-sink writes do not authorize notification access")
+    }
+
     async fn require_org_admin(&self, _actor: &Actor, _organisation: &str) -> Result<(), Status> {
         Ok(())
     }

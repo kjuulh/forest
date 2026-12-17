@@ -50,9 +50,10 @@ use crate::services::{
 };
 use crate::state::{
     AppFeaturesState, EnvironmentFeaturesState, EventSinkFeaturesState,
-    EventSubscriptionFeaturesState, OrgRuleFeaturesState, OrganisationDirectoryState,
-    PROJECTION_SETTINGS_AUTH, PolicyFeaturesState, PolicyScriptFeaturesState,
-    ProjectionSettingsFeatures, ProjectionSettingsFeaturesState, TriggerFeaturesState,
+    EventSubscriptionFeaturesState, NotificationFeaturesState, NotificationsState,
+    OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
+    PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
+    ProjectionSettingsFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -162,7 +163,9 @@ impl GrpcServer {
             ))
             .add_service(NotificationServiceServer::new(
                 notifications::NotificationsServer {
-                    state: self.state.clone(),
+                    features: self.state.notification_features(),
+                    notifications: self.state.notifications(),
+                    db: self.state.db.clone(),
                 },
             ))
             .add_service(TriggerServiceServer::new(triggers::TriggersServer {
