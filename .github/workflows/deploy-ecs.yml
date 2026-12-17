@@ -228,7 +228,6 @@ jobs:
         if: steps.guard.outputs.deploy == 'true' && !(inputs.environment == 'prod' && inputs.service == 'forest')
         env:
           SERVICE: ${{ inputs.service }}
-          ENVIRONMENT: ${{ inputs.environment }}
           REVISION: ${{ steps.taskdef.outputs.arn }}
           IMAGE: ${{ inputs.image }}
           RUNTIME: ${{ inputs.runtime }}
@@ -262,9 +261,9 @@ jobs:
               healthy=$(jq --arg p "$primary_id" \
                 '[.tasks[] | select(.startedBy == $p)] | length > 0 and all(.healthStatus == "HEALTHY")' <<<"$tasks")
               old=$(jq --arg p "$primary_id" '[.tasks[] | select(.startedBy != $p) | .taskArn]' <<<"$tasks")
-              # Dev still runs both public readiness checks after this proof.
-              # Empty retired records need not block those checks.
-              if [ "$ENVIRONMENT" = dev ] && [ -n "$RUNTIME" ] \
+              # Once the exact healthy candidate owns every task, empty retired
+              # deployment records need not keep the deploy lock held.
+              if [ -n "$RUNTIME" ] \
                 && jq -e --arg rev "$REVISION" '
                   .pendingCount == 0 and .runningCount == .desiredCount
                   and all(.deployments[]; if .status == "PRIMARY" then

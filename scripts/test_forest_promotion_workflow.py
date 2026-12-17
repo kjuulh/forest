@@ -441,7 +441,7 @@ esac
             self.assertIn(f"forage=ghcr.io/understory-io/forage@{RUNTIME}", outputs.read_text().splitlines())
             self.assertNotIn("forage_runtime=", outputs.read_text())
 
-    def test_shared_dev_waiter_accepts_empty_retired_deployments_only_on_candidate(self):
+    def test_waiter_accepts_empty_retired_deployments_only_on_exact_candidate(self):
         wait = step(self.deploy, "Wait for the deployment")["run"]
         svc = {"deployments": [
             {"status": "PRIMARY", "id": "new", "rolloutState": "IN_PROGRESS", "taskDefinition": "rev",
@@ -459,18 +459,18 @@ esac
             sleep = root / "sleep"
             sleep.write_text("#!/bin/bash\nexit 88\n")
             sleep.chmod(0o700)
-            env = dict(os.environ, AWS_REGION="test", ECS_CLUSTER="test", ENVIRONMENT="dev", REVISION="rev",
+            env = dict(os.environ, AWS_REGION="test", ECS_CLUSTER="test", REVISION="rev",
                        RUNTIME=RUNTIME, SVC=json.dumps(svc), PATH=f"{root}:{os.environ['PATH']}")
 
             def describe(task):
                 return json.dumps({"tasks": [task], "failures": []})
 
-            for service in ("forest", "forage"):
-                with self.subTest(service=service):
+            for environment, service in (("dev", "forest"), ("dev", "forage"), ("prod", "forage")):
+                with self.subTest(environment=environment, service=service):
                     container = dict(task["containers"][0], name=service)
                     candidate = dict(task, containers=[container])
                     config = dict(env, SERVICE=service, IMAGE=f"ghcr.io/understory-io/{service}@{DIGEST}",
-                                  TASKS=describe(candidate))
+                                  ENVIRONMENT=environment, TASKS=describe(candidate))
                     healthy = bash(wait, config)
                     self.assertEqual(healthy.returncode, 0, healthy.stderr)
                     self.assertIn("remaining ECS deployments are empty", healthy.stdout)
@@ -486,6 +486,12 @@ esac
                         with self.subTest(reason=reason):
                             waiting = bash(wait, dict(config, **override))
                             self.assertEqual(waiting.returncode, 88, waiting.stderr)
-                    if service == "forage":
-                        prod = bash(wait, dict(config, ENVIRONMENT="prod"))
-                        self.assertEqual(prod.returncode, 88, prod.stderr)
+                    converged = dict(svc, deployments=svc["deployments"][:1])
+                    stable = bash(wait, dict(config, RUNTIME="", SVC=json.dumps(converged)))
+                    self.assertEqual(stable.returncode, 0, stable.stderr)
+                    self.assertIn(f"{service} is stable on new", stable.stdout)
+
+                    failed = dict(converged, deployments=[dict(converged["deployments"][0], rolloutState="FAILED")])
+                    rejected = bash(wait, dict(config, SVC=json.dumps(failed)))
+                    self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                    self.assertIn("deployment new failed", rejected.stdout)
