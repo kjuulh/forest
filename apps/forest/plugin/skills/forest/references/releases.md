@@ -172,6 +172,10 @@ integer `tf_parallelism` in destination metadata to override both. Older servers
 default to 10 for both. The `forest: Terraform plan took … ms` log includes
 refresh; source staging, init and saved-plan processing are timed separately.
 
+Forest serializes `init` across embedded runs that share a `FOREST_TERRAFORM_PLUGIN_CACHE_DIR`
+on a filesystem that supports file locking. It does not serialize the subsequent
+plan and apply commands. An empty cache setting disables this shared cache.
+
 Only enable GitHub sources for trusted same-repository authors. This is not a
 sandbox. Review changes to the provider lock. After v0.3.25, `tofu init`
 fetches modules normally on the normal and proposed paths: registry modules at

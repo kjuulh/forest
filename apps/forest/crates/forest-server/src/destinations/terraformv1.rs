@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, process::Stdio, time::Instant};
+use std::{net::SocketAddr, os::fd::AsRawFd, process::Stdio, time::Instant};
 
 use anyhow::Context;
 use axum::{
@@ -3127,6 +3127,7 @@ async fn run_logged(
             })
             .filter_map(|(_, value)| Some(zeroize::Zeroizing::new(value?.to_str()?.to_owned()))),
     );
+    lock_plugin_cache(&mut command, args).await?;
     let mut proc = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3134,6 +3135,7 @@ async fn run_logged(
         .kill_on_drop(true)
         .process_group(0)
         .spawn()?;
+    drop(command);
     let mut group = ProcessGroupGuard {
         pgid: proc.id().and_then(|id| i32::try_from(id).ok()),
     };
@@ -3501,7 +3503,9 @@ async fn run_validation_command(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
+    lock_plugin_cache(&mut cmd, args).await?;
     let mut child = cmd.spawn().context("start terraform validation")?;
+    drop(cmd);
     let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
     let _group = ProcessGroupGuard { pgid };
     let work = async {
@@ -3902,6 +3906,13 @@ async fn plugin_cache_dir() -> Option<std::path::PathBuf> {
             .join("forest")
             .join("terraform-plugin-cache"),
     };
+    let dir = match std::path::absolute(&dir) {
+        Ok(dir) => dir,
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), "terraform plugin cache path unavailable: {e}");
+            return None;
+        }
+    };
     match tokio::fs::create_dir_all(&dir).await {
         Ok(()) => Some(dir),
         Err(e) => {
@@ -3909,6 +3920,56 @@ async fn plugin_cache_dir() -> Option<std::path::PathBuf> {
             None
         }
     }
+}
+
+/// Serialize init writers across processes, not just tasks: nextest and
+/// embedded workers can both share this directory. The file stays in place
+/// so all contenders lock the same inode.
+async fn lock_plugin_cache(cmd: &mut tokio::process::Command, args: &[&str]) -> anyhow::Result<()> {
+    if args.first() != Some(&"init") {
+        return Ok(());
+    }
+    let Some(cache) = cmd
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| (key == "TF_PLUGIN_CACHE_DIR").then_some(value).flatten())
+    else {
+        return Ok(());
+    };
+
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(std::path::Path::new(cache).join(".forest-init.lock"))
+        .await
+        .context("open terraform plugin cache lock")?
+        .into_std()
+        .await;
+    loop {
+        crate::release_drain::ensure_not_interrupted()?;
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error).context("lock terraform plugin cache"),
+        }
+    }
+
+    // The child retains the same locked file description after exec. The
+    // parent's command can drop after spawn, even if the child has not exited.
+    // SAFETY: the command owns the file; only the forked child clears CLOEXEC,
+    // using an async-signal-safe syscall.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 fn join_plan_outputs(outputs: Vec<(String, String)>) -> String {
@@ -5674,6 +5735,34 @@ output "ok" { value = 1 }
         .expect("resolve");
 
         assert!(dirs.is_empty(), "got: {dirs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_running_init_keeps_its_cache_locked_after_the_parent_drops_the_command() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new("cat");
+        command
+            .env("TF_PLUGIN_CACHE_DIR", cache.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        lock_plugin_cache(&mut command, &["init"]).await.unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(command);
+
+        let contender = std::fs::OpenOptions::new()
+            .write(true)
+            .open(cache.path().join(".forest-init.lock"))
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        child.kill().await.unwrap();
+        contender
+            .try_lock()
+            .expect("another init can start once the process exits");
     }
 
     pub(super) static TERRAFORM_EXE_LOCK: tokio::sync::Mutex<()> =

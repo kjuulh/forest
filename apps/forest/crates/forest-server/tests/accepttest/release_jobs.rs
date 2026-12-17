@@ -9,7 +9,7 @@ use forest_server::release_drain::ReleaseDrain;
 use forest_server::runner_manager::RunnerManager;
 use forest_server::scheduler::Scheduler;
 use forest_server::services::release_jobs::{
-    EXPIRY_GRACE, JobScope, LEASE_EXPIRED, ReleaseJobsMode, ReleaseJobsState, SELF_FENCE_AFTER,
+    EXPIRY_GRACE, JobScope, LEASE_EXPIRED, ReleaseJobsMode, ReleaseJobsState,
 };
 use http::{Method, Request, StatusCode};
 use tower::ServiceExt;
@@ -122,7 +122,13 @@ async fn a_holder_cut_off_from_its_lease_fences_itself_and_the_watchdog_fails_th
 -> anyhow::Result<()> {
     let mut queued = Queued::new("hang").await?;
     let f = queued.fixture.clone();
-    let scheduler = job_scheduler(&queued, Duration::from_secs(600));
+    let fence_after = Duration::from_secs(4);
+    let scheduler = job_scheduler(&queued, Duration::from_secs(600))
+        .with_lease_keeper_timing_for_test(
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            fence_after,
+        );
 
     scheduler.dispatch(queued.release_id);
     queued.let_the_claim_through().await?;
@@ -146,7 +152,7 @@ async fn a_holder_cut_off_from_its_lease_fences_itself_and_the_watchdog_fails_th
         .execute(&mut *cut_off)
         .await?;
 
-    wait_until_idle(&scheduler, SELF_FENCE_AFTER + Duration::from_secs(20)).await;
+    wait_until_idle(&scheduler, fence_after + Duration::from_secs(20)).await;
     cut_off.rollback().await?;
 
     assert_eq!(

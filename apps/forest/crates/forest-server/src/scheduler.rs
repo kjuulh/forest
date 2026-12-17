@@ -33,8 +33,8 @@ use crate::{
         },
         release_finalizer,
         release_jobs::{
-            self, AfterInterrupt, Completion, JobScope, LeaseKeeper, ReleaseJobs, ReleaseJobsMode,
-            ReleaseJobsState,
+            self, AfterInterrupt, Completion, JobScope, LeaseKeeper, LeaseKeeperTiming,
+            ReleaseJobs, ReleaseJobsMode, ReleaseJobsState,
         },
         release_logs_registry::{ReleaseLogsRegistry, ReleaseLogsRegistryState},
         release_registry::{ReleaseItem, ReleaseRegistry, ReleaseRegistryState},
@@ -65,6 +65,7 @@ struct SchedulerInner {
     release_jobs: ReleaseJobs,
     release_jobs_mode: ReleaseJobsMode,
     run_cap: Duration,
+    lease_keeper_timing: LeaseKeeperTiming,
 }
 
 pub struct Scheduler {
@@ -100,6 +101,7 @@ impl Scheduler {
                 release_jobs: state.release_jobs(),
                 release_jobs_mode: ReleaseJobsMode::Off,
                 run_cap: release_jobs::DEFAULT_RUN_CAP,
+                lease_keeper_timing: LeaseKeeperTiming::default(),
             }),
             nats: state.nats.clone(),
         }
@@ -113,6 +115,23 @@ impl Scheduler {
             .with_retries(mode == ReleaseJobsMode::On);
         inner.release_jobs_mode = mode;
         inner.run_cap = run_cap;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_lease_keeper_timing_for_test(
+        mut self,
+        heartbeat_every: Duration,
+        heartbeat_timeout: Duration,
+        self_fence_after: Duration,
+    ) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("configured before it runs")
+            .lease_keeper_timing = LeaseKeeperTiming {
+            heartbeat_every,
+            heartbeat_timeout,
+            self_fence_after,
+        };
         self
     }
 
@@ -665,8 +684,12 @@ impl SchedulerInner {
                     .await?
                 {
                     Some(job) => {
-                        let keeper =
-                            LeaseKeeper::start(self.release_jobs.clone(), job.clone(), claim_sent);
+                        let keeper = LeaseKeeper::start(
+                            self.release_jobs.clone(),
+                            job.clone(),
+                            claim_sent,
+                            self.lease_keeper_timing,
+                        );
                         Some((job, keeper))
                     }
                     None => return Ok(()),

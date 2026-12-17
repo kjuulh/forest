@@ -1276,6 +1276,23 @@ pub async fn apply_starting() -> anyhow::Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LeaseKeeperTiming {
+    pub(crate) heartbeat_every: Duration,
+    pub(crate) heartbeat_timeout: Duration,
+    pub(crate) self_fence_after: Duration,
+}
+
+impl Default for LeaseKeeperTiming {
+    fn default() -> Self {
+        Self {
+            heartbeat_every: HEARTBEAT_EVERY,
+            heartbeat_timeout: HEARTBEAT_TIMEOUT,
+            self_fence_after: SELF_FENCE_AFTER,
+        }
+    }
+}
+
 /// Keeps a claimed job's lease alive and says when the holder must stop.
 /// `lost` fires when a renewal finds the lease gone, or when no renewal sent
 /// in the last [`SELF_FENCE_AFTER`] has succeeded. Dropping it stops both
@@ -1294,21 +1311,41 @@ impl Drop for LeaseKeeper {
 impl LeaseKeeper {
     /// `claim_sent` is when the claim's transaction was opened: the lease it
     /// set runs from no earlier than that.
-    pub fn start(jobs: ReleaseJobs, job: JobScope, claim_sent: Instant) -> Self {
-        Self::start_with(
+    pub(crate) fn start(
+        jobs: ReleaseJobs,
+        job: JobScope,
+        claim_sent: Instant,
+        timing: LeaseKeeperTiming,
+    ) -> Self {
+        Self::start_with_timing(
             move |job| {
                 let jobs = jobs.clone();
                 async move { jobs.heartbeat(&job).await }
             },
             job,
             claim_sent,
+            timing,
         )
     }
 
-    pub fn start_with<F, Fut>(renew: F, job: JobScope, claim_sent: Instant) -> Self
+    #[cfg(test)]
+    pub(crate) fn start_with<F, Fut>(renew: F, job: JobScope, claim_sent: Instant) -> Self
     where
         F: Fn(JobScope) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<bool>> + Send,
+        Fut: Future<Output = anyhow::Result<bool>> + Send,
+    {
+        Self::start_with_timing(renew, job, claim_sent, LeaseKeeperTiming::default())
+    }
+
+    fn start_with_timing<F, Fut>(
+        renew: F,
+        job: JobScope,
+        claim_sent: Instant,
+        timing: LeaseKeeperTiming,
+    ) -> Self
+    where
+        F: Fn(JobScope) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<bool>> + Send,
     {
         let lost = CancellationToken::new();
         let stop = CancellationToken::new();
@@ -1318,8 +1355,10 @@ impl LeaseKeeper {
             let (lost, stop, last_ok, job) =
                 (lost.clone(), stop.clone(), last_ok.clone(), job.clone());
             async move {
-                let mut interval =
-                    tokio::time::interval_at(Instant::now() + HEARTBEAT_EVERY, HEARTBEAT_EVERY);
+                let mut interval = tokio::time::interval_at(
+                    Instant::now() + timing.heartbeat_every,
+                    timing.heartbeat_every,
+                );
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
@@ -1328,7 +1367,7 @@ impl LeaseKeeper {
                         _ = interval.tick() => {}
                     }
                     let sent = Instant::now();
-                    match tokio::time::timeout(HEARTBEAT_TIMEOUT, renew(job.clone())).await {
+                    match tokio::time::timeout(timing.heartbeat_timeout, renew(job.clone())).await {
                         Ok(Ok(true)) => {
                             let mut last = last_ok.lock().expect("lease clock");
                             *last = (*last).max(sent);
@@ -1352,13 +1391,13 @@ impl LeaseKeeper {
             let (lost, stop) = (lost.clone(), stop.clone());
             async move {
                 loop {
-                    let deadline = *last_ok.lock().expect("lease clock") + SELF_FENCE_AFTER;
+                    let deadline = *last_ok.lock().expect("lease clock") + timing.self_fence_after;
                     if Instant::now() >= deadline {
                         tracing::warn!(
                             job_id = %job.job_id,
                             fence = job.fence,
                             "no lease renewal succeeded for {}s: fencing this release job's run",
-                            SELF_FENCE_AFTER.as_secs()
+                            timing.self_fence_after.as_secs_f64()
                         );
                         lost.cancel();
                         break;
