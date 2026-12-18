@@ -5,7 +5,7 @@ description: Every known security finding in forest and forage from the December
 resource: https://github.com/understory-io/forest
 tags: [security, audit, findings]
 status: stable
-generated: { by: omp/deepseek-v4.1-flash, at: 2026-12-18T09:06:39Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-18T14:00:00Z }
 ---
 
 # Security findings
@@ -17,12 +17,18 @@ the same commit, which also settled its production severity. Nothing was built, 
 live host. `Severity` marks `verified` where that re-review confirmed both the finding and its
 severity, and `unverified` where the severity is only as the reporting audit gave it.
 
+Every finding here is a risk found by code review, not an incident. For the findings about reading
+or enumerating user or tenant data (SEC-18, SEC-42 and SEC-45), it was confirmed that no personal
+data leaked.
+
 Production context, from the deployment definition in `infrastructure-platform`:
 
-- `FOREST_DISABLE_IN_PROCESS` is unset, so destinations execute inside forest-server.
-- `FOREST_REGISTRATION_EMAIL_DOMAIN_REGEX` is unset, so sign-up is not domain-restricted; a
-  stop-gap that restricts sign-up to `understory.io` addresses is in progress as
-  `infrastructure-platform` PR #316, branch `forest/restrict-signup-domain`.
+- `FOREST_DISABLE_IN_PROCESS` is unset, so destinations execute inside forest-server. Decided
+  2026-12-18: every destination job moves to isolated job execution in a single-use VM/microVM
+  unit; see SEC-02.
+- `FOREST_REGISTRATION_EMAIL_DOMAIN_REGEX` is unset, so sign-up is not domain-restricted. A
+  stop-gap that restricts sign-up to `understory.io` addresses exists as `infrastructure-platform`
+  PR #316 (branch `forest/restrict-signup-domain`); as of 2026-12-18 it is open and not merged.
 - Any signed-in user can create an organisation and become its admin. "Org member" therefore means
   "anyone who registers".
 
@@ -37,7 +43,7 @@ references stay stable.
 | Id | Finding | Severity | Area | Status | Sources |
 |---|---|---|---|---|---|
 | SEC-01 | Flux destination git settings reach git unchecked: shell injection and git option injection | critical (verified) | runner · flux@1 | fix in progress: #672 (`fix/flux-git-injection`) | C1, D1 |
-| SEC-02 | Tenant Terraform runs in the server process and can borrow the server's AWS role | critical (verified) | server · terraform@1 isolation | design in progress: isolated job execution (VM/microVM) | H6 |
+| SEC-02 | Tenant Terraform runs in the server process and can borrow the server's AWS role | critical (verified) | server · terraform@1 isolation | design in progress: isolated job execution, single-use VM/microVM per job (#674) | H6 |
 | SEC-03 | Flux writes deployment file names unvalidated (path traversal) | high (verified) | runner · flux@1 | partial: file names in #672; metadata joins open | D3, H4 |
 | SEC-04 | `LinkOAuthProvider` trusts the caller's provider identity | high (verified) | authn · identity linking | open | H3 |
 | SEC-05 | Email login accepts an unverified address claim | high (verified) | authn · OAuth and magic-link login | open | D7, H2 |
@@ -49,7 +55,7 @@ references stay stable.
 | SEC-11 | `ResolveSecret` is not org-scoped (the service key is already global) | low (verified) | authz · secrets | open | D4 |
 | SEC-12 | MFA is not enforced on the OAuth login path | medium (unverified) | authn · MFA | open | D11 |
 | SEC-13 | TOTP verification is replayable, racy and unthrottled | medium (unverified) | authn · MFA | open | D24, M2 |
-| SEC-14 | No rate limiting on the auth surface; `Login` leaks account existence | medium (unverified) | authn · abuse | open | D12, L2 |
+| SEC-14 | No rate limiting on the auth surface; `Login` timing can reveal account existence | medium (unverified) | authn · abuse | open | D12, L2 |
 | SEC-15 | PAT scopes are stored but never enforced | medium (unverified) | authz · personal access tokens | open | D10, M3 |
 | SEC-16 | `components:publish` covers the whole `RegistryService` prefix | medium (unverified) | authz · client tokens | open | D9 |
 | SEC-17 | Forage webhook URLs are SSRF-able and responses are echoed | medium (unverified) | forage · integrations | open | D13, M5 |
@@ -77,7 +83,7 @@ references stay stable.
 | SEC-39 | `CreateDestination` skips the GitHub-modules admin check `UpdateDestination` enforces | low (unverified) | authz · destinations | open | L5 |
 | SEC-40 | The flux webhook signature is replayable | low (unverified) | webhooks | open | L5 |
 | SEC-41 | User refresh-token rotation is non-atomic with no reuse detection | low (unverified) | authn · tokens | open | L5 |
-| SEC-42 | User search and `GetUser` expose other users' profiles | low (unverified) | authz · users | fix in progress: #671 (`fix/users-search-authz`) | L5, known (excluded from both audits) |
+| SEC-42 | User search and `GetUser` could expose other users' profiles | low (unverified) | authz · users | fix in progress: #671 (`fix/users-search-authz`) | L5, known (excluded from both audits) |
 | SEC-43 | Remote-runner log masking misses sensitive raw metadata | low (unverified) | runner · logging | open | L5 |
 | SEC-44 | CLI vendoring can overwrite the consumer's own `*.cue` files | low (unverified) | cli · vendoring | open | L5 |
 | SEC-45 | `GetOrganisations`, and `GetUser` probing by email or provider, cross tenants | low (unverified) | authz · users and organisations | open | L5 |
@@ -97,7 +103,7 @@ SEC-13, SEC-14, SEC-19, SEC-21 and SEC-22 do.
 - **What.** A `forest/flux@1` destination takes its git SSH key path and clone URL from destination metadata. The key path is interpolated into the shell command git runs for SSH, and the URL reaches `git clone` with neither a scheme allowlist nor an end-of-options separator, so metadata chooses a command that runs as the runner — or as forest-server itself when the destination runs in-process.
 - **Where.** `apps/forest/crates/forest-runner/src/destinations/fluxv1.rs`, `apps/forest/crates/forest-server/src/destinations/fluxv1.rs`, `apps/forest/crates/forest-server/src/scheduler.rs`, `apps/forest/crates/forest-features/src/commands/create_destination/grpc.rs`.
 - **Who.** Any organisation member: creating or updating a destination requires admin only when phase credentials are present. On a shared deployment the process that runs the command holds other destinations' git and webhook secrets, and in production it is forest-server, which holds the token-signing secret, the database URL and the ECS task role.
-- **Fix.** Never build the SSH command by interpolation — use a fixed wrapper or shell-quote the path, and take the key from an operator-controlled location; allow only `https://`, `ssh://` and scp-style hosts for the URL, put `--` before it, and set `GIT_ALLOW_PROTOCOL` as the module mirror already does. In progress as #672 (`fix/flux-git-injection`).
+- **Fix.** Never build the SSH command by interpolation — use a fixed wrapper or shell-quote the path, and take the key from an operator-controlled location; allow only `https://`, `ssh://` and scp-style hosts for the URL, put `--` before it, and set `GIT_ALLOW_PROTOCOL` as the module mirror already does. Decided 2026-12-18: fix in progress as #672 (`fix/flux-git-injection`).
 - **Legitimate users.** No, in the stated scope: a destination that uses an in-metadata key path or a non-allowlisted URL is refused, which is the intent.
 
 ### SEC-02 — Tenant Terraform runs in the server process and can borrow the server's AWS role
@@ -105,7 +111,7 @@ SEC-13, SEC-14, SEC-19, SEC-21 and SEC-22 do.
 - **What.** Terraform destinations execute in the forest-server process as the same user (the in-process executor is on by default, and it is on in production). Code runs at plan time, before any approval, and although the child's environment is cleared, an unprivileged child can still read the parent's environment through `/proc`; separately, `aws_credentials = "server"` hands the destination the server's ECS container credentials and is only member-gated.
 - **Where.** `apps/forest/crates/forest-server/src/destinations/terraformv1.rs`, `apps/forest/crates/forest-features/src/commands/create_destination/grpc.rs`, `apps/forest/crates/forest-server/src/scheduler.rs`, `apps/forest/crates/forest-server/src/cli/serve.rs`.
 - **Who.** Any organisation member who can create a destination and release to it. The impact equals SEC-01's: the server's token-signing secret, database URL and task role.
-- **Fix.** Isolate the job, which is the decided direction: run tenant Terraform and flux on a VM or microVM per release — or at the very least as a separate task and uid — so the job cannot read the server's environment, hold the task role or reach the shared task network, and set `FOREST_DISABLE_IN_PROCESS` in production. Design in progress. No credential gate substitutes for that isolation: providers and external data sources execute during validation and plan and `local-exec` during apply, all under the worker's identity; a legacy `HOME` can expose shared AWS and git configuration; module downloads inherit the process environment; the shared task network reaches the instance metadata service and internal services; and the built-in Terraform runs only embedded, because the remote runner binary registers Flux alone. A credential gate narrows who can choose the server's identity, which is worth having, but it closes none of those gaps on its own. See [Release runners](/decisions/release-runners.md).
+- **Fix.** Isolate the job so it cannot read the server's environment, hold the task role or reach the shared task network. Decided 2026-12-18: isolated job execution, with every destination job (Terraform and flux) in its own single-use VM/microVM unit; the design is #674, proposed and under review. There are no interim gates. The Terraform state backend is reached over TLS on the existing ALB. No credential gate substitutes for that isolation: providers and external data sources execute during validation and plan and `local-exec` during apply, all under the worker's identity; a legacy `HOME` can expose shared AWS and git configuration; module downloads inherit the process environment; the shared task network reaches the instance metadata service and internal services; and the built-in Terraform runs only embedded, because the remote runner binary registers Flux alone. A credential gate would narrow who can choose the server's identity, but it closes none of those gaps, which is why none is added in the meantime. See [Release runners](/decisions/release-runners.md).
 - **Legitimate users.** Unchanged for a destination that brings its own credentials. One that relies on the server's identity today — which the docs present as an option for trusted deployments, and which no production destination uses — must supply its own credentials or run on the isolated job.
 
 ### SEC-03 — Flux writes deployment file names unvalidated
@@ -113,7 +119,7 @@ SEC-13, SEC-14, SEC-19, SEC-21 and SEC-22 do.
 - **What.** The flux destination writes each deployment file to a path built by joining the stored file name onto the temp directory, with no check that the name is a relative path of ordinary components. An absolute name replaces the path entirely and `..` escapes the directory, so a crafted artifact file name writes anywhere the runner (or server) user can; the same handler also joins unwritten metadata (`namespace`, `cluster_name`, `local_path`) before directory deletion and file writes.
 - **Where.** `apps/forest/crates/forest-runner/src/destinations/fluxv1.rs`, `apps/forest/crates/forest-grpc-mapping/src/artifacts.rs`, `apps/forest/crates/forest-features/src/commands/upload_artifact/mod.rs`, `apps/forest/crates/forest-features/src/queries/get_stored_artifact/mod.rs`. The Terraform staging path already rejects non-normal components (`apps/forest/crates/forest-server/src/destinations/terraformv1.rs`); flux does not.
 - **Who.** An authenticated user who uploads an artifact and releases it to a flux destination (releasing needs only membership of an annotating org).
-- **Fix.** Reject absolute names and `..` at upload, re-validate every component as normal before the join, restrict the metadata values to DNS labels, and drop server-side `local_path`. #672 confines deployment file names to staging when they are uploaded, which covers the file-name half; it does not touch the `namespace`, `cluster_name` or `local_path` metadata joins, so that half stays open.
+- **Fix.** Reject absolute names and `..` at upload, re-validate every component as normal before the join, restrict the metadata values to DNS labels, and drop server-side `local_path`. #672 confines deployment file names to staging when they are uploaded, which covers the file-name half; it does not touch the `namespace`, `cluster_name` or `local_path` metadata joins, so that half stays open. Decided 2026-12-18: fix in progress as #672.
 - **Legitimate users.** No: real artifact file names are relative paths with normal components.
 
 ### SEC-04 — `LinkOAuthProvider` trusts the caller's provider identity
@@ -199,7 +205,7 @@ SEC-13, SEC-14, SEC-19, SEC-21 and SEC-22 do.
 
 ### SEC-14 — No rate limiting on the auth surface
 
-- **What.** forest-server has no request rate limiting or login throttling anywhere — not in the gRPC layer, not in the handlers — so password login, registration and the device-login poll are unmetered. Login also returns before the password hash runs for an unknown account, which is a timing oracle for account existence.
+- **What.** forest-server has no request rate limiting or login throttling anywhere — not in the gRPC layer, not in the handlers — so password login, registration and the device-login poll are unmetered. Login also returns before the password hash runs for an unknown account, so its timing could reveal whether an account exists.
 - **Where.** `apps/forest/crates/forest-server/src/grpc.rs`, `apps/forest/crates/forest-server/src/grpc/users.rs`, `apps/forest/crates/forest-server/src/services/users.rs`.
 - **Who.** Anyone on the network: online password guessing and credential stuffing at whatever rate they can drive, plus the cheap enumeration the timing difference gives.
 - **Fix.** Add per-IP and per-account in-process admission for the auth RPCs with backoff on repeated failures, and hash a dummy password for unknown accounts.
@@ -231,7 +237,7 @@ SEC-13, SEC-14, SEC-19, SEC-21 and SEC-22 do.
 
 ### SEC-18 — Forage directory lookup resolves users in any tenant
 
-- **What.** The directory lookup route accepts any client-credentials token carrying the directory-read scope, then resolves the queried user with forage's own service account and no organisation restriction. The response includes the user id, username, addresses and linked chat identities.
+- **What.** The directory lookup route accepts any client-credentials token carrying the directory-read scope, then resolves the queried user with forage's own service account and no organisation restriction. The response could include the user id, username, addresses and linked chat identities of a user in any tenant. It was confirmed that no personal data leaked.
 - **Where.** `apps/forage/crates/forage-server/src/routes/directory.rs`, `apps/forest/crates/forest-server/src/services/oauth_apps.rs`.
 - **Who.** Any user: they create an organisation, register an OAuth app with the directory-read scope and client credentials, and query any address in any tenant.
 - **Fix.** Restrict the scope to allowlisted first-party applications, or filter results to users sharing an organisation with the token's organisation.
@@ -421,13 +427,13 @@ SEC-13, SEC-14, SEC-19, SEC-21 and SEC-22 do.
 - **Fix.** Rotate in one atomic statement and treat a reused token as a compromise, as the OAuth-app flow does.
 - **Legitimate users.** No, unless two clients race the same refresh; that race is what reuse detection is for.
 
-### SEC-42 — User search and `GetUser` expose other users' profiles
+### SEC-42 — User search and `GetUser` could expose other users' profiles
 
-- **What.** The user-search listing returns users from any tenant, with no page cap and no rate limit, and the single-user read returns another user's full profile — addresses, linked providers and MFA status — to any caller who names them. This is the enumeration both audits excluded as already known, now including the profile read.
+- **What.** The user-search listing could return users from any tenant, with no page cap and no rate limit, and the single-user read could return another user's full profile — addresses, linked providers and MFA status — to any caller who names them. It was confirmed that no personal data leaked. This is the enumeration both audits excluded as already known, now including the profile read.
 - **Where.** `apps/forest/crates/forest-server/src/grpc/users.rs`, `apps/forest/crates/forest-server/src/services/oauth_apps.rs`.
 - **Who.** Any authenticated user, for any address in any tenant.
-- **Fix.** Scope the search to users who share an organisation with the caller, with a quota and a page cap, and scope the profile read to co-members too. In progress as #671 (`fix/users-search-authz`), which scopes the search and is being extended to `GetUser`. SEC-45 covers what stays open.
-- **Legitimate users.** Yes: a caller that searched or resolved a user outside its organisations loses that, while resolution inside a shared organisation is unchanged.
+- **Fix.** Decided 2026-12-18: fix it the way GitHub does, in #671 (`fix/users-search-authz`). Co-members are searchable by username and email; users outside the caller's organisations by username only, with a search term required and a page cap. Lookups of users outside the caller's organisations are rate-limited per caller. Other users see only the public profile. Service accounts are unchanged. SEC-45 covers what stays open.
+- **Legitimate users.** Yes: a caller can no longer find a user outside its organisations by email, list users without a search term, or read another user's full profile; finding co-members, and outsiders by username, still works.
 
 ### SEC-43 — Remote-runner log masking misses sensitive raw metadata
 
@@ -447,7 +453,7 @@ SEC-13, SEC-14, SEC-19, SEC-21 and SEC-22 do.
 
 ### SEC-45 — `GetOrganisations`, and `GetUser` probing, cross tenants
 
-- **What.** The organisation listing returns organisations the caller is not a member of, and the user read answers for an address or provider identity with no organisation in common, so a caller can probe whether an account exists.
+- **What.** The organisation listing could return organisations the caller is not a member of, and the user read answers for an address or provider identity with no organisation in common, so a caller could probe whether an account exists. It was confirmed that no personal data leaked.
 - **Where.** `apps/forest/crates/forest-server/src/grpc/release.rs`, `apps/forest/crates/forest-server/src/grpc/users.rs`.
 - **Who.** Any authenticated user, for any address in any tenant.
 - **Fix.** Require a shared organisation for the read, or restrict it to the platform service account.
