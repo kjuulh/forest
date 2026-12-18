@@ -1,6 +1,8 @@
 use anyhow::Context;
 use forest_infrastructure::ports::{
-    artifact_objects::ArtifactObjects, dns::DnsResolver, object_store::ObjectStore,
+    artifact_objects::ArtifactObjects,
+    dns::{DnsResolver, HickoryResolver},
+    object_store::ObjectStore,
 };
 use forest_persistence::repositories::{
     notifications::{Notifications, PgNotifications},
@@ -33,7 +35,7 @@ pub(crate) use approvals::{ApprovalFeatures, ApprovalFeaturesState};
 pub(crate) use apps::{AppFeatures, AppFeaturesState, AppsState};
 pub use artifacts::StoredArtifactFilesState;
 pub(crate) use artifacts::{ArtifactFeatures, ArtifactFeaturesState};
-pub(crate) use destinations::{DestinationFeatures, DestinationsState};
+pub(crate) use destinations::{DestinationFeatures, DestinationsState, TempDirectoriesState};
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use event_subscriptions::{EventSubscriptionFeatures, EventSubscriptionFeaturesState};
@@ -318,8 +320,7 @@ impl State {
             ObjectStore::from_env().context("failed to initialize S3 object store")?;
 
         let dns_resolver: std::sync::Arc<dyn DnsResolver> = std::sync::Arc::new(
-            crate::dns::HickoryResolver::from_system()
-                .context("failed to initialize DNS resolver")?,
+            HickoryResolver::from_system().context("failed to initialize DNS resolver")?,
         );
 
         let secret_store = crate::secrets::SecretStore::new(

@@ -20,7 +20,6 @@ forest-server/src/destinations/terraform_credentials.rs
 forest-server/src/destinations/terraform_locks.rs
 forest-server/src/destinations/terraform_plans.rs
 forest-server/src/destinations/terraformv1.rs
-forest-server/src/dns.rs
 forest-server/src/domains/approval.rs
 forest-server/src/domains/approval_tests.rs
 forest-server/src/domains/device_login.rs
@@ -129,7 +128,6 @@ forest-server/src/services/release_registry.rs
 forest-server/src/services/release_token_registry.rs
 forest-server/src/services/supersede.rs
 forest-server/src/services/users.rs
-forest-server/src/temp_dir.rs
 forest-server/src/tls.rs
 forest-server/src/tokens.rs
 forest-server/src/webhooks.rs

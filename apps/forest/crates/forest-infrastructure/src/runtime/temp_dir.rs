@@ -11,14 +11,16 @@ use notmad::{Component, ComponentInfo, MadError};
 use rand::RngExt;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::state::State;
-
 #[derive(Clone)]
 pub struct TempDirectories {
     cleanup: TaskTracker,
 }
 
 impl TempDirectories {
+    pub fn new(cleanup: TaskTracker) -> Self {
+        Self { cleanup }
+    }
+
     pub async fn create_emphemeral_temp(&self) -> anyhow::Result<GuardedTempDirectory> {
         let temp = self.create_temp().await?;
 
@@ -102,18 +104,6 @@ impl TempDirectories {
 
     fn base_dir(&self) -> PathBuf {
         temp_dir().join("forest").join("tmp")
-    }
-}
-
-pub trait TempDirectoriesState {
-    fn temp_directories(&self) -> TempDirectories;
-}
-
-impl TempDirectoriesState for State {
-    fn temp_directories(&self) -> TempDirectories {
-        TempDirectories {
-            cleanup: self.temp_cleanup.clone(),
-        }
     }
 }
 

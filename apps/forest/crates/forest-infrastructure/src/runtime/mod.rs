@@ -4,3 +4,4 @@
 pub mod authorize;
 pub mod connect;
 pub mod platform_only;
+pub mod temp_dir;

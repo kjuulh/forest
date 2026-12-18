@@ -1,6 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use forest_ecs_task::{EcsLifecycle, LocalTask, Timing};
+use forest_infrastructure::runtime::temp_dir::TempDirCleanup;
 use forest_lifecycle::{Lifecycle, NoLifecycle};
 use notmad::stage;
 
@@ -19,7 +20,6 @@ use crate::{
     servehttp::ServeHttp,
     services::release_jobs::{ReleaseJobWatchdog, ReleaseJobsMode},
     state::State,
-    temp_dir::TempDirCleanup,
 };
 
 /// A job's terraform state credential lasts `RUNNER_TTL` (6 hours) and is

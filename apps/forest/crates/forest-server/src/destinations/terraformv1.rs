@@ -16,6 +16,7 @@ use forest_infrastructure::ports::terraform::{
     CATALOG, NORMAL_MODULE_CATALOG, NORMAL_MODULE_MIRROR_KEY, OpenTofu, PROFILE_KEY,
     approved_plan_with_modules, read_plan_with_modules, stage_normal_modules,
 };
+use forest_infrastructure::runtime::temp_dir::{GuardedTempDirectory, TempDirectories};
 use forest_models::Destination;
 
 use http::StatusCode;
@@ -769,7 +770,6 @@ use crate::{
         release_policy::ReleasePolicies,
         release_registry::ReleaseItem,
     },
-    temp_dir::TempDirectories,
 };
 
 fn resolve_terraform_exe() -> String {
@@ -1966,7 +1966,7 @@ async fn legacy_work_dirs(
 }
 
 struct Staged {
-    _temp: crate::temp_dir::GuardedTempDirectory,
+    _temp: GuardedTempDirectory,
     root: std::path::PathBuf,
     dirs: Vec<std::path::PathBuf>,
     modules: Option<String>,

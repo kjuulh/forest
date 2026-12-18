@@ -17,9 +17,13 @@ forest-domain.workspace = true
 futures.workspace = true
 hcl-rs = "0.20.2"
 hex = "0.4"
+hickory-resolver = { version = "0.24", default-features = false, features = ["tokio-runtime", "system-config"] }
 http.workspace = true
 libc = "0.2"
 mire.workspace = true
+notmad.workspace = true
+noworkers.workspace = true
+rand.workspace = true
 rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustls-tls", "fail-on-err"] }
 rustix = { version = "1", features = ["fs", "process"] }
 semver.workspace = true
@@ -30,6 +34,7 @@ serde_json = "1"
 sha2 = "0.10.9"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7.15", features = ["rt"] }
 tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true

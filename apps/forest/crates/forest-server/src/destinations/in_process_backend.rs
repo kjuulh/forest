@@ -8,10 +8,9 @@ use forest_runner::backend::{
 };
 use sqlx::PgPool;
 
-use crate::{
-    destinations::logger::DestinationLogger,
-    temp_dir::{GuardedTempDirectory, TempDirectories},
-};
+use forest_infrastructure::runtime::temp_dir::{GuardedTempDirectory, TempDirectories};
+
+use crate::destinations::logger::DestinationLogger;
 
 pub struct InProcessBackend {
     artifact_files: StoredArtifactFiles,

@@ -13,7 +13,6 @@ mod servehttp;
 pub mod services;
 
 mod checks;
-pub mod dns;
 
 mod native_credentials;
 
@@ -61,7 +60,6 @@ pub mod runner_manager;
 pub mod scheduler;
 pub mod secret_refs;
 pub mod secrets;
-mod temp_dir;
 
 pub mod oci_registry;
 pub mod tokens;

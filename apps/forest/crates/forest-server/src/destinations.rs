@@ -17,8 +17,7 @@ use crate::{
         event_bus::EventBusState, release_logs_registry::ReleaseLogsRegistry,
         release_registry::ReleaseItem, release_token_registry::ReleaseTokenRegistryState,
     },
-    state::{ReleaseSignalFeaturesState, StoredArtifactFilesState},
-    temp_dir::TempDirectoriesState,
+    state::{ReleaseSignalFeaturesState, StoredArtifactFilesState, TempDirectoriesState},
 };
 
 pub mod fluxv1;

@@ -23,7 +23,7 @@ use forest_infrastructure::{
             DestinationSecret, DestinationSecretStore, DestinationSecrets, SecretStatus,
         },
     },
-    runtime::authorize::Authorizer,
+    runtime::{authorize::Authorizer, temp_dir::TempDirectories},
 };
 use forest_persistence::repositories::{
     actor_labels::{ActorLabels, PgActorLabels},
@@ -113,6 +113,16 @@ impl DestinationsState for State {
             ),
             get: GetDestinations::new(auth, reads, runtime),
         }
+    }
+}
+
+pub(crate) trait TempDirectoriesState {
+    fn temp_directories(&self) -> TempDirectories;
+}
+
+impl TempDirectoriesState for State {
+    fn temp_directories(&self) -> TempDirectories {
+        TempDirectories::new(self.temp_cleanup.clone())
     }
 }
 

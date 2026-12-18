@@ -35,7 +35,6 @@ semver.workspace = true
 futures.workspace = true
 notmad.workspace = true
 rand.workspace = true
-noworkers.workspace = true
 
 bytes.workspace = true
 prost.workspace = true
@@ -57,7 +56,6 @@ sqlx.workspace = true
 serde_json = "1.0.145"
 petname = "2.0.2"
 regex = "1.12.2"
-hickory-resolver = { version = "0.24", default-features = false, features = ["tokio-runtime", "system-config"] }
 indexmap = "2"
 chrono = "0.4"
 tokio-stream = "0.1"

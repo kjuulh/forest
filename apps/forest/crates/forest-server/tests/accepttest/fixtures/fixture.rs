@@ -20,7 +20,7 @@ pub struct Fixture {
     pub channel: Channel,
     pub rpc_addr: SocketAddr,
     pub db: sqlx::PgPool,
-    pub dns: std::sync::Arc<forest_server::dns::MockDnsResolver>,
+    pub dns: std::sync::Arc<forest_infrastructure::ports::dns::MockDnsResolver>,
 
     pub state: forest_server::State,
 }
@@ -134,7 +134,8 @@ fn bring_up(mut config: forest_server::Config) -> Fixture {
                 .with_writer(writer)
                 .try_init();
 
-            let mock_dns = std::sync::Arc::new(forest_server::dns::MockDnsResolver::new());
+            let mock_dns =
+                std::sync::Arc::new(forest_infrastructure::ports::dns::MockDnsResolver::new());
             let state = forest_server::State::new_with_dns(config, mock_dns.clone())
                 .await
                 .expect("failed to create state (is DATABASE_URL or TEST_DATABASE_URL set?)");
@@ -146,7 +147,7 @@ fn bring_up(mut config: forest_server::Config) -> Fixture {
 
 async fn serve_fixture(
     state: forest_server::State,
-    dns: std::sync::Arc<forest_server::dns::MockDnsResolver>,
+    dns: std::sync::Arc<forest_infrastructure::ports::dns::MockDnsResolver>,
     terraform_listener: tokio::net::TcpListener,
     run_scheduler: bool,
 ) -> Fixture {
@@ -217,7 +218,7 @@ pub async fn isolated_fixture(
         state.config.service_account_token_hash =
             Some(sha2::Sha256::digest(key.as_bytes()).to_vec());
     }
-    let dns = std::sync::Arc::new(forest_server::dns::MockDnsResolver::new());
+    let dns = std::sync::Arc::new(forest_infrastructure::ports::dns::MockDnsResolver::new());
     state.dns_resolver = dns.clone();
     state.db = db.clone();
     state.event_store = mire::EventStore::new(db.clone());

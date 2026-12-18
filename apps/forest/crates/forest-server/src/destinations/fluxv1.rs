@@ -7,10 +7,11 @@ use forest_persistence::repositories::release_signals::SignalRecord;
 use forest_runner::destinations::fluxv1::{FluxV1Handler, Mode, ReconcileOutcome};
 use sqlx::PgPool;
 
+use forest_infrastructure::runtime::temp_dir::TempDirectories;
+
 use crate::{
     destinations::{DestinationEdge, DestinationIndex, logger::DestinationLogger},
     services::release_registry::ReleaseItem,
-    temp_dir::TempDirectories,
 };
 
 use super::in_process_backend::InProcessBackend;
