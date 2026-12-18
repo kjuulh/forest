@@ -1,3 +1,6 @@
+use forest_persistence::repositories::integration_events::{
+    IntegrationEventReads, PgIntegrationEventReads,
+};
 use forest_server::services::{
     change_evidence::{ChangeEvidence, ChangeKind, ChangedResource},
     integration_events::{self, IntegrationEvents},
@@ -316,7 +319,9 @@ async fn recent_events_are_listed_newest_first_for_the_organisation_only() -> an
     other.evidence(foreign, ChangeKind::Rollout).await;
     other.finish(foreign, ReleaseEventType::Succeeded).await;
 
-    let listed = integration_events::list_recent(&p.fixture.db, &p.organisation, None, 20).await?;
+    let listed = IntegrationEventReads::new(PgIntegrationEventReads::new(p.fixture.db.clone()))
+        .list_recent(&p.organisation, None, 20)
+        .await?;
 
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|e| e.organisation == p.organisation));

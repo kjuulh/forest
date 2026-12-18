@@ -19,6 +19,7 @@ mod destinations;
 mod environments;
 mod event_sinks;
 mod event_subscriptions;
+mod events;
 mod github_pr_observations;
 mod notifications;
 mod org_rules;
@@ -39,6 +40,7 @@ pub(crate) use destinations::{DestinationFeatures, DestinationsState, TempDirect
 pub use environments::{EnvironmentFeatures, EnvironmentFeaturesState};
 pub use event_sinks::{EventSinkFeatures, EventSinkFeaturesState};
 pub use event_subscriptions::{EventSubscriptionFeatures, EventSubscriptionFeaturesState};
+pub(crate) use events::{EventFeatures, EventFeaturesState};
 pub use github_pr_observations::GithubPrObservationScope;
 pub use notifications::NotificationsState;
 pub(crate) use notifications::{NotificationFeatures, NotificationFeaturesState};

@@ -15,6 +15,7 @@ pub mod environments;
 pub mod error;
 pub mod event_sinks;
 pub mod event_subscriptions;
+pub mod events;
 pub mod notifications;
 pub mod org_rules;
 pub mod organisations;

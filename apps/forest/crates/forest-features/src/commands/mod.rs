@@ -3,6 +3,7 @@
 
 pub mod abort_component_upload;
 pub mod accept_join_offer;
+pub mod acknowledge_events;
 pub mod add_allowed_domain;
 pub mod add_member;
 pub mod begin_component_upload;
@@ -92,6 +93,7 @@ pub mod upload_component_file;
 pub mod verify_allowed_domain;
 pub mod write_preset_policy;
 
+pub use acknowledge_events::AcknowledgeEvents;
 pub use create_event_sink::*;
 pub use create_event_subscription::*;
 pub use create_trigger::*;

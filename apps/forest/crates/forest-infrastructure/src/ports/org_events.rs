@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use futures::{Stream, StreamExt};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgEvent {
     pub organisation: String,
@@ -33,4 +35,25 @@ impl OrgEvents {
     pub async fn emit(&self, event: OrgEvent) {
         self.0.emit(event).await;
     }
+}
+
+#[derive(Clone)]
+pub struct OrgEventWake(async_nats::Client);
+
+impl OrgEventWake {
+    pub fn new(nats: async_nats::Client) -> Self {
+        Self(nats)
+    }
+
+    pub async fn subscribe(
+        &self,
+        organisation: &str,
+    ) -> Result<impl Stream<Item = ()> + use<>, async_nats::SubscribeError> {
+        let sub = self.0.subscribe(wake_subject(organisation)).await?;
+        Ok(sub.map(|_| ()))
+    }
+}
+
+pub fn wake_subject(organisation: &str) -> String {
+    format!("forest.events.{organisation}")
 }

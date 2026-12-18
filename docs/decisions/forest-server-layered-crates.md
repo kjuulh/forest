@@ -30,7 +30,7 @@ Apps follow the [legacy aggregate write path](/decisions/forest-legacy-aggregate
 
 Existing plain-SQL registries move without introducing an aggregate or a pipeline write. Environments and the organisation directory use cloneable repositories over traits in `forest-persistence/src/repositories/`; command and query features call them directly. The RPC entries keep the original authorization order and status mapping. An existing event emission still runs after the SQL succeeds through the existing event port, not from the repository.
 
-Event subscriptions move the same way: create, update, delete and list become command and query features over the `EventSubscriptions` repository, keeping the reserved-name gate before the organisation-member gate. EventService stays in forest-server and calls the same repository for its durable lookup and acknowledgement instead of the old server-local registry.
+Event subscriptions move the same way: create, update, delete and list become command and query features over the `EventSubscriptions` repository, keeping the reserved-name gate before the organisation-member gate. EventService delegates its four RPCs to features and reuses that repository for durable lookup and acknowledgement. Postgres still serves the event rows; the infrastructure port only wakes the streams. Integration event recording and publication are unchanged.
 
 Notification preferences and listing follow the same plain-SQL path. The `Notifications` repository also serves release-path inserts and the existing server-side `ListenNotifications` stream.
 

@@ -50,12 +50,12 @@ use crate::services::{
 };
 use crate::state::{
     AppFeaturesState, ApprovalFeaturesState, ArtifactFeaturesState, DestinationsState,
-    EnvironmentFeaturesState, EventSinkFeaturesState, EventSubscriptionFeaturesState,
-    NotificationFeaturesState, NotificationsState, OrgRuleFeaturesState,
-    OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH, PolicyFeaturesState,
-    PolicyScriptFeaturesState, ProjectionSettingsFeatures, ProjectionSettingsFeaturesState,
-    RegistryFeaturesState, ReleaseHealthState, ReleasePipelineFeaturesState,
-    ReleaseSignalFeaturesState, TriggerFeaturesState,
+    EnvironmentFeaturesState, EventFeaturesState, EventSinkFeaturesState,
+    EventSubscriptionFeaturesState, NotificationFeaturesState, NotificationsState,
+    OrgRuleFeaturesState, OrganisationDirectoryState, PROJECTION_SETTINGS_AUTH,
+    PolicyFeaturesState, PolicyScriptFeaturesState, ProjectionSettingsFeatures,
+    ProjectionSettingsFeaturesState, RegistryFeaturesState, ReleaseHealthState,
+    ReleasePipelineFeaturesState, ReleaseSignalFeaturesState, TriggerFeaturesState,
 };
 use crate::{
     grpc::{
@@ -195,7 +195,7 @@ impl GrpcServer {
                 features: self.state.org_rule_features(),
             }))
             .add_service(EventServiceServer::new(events::EventsServer {
-                state: self.state.clone(),
+                features: self.state.event_features(),
             }))
             .add_service(SecretServiceServer::new(secrets::SecretsServer {
                 state: self.state.clone(),

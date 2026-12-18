@@ -111,7 +111,7 @@ OrgRuleSetService delegates its create, update, delete and list RPCs to features
 
 PolicyService builds create, update, delete and list features at the mount. Its evaluation and external approval RPCs still run in forest-server because they belong to the release path.
 
-EventSubscriptionService delegates its create, update, delete and list RPCs to features built at the mount, all reading and writing the `EventSubscriptions` repository. EventService stays in forest-server: its streaming and acknowledgement RPCs call that repository for durable lookup and acknowledgement rather than the old server-local registry.
+EventSubscriptionService delegates its create, update, delete and list RPCs to features built at the mount, all reading and writing the `EventSubscriptions` repository. EventService builds its four features at the mount too. Its two streams share the `OrgEventLog` read model and the organisation event wake port, while durable lookup and acknowledgement reuse `EventSubscriptions`. `IntegrationEventReads` serves list requests; the event producers and recorder stay in forest-server.
 
 NotificationService delegates its preference and list RPCs to features built at the mount. `ListenNotifications` keeps its polling loop in forest-server and reads the same `Notifications` repository that release-path producers write to.
 
