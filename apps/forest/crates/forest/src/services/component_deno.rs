@@ -22,7 +22,7 @@ pub type ComponentCallResolver = Box<
 >;
 
 pub async fn check_deno_available() -> anyhow::Result<()> {
-    match tokio::process::Command::new("deno")
+    match crate::telemetry::tokio_command("deno")
         .arg("--version")
         .output()
         .await
@@ -137,7 +137,7 @@ pub async fn invoke_deno_component(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| component_dir.clone());
 
-    let mut child = tokio::process::Command::new("deno")
+    let mut child = crate::telemetry::tokio_command("deno")
         .args([
             "run",
             "--allow-read",
@@ -249,7 +249,9 @@ pub async fn invoke_deno_component(
     .context("deno component timed out")??;
 
     drop(stdin);
-    let _ = child.wait().await;
+    if let Ok(status) = child.wait().await {
+        crate::telemetry::record_exit(&status);
+    }
     stderr_handle.abort();
 
     Ok(result)
@@ -286,7 +288,7 @@ pub async fn describe_deno_component(
 
     let output = tokio::time::timeout(
         DESCRIBE_TIMEOUT,
-        tokio::process::Command::new("deno")
+        crate::telemetry::tokio_command("deno")
             .args([
                 "run",
                 "--allow-read",

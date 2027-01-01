@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use tracing::Instrument;
 
 use crate::{
     component_cache::ComponentCacheState,
@@ -348,6 +349,7 @@ impl PrepareCommand {
                             &empty_input,
                             Some(&call_context),
                         )
+                        .instrument(crate::telemetry::process_span("component"))
                         .await
                         .with_context(|| {
                             format!(

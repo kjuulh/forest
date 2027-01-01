@@ -1,9 +1,8 @@
-use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tracing::Instrument;
 
 use crate::{
     forest_context::{ForestContext, ForestContextState},
@@ -114,7 +113,7 @@ impl RunCommand {
                 }
                 _ => {
                     eprintln!("{e}");
-                    std::process::exit(1);
+                    nospan::exit(1);
                 }
             },
         }
@@ -282,7 +281,7 @@ async fn fetch_command_input_schema(
         return None;
     }
 
-    let mut cmd = tokio::process::Command::new("cue");
+    let mut cmd = crate::telemetry::tokio_command("cue");
     if let Ok(registry) = std::env::var("CUE_REGISTRY") {
         cmd.env("CUE_REGISTRY", registry);
     }
@@ -551,6 +550,7 @@ impl CliRun {
                         &input_json,
                         Some(&call_context),
                     )
+                    .instrument(crate::telemetry::process_span("component"))
                     .await?
                 } else {
                     component_binary::invoke_component_with_context(
@@ -560,6 +560,7 @@ impl CliRun {
                         &input_json,
                         Some(&call_context),
                     )
+                    .instrument(crate::telemetry::process_span("component"))
                     .await?
                 };
 
@@ -595,63 +596,13 @@ impl CliRun {
                     Some(&call_context),
                     Some(&resolver),
                 )
+                .instrument(crate::telemetry::process_span("deno"))
                 .await?;
 
                 crate::cli::run_output::print(format, &result)?;
             }
             crate::models::Command::Inline(items) => {
-                let mut cmd = tokio::process::Command::new("bash");
-                cmd.arg("-c")
-                    .arg(format!(
-                        "set -e; \n\n # script begins here \n\n{}",
-                        items.join("\n")
-                    ))
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .current_dir(&project.path)
-                    .env(ForestContext::get_context_key(), ctx.context_string())
-                    .env(
-                        ForestContext::get_tmp_key(),
-                        ctx.get_tmp().await?.to_string(),
-                    );
-
-                if let Ok(exe) = std::env::current_exe() {
-                    cmd.env("forest", exe);
-                }
-
-                if let Some(comp) = command_name.to_component() {
-                    cmd.env(ForestContext::get_component_key(), comp);
-                }
-
-                let mut proc = cmd.spawn().context("spawn child")?;
-
-                if let Some(stdout) = proc.stdout.take() {
-                    tokio::spawn({
-                        let command_name = command_name.clone();
-                        async move {
-                            let mut reader = BufReader::new(stdout).lines();
-                            while let Ok(Some(line)) = reader.next_line().await {
-                                println!("{}: {line}", command_name.command_name())
-                            }
-                        }
-                    });
-                }
-
-                if let Some(stderr) = proc.stderr.take() {
-                    tokio::spawn({
-                        let command_name = command_name.clone();
-                        async move {
-                            let mut reader = BufReader::new(stderr).lines();
-                            while let Ok(Some(line)) = reader.next_line().await {
-                                println!("{}: {line}", command_name.command_name())
-                            }
-                        }
-                    });
-                }
-
-                if !proc.wait().await.context("execute subcommand")?.success() {
-                    anyhow::bail!("command failed");
-                }
+                super::run_script::run_inline(items, project, ctx, command_name).await?;
             }
         }
 

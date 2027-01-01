@@ -657,14 +657,14 @@ impl RunCommand {
         cmd.arg0(arg0);
         cmd.args(&self.args);
         cmd.envs(&injected);
-        let err = cmd.exec();
+        let err = nospan::exec(&mut cmd);
         anyhow::bail!("failed to exec {}: {err}", path.display());
     }
 }
 
 fn skip_uncached(svc: &GlobalService) -> ! {
     warm::maybe_spawn(&svc.paths);
-    std::process::exit(warm::EXIT_NOT_CACHED)
+    nospan::exit(warm::EXIT_NOT_CACHED)
 }
 
 #[derive(Args)]

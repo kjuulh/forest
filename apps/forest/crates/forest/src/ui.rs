@@ -192,28 +192,3 @@ impl Bar {
         success(msg);
     }
 }
-
-pub fn init_logging(verbose: u8) {
-    use tracing_subscriber::EnvFilter;
-    use tracing_subscriber::filter::LevelFilter;
-
-    let default = match verbose {
-        0 if interactive() => LevelFilter::WARN,
-        0 => LevelFilter::INFO,
-        1 => LevelFilter::INFO,
-        2 => LevelFilter::DEBUG,
-        _ => LevelFilter::TRACE,
-    };
-
-    let filter = EnvFilter::builder()
-        .with_default_directive(default.into())
-        .with_env_var("FOREST_LOG")
-        .from_env_lossy()
-        .add_directive("notmad=warn".parse().expect("valid directive"));
-
-    tracing_subscriber::fmt()
-        .pretty()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .init();
-}

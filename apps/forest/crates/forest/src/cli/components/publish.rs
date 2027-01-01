@@ -489,7 +489,7 @@ mod abort_on_drop_tests {
             .await
             .expect("write the component's own .gitignore");
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            crate::telemetry::std_command("git")
                 .args(args)
                 .current_dir(dir.path())
                 .output()
@@ -1065,7 +1065,7 @@ pub(crate) async fn export_forest_cue(
     }
 
     let output = crate::tools::cue::output(|| {
-        let mut cmd = tokio::process::Command::new("cue");
+        let mut cmd = crate::telemetry::tokio_command("cue");
         cmd.args(&cue_args);
         if let Ok(registry) = std::env::var("CUE_REGISTRY") {
             cmd.env("CUE_REGISTRY", registry);
@@ -1752,7 +1752,7 @@ async fn deno_meta_extra(
 
 async fn eval_tool_facet(dir: &std::path::Path) -> anyhow::Result<serde_json::Value> {
     let output = crate::tools::cue::output(|| {
-        let mut cmd = tokio::process::Command::new("cue");
+        let mut cmd = crate::telemetry::tokio_command("cue");
         cmd.current_dir(dir)
             .args(["eval", "--out=json", "-e", "#Tool", "."]);
         if let Ok(registry) = std::env::var("CUE_REGISTRY") {

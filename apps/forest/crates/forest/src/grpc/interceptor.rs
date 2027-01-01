@@ -8,18 +8,18 @@ use std::{
     task::{Context, Poll},
 };
 
-use anyhow::Context as AnyhowContext;
-use forest_grpc_interface::{
-    RefreshTokenRequest, TokenInfoRequest, users_service_client::UsersServiceClient,
-};
 use tokio::sync::{Mutex, OnceCell};
-use tonic::transport::{Channel, ClientTlsConfig};
+use tonic::transport::Channel;
 use tower::{Layer, Service};
 
+use self::refresh::{do_refresh, validate_token};
 use crate::{
     state::State,
-    user_state::{UserState, UserStateLoader, UserStateLoaderState, compute_refresh_after},
+    telemetry::{RpcBody, RpcSpan},
+    user_state::{UserStateLoader, UserStateLoaderState},
 };
+
+mod refresh;
 
 const VALIDATION_INTERVAL_SECS: i64 = 60;
 
@@ -52,7 +52,7 @@ impl<S> Layer<S> for AuthMiddlewareLayer {
 
     fn layer(&self, service: S) -> Self::Service {
         AuthMiddleware {
-            inner: service,
+            inner: RpcSpan::new(service),
             state: self.state.clone(),
             host: self.host.clone(),
             refresh_channel: self.refresh_channel.clone(),
@@ -64,7 +64,7 @@ impl<S> Layer<S> for AuthMiddlewareLayer {
 
 #[derive(Clone)]
 pub struct AuthMiddleware<S> {
-    inner: S,
+    inner: RpcSpan<S>,
     state: UserStateLoader,
     host: String,
     refresh_channel: Arc<OnceCell<Channel>>,
@@ -83,7 +83,7 @@ where
     ReqBody: Send + 'static,
     ResBody: Send + 'static,
 {
-    type Response = S::Response;
+    type Response = http::Response<RpcBody<ResBody>>;
     type Error = BoxError;
 
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
@@ -224,88 +224,6 @@ where
             Ok(response)
         })
     }
-}
-
-async fn validate_token(
-    host: &str,
-    channel: &Arc<OnceCell<Channel>>,
-    access_token: &str,
-) -> anyhow::Result<()> {
-    let ch = get_or_connect(host, channel).await?;
-    let mut client = UsersServiceClient::new(ch);
-
-    let mut request = tonic::Request::new(TokenInfoRequest {});
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", access_token)
-            .parse()
-            .context("invalid token header value")?,
-    );
-
-    client
-        .token_info(request)
-        .await
-        .context("token validation")?;
-
-    Ok(())
-}
-
-async fn get_or_connect(host: &str, channel: &Arc<OnceCell<Channel>>) -> anyhow::Result<Channel> {
-    let ch = channel
-        .get_or_try_init(|| async {
-            Channel::from_shared(host.to_owned())
-                .context("invalid host")?
-                .tls_config(ClientTlsConfig::new().with_enabled_roots())
-                .context("tls config")?
-                .connect()
-                .await
-                .context("connect for refresh")
-        })
-        .await?
-        .clone();
-    Ok(ch)
-}
-
-async fn do_refresh(
-    host: &str,
-    refresh_channel: &Arc<OnceCell<Channel>>,
-    loader: &UserStateLoader,
-    current: &UserState,
-    file_lock: &std::fs::File,
-) -> anyhow::Result<UserState> {
-    let channel = get_or_connect(host, refresh_channel).await?;
-
-    let mut client = UsersServiceClient::new(channel);
-
-    let resp = client
-        .refresh_token(RefreshTokenRequest {
-            refresh_token: current.refresh_access.clone(),
-        })
-        .await
-        .context("refresh token RPC")?;
-
-    let tokens = resp
-        .into_inner()
-        .tokens
-        .context("no tokens in refresh response")?;
-
-    let now = chrono::Utc::now().timestamp();
-    let refresh_after = compute_refresh_after(now, tokens.expires_in_seconds);
-
-    let new_state = UserState {
-        user_id: current.user_id.clone(),
-        username: current.username.clone(),
-        emails: current.emails.clone(),
-        access_token: tokens.access_token,
-        refresh_access: tokens.refresh_token,
-        refresh_after: Some(refresh_after),
-    };
-
-    loader.write_locked(&new_state, file_lock).await?;
-
-    tracing::debug!("tokens refreshed successfully");
-
-    Ok(new_state)
 }
 
 pub trait AuthMiddlewareLayerState {

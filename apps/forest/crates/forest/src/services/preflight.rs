@@ -177,7 +177,7 @@ pub async fn build_context(current_dir: &Path) -> anyhow::Result<PreflightContex
     }
 
     let output = crate::tools::cue::output(|| {
-        let mut cmd = tokio::process::Command::new("cue");
+        let mut cmd = crate::telemetry::tokio_command("cue");
         cmd.current_dir(current_dir).args(&cue_args);
         if let Ok(registry) = std::env::var("CUE_REGISTRY") {
             cmd.env("CUE_REGISTRY", registry);

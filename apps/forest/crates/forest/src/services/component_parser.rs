@@ -44,7 +44,7 @@ async fn get_component_spec_from_cue(path: &Path) -> anyhow::Result<Option<RawCo
     }
 
     let output = crate::tools::cue::output(|| {
-        let mut cmd = tokio::process::Command::new("cue");
+        let mut cmd = crate::telemetry::tokio_command("cue");
         cmd.current_dir(path);
         cmd.arg("export").arg("./forest.cue");
         if spec_cue.exists() {

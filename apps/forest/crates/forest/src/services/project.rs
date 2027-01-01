@@ -426,7 +426,7 @@ impl ProjectParser {
         }
         let file_path = dir.join(FOREST_PROJECT_NICKEL_FILE);
         if file_path.exists() {
-            let output = tokio::process::Command::new("nickel")
+            let output = crate::telemetry::tokio_command("nickel")
                 .arg("export")
                 .arg(&file_path)
                 .arg("--format")
@@ -446,7 +446,7 @@ impl ProjectParser {
         let file_path = dir.join(FOREST_PROJECT_YAML_FILE);
         if file_path.exists() {
             let output = crate::tools::cue::output(|| {
-                let mut cmd = tokio::process::Command::new("cue");
+                let mut cmd = crate::telemetry::tokio_command("cue");
                 cmd.arg("export").arg(&file_path).arg("--out").arg("toml");
                 cmd
             })
@@ -478,7 +478,7 @@ impl ProjectParser {
 
 async fn export_project_cue(dir: &Path) -> anyhow::Result<String> {
     let output = crate::tools::cue::output(|| {
-        let mut cmd = tokio::process::Command::new("cue");
+        let mut cmd = crate::telemetry::tokio_command("cue");
         cmd.current_dir(dir);
         cmd.arg("export")
             .arg(format!("./{FOREST_PROJECT_CUE_FILE}"))

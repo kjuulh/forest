@@ -157,7 +157,7 @@ async fn print_check_status() -> anyhow::Result<()> {
         Ok(latest) if latest > current => {
             println!("forest is outdated: current {current}, latest {latest}");
             println!("Run `forest self update` to upgrade.");
-            std::process::exit(1);
+            nospan::exit(1);
         }
         Ok(latest) => {
             println!("forest is up to date ({current})");
@@ -168,7 +168,7 @@ async fn print_check_status() -> anyhow::Result<()> {
         }
         Err(e) => {
             eprintln!("forest self check: version probe failed: {e}");
-            std::process::exit(2);
+            nospan::exit(2);
         }
     }
 }
@@ -212,7 +212,7 @@ async fn perform_update(version: Option<&str>) -> anyhow::Result<()> {
     verify_sha256(tmp.path(), &checksum).await?;
 
     eprintln!("==> Extracting…");
-    let status = tokio::process::Command::new("tar")
+    let status = crate::telemetry::tokio_command("tar")
         .args(["-xzf", &asset])
         .current_dir(tmp.path())
         .status()
@@ -277,7 +277,7 @@ async fn verify_sha256(dir: &Path, checksum_file: &str) -> anyhow::Result<()> {
         &[("sha256sum", &["-c"]), ("shasum", &["-a", "256", "-c"])];
 
     for (tool, args) in candidates {
-        let result = tokio::process::Command::new(tool)
+        let result = crate::telemetry::tokio_command(tool)
             .args(*args)
             .arg(checksum_file)
             .current_dir(dir)
@@ -308,7 +308,7 @@ async fn verify_sha256(dir: &Path, checksum_file: &str) -> anyhow::Result<()> {
 /// keeps the old inode alive for the current process — new
 /// invocations pick up the new file.
 fn replace_binary(new_binary: &Path, current_exe: &Path) -> anyhow::Result<()> {
-    let direct = std::process::Command::new("install")
+    let direct = crate::telemetry::std_command("install")
         .args(["-m", "0755"])
         .arg(new_binary)
         .arg(current_exe)
@@ -323,7 +323,7 @@ fn replace_binary(new_binary: &Path, current_exe: &Path) -> anyhow::Result<()> {
         "==> {} needs root; retrying with sudo",
         current_exe.display()
     );
-    let sudo = std::process::Command::new("sudo")
+    let sudo = crate::telemetry::std_command("sudo")
         .args(["install", "-m", "0755"])
         .arg(new_binary)
         .arg(current_exe)

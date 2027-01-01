@@ -297,7 +297,7 @@ fn read_local_component_version(path: &std::path::Path) -> Option<String> {
         }
     }
 
-    let output = std::process::Command::new("cue")
+    let output = crate::telemetry::std_command("cue")
         .args(["export", "--out", "json", "forest.cue"])
         .current_dir(path)
         .output()

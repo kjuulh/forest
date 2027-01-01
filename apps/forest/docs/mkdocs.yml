@@ -101,6 +101,7 @@ nav:
       - Integration Events: reference/integration-events.md
       - Organisation Secrets: reference/organisation-secrets.md
       - Release Decision Policies: reference/release-decision-policies.md
+      - Telemetry: reference/telemetry.md
   - Architecture:
       - architecture/index.md
       - Mire Migration Runbook: architecture/mire-migration.md

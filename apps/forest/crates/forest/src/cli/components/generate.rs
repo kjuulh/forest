@@ -133,7 +133,7 @@ async fn run_cue_def_openapi_in_dir(
     dir: &std::path::Path,
 ) -> anyhow::Result<String> {
     let output = crate::tools::cue::output(|| {
-        let mut cmd = tokio::process::Command::new("cue");
+        let mut cmd = crate::telemetry::tokio_command("cue");
         if let Ok(registry) = std::env::var("CUE_REGISTRY") {
             cmd.env("CUE_REGISTRY", registry);
         }
@@ -156,7 +156,7 @@ async fn run_cue_def_openapi_in_dir(
 
 async fn discover_component_dependencies() -> anyhow::Result<Vec<(String, PathBuf)>> {
     let output = crate::tools::cue::output(|| {
-        let mut cmd = tokio::process::Command::new("cue");
+        let mut cmd = crate::telemetry::tokio_command("cue");
         if let Ok(registry) = std::env::var("CUE_REGISTRY") {
             cmd.env("CUE_REGISTRY", registry);
         }
@@ -217,7 +217,7 @@ async fn discover_component_dependencies() -> anyhow::Result<Vec<(String, PathBu
 }
 
 async fn detect_codegen_output() -> Option<PathBuf> {
-    let output = tokio::process::Command::new("cue")
+    let output = crate::telemetry::tokio_command("cue")
         .args(["export", "--out", "json", "forest.cue"])
         .output()
         .await
@@ -237,7 +237,7 @@ async fn detect_codegen_output() -> Option<PathBuf> {
 }
 
 async fn detect_codegen_language() -> Option<String> {
-    let output = tokio::process::Command::new("cue")
+    let output = crate::telemetry::tokio_command("cue")
         .args(["export", "--out", "json", "forest.cue"])
         .output()
         .await

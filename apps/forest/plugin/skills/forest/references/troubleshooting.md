@@ -6,7 +6,8 @@ Work from the outside in, and change nothing until the cause is clear.
 2. **Which server and who?** `forest context active`, `forest auth status`, and whether overrides are set. In bash, `for name in FOREST_SERVER FOREST_CONTEXT FOREST_TOKEN; do if [[ -v $name ]]; then printf '%s is set\n' "$name"; fi; done` prints names only. Never dump `env`, tokens or stored logins into diagnostics.
 3. **Which project?** Run from the directory holding `forest.cue`, or pass `-o`/`-p`. Is `forest.lock` committed and current?
 4. **Get the real error.** Add `-v` or `-vv`; the rich UI can hide the cause. For releases use `forest release show <slug> -o <org> -p <project>`, and `--logs-only` for provider output.
-5. **Match it** against the topic tables: [components.md](components.md), [publishing.md](publishing.md#failure-modes), [tools.md](tools.md#failure-modes), [releases.md](releases.md#failure-modes), [pipelines-and-policies.md](pipelines-and-policies.md).
+5. **Time it.** After v0.3.15, `OTEL_EXPORTER_OTLP_ENDPOINT=<collector>` makes the CLI send one trace per command, with spans for server calls, `cue`, scripts and components; off by default, names only, no values ([telemetry reference](https://github.com/understory-io/forest/blob/main/apps/forest/docs/docs/reference/telemetry.md)).
+6. **Match it** against the topic tables: [components.md](components.md), [publishing.md](publishing.md#failure-modes), [tools.md](tools.md#failure-modes), [releases.md](releases.md#failure-modes), [pipelines-and-policies.md](pipelines-and-policies.md).
 
 ## Cross-cutting symptoms
 

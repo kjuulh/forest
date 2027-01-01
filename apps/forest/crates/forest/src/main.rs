@@ -24,22 +24,34 @@ mod models;
 mod project_artifacts;
 mod version_spec;
 
-mod otel;
+mod telemetry;
 mod tools;
 
 mod forest_context;
 mod ui;
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed building the Runtime");
+
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     dotenvy::dotenv().ok();
 
-    if let Err(err) = cli::execute().await {
-        eprintln!("{err:?}");
-        return std::process::ExitCode::FAILURE;
-    }
+    let tel = telemetry::init();
+    let cli = match cli::parse(&tel) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
+    telemetry::install_subscriber(&tel, cli.verbose());
 
-    std::process::ExitCode::SUCCESS
+    let result = runtime.block_on(cli::execute(cli));
+    if let Err(err) = &result {
+        eprintln!("{err:?}");
+    }
+    drop(runtime);
+
+    telemetry::finish(tel, &result)
 }

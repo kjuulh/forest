@@ -501,7 +501,7 @@ impl GlobalService {
             .await
             .unwrap_or_default();
 
-        let mut cmd = tokio::process::Command::new(binary);
+        let mut cmd = crate::telemetry::tokio_command(binary);
         cmd.args(argv)
             .envs(&component_env)
             .stdin(std::process::Stdio::null())

@@ -12,7 +12,7 @@ use crate::{grpc::GrpcClientState, models::source::Source, state::State};
 pub(crate) const DEPLOYMENT_DIR: &str = ".forest/deployment";
 
 pub(super) async fn git_output(args: &[&str]) -> Option<String> {
-    let output = tokio::process::Command::new("git")
+    let output = crate::telemetry::tokio_command("git")
         .args(args)
         .output()
         .await

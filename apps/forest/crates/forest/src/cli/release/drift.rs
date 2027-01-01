@@ -65,7 +65,7 @@ impl DriftCommand {
 
         let code = report_drift(&resp.destinations, self.quiet);
         if code != 0 {
-            std::process::exit(code);
+            nospan::exit(code);
         }
         Ok(())
     }

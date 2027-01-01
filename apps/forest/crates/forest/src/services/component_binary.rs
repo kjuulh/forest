@@ -395,7 +395,7 @@ pub fn load_cached_descriptor_with_meta(
 pub async fn get_template_config(binary_path: &Path) -> anyhow::Result<forest_sdk::TemplateConfig> {
     let output = tokio::time::timeout(
         DESCRIBE_TIMEOUT,
-        tokio::process::Command::new(binary_path)
+        crate::telemetry::tokio_command(binary_path)
             .arg("_meta/template_config")
             .kill_on_drop(true)
             .output(),
@@ -535,7 +535,7 @@ pub async fn describe_component(
 ) -> anyhow::Result<forest_sdk::ComponentDescriptor> {
     let output = tokio::time::timeout(
         DESCRIBE_TIMEOUT,
-        tokio::process::Command::new(binary_path)
+        crate::telemetry::tokio_command(binary_path)
             .arg("_meta/describe")
             .kill_on_drop(true)
             .output(),
@@ -699,7 +699,7 @@ pub async fn invoke_component_with_context(
         payload["context"] = serde_json::to_value(ctx)?;
     }
 
-    let mut child = tokio::process::Command::new(binary_path)
+    let mut child = crate::telemetry::tokio_command(binary_path)
         .arg(method)
         .env(INVOCATION_ENV, invocation_id())
         .stdin(std::process::Stdio::piped())
@@ -728,6 +728,7 @@ pub async fn invoke_component_with_context(
         })?
         .map_err(|e| anyhow::anyhow!("command '{}' failed to execute: {e}", method,))?;
 
+    crate::telemetry::record_exit(&output.status);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let clean_error = stderr
@@ -759,7 +760,7 @@ pub async fn invoke_component_passthrough(
         payload["context"] = serde_json::to_value(ctx)?;
     }
 
-    let mut child = tokio::process::Command::new(binary_path)
+    let mut child = crate::telemetry::tokio_command(binary_path)
         .arg(method)
         .env(INVOCATION_ENV, invocation_id())
         .stdin(std::process::Stdio::piped())
@@ -780,6 +781,7 @@ pub async fn invoke_component_passthrough(
         .await
         .map_err(|e| anyhow::anyhow!("command '{method}' failed to execute: {e}"))?;
 
+    crate::telemetry::record_exit(&output.status);
     if !output.status.success() {
         anyhow::bail!(
             "component command '{method}' failed (exit {})",
