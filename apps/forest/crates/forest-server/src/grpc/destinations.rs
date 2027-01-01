@@ -472,13 +472,7 @@ impl DestinationService for DestinationServer {
 
         let reference =
             forest_models::SecretReference::new(&req.organisation, &req.secret).to_string();
-        destinations
-            .update_metadata(
-                &req.organisation,
-                &req.name,
-                [(req.key.clone(), reference.clone())].into(),
-                true,
-            )
+        crate::destination_history::move_to_reference(&destinations, &record, &req.key, &reference)
             .await
             .context("replace the metadata value with its reference")
             .to_internal_error()?;

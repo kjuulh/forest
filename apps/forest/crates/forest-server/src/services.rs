@@ -15,6 +15,7 @@ pub mod artifact_registry;
 pub mod artifact_staging_registry;
 pub mod change_evidence;
 pub mod destination_aggregate;
+pub mod destination_records;
 pub mod destination_registry;
 pub mod destination_selector;
 pub mod environment_registry;

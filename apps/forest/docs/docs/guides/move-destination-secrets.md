@@ -24,6 +24,8 @@ Forest reads the stored value, saves it as the secret `forest-runs-token`, and r
 secret://acme/forest-runs-token
 ```
 
+In the same step Forest rewrites the destination's change history: the moved value, and any earlier raw value of that key, now read as the reference there too.
+
 The next release resolves it: Terraform still sees `TF_VAR_forest_token`, and the release log shows `forest: forest_token = secret://acme/forest-runs-token (version 1)`.
 
 Moving into a secret name that already exists is refused (`secret '<name>' already exists`), so an existing secret such as a live integration token is never replaced by accident. Pass `--overwrite` only when you mean to replace it. If several destinations share one credential, move it once, then point the others at the reference:
@@ -34,7 +36,7 @@ forest destination update -o acme --name dev-infra --metadata forest_token=secre
 
 ## 3. Rotate the credential
 
-The old value is still in the destination's change history, which Forest keeps. Treat it as exposed to anyone who can read that history:
+The move removes the value from that destination's history, but not from database backups taken before it, nor from the history of destinations you point at the reference with `destination update`. Treat it as exposed and rotate it:
 
 1. Issue a new credential at its provider (a new app token, a new AWS access key).
 2. Store it: `printf '%s' "$NEW_TOKEN" | forest secret set forest-runs-token -o acme`.

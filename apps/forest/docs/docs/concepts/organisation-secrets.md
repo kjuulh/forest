@@ -21,14 +21,14 @@ The key stays the setting it was (here the Terraform variable `forest_token`). F
 
 Why a reference rather than a hidden value:
 
-- **History holds no secrets.** Destination changes are an append-only history. A raw value written there stays forever, even after it is replaced; a reference is only a name.
+- **History holds no secrets.** Destination changes are an append-only history. A raw value written there stays even after it is replaced, until it is moved into a secret; a reference is only a name.
 - **One place to rotate.** Many destinations can share a secret. Setting a new version takes effect on each destination's next release.
 - **Every use is accounted for.** Each resolve is audited with its purpose, `release:<id>/destination:<name>`, so a secret's audit trail lists the releases that used it.
 - **It fails safe.** A missing secret, a reference to another organisation or a server without a secret store fails the release before anything runs, and the error names the secret.
 
 Resolved values are masked as `***` in release logs, plan output and errors. Terraform state holds a value only if the project's own Terraform writes the variable into a resource or output.
 
-Existing sensitive metadata can be moved into a secret without the value leaving the server; the old value stays in the destination's history, so the credential is rotated afterwards. See [Move destination credentials into secrets](../guides/move-destination-secrets.md).
+Existing sensitive metadata can be moved into a secret without the value leaving the server. The move also replaces the value, and earlier values of that key, in the destination's history. Database backups taken before the move still hold it, so the credential is rotated afterwards. See [Move destination credentials into secrets](../guides/move-destination-secrets.md).
 
 ## How values are protected
 

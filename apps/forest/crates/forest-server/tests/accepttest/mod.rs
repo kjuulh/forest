@@ -7,6 +7,7 @@ mod authz_flow;
 mod auto_join_flow;
 mod component_flow;
 mod component_sharing;
+mod destination_history_scrub;
 mod destination_secret_references;
 mod generic_describe_secret_refs;
 mod destination_sensitive_metadata;

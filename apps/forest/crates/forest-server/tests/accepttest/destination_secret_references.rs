@@ -8,7 +8,7 @@ use tonic::metadata::MetadataValue;
 
 use crate::accepttest::fixtures::{Fixture, RUNNER_TOKEN, fixture, restricted_fixture};
 
-const VALUE: &str = "fake-forest-token-0123456789abcdef";
+pub(super) const VALUE: &str = "fake-forest-token-0123456789abcdef";
 
 pub(super) fn authed<T>(token: &str, inner: T) -> tonic::Request<T> {
     let mut req = tonic::Request::new(inner);
@@ -90,7 +90,7 @@ pub(super) async fn an_org() -> Org {
     }
 }
 
-fn terraform_type() -> DestinationType {
+pub(super) fn terraform_type() -> DestinationType {
     DestinationType {
         organisation: "forest".into(),
         name: "terraform".into(),

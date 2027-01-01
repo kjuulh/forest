@@ -24,7 +24,7 @@ pub struct DestinationRecord {
 #[derive(Clone)]
 pub struct DestinationAggregateService {
     event_store: EventStore,
-    db: PgPool,
+    pub(super) db: PgPool,
 }
 
 impl DestinationAggregateService {
@@ -180,6 +180,20 @@ impl DestinationAggregateService {
         metadata: HashMap<String, String>,
         merge: bool,
     ) -> anyhow::Result<()> {
+        self.save_metadata(organisation, name, metadata, merge, None)
+            .await
+    }
+
+    /// Records `metadata` and, in the same transaction, runs `scrub` over the
+    /// destination's earlier events; see `destination_history`.
+    pub async fn save_metadata(
+        &self,
+        organisation: &str,
+        name: &str,
+        metadata: HashMap<String, String>,
+        merge: bool,
+        scrub: Option<crate::destination_history::Scrub>,
+    ) -> anyhow::Result<()> {
         self.ensure_stream(organisation, name).await?;
 
         let key = destination::stream_key(organisation, name);
@@ -217,6 +231,11 @@ impl DestinationAggregateService {
 
                     if res.rows_affected() != 1 {
                         anyhow::bail!("destination projection not found for update");
+                    }
+                    if let Some(scrub) = &scrub {
+                        crate::destination_history::scrub(tx, scrub)
+                            .await
+                            .context("scrub the moved value from the destination's history")?;
                     }
                     Ok(())
                 })
@@ -308,65 +327,6 @@ impl DestinationAggregateService {
 
         Ok(())
     }
-
-    pub async fn get(&self, destination_id: &Uuid) -> anyhow::Result<Option<DestinationRecord>> {
-        let row = sqlx::query(
-            "SELECT id, organisation, name, metadata, sensitive_keys, environment,
-                    environment_id, type_organisation, type_name, type_version
-             FROM destinations
-             WHERE id = $1
-             LIMIT 1",
-        )
-        .bind(destination_id)
-        .fetch_optional(&self.db)
-        .await
-        .context("get destination")?;
-
-        let Some(row) = row else { return Ok(None) };
-
-        Ok(Some(row_to_record(row)?))
-    }
-
-    pub async fn get_by_name(
-        &self,
-        organisation: &str,
-        name: &str,
-    ) -> anyhow::Result<Option<DestinationRecord>> {
-        let row = sqlx::query(
-            "SELECT id, organisation, name, metadata, sensitive_keys, environment,
-                    environment_id, type_organisation, type_name, type_version
-             FROM destinations
-             WHERE organisation = $1 AND name = $2
-             LIMIT 1",
-        )
-        .bind(organisation)
-        .bind(name)
-        .fetch_optional(&self.db)
-        .await
-        .context("get destination by name")?;
-
-        let Some(row) = row else { return Ok(None) };
-
-        Ok(Some(row_to_record(row)?))
-    }
-}
-
-fn row_to_record(row: sqlx::postgres::PgRow) -> anyhow::Result<DestinationRecord> {
-    let metadata: serde_json::Value = row.get("metadata");
-    let sensitive_keys: serde_json::Value = row.get("sensitive_keys");
-    Ok(DestinationRecord {
-        id: row.get("id"),
-        organisation: row.get("organisation"),
-        name: row.get("name"),
-        environment: row.get("environment"),
-        environment_id: row.get("environment_id"),
-        metadata: serde_json::from_value(metadata).context("metadata is invalid")?,
-        sensitive_keys: serde_json::from_value(sensitive_keys)
-            .context("sensitive_keys is invalid")?,
-        type_organisation: row.get("type_organisation"),
-        type_name: row.get("type_name"),
-        type_version: row.get("type_version"),
-    })
 }
 
 pub trait DestinationAggregateServiceState {
