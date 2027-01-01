@@ -1,0 +1,38 @@
+# Checks for every review and trunk push (Rhizome pipelines and Woodpecker).
+#
+# ci.yaml, deploy.yaml and the release workflows only run on trunk pushes,
+# tags or manual releases, and publish. Rhizome runs a project in shadow mode
+# as a pull request, where nothing publishes, so this workflow is what it
+# runs. It needs no secrets.
+#
+# The CLI's unit tests run in full. forest-server's tests need a live
+# database, so it is only built (with the offline sqlx cache).
+
+when:
+  - event: pull_request
+  - event: push
+    branch: kjuulh/gitea-fork
+  - event: manual
+
+labels:
+  platform: linux/amd64
+
+variables:
+  - &rust rust:1.100-trixie
+
+steps:
+  forest-cli:
+    image: *rust
+    environment:
+      SQLX_OFFLINE: "true"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    commands:
+      - cargo test --manifest-path apps/forest/Cargo.toml --locked -p forest
+
+  forest-server:
+    image: *rust
+    environment:
+      SQLX_OFFLINE: "true"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    commands:
+      - cargo check --manifest-path apps/forest/Cargo.toml --locked -p forest-server --all-targets
