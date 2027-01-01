@@ -26,7 +26,15 @@ steps:
     environment:
       SQLX_OFFLINE: "true"
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      # The CLI's project and component parsers shell out to cue; same version
+      # as publish-build-component.yml, checked against the release digest.
+      CUE_VERSION: v0.17.1
+      CUE_SHA256: a39b0c97695069d95d276d99be0f5dbabb081d801bfdc9ba49b76efaf94e2369
     commands:
+      - curl -fsSLo /tmp/cue.tar.gz "https://github.com/cue-lang/cue/releases/download/$${CUE_VERSION}/cue_$${CUE_VERSION}_linux_amd64.tar.gz"
+      - echo "$${CUE_SHA256}  /tmp/cue.tar.gz" | sha256sum -c -
+      - tar -xzf /tmp/cue.tar.gz -C /usr/local/bin cue
+      - cue version
       - cargo test --manifest-path apps/forest/Cargo.toml --locked -p forest
 
   forest-server:
