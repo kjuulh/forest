@@ -5,8 +5,9 @@
 # as a pull request, where nothing publishes, so this workflow is what it
 # runs. It needs no secrets.
 #
-# The CLI's unit tests run in full. forest-server's tests need a live
-# database, so it is only built (with the offline sqlx cache).
+# The CLI's unit tests run in full. forest-server's tests, acceptance tests
+# included, run against throwaway Postgres, NATS and MinIO services started
+# for this workflow; their credentials exist only inside it.
 
 when:
   - event: pull_request
@@ -19,6 +20,24 @@ labels:
 
 variables:
   - &rust rust:1.100-trixie
+  - &minio cgr.dev/chainguard/minio:latest
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: forest_test
+      POSTGRES_USER: forest_test
+      POSTGRES_PASSWORD: forest_test
+  nats:
+    image: nats:2-alpine
+  minio:
+    image: *minio
+    commands:
+      - minio server /data
+    environment:
+      MINIO_ROOT_USER: forest_test
+      MINIO_ROOT_PASSWORD: forest_test_password
 
 steps:
   forest-cli:
@@ -44,3 +63,35 @@ steps:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     commands:
       - cargo check --manifest-path apps/forest/Cargo.toml --locked -p forest-server --all-targets
+
+  forest-server-bucket:
+    image: *minio
+    commands:
+      - until mc alias set ci http://minio:9000 forest_test forest_test_password; do sleep 2; done
+      - mc mb --ignore-existing ci/forest
+
+  forest-server-tests:
+    image: *rust
+    depends_on: [forest-server, forest-server-bucket]
+    environment:
+      SQLX_OFFLINE: "true"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      DATABASE_URL: postgres://forest_test:forest_test@postgres:5432/forest_test
+      NATS_URL: nats://nats:4222
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: forest
+      S3_ACCESS_KEY: forest_test
+      S3_SECRET_KEY: forest_test_password
+      S3_REGION: us-east-1
+      # The Terraform acceptance tests run OpenTofu, the version the Forest
+      # image ships (apps/forest/Dockerfile), checked against the release sums.
+      TERRAFORM_EXE: tofu
+      TOFU_VERSION: 1.12.6
+      TOFU_SHA256: 50a6106fa4de523d09c87af85f3db1dd47535fc005727fdca6852146476b88ec
+    commands:
+      - curl -fsSLo /tmp/tofu.tar.gz "https://github.com/opentofu/opentofu/releases/download/v$${TOFU_VERSION}/tofu_$${TOFU_VERSION}_linux_amd64.tar.gz"
+      - echo "$${TOFU_SHA256}  /tmp/tofu.tar.gz" | sha256sum -c -
+      - tar -xzf /tmp/tofu.tar.gz -C /usr/local/bin tofu
+      - tofu version
+      - until bash -c 'exec 3<>/dev/tcp/postgres/5432' 2>/dev/null; do sleep 2; done
+      - cargo test --manifest-path apps/forest/Cargo.toml --locked -p forest-server
