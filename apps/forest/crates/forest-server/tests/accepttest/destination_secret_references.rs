@@ -10,19 +10,19 @@ use crate::accepttest::fixtures::{Fixture, RUNNER_TOKEN, fixture, restricted_fix
 
 const VALUE: &str = "fake-forest-token-0123456789abcdef";
 
-fn authed<T>(token: &str, inner: T) -> tonic::Request<T> {
+pub(super) fn authed<T>(token: &str, inner: T) -> tonic::Request<T> {
     let mut req = tonic::Request::new(inner);
     let val: MetadataValue<_> = format!("Bearer {token}").parse().expect("valid metadata");
     req.metadata_mut().insert("authorization", val);
     req
 }
 
-struct Org {
-    fx: Fixture,
-    name: String,
-    environment: String,
-    admin: String,
-    member: String,
+pub(super) struct Org {
+    pub(super) fx: Fixture,
+    pub(super) name: String,
+    pub(super) environment: String,
+    pub(super) admin: String,
+    pub(super) member: String,
 }
 
 async fn register(fx: &Fixture) -> (String, String) {
@@ -39,7 +39,7 @@ async fn register(fx: &Fixture) -> (String, String) {
     (r.tokens.unwrap().access_token, r.user.unwrap().user_id)
 }
 
-async fn an_org() -> Org {
+pub(super) async fn an_org() -> Org {
     let fx = fixture().await.unwrap();
     let (admin, _) = register(&fx).await;
     let (member, member_id) = register(&fx).await;
@@ -125,7 +125,7 @@ resource "terraform_data" "use" {
 "#;
 
 impl Org {
-    async fn set_secret(&self, name: &str, value: &str) {
+    pub(super) async fn set_secret(&self, name: &str, value: &str) {
         SecretServiceClient::new(self.fx.channel.clone())
             .set_secret(authed(
                 &self.admin,
@@ -140,7 +140,7 @@ impl Org {
             .expect("set secret");
     }
 
-    async fn create_destination(
+    pub(super) async fn create_destination(
         &self,
         name: &str,
         destination_type: DestinationType,
@@ -164,7 +164,7 @@ impl Org {
             .map(|_| ())
     }
 
-    async fn destination(&self, name: &str) -> Destination {
+    pub(super) async fn destination(&self, name: &str) -> Destination {
         self.fx
             .destinations()
             .get_destinations(authed(

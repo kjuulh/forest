@@ -3,6 +3,7 @@ use forest_grpc_interface::{destination_service_server::DestinationService, *};
 use tonic::Response;
 
 use crate::{
+    destination_connection as connection,
     destination_services::DestinationServicesState,
     grpc::{artifacts::GrpcErrorExt, authorize},
     services::{
@@ -111,18 +112,17 @@ impl DestinationService for DestinationServer {
             .context("failed to find destination implementation")
             .to_internal_error()?;
 
-        dest_svc
-            .validate_metadata(&req.metadata)
-            .await
-            .context("invalid destination metadata")
-            .to_internal_error()?;
+        let target = connection::Target::new(&req.organisation, &req.name, &req.environment);
         let mut sensitive_keys = req.sensitive_keys;
         sensitive_keys.extend(
-            dest_svc
-                .metadata_sensitive_keys(&req.metadata)
-                .await
-                .context("read destination sensitive metadata schema")
-                .to_internal_error()?,
+            connection::validate_and_sensitive_keys(
+                &self.state.secret_store,
+                dest_svc,
+                &target,
+                &req.metadata,
+            )
+            .await
+            .to_internal_error()?,
         );
         sensitive_keys.sort_unstable();
         sensitive_keys.dedup();
@@ -236,23 +236,22 @@ impl DestinationService for DestinationServer {
             )
             .context("failed to find destination implementation")
             .to_internal_error()?;
-        dest_svc
-            .validate_metadata(&updated_metadata)
-            .await
-            .context("invalid destination metadata")
-            .to_internal_error()?;
+        let target =
+            connection::Target::new(&record.organisation, &record.name, &record.environment);
+        let declared = connection::validate_and_sensitive_keys(
+            &self.state.secret_store,
+            dest_svc,
+            &target,
+            &updated_metadata,
+        )
+        .await
+        .to_internal_error()?;
         let mut sensitive_keys = if req.set_sensitive_keys {
             req.sensitive_keys
         } else {
             record.sensitive_keys.clone()
         };
-        sensitive_keys.extend(
-            dest_svc
-                .metadata_sensitive_keys(&updated_metadata)
-                .await
-                .context("read destination sensitive metadata schema")
-                .to_internal_error()?,
-        );
+        sensitive_keys.extend(declared);
         sensitive_keys.sort_unstable();
         sensitive_keys.dedup();
         if changes_metadata {
@@ -538,9 +537,16 @@ impl DestinationService for DestinationServer {
             let t = &dest.destination_type;
             if let Some(svc) = dest_services.get_destination(&t.organisation, &t.name, t.version) {
                 dest.destination_type.fields = svc.metadata_schema();
+                let target =
+                    connection::Target::new(&dest.organisation, &dest.name, &dest.environment);
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    svc.metadata_sensitive_keys(&dest.metadata),
+                    connection::sensitive_keys(
+                        &self.state.secret_store,
+                        svc,
+                        &target,
+                        &dest.metadata,
+                    ),
                 )
                 .await
                 {

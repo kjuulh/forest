@@ -20,6 +20,7 @@ mod native_credentials;
 mod state;
 pub use state::*;
 
+pub mod destination_connection;
 pub mod destination_services;
 pub mod destinations;
 pub mod event_sinks;

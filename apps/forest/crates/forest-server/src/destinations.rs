@@ -120,6 +120,10 @@ impl DestinationService {
         self.inner.metadata_schema()
     }
 
+    pub fn connection_keys(&self) -> &'static [&'static str] {
+        self.inner.connection_keys()
+    }
+
     pub async fn metadata_sensitive_keys(
         &self,
         metadata: &HashMap<String, String>,
@@ -214,6 +218,13 @@ pub trait DestinationEdge {
 
     fn metadata_schema(&self) -> Vec<forest_models::MetadataFieldSchema> {
         vec![]
+    }
+
+    /// Metadata keys this type needs to reach its backend when validating
+    /// metadata or naming sensitive keys. A `secret://` reference in one is
+    /// resolved before those calls; see `destination_connection`.
+    fn connection_keys(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// Provider-declared sensitive fields must remain withheld even when a

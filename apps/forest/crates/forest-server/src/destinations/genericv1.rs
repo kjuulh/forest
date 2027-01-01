@@ -58,6 +58,8 @@ const TOKEN_TTL: Duration = Duration::from_secs(3600);
 
 const PROVIDER_URL: &str = "provider_url";
 const PROVIDER_TOKEN: &str = "provider_token";
+/// `Describe` authenticates with the provider token, so it is resolved first.
+pub const CONNECTION_KEYS: &[&str] = &[PROVIDER_TOKEN];
 
 /// `generic`'s own configuration. The provider's own fields are not knowable
 /// until there is a URL to ask, and come back from `Describe` at creation time.
@@ -794,6 +796,10 @@ impl DestinationEdge for GenericV1Destination {
 
     fn metadata_schema(&self) -> Vec<forest_models::MetadataFieldSchema> {
         metadata_schema()
+    }
+
+    fn connection_keys(&self) -> &'static [&'static str] {
+        CONNECTION_KEYS
     }
 
     async fn metadata_sensitive_keys(
