@@ -46,6 +46,7 @@ mod secret;
 mod self_cmd;
 mod shell;
 mod state;
+mod stdin_value;
 mod template;
 mod tmp;
 mod tool;

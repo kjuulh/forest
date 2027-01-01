@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
 use anyhow::Context;
 use forest_models::DestinationType;
 
+use super::metadata_input::MetadataArgs;
 use crate::{grpc::GrpcClientState, state::State};
 
 #[derive(clap::Parser)]
@@ -19,8 +18,8 @@ pub struct CreateCommand {
     #[arg(long = "type")]
     r#type: String,
 
-    #[arg(long = "metadata")]
-    metadata: Vec<String>,
+    #[command(flatten)]
+    metadata: MetadataArgs,
 
     /// Treat this metadata key as a credential: its value is withheld from
     /// `destination list` and must be fetched with `destination reveal`.
@@ -45,15 +44,7 @@ impl CreateCommand {
             .parse()
             .context("version is required to be a unsigned integer")?;
 
-        let metadata = self
-            .metadata
-            .iter()
-            .map(|m| {
-                m.split_once("=")
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .ok_or(anyhow::anyhow!("metadata requires a 'key=value'"))
-            })
-            .collect::<anyhow::Result<HashMap<_, _>>>()?;
+        let metadata = self.metadata.resolve()?;
 
         let response = state
             .grpc_client()

@@ -1,7 +1,6 @@
-use std::collections::HashMap;
-
 use anyhow::Context;
 
+use super::metadata_input::MetadataArgs;
 use crate::{grpc::GrpcClientState, state::State};
 
 #[derive(clap::Parser)]
@@ -12,13 +11,12 @@ pub struct UpdateCommand {
     #[arg(long)]
     name: String,
 
-    /// Set a metadata key, as `key=value`. Repeatable. Keys you do not name are
-    /// left alone; pass `--replace-metadata` to make this the whole set instead.
-    #[arg(long = "metadata")]
-    metadata: Vec<String>,
+    #[command(flatten)]
+    metadata: MetadataArgs,
 
-    /// Treat `--metadata` as the destination's entire metadata, deleting every
-    /// key not named. Without this, `--metadata` only adds and overwrites.
+    /// Treat the keys given (from `--metadata`, `--metadata-from-env` and
+    /// `--metadata-stdin`) as the destination's entire metadata, deleting every
+    /// key not named. Without this, keys you do not name are left alone.
     #[arg(long)]
     replace_metadata: bool,
 
@@ -36,15 +34,7 @@ pub struct UpdateCommand {
 
 impl UpdateCommand {
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
-        let metadata = self
-            .metadata
-            .iter()
-            .map(|m| {
-                m.split_once("=")
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .ok_or(anyhow::anyhow!("metadata requires a 'key=value'"))
-            })
-            .collect::<anyhow::Result<HashMap<_, _>>>()?;
+        let metadata = self.metadata.resolve()?;
 
         let sensitive_keys = if self.clear_sensitive {
             Some(Vec::new())
@@ -56,7 +46,7 @@ impl UpdateCommand {
 
         if self.replace_metadata && metadata.is_empty() {
             anyhow::bail!(
-                "--replace-metadata with no --metadata would delete every key; \
+                "--replace-metadata with no metadata would delete every key; \
                  pass the keys to keep, or drop the flag"
             );
         }

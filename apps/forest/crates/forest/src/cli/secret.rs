@@ -1,4 +1,3 @@
-use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -10,6 +9,7 @@ use crate::{
     cli::{
         output::{self, OutputFormat},
         prompts,
+        stdin_value::{read_piped_stdin, without_trailing_newline},
     },
     grpc::{GrpcClientState, SecretSettingsRequest},
     state::State,
@@ -108,26 +108,19 @@ pub struct SetCommand {
 impl SetCommand {
     pub async fn execute(&self, state: &State) -> anyhow::Result<()> {
         let value = match &self.from_file {
-            Some(path) => std::fs::read_to_string(path)
-                .with_context(|| format!("read the secret value from {}", path.display()))?,
-            None => {
-                let stdin = std::io::stdin();
-                if stdin.is_terminal() {
-                    anyhow::bail!(
-                        "pipe the value on stdin or pass --from-file; forest never takes a secret \
-                         value as an argument. Example: `printf '%s' \"$TOKEN\" | forest secret set {}`",
-                        self.name
-                    );
-                }
-                let mut value = String::new();
-                stdin
-                    .lock()
-                    .read_to_string(&mut value)
-                    .context("read the secret value from stdin")?;
-                value
-            }
+            Some(path) => without_trailing_newline(
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("read the secret value from {}", path.display()))?,
+            ),
+            None => read_piped_stdin(
+                "the secret value",
+                &format!(
+                    "Or pass --from-file; forest never takes a secret value as an argument. \
+                     Example: `printf '%s' \"$TOKEN\" | forest secret set {}`",
+                    self.name
+                ),
+            )?,
         };
-        let value = without_trailing_newline(value);
         if value.is_empty() {
             anyhow::bail!("the secret value is empty");
         }
@@ -154,16 +147,6 @@ impl SetCommand {
         );
         Ok(())
     }
-}
-
-fn without_trailing_newline(mut value: String) -> String {
-    if value.ends_with('\n') {
-        value.pop();
-        if value.ends_with('\r') {
-            value.pop();
-        }
-    }
-    value
 }
 
 #[derive(Debug, Serialize, Tabled)]
@@ -539,14 +522,6 @@ mod tests {
     use forest_grpc_interface::SecretUsage;
 
     use super::*;
-
-    #[test]
-    fn one_trailing_newline_is_dropped() {
-        assert_eq!(without_trailing_newline("abc\n".into()), "abc");
-        assert_eq!(without_trailing_newline("abc\r\n".into()), "abc");
-        assert_eq!(without_trailing_newline("abc\n\n".into()), "abc\n");
-        assert_eq!(without_trailing_newline("abc".into()), "abc");
-    }
 
     fn secret() -> OrgSecret {
         OrgSecret {

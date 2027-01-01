@@ -10,6 +10,7 @@ mod create;
 mod delete;
 mod list;
 mod metadata;
+mod metadata_input;
 mod reveal;
 mod types;
 mod update;

@@ -70,8 +70,12 @@ forest destination create \
   --environment prod \
   --type forest/generic@1 \
   --metadata provider_url=https://forest-ecs-provider.internal:4060 \
-  --metadata provider_token="$PROVIDER_TOKEN"
+  --metadata-from-env provider_token=PROVIDER_TOKEN
 ```
+
+`--metadata-from-env` (after v0.3.21) reads the token from the
+`PROVIDER_TOKEN` environment variable, so it does not show in the process list;
+`--metadata-stdin <key>` reads one value from stdin instead.
 
 For generic providers, destination metadata owns settings such as accounts,
 clusters, and credentials. Project configuration adds only keys the destination

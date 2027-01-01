@@ -35,11 +35,15 @@ forest destination update --name "flux-dev/home/001" \
   --metadata "namespace=dev" \
   --metadata "git_url=https://git.example.com/org/flux-manifests.git" \
   --metadata "git_username=bot" \
-  --metadata "git_token=<git-access-token>" \
+  --metadata-from-env "git_token=GIT_TOKEN" \
   --metadata "git_author_name=forest" \
   --metadata "git_author_email=forest@example.com" \
   --metadata "environment=dev"
 ```
+
+`git_token` is read from the `GIT_TOKEN` environment variable
+(`--metadata-from-env`, after v0.3.21), so the token stays out of the process
+list and shell history. On an older CLI pass `--metadata "git_token=…"`.
 
 ### Required Metadata
 

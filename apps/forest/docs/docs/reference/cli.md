@@ -421,8 +421,11 @@ Manage deployment destinations.
 ### `forest destination create`
 
 ```bash
-forest destination create --organisation <ORG> --name <NAME> --environment <ENV> --type <TYPE>
+forest destination create --organisation <ORG> --name <NAME> --environment <ENV> --type <TYPE> \
+  [--metadata key=value] [--metadata-from-env key=ENV_VAR] [--metadata-stdin key] [--sensitive <KEY>]
 ```
+
+It takes metadata the same way `update` does (see below).
 
 ### `forest destination update`
 
@@ -434,10 +437,24 @@ forest destination update --organisation <ORG> --name <NAME> \
 
 | Flag | Meaning |
 | --- | --- |
-| `--metadata key=value` | Set one metadata key. Repeatable. Keys you do not name are left alone. |
-| `--replace-metadata` | Make `--metadata` the destination's *entire* metadata, deleting every key not named. |
+| `--metadata key=value` | Set one metadata key. Repeatable. Keys you do not name are left alone. The value shows in the process list and shell history, so don't pass a credential this way. |
+| `--metadata-from-env key=ENV_VAR` | After v0.3.21: set `key` to the value of the environment variable `ENV_VAR`. Repeatable. Refused if the variable is unset or empty. |
+| `--metadata-stdin key` | After v0.3.21: set `key` to the value piped on stdin; one trailing newline is dropped. Only one key. Refused if stdin is a terminal or the value is empty. |
+| `--replace-metadata` | Make the keys given (by any of the three metadata flags) the destination's *entire* metadata, deleting every key not named. |
 | `--sensitive <KEY>` | Replace the destination's sensitive-key set. Repeatable. Omit to leave the set as it is. |
 | `--clear-sensitive` | Empty the destination-declared sensitive set. Keys the destination *type* declares sensitive stay hidden regardless. |
+
+A key may be given by only one of the three flags. To keep a credential out
+of argv, put it in an environment variable or pipe it:
+
+```bash
+forest destination update -o acme --name prod-ecs --metadata-from-env provider_token=PROVIDER_TOKEN
+printf '%s' "$GRUND_TOKEN" | forest destination update -o acme --name prod-ecs --metadata-stdin grund_token
+```
+
+Detect support with `forest destination update --help` (it lists
+`--metadata-from-env`). An organisation secret referred to as `secret://…`
+(below) keeps the value off the destination entirely.
 
 Marking a key sensitive withholds its value from `destination list` and from
 every API client; the value itself is kept, and deploys still receive it. Read
