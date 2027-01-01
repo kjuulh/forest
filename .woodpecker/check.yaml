@@ -97,4 +97,7 @@ steps:
       - tar -xzf /tmp/tofu.tar.gz -C /usr/local/bin tofu
       - tofu version
       - for i in $(seq 60); do bash -c 'exec 3<>/dev/tcp/postgres/5432' 2>/dev/null && break; sleep 2; done
-      - cargo test --manifest-path apps/forest/Cargo.toml --locked -p forest-server
+      # The acceptance fixture migrates the database when it starts; the unit
+      # tests expect a migrated database, so they run second.
+      - cargo test --manifest-path apps/forest/Cargo.toml --locked -p forest-server --test tests
+      - cargo test --manifest-path apps/forest/Cargo.toml --locked -p forest-server --lib --bins --test green_hydration
