@@ -66,8 +66,11 @@ steps:
 
   forest-server-bucket:
     image: *minio
+    environment:
+      # The image runs as a non-root user without a writable home.
+      MC_CONFIG_DIR: /tmp/mc
     commands:
-      - until mc alias set ci http://minio:9000 forest_test forest_test_password; do sleep 2; done
+      - for i in $(seq 60); do mc alias set ci http://minio:9000 forest_test forest_test_password && break; sleep 2; done
       - mc mb --ignore-existing ci/forest
 
   forest-server-tests:
@@ -93,5 +96,5 @@ steps:
       - echo "$${TOFU_SHA256}  /tmp/tofu.tar.gz" | sha256sum -c -
       - tar -xzf /tmp/tofu.tar.gz -C /usr/local/bin tofu
       - tofu version
-      - until bash -c 'exec 3<>/dev/tcp/postgres/5432' 2>/dev/null; do sleep 2; done
+      - for i in $(seq 60); do bash -c 'exec 3<>/dev/tcp/postgres/5432' 2>/dev/null && break; sleep 2; done
       - cargo test --manifest-path apps/forest/Cargo.toml --locked -p forest-server
