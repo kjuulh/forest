@@ -31,6 +31,7 @@ use crate::{
             self, Holder, JobRecord, LockInfo, OwnerState, StaleLockCheck, StaleLockDecision,
             StateLock,
         },
+        terraform_output_values,
         terraform_plans::{SavedPlan, TerraformPlanStore},
     },
     services::{
@@ -2073,20 +2074,12 @@ async fn run_command_captured(
     let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
 
     let stdout_task = proc.stdout.take().map(|stdout| {
-        let logger = logger.clone();
-        let captured = captured.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", logger.mask(&line));
-                logger.log_stdout(&line);
-                let mut buf = captured.lock().await;
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                buf.push_str(&logger.mask(&line));
-            }
-        })
+        let captured = Some(captured.clone());
+        tokio::spawn(terraform_output_values::log_stdout(
+            stdout,
+            logger.clone(),
+            captured,
+        ))
     });
     let stderr_task = proc.stderr.take().map(|stderr| {
         let logger = logger.clone();
@@ -2301,14 +2294,11 @@ async fn run_command(
         .spawn()?;
 
     if let Some(stdout) = proc.stdout.take() {
-        let logger = logger.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("terraform@1: {}", logger.mask(&line));
-                logger.log_stdout(&line);
-            }
-        });
+        tokio::spawn(terraform_output_values::log_stdout(
+            stdout,
+            logger.clone(),
+            None,
+        ));
     }
     if let Some(stderr) = proc.stderr.take() {
         let logger = logger.clone();
@@ -2820,6 +2810,8 @@ async fn write_aws_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod output_plan;
 
     #[test]
     fn a_re_plan_counts_resource_and_output_changes_but_not_no_ops_or_reads() {

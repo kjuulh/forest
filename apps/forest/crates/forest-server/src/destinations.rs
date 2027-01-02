@@ -29,6 +29,8 @@ pub mod kubernetesv1;
 pub mod noopv1;
 pub mod terraform_credentials;
 pub mod terraform_locks;
+mod terraform_output_lines;
+pub mod terraform_output_values;
 pub mod terraform_plans;
 pub mod terraformv1;
 

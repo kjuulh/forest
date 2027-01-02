@@ -56,6 +56,7 @@ mod registry;
 mod release;
 mod release_drift;
 mod release_health;
+mod release_log_lines;
 pub(crate) mod release_pipelines;
 mod release_signals;
 pub mod runner;

@@ -14,6 +14,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Response;
 use uuid::Uuid;
 
+use super::release_log_lines::AttemptLogs;
+use crate::destinations::terraform_output_values::hide;
 use crate::{
     actor::Actor,
     domains::trigger::AnnotationMatchData,
@@ -26,7 +28,7 @@ use crate::{
         policy::{PolicyRegistryState, PolicyType},
         release_author,
         release_event_store::ReleaseEventStoreState,
-        release_logs_registry::{LogChannel, ReleaseLogsRegistryState},
+        release_logs_registry::ReleaseLogsRegistryState,
         release_owner,
         release_pipeline::ReleasePipelineRegistryState,
         release_registry::{self, ReleaseAnnotation, ReleaseDestination, ReleaseRegistryState},
@@ -797,6 +799,7 @@ impl ReleaseService for ReleaseServer {
             > = std::collections::HashMap::new();
             let mut log_cursors: std::collections::HashMap<uuid::Uuid, i64> =
                 std::collections::HashMap::new();
+            let mut shown_logs = AttemptLogs::default();
             let mut last_stage_statuses: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
 
@@ -938,25 +941,13 @@ impl ReleaseService for ReleaseServer {
                                                 );
                                             }
 
-                                            for log_line in block.log_lines {
+                                            for line in
+                                                shown_logs.shown(block, &status_info.destination)
+                                            {
                                                 let event = WaitReleaseEvent {
-                                                    event: Some(wait_release_event::Event::LogLine(
-                                                        ReleaseLogLine {
-                                                            destination: status_info.destination.clone(),
-                                                            line: log_line.line,
-                                                            timestamp: log_line.timestamp.to_string(),
-                                                            channel: match log_line.channel {
-                                                                LogChannel::Stdout => {
-                                                                    forest_grpc_interface::LogChannel::Stdout
-                                                                        .into()
-                                                                }
-                                                                LogChannel::Stderr => {
-                                                                    forest_grpc_interface::LogChannel::Stderr
-                                                                        .into()
-                                                                }
-                                                            },
-                                                        },
-                                                    )),
+                                                    event: Some(
+                                                        wait_release_event::Event::LogLine(line),
+                                                    ),
                                                 };
 
                                                 if tx.send(Ok(event)).await.is_err() {
@@ -1897,7 +1888,7 @@ impl ReleaseService for ReleaseServer {
             .map(|r| PlanDestinationOutput {
                 destination_id: r.destination_id.to_string(),
                 destination_name: r.destination_name.clone(),
-                plan_output: r.plan_output.clone().unwrap_or_default(),
+                plan_output: hide(r.plan_output.as_deref().unwrap_or_default()),
                 status: r.status.clone(),
             })
             .collect();

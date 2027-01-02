@@ -182,6 +182,17 @@ When applying an approved plan that saved a lock, Forest restores that lock and 
 if OpenTofu needs to rewrite its saved lock on every init.
 [Lock Terraform providers](../guides/lock-terraform-providers.md) explains how to fix the root.
 
+## Terraform output values
+
+After v0.3.22, a release never shows the value of a root output. OpenTofu prints
+every output that is not declared `sensitive`, in the plan's "Changes to
+Outputs" and again after the apply, and roots export credentials that way. Plan
+output, drift output and release logs keep each output's name and whether it
+changes, and replace the value with `(value hidden)`. Outputs that OpenTofu
+already hides keep its own `(sensitive value)` or `<sensitive>`. Releases
+recorded by older servers are shown the same way. Resource attributes are not
+affected: mark those sensitive in the provider or root.
+
 ## Terraform state
 
 A `forest/terraform@1` destination keeps state in forest-server, behind an
